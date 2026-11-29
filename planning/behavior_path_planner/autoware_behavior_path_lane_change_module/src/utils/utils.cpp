@@ -1518,7 +1518,7 @@ std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
     common_data_ptr->lc_param_ptr->safety.collision_check.prediction_time_resolution;
   const auto prepare_acc = frenet_candidate.prepare_metric.sampled_lon_accel;
   std::vector<PoseWithVelocityStamped> predicted_path;
-  const auto & path = frenet_candidate.prepare.points;
+  const auto & path = frenet_candidate.nero_prepare().points;  // NERO_LC_WAIT_FAST: shared or own (the same values)
   const auto & vehicle_pose = common_data_ptr->get_ego_pose();
   const auto & bpp_param_ptr = common_data_ptr->bpp_param_ptr;
   const auto nearest_seg_idx =

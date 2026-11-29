@@ -14,6 +14,7 @@
 
 #include "autoware/behavior_path_lane_change_module/utils/path.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/nero_geom_fast.hpp"  // NERO_LC_GEOM_FAST (gapperf_1117)
+#include "autoware/behavior_path_lane_change_module/utils/nero_wait_fast.hpp"  // NERO_LC_WAIT_FAST (lcwaitcost)
 
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/calculation.hpp"
@@ -81,6 +82,109 @@ double calc_resample_interval(
     lane_changing_length / min_resampling_points, lane_changing_velocity * resampling_dt);
 }
 
+// NERO_LC_WAIT_FAST (nero_wait_fast.hpp): within ONE search every candidate with the same lane-changing start asked for the
+// same arc coordinates on the target lanes (twice per candidate) and, when the target-lane length caps the end, the same
+// target-lane centerline (RouteHandler::getCenterLinePath, a pure function of the map, the lanes and s_start / s_end). Both
+// are computed once per (lanes, bit-identical inputs) and shared until the next search starts (nero_wait_fast::new_search).
+struct NeroArcEntry
+{
+  uint64_t gen{0};
+  std::vector<int64_t> ids;
+  std::array<uint64_t, 3> key{};
+  lanelet::ArcCoordinates arc{};
+};
+struct NeroClEntry
+{
+  uint64_t gen{0};
+  std::vector<int64_t> ids;
+  std::array<uint64_t, 2> key{};
+  std::shared_ptr<const PathWithLaneId> path;
+};
+std::vector<int64_t> nero_lane_ids(const lanelet::ConstLanelets & lanes)
+{
+  std::vector<int64_t> ids;
+  ids.reserve(lanes.size());
+  for (const auto & l : lanes) ids.push_back(l.id());
+  return ids;
+}
+bool nero_same_ids(const std::vector<int64_t> & ids, const lanelet::ConstLanelets & lanes)
+{
+  if (ids.size() != lanes.size()) return false;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (ids[i] != lanes[i].id()) return false;
+  }
+  return true;
+}
+lanelet::ArcCoordinates nero_arc_on(const lanelet::ConstLanelets & lanes, const Pose & pose)
+{
+  const int mode = nero_wait_fast::mode();
+  if (mode <= 0) return lanelet::utils::getArcCoordinates(lanes, pose);
+  auto & st = nero_wait_fast::stats();
+  ++st.arc_calls;
+  // getArcCoordinates reads the pose's position only
+  const double v[3] = {pose.position.x, pose.position.y, pose.position.z};
+  std::array<uint64_t, 3> key{};
+  std::memcpy(key.data(), v, sizeof(v));
+  static thread_local std::vector<NeroArcEntry> memo;
+  const uint64_t gen = nero_wait_fast::generation();
+  for (const auto & e : memo) {
+    if (e.gen == gen && e.key == key && nero_same_ids(e.ids, lanes)) {
+      ++st.arc_hits;
+      if (mode == 2) {
+        const auto ref = lanelet::utils::getArcCoordinates(lanes, pose);
+        if (std::memcmp(&ref.length, &e.arc.length, sizeof(double)) != 0 ||
+            std::memcmp(&ref.distance, &e.arc.distance, sizeof(double)) != 0) {
+          ++st.arc_mismatch;
+        }
+        nero_wait_fast::maybe_print();
+        return ref;
+      }
+      return e.arc;
+    }
+  }
+  if (!memo.empty() && memo.front().gen != gen) memo.clear();
+  NeroArcEntry e;
+  e.gen = gen;
+  e.ids = nero_lane_ids(lanes);
+  e.key = key;
+  e.arc = lanelet::utils::getArcCoordinates(lanes, pose);
+  memo.push_back(e);
+  return e.arc;
+}
+std::shared_ptr<const PathWithLaneId> nero_centerline(
+  const autoware::route_handler::RouteHandler & rh, const lanelet::ConstLanelets & lanes, const double s_start,
+  const double s_end)
+{
+  const int mode = nero_wait_fast::mode();
+  auto & st = nero_wait_fast::stats();
+  ++st.cl_calls;
+  const double v[2] = {s_start, s_end};
+  std::array<uint64_t, 2> key{};
+  std::memcpy(key.data(), v, sizeof(v));
+  static thread_local std::vector<NeroClEntry> memo;
+  const uint64_t gen = nero_wait_fast::generation();
+  for (const auto & e : memo) {
+    if (e.gen == gen && e.key == key && nero_same_ids(e.ids, lanes)) {
+      ++st.cl_hits;
+      if (mode == 2) {
+        auto ref = std::make_shared<const PathWithLaneId>(rh.getCenterLinePath(lanes, s_start, s_end));
+        if (!(*ref == *e.path)) ++st.cl_mismatch;
+        nero_wait_fast::maybe_print();
+        return ref;
+      }
+      return e.path;
+    }
+  }
+  if (!memo.empty() && memo.front().gen != gen) memo.clear();
+  NeroClEntry e;
+  e.gen = gen;
+  e.ids = nero_lane_ids(lanes);
+  e.key = key;
+  e.path = std::make_shared<const PathWithLaneId>(rh.getCenterLinePath(lanes, s_start, s_end));
+  memo.push_back(e);
+  return e.path;
+}
+
 PathWithLaneId get_reference_path_from_target_lane(
   const CommonDataPtr & common_data_ptr, const Pose & lane_changing_start_pose,
   const double lane_changing_length, const double resample_interval)
@@ -92,8 +196,7 @@ PathWithLaneId get_reference_path_from_target_lane(
   const auto next_lc_buffer = common_data_ptr->transient_data.next_dist_buffer.min;
   const auto forward_path_length = common_data_ptr->bpp_param_ptr->forward_path_length;
 
-  const auto lane_change_start_arc_position =
-    lanelet::utils::getArcCoordinates(target_lanes, lane_changing_start_pose);
+  const auto lane_change_start_arc_position = nero_arc_on(target_lanes, lane_changing_start_pose);  // NERO_LC_WAIT_FAST
 
   const double s_start = lane_change_start_arc_position.length;
   const double s_end = std::invoke([&]() {
@@ -120,8 +223,15 @@ PathWithLaneId get_reference_path_from_target_lane(
     return PathWithLaneId();
   }
 
-  const auto lane_changing_reference_path =
-    route_handler.getCenterLinePath(target_lanes, s_start, s_end);
+  // NERO_LC_WAIT_FAST: the centerline shared by the candidates of this search (no copy); else as the car
+  std::shared_ptr<const PathWithLaneId> nero_cl;
+  PathWithLaneId nero_cl_local;
+  if (nero_wait_fast::mode() > 0) {
+    nero_cl = nero_centerline(route_handler, target_lanes, s_start, s_end);
+  } else {
+    nero_cl_local = route_handler.getCenterLinePath(target_lanes, s_start, s_end);
+  }
+  const PathWithLaneId & lane_changing_reference_path = nero_cl ? *nero_cl : nero_cl_local;
 
   if (fix_13566) {
     // the resampling below needs lane_changing_length within the arc length of the centerline path
@@ -401,11 +511,76 @@ bool get_prepare_segment(
     throw std::logic_error("Empty lanes!");
   }
 
+  if (nero_wait_fast::mode() > 0) {
+    // NERO_LC_WAIT_FAST: the clipped range copied once (the base copies the whole previous path, then the clipped range
+    // again): clipPathLength's own steps on the previous path itself, the same points / header / bounds
+    auto & st = nero_wait_fast::stats();
+    ++st.seg_calls;
+    // ego's segment index on the previous path: the same for every prepare metric of one search (motion_utils copies the whole path
+    // per call); shared while a search runs, keyed by the path's storage, size and the ego pose bit for bit
+    const auto & ego_pose = common_data_ptr->get_ego_pose();
+    size_t seg_idx = 0;
+    {
+      struct IdxMemo
+      {
+        uint64_t gen{0};
+        const void * data{nullptr};
+        size_t n{0};
+        std::array<uint64_t, 7> pose{};
+        size_t idx{0};
+        bool valid{false};
+      };
+      static thread_local IdxMemo m;
+      const double pv[7] = {ego_pose.position.x,    ego_pose.position.y,    ego_pose.position.z,   ego_pose.orientation.x,
+                            ego_pose.orientation.y, ego_pose.orientation.z, ego_pose.orientation.w};
+      std::array<uint64_t, 7> pk{};
+      std::memcpy(pk.data(), pv, sizeof(pv));
+      const bool hit = nero_wait_fast::in_search() && m.valid && m.gen == nero_wait_fast::generation() &&
+                       m.data == static_cast<const void *>(prev_module_path.points.data()) &&
+                       m.n == prev_module_path.points.size() && m.pose == pk;
+      ++st.idx_calls;
+      if (hit) {
+        ++st.idx_hits;
+        seg_idx = m.idx;
+        if (nero_wait_fast::mode() == 2) {
+          const size_t ref = autoware::motion_utils::findFirstNearestSegmentIndexWithSoftConstraints(
+            prev_module_path.points, ego_pose, 3.0, 1.0);
+          if (ref != seg_idx) ++st.idx_mismatch;
+          seg_idx = ref;
+        }
+      } else {
+        seg_idx = autoware::motion_utils::findFirstNearestSegmentIndexWithSoftConstraints(
+          prev_module_path.points, ego_pose, 3.0, 1.0);
+        m = {nero_wait_fast::generation(), prev_module_path.points.data(), prev_module_path.points.size(), pk, seg_idx,
+             nero_wait_fast::in_search()};
+      }
+    }
+    prepare_segment.header = prev_module_path.header;
+    prepare_segment.left_bound = prev_module_path.left_bound;
+    prepare_segment.right_bound = prev_module_path.right_bound;
+    if (prev_module_path.points.size() < 3) {
+      prepare_segment.points = prev_module_path.points;
+    } else {
+      const auto start_idx = utils::getIdxByArclength(prev_module_path, seg_idx, -backward_path_length);
+      const auto end_idx = utils::getIdxByArclength(prev_module_path, seg_idx, prep_length);
+      prepare_segment.points.assign(
+        prev_module_path.points.begin() + start_idx, prev_module_path.points.begin() + end_idx + 1);
+    }
+    if (nero_wait_fast::mode() == 2) {
+      PathWithLaneId ref = prev_module_path;
+      const size_t ref_idx = autoware::motion_utils::findFirstNearestSegmentIndexWithSoftConstraints(
+        ref.points, common_data_ptr->get_ego_pose(), 3.0, 1.0);
+      utils::clipPathLength(ref, ref_idx, prep_length, backward_path_length);
+      if (!(ref == prepare_segment)) ++st.seg_mismatch;
+      nero_wait_fast::maybe_print();
+    }
+  } else {
   prepare_segment = prev_module_path;
   const size_t current_seg_idx =
     autoware::motion_utils::findFirstNearestSegmentIndexWithSoftConstraints(
       prepare_segment.points, common_data_ptr->get_ego_pose(), 3.0, 1.0);
   utils::clipPathLength(prepare_segment, current_seg_idx, prep_length, backward_path_length);
+  }
 
   if (prepare_segment.points.empty()) return false;
 
@@ -416,8 +591,35 @@ bool get_prepare_segment(
   if (!is_valid_start_point(common_data_ptr, lc_start_pose)) return false;
 
   // lane changing start is at the end of prepare segment
-  const auto target_length_from_lane_change_start_pose =
-    utils::getArcLengthToTargetLanelet(current_lanes, target_lanes.front(), lc_start_pose);
+  // NERO_LC_WAIT_FAST: utils::getArcLengthToTargetLanelet's three arc coordinates through the search's shared ones (two depend on the
+  // lanes only, the third on the lane-changing start that many prepare metrics share); the same formula, compared in check mode
+  const auto target_length_from_lane_change_start_pose = std::invoke([&]() {
+    if (nero_wait_fast::mode() <= 0) {
+      return utils::getArcLengthToTargetLanelet(current_lanes, target_lanes.front(), lc_start_pose);
+    }
+    const auto & tl = target_lanes.front();
+    const auto cl = tl.centerline().basicLineString();
+    Pose front_pose;
+    front_pose.position.x = cl.front().x();
+    front_pose.position.y = cl.front().y();
+    front_pose.position.z = cl.front().z();
+    Pose back_pose;
+    back_pose.position.x = cl.back().x();
+    back_pose.position.y = cl.back().y();
+    back_pose.position.z = cl.back().z();
+    const double arc_pose = nero_arc_on(current_lanes, lc_start_pose).length;
+    const double arc_front = nero_arc_on(current_lanes, front_pose).length;
+    const double arc_back = nero_arc_on(current_lanes, back_pose).length;
+    const double fast = std::max(std::min(arc_front - arc_pose, arc_back - arc_pose), 0.0);
+    if (nero_wait_fast::mode() == 2) {
+      const double ref = utils::getArcLengthToTargetLanelet(current_lanes, target_lanes.front(), lc_start_pose);
+      auto & st = nero_wait_fast::stats();
+      ++st.tl_calls;
+      if (std::memcmp(&ref, &fast, sizeof(double)) != 0) ++st.tl_mismatch;
+      return ref;
+    }
+    return fast;
+  });
 
   // Check if the lane changing start point is not on the lanes next to target lanes,
   if (target_length_from_lane_change_start_pose > std::numeric_limits<double>::epsilon()) {
@@ -460,8 +662,7 @@ LaneChangePath get_candidate_path(
   }
 
   const auto lc_end_pose = std::invoke([&]() {
-    const auto dist_to_lc_start =
-      lanelet::utils::getArcCoordinates(target_lanes, lc_start_pose).length;
+    const auto dist_to_lc_start = nero_arc_on(target_lanes, lc_start_pose).length;  // NERO_LC_WAIT_FAST
     const auto dist_to_lc_end = dist_to_lc_start + lc_metric.length;
     return route_handler.get_pose_from_2d_arc_length(target_lanes, dist_to_lc_end);
   });
@@ -551,7 +752,11 @@ LaneChangePath construct_candidate_path(
 
   LaneChangePath candidate_path;
   candidate_path.path = utils::combinePath(prepare_segment, shifted_path.path);
-  candidate_path.shifted_path = shifted_path;
+  if (nero_wait_fast::mode() > 0) {
+    candidate_path.shifted_path = std::move(shifted_path);  // NERO_LC_WAIT_FAST: not used after this line
+  } else {
+    candidate_path.shifted_path = shifted_path;
+  }
   candidate_path.info = lane_change_info;
   candidate_path.type = PathType::ConstantJerk;
 
@@ -762,6 +967,7 @@ std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
     nero_count.generated += frenet_trajectories.size();
 
     trajectory_groups.reserve(trajectory_groups.size() + frenet_trajectories.size());
+    std::shared_ptr<const PathWithLaneId> nero_prep_shared;  // NERO_LC_WAIT_FAST: this metric's prepare segment, shared
     for (const auto & traj : frenet_trajectories) {
       if (!trajectory_groups.empty()) {
         const auto diff = std::abs(
@@ -781,9 +987,23 @@ std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
         continue;
       }
 
+      if (nero_wait_fast::mode() > 0) {
+        // NERO_LC_WAIT_FAST: the groups of this metric share one prepare segment and the reference (no copy per group)
+        if (!nero_prep_shared) nero_prep_shared = std::make_shared<const PathWithLaneId>(prepare_segment);
+        TrajectoryGroup g;
+        g.prepare_metric = metric;
+        g.lane_changing = traj;
+        g.initial_state = initial_state;
+        g.max_lane_changing_length = max_lane_changing_length;
+        g.nero_prepare_shared = nero_prep_shared;
+        g.nero_ref_shared = std::shared_ptr<const PathWithLaneId>(nero_ref, &nero_ref->path);
+        g.nero_ref_dist_shared = std::shared_ptr<const std::vector<double>>(nero_ref, &nero_ref->sums);
+        trajectory_groups.push_back(std::move(g));
+      } else {
       trajectory_groups.emplace_back(
         prepare_segment, target_lane_reference_path, target_ref_path_sums, metric, traj,
         initial_state, max_lane_changing_length);
+      }
     }
   }
 
@@ -855,11 +1075,11 @@ std::optional<LaneChangePath> get_candidate_path(
   std::vector<int64_t> prev_ids;
   std::vector<int64_t> prev_sorted_ids;
   const auto & lane_changing_candidate = trajectory_group.lane_changing;
-  const auto & target_lane_ref_path = trajectory_group.target_lane_ref_path;
-  const auto & prepare_segment = trajectory_group.prepare;
+  const auto & target_lane_ref_path = trajectory_group.nero_ref();  // NERO_LC_WAIT_FAST: shared or own (the same values)
+  const auto & prepare_segment = trajectory_group.nero_prepare();
   const auto & prepare_metric = trajectory_group.prepare_metric;
   const auto & initial_state = trajectory_group.initial_state;
-  const auto & target_ref_sums = trajectory_group.target_lane_ref_path_dist;
+  const auto & target_ref_sums = trajectory_group.nero_ref_dist();
   auto zipped_candidates = ranges::views::zip(
     lane_changing_candidate.poses, lane_changing_candidate.frenet_points,
     lane_changing_candidate.longitudinal_velocities, lane_changing_candidate.lateral_velocities,
@@ -938,11 +1158,35 @@ std::optional<LaneChangePath> get_candidate_path(
   LaneChangePath candidate_path;
   candidate_path.path = utils::combinePath(prepare_segment, shifted_path.path);
   candidate_path.info = info;
-  candidate_path.shifted_path = shifted_path;
-  candidate_path.frenet_path = trajectory_group;
+  if (nero_wait_fast::mode() > 0) {
+    // NERO_LC_WAIT_FAST: the shifted path moved in; the group copied WITHOUT its target-lane reference path (hundreds of points):
+    // the safety check never reads it (convert_to_predicted_path reads prepare, prepare_metric, lane_changing); the search fills
+    // it in (nero_fill_frenet_ref) for a candidate it keeps (the accepted one, the first one listed) before anything else sees it
+    candidate_path.shifted_path = std::move(shifted_path);
+    auto & fp = candidate_path.frenet_path;
+    if (trajectory_group.nero_prepare_shared) {
+      fp.nero_prepare_shared = trajectory_group.nero_prepare_shared;
+    } else {
+      fp.prepare = trajectory_group.prepare;
+    }
+    fp.prepare_metric = trajectory_group.prepare_metric;
+    fp.lane_changing = trajectory_group.lane_changing;
+    fp.initial_state = trajectory_group.initial_state;
+    fp.max_lane_changing_length = trajectory_group.max_lane_changing_length;
+  } else {
+    candidate_path.shifted_path = shifted_path;
+    candidate_path.frenet_path = trajectory_group;
+  }
   candidate_path.type = PathType::FrenetPlanner;
 
   return candidate_path;
+}
+
+void nero_fill_frenet_ref(LaneChangePath & candidate_path, const TrajectoryGroup & trajectory_group)
+{
+  if (nero_wait_fast::mode() <= 0) return;  // NERO_LC_WAIT_FAST: the base copied the whole group already
+  candidate_path.frenet_path.target_lane_ref_path = trajectory_group.nero_ref();
+  candidate_path.frenet_path.target_lane_ref_path_dist = trajectory_group.nero_ref_dist();
 }
 
 void append_target_ref_to_candidate(

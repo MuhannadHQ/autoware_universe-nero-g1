@@ -157,6 +157,10 @@ std::optional<LaneChangePath> get_candidate_path(
  * process. Points with curvature exceeding this threshold are excluded.
  */
 void append_target_ref_to_candidate(LaneChangePath & frenet_candidate, const double th_curvature);
+
+// NERO_LC_WAIT_FAST (nero_wait_fast.hpp): the target-lane reference of a frenet candidate the search keeps (get_candidate_path leaves
+// it out of the candidate's group copy in that mode); a no-op otherwise
+void nero_fill_frenet_ref(LaneChangePath & candidate_path, const TrajectoryGroup & trajectory_group);
 }  // namespace autoware::behavior_path_planner::utils::lane_change
 
 #endif  // AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__UTILS__PATH_HPP_

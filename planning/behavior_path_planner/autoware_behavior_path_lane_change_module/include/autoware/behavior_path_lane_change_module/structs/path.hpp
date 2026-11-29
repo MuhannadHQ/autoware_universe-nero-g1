@@ -24,6 +24,7 @@
 #include <autoware_internal_planning_msgs/msg/path_with_lane_id.hpp>
 
 #include <utility>
+#include <memory>
 #include <vector>
 
 namespace autoware::behavior_path_planner::lane_change
@@ -41,6 +42,18 @@ struct TrajectoryGroup
   frenet_planner::Trajectory lane_changing;
   frenet_planner::FrenetState initial_state;
   double max_lane_changing_length{0.0};
+  // NERO_LC_WAIT_FAST (utils/nero_wait_fast.hpp): in that mode the groups of one prepare metric share ONE prepare segment and ONE
+  // target-lane reference (+ its arc lengths) instead of each holding a copy; prepare / target_lane_ref_path / _dist then stay empty.
+  // Read them through the accessors below (the same values either way).
+  std::shared_ptr<const PathWithLaneId> nero_prepare_shared;
+  std::shared_ptr<const PathWithLaneId> nero_ref_shared;
+  std::shared_ptr<const std::vector<double>> nero_ref_dist_shared;
+  const PathWithLaneId & nero_prepare() const { return nero_prepare_shared ? *nero_prepare_shared : prepare; }
+  const PathWithLaneId & nero_ref() const { return nero_ref_shared ? *nero_ref_shared : target_lane_ref_path; }
+  const std::vector<double> & nero_ref_dist() const
+  {
+    return nero_ref_dist_shared ? *nero_ref_dist_shared : target_lane_ref_path_dist;
+  }
 
   TrajectoryGroup() = default;
   TrajectoryGroup(
