@@ -191,7 +191,15 @@ private:
 
   bool canTransitSuccessState() override;
 
-  bool canTransitFailureState() override { return false; }
+  // joinoff: NERO_SP_SOFT_ZONE (see start_planner_module.cpp); unset = stock (never FAILURE)
+  bool canTransitFailureState() override;
+  bool nero_planned_{false};  // joinoff: updatePullOutStatus has planned at least once in this module instance
+  double nero_lateral_to_centerline() const;
+  // joinoff S13: NERO_BPP_OFFROUTE_START - the last planning started off every route lanelet (latched until the module ends: the
+  // drivable area stays the one made around the path for the whole join)
+  bool nero_offlane_{false};
+  std::string nero_offlane_logged_{};
+  void neroPlanOffLane(const Pose & refined_start_pose, const Pose & goal_pose);
 
   /**
    * @brief init member variables.

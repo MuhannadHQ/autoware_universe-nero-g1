@@ -32,6 +32,7 @@
 #include <lanelet2_core/Forward.h>
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace autoware::behavior_path_planner::start_planner_utils
@@ -51,6 +52,24 @@ lanelet::ConstLanelets getPullOutLanes(
   const std::shared_ptr<const PlannerData> & planner_data, const double backward_length);
 std::optional<PathWithLaneId> extractCollisionCheckSection(
   const PullOutPath & path, const double collision_check_distance_from_end);
+
+// joinoff S13 2026-11-28: NERO_BPP_OFFROUTE_START=<max m>[,<join 0|1>[,<crawl m/s>]] (1 = 6.0,1,1.5), read here and in
+// behavior_path_planner's planner_manager (which lets start_planner be asked at a route start off every route lanelet).
+// start_planner then owns that start: a planned join from the robot's own pose (NERO_SP_HEADING_JOIN's quintic) over the
+// unmapped strip when it is lawful (<= max m from the lanelet, forward only, the body crosses no other road lanelet and no
+// mapped barrier line, clear of EVERY standing object by the collision margin, lanes or not), at <= crawl m/s until the body is
+// inside the lane, with the drivable area made around the path (as for a free-space pull-out); otherwise its stop path at the
+// robot with the reason logged, re-planned every backward_path_update_duration. join 0 = always the stand. Unset = stock.
+struct NeroOffRouteStartCfg
+{
+  bool on{false};
+  double max_m{6.0};
+  bool join{true};
+  double crawl{1.5};
+};
+const NeroOffRouteStartCfg & neroOffRouteStartCfg();
+// the robot stands in no lanelet of the route (planner_manager's "ego is out of route", without its beyond-the-goal case)
+bool neroIsOffLaneStart(const std::shared_ptr<const PlannerData> & planner_data);
 }  // namespace autoware::behavior_path_planner::start_planner_utils
 
 #endif  // AUTOWARE__BEHAVIOR_PATH_START_PLANNER_MODULE__UTIL_HPP_

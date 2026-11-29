@@ -24,6 +24,8 @@
 #include <autoware_internal_planning_msgs/msg/path_with_lane_id.hpp>
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace autoware::behavior_path_planner
@@ -57,6 +59,16 @@ public:
     const double longitudinal_acc, const double lateral_acc);
 
   std::shared_ptr<LaneDepartureChecker> lane_departure_checker_;
+
+  // joinoff: NERO_SP_HEADING_JOIN reads the robot's own pose (the start pose candidates lie on a lane-parallel line: their yaw is
+  // the lane's); set by plan() for the start candidate at the robot (back distance 0), unset otherwise
+  std::optional<Pose> nero_ego_pose_{};
+  // joinoff S13: NERO_BPP_OFFROUTE_START - this planning starts off every route lanelet (set by plan()): the join path starts AT the
+  // robot, crawls until the body is inside the lane, and is checked by neroOffLaneBlocked() instead of the lane-departure check
+  bool nero_offlane_{false};
+  std::optional<std::string> neroOffLaneBlocked(
+    const PullOutPath & pull_out_path, const lanelet::ConstLanelets & road_lanes,
+    const std::shared_ptr<const PlannerData> & planner_data) const;
 
   friend class TestShiftPullOut;
 

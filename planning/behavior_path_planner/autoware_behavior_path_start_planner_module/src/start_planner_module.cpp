@@ -35,6 +35,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <iomanip>
+#include <sstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -57,6 +60,73 @@ using autoware_utils::calc_offset_pose;
 
 namespace autoware::behavior_path_planner
 {
+namespace
+{
+// joinoff 2026-11-28: NERO_SP_SOFT_ZONE=<upper m> (1 = 2.0). For a start between th_distance_to_middle_of_the_road and <upper> m from
+// the lane centre (the zone below the car's old 2.0 m gate), start_planner owns the start only with a FORWARD pull-out path: when its
+// first planning finds none (lane departure, static objects in the way) or only a backward one, it ends (FAILURE: its stop path is
+// discarded) and stays out for this route + start pose, so the base lane following / static avoidance drives as without it. A path
+// that is found but unsafe for a moving object (the rear check) still waits as stock. Unset = stock (no FAILURE ever).
+struct SoftZoneCfg
+{
+  bool on{false};
+  double upper{2.0};
+  double lower{-1.0};  // joinoff h5: NERO_SP_SOFT_ZONE=<lower>,<upper>: <lower> replaces th_distance_to_middle_of_the_road
+};
+const SoftZoneCfg & softZoneCfg()
+{
+  static const SoftZoneCfg cfg = [] {
+    SoftZoneCfg c;
+    const char * e = std::getenv("NERO_SP_SOFT_ZONE");
+    if (!e || !*e || std::string(e) == "0") return c;
+    c.on = true;
+    const std::string spec(e);
+    const auto comma = spec.find(',');
+    try {
+      if (comma == std::string::npos) {
+        const double v = std::stod(spec);
+        if (v > 1.0 + 1e-9) c.upper = v;
+      } else {
+        const double lo = std::stod(spec.substr(0, comma));
+        const double up = std::stod(spec.substr(comma + 1));
+        if (lo > 0.05 && up > lo) {
+          c.lower = lo;
+          c.upper = up;
+        }
+      }
+    } catch (...) {
+    }
+    std::fprintf(
+      stderr,
+      "[NERO_SP_SOFT_ZONE] on: start_planner from %s m off the lane centre; below %.2f m it hands back when it has no forward "
+      "path\n",
+      c.lower > 0.0 ? std::to_string(c.lower).substr(0, 4).c_str() : "th_distance_to_middle_of_the_road", c.upper);
+    return c;
+  }();
+  return cfg;
+}
+struct SoftRefusal
+{
+  bool set{false};
+  std::string route_uuid{};
+  double x{0.0};
+  double y{0.0};
+};
+SoftRefusal & softRefusal()
+{
+  static SoftRefusal r;
+  return r;
+}
+std::string uuidHex(const unique_identifier_msgs::msg::UUID & u)
+{
+  char buf[40];
+  std::snprintf(
+    buf, sizeof(buf), "%02x%02x%02x%02x%02x%02x%02x%02x", u.uuid[0], u.uuid[1], u.uuid[2], u.uuid[3],
+    u.uuid[4], u.uuid[5], u.uuid[6], u.uuid[7]);
+  return std::string(buf);
+}
+}  // namespace
+
 StartPlannerModule::StartPlannerModule(
   const std::string & name, rclcpp::Node & node,
   const std::shared_ptr<StartPlannerParameters> & parameters,
@@ -363,6 +433,71 @@ bool StartPlannerModule::isExecutionRequested() const
     return false;
   }
 
+  // joinoff h9: NERO_SP_SOFT_ZONE - a robot whose body already crosses its lane's LEFT bound (standing partly in the lane to the
+  // left) keeps the base below <upper>: the join's start was trimmed off the robot downstream there (S14 reoff_p140_m33: path 0.88 m
+  // beside the robot -> 0.76 m overshoot; base 0.22)
+  if (softZoneCfg().on) {
+    const double lat = nero_lateral_to_centerline();
+    if (lat > 0.0 && std::abs(lat) < softZoneCfg().upper) {
+      lanelet::ConstLanelet ll;
+      const Pose & ego = planner_data_->self_odometry->pose.pose;
+      if (lanelet::utils::query::getClosestLanelet(utils::getCurrentLanes(planner_data_), ego, &ll)) {
+        const lanelet::BasicPoint2d pt(ego.position.x, ego.position.y);
+        const double to_left = lanelet::geometry::distance2d(ll.leftBound2d(), pt);
+        const bool inside = lanelet::geometry::inside(ll, pt);
+        if (!inside || to_left < 0.5 * vehicle_info_.vehicle_width_m) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // joinoff: NERO_SP_SOFT_ZONE - refused for this route and start pose (no forward path found at its first planning)
+  if (softZoneCfg().on) {
+    const auto & r = softRefusal();
+    const Pose start_pose = planner_data_->route_handler->getOriginalStartPose();
+    if (
+      r.set && r.route_uuid == uuidHex(planner_data_->route_handler->getRouteUuid()) &&
+      std::hypot(r.x - start_pose.position.x, r.y - start_pose.position.y) < 0.01 &&
+      std::abs(nero_lateral_to_centerline()) < softZoneCfg().upper) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+double StartPlannerModule::nero_lateral_to_centerline() const
+{
+  const auto & lanelet_map_ptr = planner_data_->route_handler->getLaneletMapPtr();
+  const Pose & current_pose = planner_data_->self_odometry->pose.pose;
+  const lanelet::ConstLanelets current_lanes = utils::getCurrentLanes(planner_data_);
+  return lanelet::utils::getArcCoordinatesOnEgoCenterline(current_lanes, current_pose, lanelet_map_ptr)
+    .distance;
+}
+
+bool StartPlannerModule::canTransitFailureState()
+{
+  // joinoff: NERO_SP_SOFT_ZONE; stock = false
+  if (!softZoneCfg().on || !nero_planned_ || status_.has_departed) return false;
+  if (nero_offlane_) return false;  // NERO_BPP_OFFROUTE_START: start_planner keeps the stand (its stop path), re-planned
+  const double lat = nero_lateral_to_centerline();
+  if (std::abs(lat) >= softZoneCfg().upper) return false;
+  const bool forward_path = status_.found_pull_out_path && status_.driving_forward;
+  if (forward_path) return false;
+  auto & r = softRefusal();
+  const Pose start_pose = planner_data_->route_handler->getOriginalStartPose();
+  r.set = true;
+  r.route_uuid = uuidHex(planner_data_->route_handler->getRouteUuid());
+  r.x = start_pose.position.x;
+  r.y = start_pose.position.y;
+  std::fprintf(
+    stderr,
+    "[NERO_SP_SOFT_ZONE] route %s, start %.2f m from the lane centre (< %.2f): %s -> start_planner hands back to the base "
+    "lane following for this route\n%s\n",
+    r.route_uuid.c_str(), lat, softZoneCfg().upper,
+    status_.found_pull_out_path ? "only a BACKWARD pull-out path (no reversing here)" : "no pull-out path",
+    planner_evaluation_table_.c_str());
   return true;
 }
 
@@ -380,7 +515,11 @@ bool StartPlannerModule::isCurrentPoseOnEgoCenterline() const
     lanelet::utils::getArcCoordinatesOnEgoCenterline(current_lanes, current_pose, lanelet_map_ptr)
       .distance;
 
-  return std::abs(lateral_distance_to_center_lane) < parameters_->th_distance_to_middle_of_the_road;
+  // joinoff h5: NERO_SP_SOFT_ZONE=<lower>,<upper> replaces the parameter (unset / one value = the parameter)
+  const double th = (softZoneCfg().on && softZoneCfg().lower > 0.0)
+                      ? softZoneCfg().lower
+                      : parameters_->th_distance_to_middle_of_the_road;
+  return std::abs(lateral_distance_to_center_lane) < th;
 }
 
 bool StartPlannerModule::isPreventingRearVehicleFromPassingThrough() const
@@ -673,6 +812,15 @@ BehaviorModuleOutput StartPlannerModule::plan()
     clearWaitingApproval();
     resetPathCandidate();
     resetPathReference();
+  }
+
+  if (!status_.found_pull_out_path && nero_offlane_) {
+    // NERO_BPP_OFFROUTE_START: standing off every lanelet with no lawful join: plan again (every backward_path_update_duration)
+    updatePullOutStatus();
+    if (status_.found_pull_out_path) {
+      status_.is_safe_dynamic_objects =
+        (!requiresDynamicObjectsCollisionDetection()) ? true : !hasCollisionWithDynamicObjects();
+    }
   }
 
   if (!status_.found_pull_out_path) {
@@ -1129,16 +1277,24 @@ void StartPlannerModule::updatePullOutStatus()
   if (!refined_start_pose) return;
 
   // search pull out start candidates backward
+  // joinoff S13: NERO_BPP_OFFROUTE_START - a route start off every route lanelet: forward only (no backward start candidates)
+  const bool nero_offlane_now = start_planner_utils::neroIsOffLaneStart(planner_data_);
   const std::vector<Pose> start_pose_candidates = std::invoke([&]() -> std::vector<Pose> {
-    if (parameters_->enable_back) {
+    if (parameters_->enable_back && !nero_offlane_now) {
       return searchPullOutStartPoseCandidates(start_pose_candidates_path);
     }
     return {*refined_start_pose};
   });
 
   if (!status_.backward_driving_complete) {
-    planWithPriority(
-      start_pose_candidates, *refined_start_pose, goal_pose, parameters_->search_priority);
+    nero_offlane_ = nero_offlane_now;
+    if (nero_offlane_) {
+      neroPlanOffLane(*refined_start_pose, goal_pose);
+    } else {
+      planWithPriority(
+        start_pose_candidates, *refined_start_pose, goal_pose, parameters_->search_priority);
+    }
+    nero_planned_ = true;  // joinoff: NERO_SP_SOFT_ZONE decides only after a real planning
   }
 
   debug_data_.refined_start_pose = *refined_start_pose;
@@ -1154,6 +1310,72 @@ void StartPlannerModule::updatePullOutStatus()
     *route_handler, pull_out_lanes, current_pose, status_.pull_out_start_pose,
     parameters_->backward_velocity);
   return;
+}
+
+void StartPlannerModule::neroPlanOffLane(const Pose & refined_start_pose, const Pose & goal_pose)
+{
+  // NERO_BPP_OFFROUTE_START: the shift planner only (NERO_SP_HEADING_JOIN's join from the robot's own pose; the geometric arcs
+  // and every backward start are out), the widest collision margin first. Margins above 1.0 m count as 1.0 m here: the robot
+  // crawls over the strip, and with the margin loop outermost a 2.0 m margin would take the steepest join (4 m per m) where
+  // the gentlest one is clear by 1.0 m.
+  std::vector<PlannerDebugData> debug_data_vector;
+  bool found = false;
+  double last_margin = -1.0;
+  for (const auto & param_margin : parameters_->collision_check_margins) {
+    const double collision_check_margin = std::min(param_margin, 1.0);
+    if (std::abs(collision_check_margin - last_margin) < 1e-6) continue;
+    last_margin = collision_check_margin;
+    for (const auto & planner : start_planners_) {
+      if (planner->getPlannerType() != PlannerType::SHIFT) continue;
+      if (findPullOutPath(
+            refined_start_pose, planner, refined_start_pose, goal_pose, collision_check_margin,
+            debug_data_vector)) {
+        debug_data_.selected_start_pose_candidate_index = 0;
+        debug_data_.margin_for_start_pose_candidate = collision_check_margin;
+        found = true;
+        break;
+      }
+    }
+    if (found) break;
+  }
+  set_planner_evaluation_table(debug_data_vector);
+  if (!found) updateStatusIfNoSafePathFound();
+
+  // one line per change of the outcome
+  const Pose & ego = planner_data_->self_odometry->pose.pose;
+  lanelet::ConstLanelet closest;
+  planner_data_->route_handler->getClosestLaneletWithinRoute(ego, &closest);
+  const double lat = nero_lateral_to_centerline();
+  std::ostringstream o;
+  o << std::fixed << std::setprecision(2) << "[NERO_BPP_OFFROUTE_START] start_planner: route start off every lanelet, "
+    << std::abs(lat) << " m " << (lat < 0.0 ? "right" : "left") << " of lanelet " << closest.id() << "'s centre: ";
+  if (found) {
+    const auto pull_out_lanes = start_planner_utils::getPullOutLanes(
+      planner_data_, planner_data_->parameters.backward_path_length + parameters_->max_back_distance);
+    const double join = lanelet::utils::getArcCoordinates(pull_out_lanes, status_.pull_out_path.end_pose).length -
+                        lanelet::utils::getArcCoordinates(pull_out_lanes, ego).length;
+    o << "planned join from the robot, " << join << " m (" << join / std::max(std::abs(lat), 0.01)
+      << " m per m of offset), clear of every standing object by >= " << debug_data_.margin_for_start_pose_candidate
+      << " m, <= " << start_planner_utils::neroOffRouteStartCfg().crawl << " m/s until the body is inside the lane";
+  } else {
+    std::vector<std::string> reasons;
+    for (const auto & d : debug_data_vector) {
+      for (const auto & c : d.conditions_evaluation) {
+        if (std::find(reasons.begin(), reasons.end(), c) == reasons.end()) reasons.push_back(c);
+      }
+    }
+    o << "no lawful forward join (";
+    for (size_t i = 0; i < reasons.size(); ++i) o << (i ? "; " : "") << reasons[i];
+    o << ") -> stand (stop path at the robot), planned again every " << std::setprecision(0)
+      << parameters_->backward_path_update_duration << " s";
+  }
+  // (the standing pose jitters by millimetres: the key leaves the offset out)
+  const std::string line = o.str();
+  const std::string key = line.substr(line.find("centre: "));
+  if (key != nero_offlane_logged_) {
+    nero_offlane_logged_ = key;
+    std::fprintf(stderr, "%s\n", line.c_str());
+  }
 }
 
 void StartPlannerModule::updateStatusAfterBackwardDriving()
@@ -1602,6 +1824,13 @@ void StartPlannerModule::setDrivableAreaInfo(BehaviorModuleOutput & output) cons
       return;
     }
     default: {
+      if (nero_offlane_) {
+        // NERO_BPP_OFFROUTE_START: the path starts off every lanelet, so the lanes cannot bound it (path_optimizer zeroes the
+        // speed from the first point whose body is outside the drivable area): the area is made around the path, as stock does
+        // for a free-space pull-out, until this module ends
+        output.drivable_area_info.drivable_margin = 1.5 * planner_data_->parameters.vehicle_width;
+        return;
+      }
       const auto target_drivable_lanes = utils::getNonOverlappingExpandedLanes(
         output.path, generateDrivableLanes(output.path),
         planner_data_->drivable_area_expansion_parameters);

@@ -21,12 +21,18 @@
 #include "autoware_utils/system/stop_watch.hpp"
 
 #include <autoware_lanelet2_extension/utility/query.hpp>
+#include <lanelet2_core/geometry/Lanelet.h>
+#include <lanelet2_core/geometry/Polygon.h>
 #include <magic_enum.hpp>
 
+#include <boost/geometry.hpp>
 #include <boost/scope_exit.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -115,6 +121,77 @@ bool nero_bpp_fix_10989()
 
 namespace
 {
+// joinoff S13 2026-11-28: NERO_BPP_OFFROUTE_START=<max m> (1 = 6.0). Stock: a robot that is in no route lanelet with no module
+// running gets createGoalAroundPath (a 1 m path AT THE GOAL) and no scene module is asked: at a route start from a stand off every
+// lanelet (hand-parked beside the lane) the trajectory is tens of metres from the robot -> planning_validator ERROR -> MRM.
+// With the switch: while the robot is out of route, STOPPED and within 1.0 m of the route's original start pose, only the slot that
+// holds start_planner is run (every other module is not asked), until start_planner ends. When start_planner does not take the
+// start, the output is a stop path AT the robot (two points, zero speed, a drivable area around the path) with the reason logged.
+// The join itself (or the stand, with its reason) is start_planner's, under the same switch. Unset = stock.
+struct OffRouteStartCfg
+{
+  bool on{false};
+  double max_m{6.0};
+};
+const OffRouteStartCfg & offRouteStartCfg()
+{
+  static const OffRouteStartCfg cfg = [] {
+    OffRouteStartCfg c;
+    const char * e = std::getenv("NERO_BPP_OFFROUTE_START");
+    if (!e || !*e || std::string(e) == "0") return c;
+    c.on = true;
+    try {
+      const double v = std::stod(e);
+      if (v > 1.0 + 1e-9) c.max_m = v;
+    } catch (...) {
+    }
+    std::fprintf(
+      stderr,
+      "[NERO_BPP_OFFROUTE_START] on (behavior_path_planner): out of route + stopped + at the route start -> only start_planner is "
+      "asked (a join is planned up to %.1f m from the route lanelet), else a stop path at the robot\n",
+      c.max_m);
+    return c;
+  }();
+  return cfg;
+}
+struct OffRouteStartState
+{
+  bool active{false};
+  std::string logged{};
+};
+OffRouteStartState & offRouteStartState()
+{
+  static OffRouteStartState s;
+  return s;
+}
+double offRouteDistanceToLanelet(const lanelet::ConstLanelet & ll, const geometry_msgs::msg::Pose & pose)
+{
+  // 0 inside the lanelet
+  return boost::geometry::distance(
+    lanelet::BasicPoint2d(pose.position.x, pose.position.y), ll.polygon2d().basicPolygon());
+}
+// a stop path at the robot: the robot's pose and a point 1 m ahead, zero speed, the drivable area made around the path (as for a
+// free-space pull-out) so that nothing downstream measures it against lanes the robot is not in
+BehaviorModuleOutput offRouteStandOutput(
+  const std::shared_ptr<PlannerData> & data, const lanelet::ConstLanelet & route_lanelet)
+{
+  BehaviorModuleOutput output;
+  const auto & pose = data->self_odometry->pose.pose;
+  PathWithLaneId path;
+  path.header = data->route_handler->getRouteHeader();
+  for (const double ahead : {0.0, 1.0}) {
+    PathPointWithLaneId p{};
+    p.point.pose = autoware_utils::calc_offset_pose(pose, ahead, 0.0, 0.0);
+    p.point.longitudinal_velocity_mps = 0.0;
+    p.lane_ids.push_back(route_lanelet.id());
+    path.points.push_back(p);
+  }
+  output.path = path;
+  output.reference_path = path;
+  output.drivable_area_info.drivable_margin = 1.5 * data->parameters.vehicle_width;
+  return output;
+}
+
 // This is a temporary process until motion planning can take the terminal pose into account
 bool keep_input_points(const std::vector<std::shared_ptr<SceneModuleStatus>> & statuses)
 {
@@ -182,7 +259,47 @@ BehaviorModuleOutput PlannerManager::run(const std::shared_ptr<PlannerData> & da
     data->self_odometry->pose.pose, current_route_lanelet_->value(), data->prev_modified_goal,
     data->route_handler);
 
-  if (!is_any_module_running && is_out_of_route) {
+  // joinoff S13: NERO_BPP_OFFROUTE_START (see offRouteStartCfg). nero_offroute_start = this cycle only start_planner's slot is run.
+  const auto is_start_planner = [](const auto & m) { return m->name() == "start_planner"; };
+  const auto start_planner_holds = [&]() {
+    return std::any_of(
+      planner_manager_slots_.begin(), planner_manager_slots_.end(), [&](const auto & slot) {
+        return slot.isAnyApprovedPred(is_start_planner) || slot.isAnyCandidatePred(is_start_planner);
+      });
+  };
+  const bool nero_offroute_start = std::invoke([&]() {
+    auto & st = offRouteStartState();
+    if (!offRouteStartCfg().on) return false;
+    if (is_any_module_running) {
+      // entered at a stand (below): kept until start_planner ends, also once the robot is inside the lane, so that the join is
+      // one manoeuvre. Any other module running (a drive that left the route) = stock.
+      st.active = st.active && start_planner_holds();
+      return st.active;
+    }
+    st.active = false;
+    if (!is_out_of_route) return false;
+    const auto & pose = data->self_odometry->pose.pose;
+    const auto & twist = data->self_odometry->twist.twist.linear;
+    const bool stopped = std::hypot(twist.x, twist.y) < 0.05;
+    const auto start_pose = data->route_handler->getOriginalStartPose();
+    const bool at_route_start =
+      std::hypot(start_pose.position.x - pose.position.x, start_pose.position.y - pose.position.y) <=
+      1.0;
+    // in no lanelet of the route (excludes "ego is beyond the goal", which is out of route inside the goal lanelet)
+    const bool off_lanelet = offRouteDistanceToLanelet(current_route_lanelet_->value(), pose) > 1e-3;
+    if (!(stopped && at_route_start && off_lanelet)) return false;
+    // a start inside a parking lot is the parking scenario's (freespace planner): stock here
+    lanelet::ConstPolygon3d parking_lot;
+    const lanelet::LaneletMapConstPtr map_ptr = data->route_handler->getLaneletMapPtr();
+    if (lanelet::utils::query::getLinkedParkingLot(
+          lanelet::BasicPoint2d(pose.position.x, pose.position.y), map_ptr, &parking_lot)) {
+      return false;
+    }
+    st.active = true;
+    return true;
+  });
+
+  if (!is_any_module_running && is_out_of_route && !nero_offroute_start) {
     BehaviorModuleOutput result_output = utils::createGoalAroundPath(data);
     RCLCPP_WARN_THROTTLE(
       logger_, clock_, 5000,
@@ -199,6 +316,14 @@ BehaviorModuleOutput PlannerManager::run(const std::shared_ptr<PlannerData> & da
   };
 
   for (auto & planner_manager_slot : planner_manager_slots_) {
+    if (nero_offroute_start) {
+      // NERO_BPP_OFFROUTE_START: only the slot that holds start_planner (the other slots have nothing running)
+      const auto & managers = planner_manager_slot.getSceneModuleManager();
+      if (std::none_of(managers.begin(), managers.end(), is_start_planner)) {
+        debug_info_.slot_status.push_back(SlotStatus::NORMAL);
+        continue;
+      }
+    }
     if (result_output.is_upstream_failed_approved) {
       // clear all candidate/approved modules of all subsequent slots, and keep result_output as is
       planner_manager_slot.propagateWithFailedApproved();
@@ -212,6 +337,36 @@ BehaviorModuleOutput PlannerManager::run(const std::shared_ptr<PlannerData> & da
     } else {
       result_output = planner_manager_slot.propagateFull(data, result_output);
       debug_info_.slot_status.push_back(SlotStatus::NORMAL);
+    }
+  }
+
+  if (nero_offroute_start) {
+    const auto & route_lanelet = current_route_lanelet_->value();
+    const auto & pose = data->self_odometry->pose.pose;
+    const bool holds = start_planner_holds();
+    const bool stand = !holds && !is_any_module_running;
+    if (stand) {
+      // (with a module running at the cycle's start this is the cycle start_planner ended: its output stands)
+      result_output.valid_output = offRouteStandOutput(data, route_lanelet);
+    }
+    if (holds || stand) {
+      // one line per route and outcome
+      const auto & uuid = data->route_handler->getRouteUuid().uuid;
+      char key[48];
+      std::snprintf(
+        key, sizeof(key), "%s%02x%02x%02x%02x%02x%02x", holds ? "H" : "S", uuid[0], uuid[1], uuid[2], uuid[3],
+        uuid[4], uuid[5]);
+      auto & st = offRouteStartState();
+      if (st.logged != key) {
+        st.logged = key;
+        std::fprintf(
+          stderr,
+          "[NERO_BPP_OFFROUTE_START] route start off every route lanelet (%.2f m from lanelet %ld): %s\n",
+          offRouteDistanceToLanelet(route_lanelet, pose), static_cast<long>(route_lanelet.id()),
+          holds ? "only start_planner is asked and it has the start (its own [NERO_BPP_OFFROUTE_START] line: join or stand)"
+                : "start_planner did not take the start (its request conditions) -> stand (a stop path at "
+                  "the robot)");
+      }
     }
   }
 

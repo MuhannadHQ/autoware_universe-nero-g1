@@ -29,9 +29,15 @@
 #include <tf2/utils.h>
 #include <tf2_ros/transform_listener.h>
 
+#include <lanelet2_core/geometry/Lanelet.h>
+
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -131,6 +137,49 @@ std::optional<PathWithLaneId> extractCollisionCheckSection(
   }
 
   return collision_check_section;
+}
+
+const NeroOffRouteStartCfg & neroOffRouteStartCfg()
+{
+  static const NeroOffRouteStartCfg cfg = [] {
+    NeroOffRouteStartCfg c;
+    const char * e = std::getenv("NERO_BPP_OFFROUTE_START");
+    if (!e || !*e || std::string(e) == "0") return c;
+    c.on = true;
+    std::vector<double> v;
+    std::stringstream ss(e);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      try {
+        v.push_back(std::stod(tok));
+      } catch (...) {
+        v.push_back(std::nan(""));
+      }
+    }
+    if (v.size() >= 1 && std::isfinite(v[0]) && v[0] > 1.0 + 1e-9) c.max_m = v[0];
+    if (v.size() >= 2 && std::isfinite(v[1])) c.join = v[1] > 0.5;
+    if (v.size() >= 3 && std::isfinite(v[2]) && v[2] > 0.1) c.crawl = v[2];
+    std::fprintf(
+      stderr,
+      "[NERO_BPP_OFFROUTE_START] on (start_planner): a route start off every route lanelet: %s (<= %.1f m from the lanelet, "
+      "forward only, <= %.1f m/s until the body is inside the lane), else its stop path at the robot\n",
+      c.join ? "planned join from the robot" : "join OFF", c.max_m, c.crawl);
+    return c;
+  }();
+  return cfg;
+}
+
+bool neroIsOffLaneStart(const std::shared_ptr<const PlannerData> & planner_data)
+{
+  if (!neroOffRouteStartCfg().on || !planner_data || !planner_data->self_odometry) return false;
+  const auto & route_handler = planner_data->route_handler;
+  const auto & pose = planner_data->self_odometry->pose.pose;
+  lanelet::ConstLanelet closest;
+  if (!route_handler->getClosestLaneletWithinRoute(pose, &closest)) return false;
+  if (lanelet::geometry::inside(closest, lanelet::BasicPoint2d(pose.position.x, pose.position.y))) {
+    return false;
+  }
+  return utils::isEgoOutOfRoute(pose, closest, planner_data->prev_modified_goal, route_handler);
 }
 
 }  // namespace autoware::behavior_path_planner::start_planner_utils
