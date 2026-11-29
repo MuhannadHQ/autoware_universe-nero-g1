@@ -29,6 +29,7 @@
 #include <autoware/behavior_velocity_planner_common/utilization/boost_geometry_helper.hpp>  // for toGeomPoly
 #include <autoware/behavior_velocity_planner_common/utilization/trajectory_utils.hpp>  // for smoothPath
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
+#include <autoware/object_recognition_utils/predicted_path_utils.hpp>  // NERO_IX_FIX_10626 (upstream #10626)
 #include <autoware_lanelet2_extension/utility/query.hpp>  // NERO_IX_PRIORITY_FROM_SIGNS
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 #include <autoware_utils/geometry/boost_polygon_utils.hpp>  // for toPolygon2d
@@ -108,6 +109,57 @@ double nero_cut_extra()
     return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
   }();
   return extra;
+}
+
+// NERO_IX_FIX_10626 (ixinterp, 2026-11-28, QUEUE IXINTERP): port of upstream autoware_universe #10626 (abd9796bc, "interpolate
+// object polygons precisely") + #10682 (4da19a85e, "fix possible interpolation error for predicted path"). The collision test
+// checks the object's footprint against ego's strip (vehicle width, 0.82 m) only at the samples of its predicted path
+// (map_based_prediction prediction_sampling_delta_time 0.5 s), so a crosser that moves more than its own length + 0.82 m in
+// 0.5 s (a car above ~38 km/h, a bicycle above ~19 km/h, a 1 m UNKNOWN above ~13 km/h) can jump the strip between two samples
+// and that cycle reads "no collision". Unset / 0 = the car (nothing below runs).
+//   1 = DELIVERED: #10626's collision test on the car's passage interval and ego strip: the cut path resampled at 0.1 s (upstream's
+//       call: spline xy, horizon = the cut path's), then every 0.1 s footprint from the interval's first to its last 0.5 s sample
+//       is tested against ego's strip (upstream unions them and keeps unions.front(), which drops a part when two footprints do not
+//       overlap; testing each footprint gives the same verdict whenever the union is one polygon and never loses one); #10682's
+//       guard = no resample on < 2 points (the resample throws there; the car finds no passage on them either). The 0.5 s samples
+//       are among the 0.1 s ones, so this only ADDS collision cycles: the ones where a crosser jumps the strip between samples.
+//   2 = research: upstream's whole change: the cut path is resampled BEFORE the passage interval is found, so every consumer
+//       (the interval times, ego's trimmed strip, the NERO follower / adjacent / merge rules, the final test) sees the 0.1 s path.
+//       The interval is then up to 0.4 s shorter at each end than the car's (its 0.5 s quantization pads both ends), ego's strip
+//       window shrinks with it, and some collision cycles of the car become safe (home2411 field_follower 9769 at 20.9-21.1 s):
+//       less margin than the car's validated margins, so not delivered.
+int nero_ix_fix_10626()
+{
+  static const int m = [] {
+    const char * v = std::getenv("NERO_IX_FIX_10626");
+    const int x = v != nullptr ? std::atoi(v) : 0;
+    return (x == 1 || x == 2) ? x : 0;
+  }();
+  return m;
+}
+// NERO_IX_INTERP_PROBE=1 (ixinterp, log only): per cycle and tested object path, the passage interval, the 0.5 s sampled
+// verdict, the 0.1 s swept verdict and upstream's own verdict (its 0.1 s interval and strip), and which one drives
+bool nero_ix_interp_probe()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_IX_INTERP_PROBE");
+    return v != nullptr && std::atoi(v) == 1;
+  }();
+  return on;
+}
+const char * nero_interp_label(const autoware_perception_msgs::msg::PredictedObject & o)
+{
+  if (o.classification.empty()) return "?";
+  switch (o.classification.front().label) {
+    case autoware_perception_msgs::msg::ObjectClassification::CAR: return "CAR";
+    case autoware_perception_msgs::msg::ObjectClassification::TRUCK: return "TRUCK";
+    case autoware_perception_msgs::msg::ObjectClassification::BUS: return "BUS";
+    case autoware_perception_msgs::msg::ObjectClassification::TRAILER: return "TRAILER";
+    case autoware_perception_msgs::msg::ObjectClassification::MOTORCYCLE: return "MOTORCYCLE";
+    case autoware_perception_msgs::msg::ObjectClassification::BICYCLE: return "BICYCLE";
+    case autoware_perception_msgs::msg::ObjectClassification::PEDESTRIAN: return "PEDESTRIAN";
+    default: return "UNKNOWN";
+  }
 }
 
 // NERO_IX_CREEP="v_creep,t_react,a_stop,acc_th,hold_s,margin" (session 4, Saudi-style pressure): a vehicle that
@@ -2959,6 +3011,41 @@ void IntersectionModule::updateObjectInfoManagerCollision(
           nero_merge.on ? nero_merge.max : nero_cut_extra());
       cutPredictPathWithinDuration(
         planner_data_->predicted_objects->header.stamp, prediction_horizon, &predicted_path);
+      // NERO_IX_FIX_10626 / NERO_IX_INTERP_PROBE: the cut path resampled at 0.1 s (upstream #10626's horizon, spline xy)
+      const int nero_fix = nero_ix_fix_10626();
+      const bool nero_probe = nero_ix_interp_probe();
+      autoware_perception_msgs::msg::PredictedPath nero_cut_path{};  // the 0.5 s cut path (probe under fix 2)
+      autoware_perception_msgs::msg::PredictedPath nero_rs_path{};
+      bool nero_rs_done = false, nero_rs_ok = false;
+      // resampled once, when first needed (fix 1 without the probe: only for a path that reaches the final test unhit)
+      const auto nero_resample = [&]() {
+        if (nero_rs_done) return nero_rs_ok;
+        nero_rs_done = true;
+        const auto & src = predicted_path;  // the 0.5 s cut path (fix 2 calls this before it swaps the paths)
+        if (src.path.size() < 2) return false;  // #10682 (the resample throws on < 2 points)
+        try {
+          const double time_step = rclcpp::Duration(src.time_step).seconds();
+          const double horizon = time_step * static_cast<double>(src.path.size());
+          nero_rs_path = autoware::object_recognition_utils::resamplePredictedPath(src, 0.1, horizon);
+          nero_rs_ok = nero_rs_path.path.size() >= 2;
+        } catch (const std::exception & e) {
+          RCLCPP_WARN_THROTTLE(
+            logger_, *clock_, 5000, "[NERO_IX] fix 10626: resample failed (%s): the car's 0.5 s path is used", e.what());
+          nero_rs_ok = false;
+        }
+        return nero_rs_ok;
+      };
+      if (nero_probe) {
+        nero_cut_path = predicted_path;
+      }
+      if (nero_fix == 2) {
+        if (predicted_path.path.size() < 2) {
+          continue;  // #10682 (the car: no passage on < 2 points either)
+        }
+        if (nero_resample()) {
+          predicted_path = nero_rs_path;
+        }
+      }
       const auto object_passage_interval_opt = findPassageInterval(
         predicted_path, predicted_object.shape, ego_poly,
         intersection_lanelets.first_attention_lane(),
@@ -3101,6 +3188,164 @@ void IntersectionModule::updateObjectInfoManagerCollision(
               polygon, autoware_utils::to_polygon2d(object_path.at(i), predicted_object.shape))) {
           collision_detected = true;
           break;
+        }
+      }
+      if (nero_fix != 0 || nero_probe) {
+        // NERO_IX_FIX_10626 / NERO_IX_INTERP_PROBE
+        const auto nero_hit_t = [&](
+                                  const std::vector<geometry_msgs::msg::Pose> & path, const size_t b, const size_t e,
+                                  const double dt, const Polygon2d & poly) {
+          for (size_t i = b; i <= e && i < path.size(); ++i) {
+            if (bg::intersects(poly, autoware_utils::to_polygon2d(path.at(i), predicted_object.shape))) {
+              return static_cast<double>(i) * dt;  // the first footprint on the strip [s from the object's stamp]
+            }
+          }
+          return -1.0;
+        };
+        // every 0.1 s footprint of the resampled path from t0 to t1
+        const auto nero_swept_t = [&](const double t0, const double t1, const Polygon2d & poly) {
+          if (!nero_resample()) return -1.0;
+          const auto k0 = static_cast<size_t>(std::max(0.0, std::ceil(t0 / 0.1 - 1e-6)));
+          const auto k1 = static_cast<size_t>(std::max(0.0, std::floor(t1 / 0.1 + 1e-6)));
+          if (k0 > k1) return -1.0;
+          return nero_hit_t(nero_rs_path.path, k0, k1, 0.1, poly);
+        };
+        // ego's strip for a passage interval (the car's lines above); nullopt = no test (ego is out by then / no strip)
+        const auto nero_strip = [&](const double enter, const double exit) -> std::optional<Polygon2d> {
+          auto s_itr = std::lower_bound(
+            time_distance_array.begin(), time_distance_array.end(), enter - collision_start_margin_time,
+            [](const auto & a, const double b) { return a.first < b; });
+          if (s_itr == time_distance_array.end() && nero_force_unsafe) s_itr = time_distance_array.end() - 1;
+          if (s_itr == time_distance_array.end()) return std::nullopt;
+          auto e_itr = std::lower_bound(
+            time_distance_array.begin(), time_distance_array.end(), exit + collision_end_margin_time,
+            [](const auto & a, const double b) { return a.first < b; });
+          if (e_itr == time_distance_array.end()) e_itr = time_distance_array.end() - 1;
+          const double s0 = std::max(
+            0.0, closest_arc_coords.length + s_itr->second - planner_data_->vehicle_info_.rear_overhang_m);
+          const double s1 = std::min(
+            closest_arc_coords.length + e_itr->second + planner_data_->vehicle_info_.max_longitudinal_offset_m,
+            lanelet::utils::getLaneletLength2d(concat_lanelets));
+          const auto trimmed = lanelet::utils::getPolygonFromArcLength(concat_lanelets, s0, s1);
+          if (trimmed.empty() && !nero_force_unsafe) return std::nullopt;
+          Polygon2d p{};
+          for (const auto & q : trimmed) p.outer().emplace_back(q.x(), q.y());
+          bg::correct(p);
+          return p;
+        };
+        const double drv_dt = rclcpp::Duration(predicted_path.time_step).seconds();
+        const bool drv_is_rs = nero_fix == 2 && nero_rs_ok;
+        // the car's interval on the 0.5 s path: sampled + swept verdicts (driving in modes 0 / 1, a shadow in mode 2)
+        std::string car_txt;
+        bool car_sampled = false, car_swept = false;
+        double car_sw_t = -1.0;
+        if (!drv_is_rs && nero_probe) {
+          const double hs = nero_hit_t(object_path, begin, end, drv_dt, polygon);
+          car_sampled = hs >= 0.0;
+          car_sw_t = nero_swept_t(begin * drv_dt, end * drv_dt, polygon);
+          car_swept = car_sampled || car_sw_t >= 0.0;
+          car_txt = fmt::format(
+            "car iv {:.1f}-{:.1f} s sampled {:d} swept {:d} (first 0.1 s footprint on the strip {:.1f} s)", object_enter_time,
+            object_exit_time, car_sampled ? 1 : 0, car_swept ? 1 : 0, car_sw_t);
+          if (nero_fix == 1 && car_swept && !collision_detected) {
+            collision_detected = true;  // the 0.1 s footprints overlap ego's strip between two 0.5 s samples
+          }
+        } else if (!drv_is_rs) {
+          // fix 1 without the probe: the 0.1 s footprints only when no 0.5 s sample (nor NERO's force) already hit
+          const double sw_t =
+            (nero_fix == 1 && !collision_detected) ? nero_swept_t(begin * drv_dt, end * drv_dt, polygon) : -1.0;
+          if (sw_t >= 0.0) {
+            collision_detected = true;  // the 0.1 s footprints overlap ego's strip between two 0.5 s samples
+            // one line per second through the node's logger (a module's child logger never reaches /rosout in Humble)
+            static double nero_fix_last_log = -1e9;
+            const double now = clock_->now().seconds();
+            if (now - nero_fix_last_log >= 1.0) {
+              nero_fix_last_log = now;
+              std::string name = logger_.get_name();
+              const auto dot = name.rfind('.');
+              if (dot != std::string::npos) name = name.substr(0, dot);
+              const auto & op = predicted_object.kinematics.initial_pose_with_covariance.pose.position;
+              RCLCPP_INFO(
+                rclcpp::get_logger(name),
+                "[NERO_IX_FIX_10626] lane %ld obj %s %s at (%.1f, %.1f) v %.1f: its 0.1 s footprint at %.1f s is on ego's strip "
+                "between two 0.5 s samples (passage %.1f-%.1f s): collision (the 0.5 s samples alone: none)",
+                lane_id_, nero_hex_id(predicted_object).c_str(), nero_interp_label(predicted_object), op.x, op.y,
+                std::hypot(
+                  predicted_object.kinematics.initial_twist_with_covariance.twist.linear.x,
+                  predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y),
+                sw_t, object_enter_time, object_exit_time);
+            }
+          }
+        } else if (nero_probe) {
+          const auto c_iv = findPassageInterval(
+            nero_cut_path, predicted_object.shape, ego_poly, intersection_lanelets.first_attention_lane(),
+            intersection_lanelets.second_attention_lane());
+          if (!c_iv) {
+            car_txt = "car: no passage";
+          } else {
+            const auto c_poly = nero_strip(c_iv->interval_time.first, c_iv->interval_time.second);
+            if (!c_poly) {
+              car_txt = fmt::format(
+                "car iv {:.1f}-{:.1f} s: no test (ego out)", c_iv->interval_time.first, c_iv->interval_time.second);
+            } else {
+              const double cdt = rclcpp::Duration(nero_cut_path.time_step).seconds();
+              car_sampled =
+                nero_hit_t(c_iv->path, c_iv->interval_position.first, c_iv->interval_position.second, cdt, *c_poly) >= 0.0;
+              car_sw_t = nero_swept_t(
+                c_iv->interval_position.first * cdt, c_iv->interval_position.second * cdt, *c_poly);
+              car_swept = car_sampled || car_sw_t >= 0.0;
+              car_txt = fmt::format(
+                "car iv {:.1f}-{:.1f} s sampled {:d} swept {:d} (first 0.1 s footprint on the strip {:.1f} s)",
+                c_iv->interval_time.first, c_iv->interval_time.second, car_sampled ? 1 : 0, car_swept ? 1 : 0, car_sw_t);
+            }
+          }
+        }
+        if (nero_probe) {
+          // upstream's own verdict: its 0.1 s interval and the strip for it (driving in mode 2, a shadow otherwise)
+          std::string up_txt;
+          if (drv_is_rs) {
+            const double ht = nero_hit_t(object_path, begin, end, drv_dt, polygon);
+            up_txt = fmt::format(
+              "up iv {:.1f}-{:.1f} s hit {:d} ({:.1f} s)", object_enter_time, object_exit_time, ht >= 0.0 ? 1 : 0, ht);
+          } else if (!nero_resample()) {
+            up_txt = "up: no resample";
+          } else {
+            const auto u_iv = findPassageInterval(
+              nero_rs_path, predicted_object.shape, ego_poly, intersection_lanelets.first_attention_lane(),
+              intersection_lanelets.second_attention_lane());
+            if (!u_iv) {
+              up_txt = "up: no passage";
+            } else {
+              const auto u_poly = nero_strip(u_iv->interval_time.first, u_iv->interval_time.second);
+              if (!u_poly) {
+                up_txt = fmt::format(
+                  "up iv {:.1f}-{:.1f} s: no test (ego out)", u_iv->interval_time.first, u_iv->interval_time.second);
+              } else {
+                const double ht =
+                  nero_hit_t(u_iv->path, u_iv->interval_position.first, u_iv->interval_position.second, 0.1, *u_poly);
+                up_txt = fmt::format(
+                  "up iv {:.1f}-{:.1f} s hit {:d} ({:.1f} s)", u_iv->interval_time.first, u_iv->interval_time.second,
+                  ht >= 0.0 ? 1 : 0, ht);
+              }
+            }
+          }
+          const auto & op = predicted_object.kinematics.initial_pose_with_covariance.pose;
+          const auto & ego_p = planner_data_->current_odometry->pose;
+          const double ey = tf2::getYaw(ego_p.orientation);
+          const double dx = op.position.x - ego_p.position.x, dy = op.position.y - ego_p.position.y;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_IX] interp: lane %ld t %.2f obj %s %s at (%.1f, %.1f) = %.1f ahead %.1f left of ego, v %.2f, heading %+.0f "
+            "deg vs ego, conf %.2f, n %zu dt %.2f | %s | %s | force %d mode %d -> %s",
+            lane_id_, rclcpp::Time(planner_data_->predicted_objects->header.stamp).seconds(),
+            nero_hex_id(predicted_object).c_str(), nero_interp_label(predicted_object), op.position.x, op.position.y,
+            dx * std::cos(ey) + dy * std::sin(ey), -dx * std::sin(ey) + dy * std::cos(ey),
+            std::hypot(
+              predicted_object.kinematics.initial_twist_with_covariance.twist.linear.x,
+              predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y),
+            autoware_utils::normalize_radian(tf2::getYaw(op.orientation) - ey) * 180.0 / M_PI,
+            predicted_path.confidence, predicted_path.path.size(), drv_dt, car_txt.c_str(), up_txt.c_str(),
+            nero_force_unsafe ? 1 : 0, nero_fix, collision_detected ? "COLLISION" : "no collision");
         }
       }
       auto get_object_info = [&]() {

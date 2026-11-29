@@ -114,6 +114,25 @@ bool IntersectionModule::modifyPathVelocity(PathWithLaneId * path)
   const auto decision_result = modifyPathVelocityDetail(path);
   prev_decision_result_ = decision_result;
   neroStopLog(decision_result);  // NERO_IX_STOP_WHY (log only)
+  {  // NERO_IX_INTERP_PROBE=1 (ixinterp, 2026-11-28, log only): the decision of every cycle beside the per-object lines
+    static const bool nero_interp_probe = [] {
+      const char * e = std::getenv("NERO_IX_INTERP_PROBE");
+      return e != nullptr && std::atoi(e) == 1;
+    }();
+    if (nero_interp_probe) {
+      static constexpr const char * kinds[] = {
+        "InternalError",          "OverPassJudge",          "StuckStop",
+        "YieldStuckStop",         "CollisionStop",          "FirstWaitBeforeOcclusion",
+        "PeekingTowardOcclusion", "OccludedCollisionStop", "OccludedAbsenceTrafficLight",
+        "Safe",                   "FullyPrioritized"};
+      static_assert(std::variant_size_v<DecisionResult> == 11);
+      const auto & ego = planner_data_->current_odometry->pose;
+      RCLCPP_INFO(
+        logger_, "[NERO_IX] interp cycle: lane %ld t %.2f decision %s activated %d ego (%.1f, %.1f) v %.2f", lane_id_,
+        clock_->now().seconds(), kinds[decision_result.index()], activated_ ? 1 : 0, ego.position.x, ego.position.y,
+        planner_data_->current_velocity->twist.linear.x);
+    }
+  }
 
   {
     const std::string decision_type =
