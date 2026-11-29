@@ -741,6 +741,145 @@ void see(
 }
 }  // namespace nero_frag
 
+// NERO_SOA_CROSSWISE=<min_deg>,<stop_s>,<kerb_m> (parkrow 2026-11-26, PERPPARK-1126, capture 26 Nov 15:43:55): a vehicle
+// standing crosswise (>= min_deg to ego's lane) at the kerb of ego's lane, still for >= max(stop_s, the ambiguous vehicle's
+// th_stopped_time) and moved no more than its th_moving_distance, is an avoidance target passed on the lane side, when the
+// kerb side has no lane (no road, shoulder or opposite lane) and the other side has a lane of ego's direction. Stock: its
+// heading makes it MERGING / DEVIATING, a body across the path is "never avoid" (merging_vehicle.th_overhang_distance 0.0), and
+// on ego's lane with a road beside it IS_NOT_PARKING_OBJECT, so obstacle_stop held the robot behind a row of cars parked
+// perpendicular in the rightmost of three lanes for as long as they stayed (takeover). Every other check of the module
+// (drivable room, margins, safety checks against traffic in the lanes it shifts into) is unchanged; a vehicle that moves is
+// MOVING_OBJECT before this rule (stock) and one standing less than stop_s is judged as stock. kerb_m: the body reaches to
+// within this of the kerb-side bound of its lane. Optional <row_m>,<row_s> (default 12, 0.5; row_m 0 = off): a crosswise vehicle
+// whose centre is within row_m of one that qualified (at the same kerb, within the last 2 s) needs only row_s still: the next car
+// of a parked row, hidden behind the row until the robot is beside it (15:44 ded3: first seen 9.6 m ahead while the module was
+// returning after the first three; 3 s of "never avoid" put obstacle_stop's hard stop in front of it). Optional <hold_m> (default
+// = row_m): the module's return starts hold_m further past a crosswise target (its length along the path is extended by hold_m), so
+// the robot stays out of the parked row while a car hidden behind the last one can still show (the return had begun when ded3
+// showed, and the returning path ran into it). Optional <v_pass> m/s (default 0 = none): the module's path speed is capped at v_pass
+// from 8 m before to the end of each crosswise vehicle, also for 3 s after it has started to move (then MOVING_OBJECT, no target),
+// never asking more than 1.0 m/s2 from the robot's speed now, so a car that reverses out of the row while the robot passes it is braked
+// for gently (sim move97: passing at 4.2 m/s, 97ba reversing out at 1 m/s cost obstacle_stop -2.99 m/s2 over 1 s). Unset = stock.
+namespace nero_cross
+{
+struct Env
+{
+  bool on{false};
+  double min_deg{60.0};
+  double stop_s{3.0};
+  double kerb_m{0.5};
+  double row_m{12.0};
+  double row_s{0.5};
+  double hold_m{-1.0};
+  double v_pass{0.0};
+};
+struct Qual
+{
+  double t;
+  double x;
+  double y;
+  int side;
+};
+std::unordered_map<std::string, Qual> & registry()
+{
+  static std::unordered_map<std::string, Qual> r;
+  return r;
+}
+
+const Env & env()
+{
+  static const Env e = [] {
+    Env r;
+    if (const char * v = std::getenv("NERO_SOA_CROSSWISE"); v && *v) {
+      r.on = std::sscanf(
+               v, "%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.min_deg, &r.stop_s, &r.kerb_m, &r.row_m, &r.row_s, &r.hold_m, &r.v_pass) >= 1;
+      if (r.hold_m < 0.0) r.hold_m = std::max(r.row_m, 0.0);
+      std::fprintf(
+        stderr,
+        "[NERO_SOA_CROSSWISE] %s: >= %.0f deg, still >= %.1f s, body within %.2f m of the kerb; next car of a row within %.1f m: "
+        "still >= %.1f s; return held %.1f m past it; pass speed beside it %.2f m/s (0 = none)\n",
+        r.on ? "on" : "not understood (off)", r.min_deg, r.stop_s, r.kerb_m, r.row_m, r.row_s, r.hold_m, r.v_pass);
+    }
+    return r;
+  }();
+  return e;
+}
+
+// +1: parked at the right kerb of ego's lane (pass it on the left), -1: at the left kerb (pass on the right), 0: not this rule
+int kerbSide(
+  const ObjectData & o, const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters, double & yaw_deg, double & kerb_gap, const double now_s,
+  bool & by_row)
+{
+  const auto & e = env();
+  by_row = false;
+  if (!e.on || o.is_within_intersection) return 0;
+  const bool full = o.stop_time >= std::max(e.stop_s, parameters->time_threshold_for_ambiguous_vehicle);
+  if (!full && !(e.row_m > 0.0 && o.stop_time >= e.row_s)) return 0;
+  if (calc_distance2d(o.init_pose, o.getPose()) > parameters->distance_threshold_for_ambiguous_vehicle) return 0;
+  const auto & ll = o.overhang_lanelet;
+  if (ll.id() == lanelet::InvalId || ll.centerline2d().size() < 2) return 0;
+  const auto centre = lanelet::utils::to2D(lanelet::utils::conversion::toLaneletPoint(o.getPosition())).basicPoint();
+  if (!boost::geometry::within(centre, ll.polygon2d().basicPolygon())) return 0;  // its centre on ego's lane
+  const auto closest = nero_geom_fast::getClosestCenterPose(ll, o.getPosition());
+  double dev = std::abs(autoware_utils::normalize_radian(calc_yaw_deviation(closest, o.getPose())));
+  dev = std::min(dev, M_PI - dev);
+  yaw_deg = dev * 180.0 / M_PI;
+  if (yaw_deg < e.min_deg) return 0;
+  const auto & rh = planner_data->route_handler;
+  const bool any_r = rh->getRightLanelet(ll, true, true).has_value() || !rh->getRightOppositeLanelets(ll).empty();
+  const bool any_l = rh->getLeftLanelet(ll, true, true).has_value() || !rh->getLeftOppositeLanelets(ll).empty();
+  const auto same_dir = [](const std::optional<lanelet::ConstLanelet> & n) {
+    return n.has_value() && n->attributeOr(lanelet::AttributeName::Subtype, "") == std::string("road");
+  };
+  const bool road_r = same_dir(rh->getRightLanelet(ll, true, false));
+  const bool road_l = same_dir(rh->getLeftLanelet(ll, true, false));
+  const auto poly = autoware_utils::to_polygon2d(o.object);
+  const auto gap_to = [&](const lanelet::ConstLineString2d & b) {
+    autoware_utils::LineString2d ls;
+    for (const auto & p : b) ls.emplace_back(p.x(), p.y());
+    return boost::geometry::intersects(poly, ls) ? 0.0 : boost::geometry::distance(poly, ls);
+  };
+  int side = 0;
+  if (!any_r && road_l) {
+    kerb_gap = gap_to(ll.rightBound2d());
+    side = kerb_gap <= e.kerb_m ? 1 : 0;
+  } else if (!any_l && road_r) {
+    kerb_gap = gap_to(ll.leftBound2d());
+    side = kerb_gap <= e.kerb_m ? -1 : 0;
+  }
+  if (side == 0) return 0;
+  auto & reg = registry();
+  for (auto it = reg.begin(); it != reg.end();) {
+    it = now_s - it->second.t > 30.0 ? reg.erase(it) : std::next(it);
+  }
+  const auto id = nero_frag::hexId(o.object.object_id);
+  const auto & p = o.getPosition();
+  if (!full) {  // the next car of a row: a neighbour within row_m qualified at the same kerb within the last 2 s
+    bool row = false;
+    for (const auto & [k, q] : reg) {
+      row = row || (k != id && q.side == side && now_s - q.t <= 2.0 && std::hypot(q.x - p.x, q.y - p.y) <= e.row_m);
+    }
+    if (!row) return 0;
+    by_row = true;
+  }
+  reg[id] = Qual{now_s, p.x, p.y, side};
+  return side;
+}
+}  // namespace nero_cross
+
+bool neroCrossTarget(const ObjectData & obj, const double now_s, double & v_pass, double & hold_m)
+{
+  const auto & e = nero_cross::env();
+  if (!e.on) return false;
+  const auto & reg = nero_cross::registry();
+  const auto it = reg.find(nero_frag::hexId(obj.object.object_id));
+  if (it == reg.end() || now_s - it->second.t > 3.0) return false;
+  v_pass = e.v_pass;
+  hold_m = e.hold_m;
+  return true;
+}
+
 namespace filtering_utils
 {
 /**
@@ -3262,6 +3401,45 @@ void filterTargetObjects(
           o.overhang_points.empty() ? 0.0 : o.overhang_points.front().first, o.to_road_shoulder_distance,
           o.avoid_margin.value_or(-1.0), magic_enum::enum_name(o.info).data(), target);
       };
+
+      // NERO_SOA_CROSSWISE (parkrow): a vehicle standing crosswise at the kerb of ego's lane is passed on the lane side
+      if (nero_cross::env().on) {
+        double ydeg = 0.0, kgap = -1.0;
+        bool by_row = false;
+        const int ks = nero_cross::kerbSide(o, planner_data, parameters, ydeg, kgap, now.seconds(), by_row);
+        if (ks != 0) {
+          auto c = o;
+          c.direction = ks > 0 ? Direction::RIGHT : Direction::LEFT;
+          c.overhang_points = utils::static_obstacle_avoidance::calcEnvelopeOverhangDistance(c, data.reference_path);
+          c.to_road_shoulder_distance = filtering_utils::getRoadShoulderDistance(c, data, planner_data);
+          c.avoid_margin = filtering_utils::getAvoidMargin(c, planner_data, parameters);
+          c.behavior = filtering_utils::getObjectBehavior(c, parameters);
+          c.is_on_ego_lane = true;
+          c.is_ambiguous = false;
+          c.info = ObjectInfo::NONE;
+          c.length += nero_cross::env().hold_m;  // the return starts hold_m further past it (the row may go on, hidden)
+          static std::unordered_map<std::string, double> last_log;
+          const auto hid = nero_frag::hexId(c.object.object_id);
+          double & lt = last_log[hid];
+          if (now.seconds() - lt > 2.0) {
+            lt = now.seconds();
+            RCLCPP_INFO(
+              rclcpp::get_logger(logger_namespace),
+              "[NERO_SOA_CROSSWISE] %s crosswise %.0f deg at the %s kerb (body %.2f m from it), still %.1f s%s: target, "
+              "passed on the %s (overhang %.2f, room %.2f, margin %.2f)",
+              hid.c_str(), ydeg, ks > 0 ? "right" : "left", kgap, c.stop_time, by_row ? " (next car of a row)" : "",
+              ks > 0 ? "left" : "right",
+              c.overhang_points.empty() ? 0.0 : c.overhang_points.front().first, c.to_road_shoulder_distance,
+              c.avoid_margin.value_or(-1.0));
+          }
+          if (!filtering_utils::isNoNeedAvoidanceBehavior(c, parameters)) {
+            o = c;
+            amb_debug(true);
+            push_target_object(o);
+            continue;
+          }
+        }
+      }
 
       if (filtering_utils::isNoNeedAvoidanceBehavior(o, parameters)) {
         amb_debug(false);

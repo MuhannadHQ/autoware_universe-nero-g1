@@ -266,6 +266,26 @@ bool at_kerb(const route_handler::RouteHandler & rh, const Anchor & a)
 }
 }  // namespace
 
+// NERO_CRUISE_KERB_TOWARD=1 (parkrow 2026-11-26, KERBJUMP-1126, 26 Nov 15:44:10.69): a vehicle standing across the robot's way
+// (its axis >= 45 deg to the path: parked perpendicular / crosswise, its own motion is sideways to the path) starts only when its
+// box is nearer the path than where it stood (by >= 0.1 m). A box that jumped AWAY from the path (ded3: a tracker re-fit 0.59 m
+// toward the kerb while the robot turned, back 0.4 s later) is no pull-out; its return toward the anchor was read as "closing"
+// and the possible start held the robot to 0 km/h 1.4 s after the operator handed back. A real reverse-out / drive-out of a
+// perpendicular spot moves the box toward the path at once and starts as before; parallel-parked cars (axis < 45 deg) are
+// judged exactly as before. Unset = the car.
+bool kerb_toward()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_CRUISE_KERB_TOWARD");
+    const bool r = e && std::atoi(e) > 0;
+    if (e) {
+      std::fprintf(stderr, "[NERO_CRUISE_KERB_TOWARD] %s\n", r ? "on: a crosswise vehicle starts only toward the path" : "off");
+    }
+    return r;
+  }();
+  return on;
+}
+
 const NeroKerbParam & nero_kerb_param()
 {
   static const NeroKerbParam p = [] {
@@ -575,8 +595,26 @@ void nero_kerb(
     const bool rigid = h5 && h10 && sgn * (dfr - (*h5)[1]) >= kDStep && sgn * (dbk - (*h5)[2]) >= kDStep &&
                        std::abs((dfr - (*h5)[1]) - (dbk - (*h5)[2])) <= kDRigid &&
                        sgn * (((*h5)[1] + (*h5)[2]) - ((*h10)[1] + (*h10)[2])) / 2.0 >= kDPrev;
-    const bool ok = dfr * dbk > 0.0 && std::min(std::abs(dfr), std::abs(dbk)) >= thr && rigid && age >= kAgeMin &&
-                    std::abs(l - A.l) <= kDlMax && !frozen;
+    bool toward_ok = true;  // NERO_CRUISE_KERB_TOWARD (see kerb_toward)
+    double d_anchor = -1.0;
+    if (kerb_toward() && std::abs(std::remainder(A.yaw - path_yaw, M_PI)) >= M_PI_4) {
+      d_anchor = std::abs(T.frenet(A.x, A.y).second);
+      toward_ok = d_anchor - std::abs(d_o) >= 0.1;
+    }
+    const bool ok0 = dfr * dbk > 0.0 && std::min(std::abs(dfr), std::abs(dbk)) >= thr && rigid && age >= kAgeMin &&
+                     std::abs(l - A.l) <= kDlMax && !frozen;
+    const bool ok = ok0 && toward_ok;
+    if (ok0 && !toward_ok && !tr.st) {
+      static std::map<std::string, double> last_away;
+      double & la = last_away[id];
+      if (t - la > 2.0) {
+        la = t;
+        std::snprintf(
+          buf, sizeof(buf), "d %.2f/%.2f thr %.2f: centre %.2f m from the path, stood at %.2f: moved away, no start", dfr, dbk,
+          thr, std::abs(d_o), d_anchor);
+        log_event(id, "away", buf);
+      }
+    }
     if (P.debug_level >= 2 && std::hypot(x - ex, y - ey) < 15.0) {
       RCLCPP_INFO(
         logger, "[NERO_KERB2] %s band %.2f fa %.1f kerb %d dfr %.2f dbk %.2f thr %.2f rigid %d h5 %d h10 %d age %.1f dl %.2f fr %d vpos %.2f cnt %d",

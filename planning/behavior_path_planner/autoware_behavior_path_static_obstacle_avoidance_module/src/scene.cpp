@@ -2876,6 +2876,58 @@ void StaticObstacleAvoidanceModule::updateEgoBehavior(
   insertAvoidanceVelocity(path);
   neroInsertGapVelocity(path);  // NERO_SOA_GAP (no-op without a plan)
 
+  // NERO_SOA_CROSSWISE v_pass (parkrow, utils.cpp nero_cross): the path speed is capped from 8 m before each crosswise vehicle to
+  // its far end (the velocity planner decelerates to it with its own comfort limits), also for 3 s after it last qualified when it
+  // has started to move (then it is MOVING_OBJECT, no longer a target: the moment a car reverses out of the row). No-op unset / 0.
+  {
+    const double now_s = clock_->now().seconds();
+    const auto ego_idx = planner_data_->findEgoIndex(path.path.points);
+    std::vector<double> arc;  // arc length from ego's index to each later point, built once (only when a crosswise object is near)
+    const auto arc_at = [&](const size_t i) {
+      if (arc.empty()) {
+        arc.assign(path.path.points.size(), 0.0);
+        for (size_t k = ego_idx + 1; k < path.path.points.size(); ++k) {
+          arc[k] = arc[k - 1] + autoware_utils::calc_distance2d(path.path.points.at(k - 1), path.path.points.at(k));
+        }
+      }
+      return arc[i];
+    };
+    std::vector<const ObjectData *> cand;
+    for (const auto & o : data.target_objects) cand.push_back(&o);
+    for (const auto & o : data.other_objects) cand.push_back(&o);
+    for (const auto * op : cand) {
+      const auto & o = *op;
+      double v_pass = 0.0, hold_m = 0.0;
+      if (!utils::static_obstacle_avoidance::neroCrossTarget(o, now_s, v_pass, hold_m) || v_pass <= 0.0) continue;
+      const bool is_target = op >= data.target_objects.data() && op < data.target_objects.data() + data.target_objects.size();
+      double lon = o.longitudinal, len = std::max(o.length - hold_m, 0.0);
+      if (!is_target) {  // a moving object is dropped before the module measures it: its footprint along the path
+        double mn = std::numeric_limits<double>::max(), mx = std::numeric_limits<double>::lowest();
+        for (const auto & q : autoware_utils::to_polygon2d(o.object).outer()) {
+          const double d = nero_mu::calcSignedArcLength(
+            path.path.points, getEgoPosition(), autoware_utils::create_point(q.x(), q.y(), 0.0));
+          mn = std::min(mn, d);
+          mx = std::max(mx, d);
+        }
+        lon = mn;
+        len = mx - mn;
+      }
+      const double s0 = lon - 8.0, s1 = lon + len;
+      // never more than the planner's comfort deceleration (1.0 m/s2) from the robot's speed now: a crosswise car that qualifies
+      // close ahead (the next car of a row, shown late) gets the pass speed only as far as it can be reached gently
+      const double v_now = std::max(0.0, getEgoSpeed());
+      if (s1 < 0.0) continue;
+      for (size_t i = ego_idx; i < path.path.points.size(); ++i) {
+        const double d = arc_at(i);
+        if (d > s1) break;
+        if (d < s0) continue;
+        auto & vel = path.path.points.at(i).point.longitudinal_velocity_mps;
+        const double v_gentle = std::sqrt(std::max(0.0, v_now * v_now - 2.0 * 1.0 * std::max(d, 0.0)));
+        vel = std::min(vel, static_cast<float>(std::max(v_pass, v_gentle)));
+      }
+    }
+  }
+
   // NERO_SOA_SQUEEZE (nero_squeeze.hpp (3)): the squeeze speed where the robot's footprint along THIS module's output path comes
   // within band of BOTH a still UNKNOWN target and a standing vehicle (a cap only, reached at decel before it)
   const auto nero_sq_veh = nero_squeeze::env().on

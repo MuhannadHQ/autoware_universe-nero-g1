@@ -44,6 +44,10 @@ static constexpr const char * logger_namespace =
  */
 bool isOnRight(const ObjectData & obj);
 
+// NERO_SOA_CROSSWISE (parkrow): true when this object is a crosswise vehicle that qualified within the last 3 s; v_pass = the
+// optional pass speed (m/s, <= 0 = none), hold_m = how much its length was extended for the return
+bool neroCrossTarget(const ObjectData & obj, const double now_s, double & v_pass, double & hold_m);
+
 /**
  * @brief calculate shift length from centerline of current lane.
  * @param object offset direction.

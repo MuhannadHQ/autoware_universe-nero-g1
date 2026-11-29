@@ -978,11 +978,46 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       if (inch_clear >= 0.0) {
         bool traffic = false;
         const bool probe_on = nero_probe_param().a_y > 0.0 && nero_sight_param().v_min > 0.0;
+        // NERO_LC_SIGHT_LEAN_FOLLOWER=1 (parkrow job 2026-11-26, QUEUE LCREFUSE-1126): the NERO_LC_SIGHT lean could not happen
+        // behind the one car it is meant for. A follower in ego's own lane whose box reaches the line (26 Nov 15:45: cecf0200
+        // 0.4-0.9 m left, ~0.15 m over; sim 1126-182041: 0.7 m left) is listed as a moving car in the target lane, so
+        // NERO_LC_INCH_CLEAR kept the hug at room - half width - 1.0 = 0.17 m: "[NERO_LC_SIGHT] lean: ... hug to 0.17 m", view
+        // 21-23 m < need 31.3 m at 5.6 m/s for the whole approach, 29 s stand. The probe already says it (NERO_LC_SIGHT_PROBE,
+        // not on the car): a car whose centre is inside ego's own lanes follows, it does not pass. With the switch, WHILE the
+        // sight gate reports the view short (and for 5 s after), such a car is not INCH_CLEAR traffic, so the lean reaches the hug level (body
+        // NERO_LC_INCH_SIGNAL_GAP inside the line, never over it). The moment its centre leaves ego's lanes (it pulls out to
+        // pass) or any other moving car is in the target lane, INCH_CLEAR caps and pulls back as before. The sight gate and
+        // the module's safety check are not touched: they still hold the change until the lane is seen and free. Unset = the car.
+        static const bool lean_follower_on = [] {
+          const char * e = std::getenv("NERO_LC_SIGHT_LEAN_FOLLOWER");
+          const bool on = e != nullptr && std::atoi(e) > 0;
+          if (on) {
+            RCLCPP_INFO(
+              rclcpp::get_logger("lane_change"),
+              "[NERO_LC_SIGHT_LEAN_FOLLOWER] on: while the view behind is short, a follower centred in ego's own lane does not cap "
+              "the lean (NERO_LC_INCH_CLEAR)");
+          }
+          return on;
+        }();
+        bool own_follower_exempt = probe_on;
+        if (lean_follower_on && !own_follower_exempt) {
+          const auto & sp0 = nero_sight_param();
+          const auto it0 = nero_sight_state().find(this);
+          // also through the gate's own 1.2 s release hold after the view opened (the same 5 s window the gate uses): capping
+          // again the cycle the view opens would pull the robot back and close it before the change can be approved
+          const auto now0 = std::chrono::steady_clock::now();
+          own_follower_exempt =
+            sp0.v_min > 0.0 && sp0.lean > 0 && it0 != nero_sight_state().end() &&
+            (it0->second.lacking || now0 - it0->second.lack_last < std::chrono::seconds(5)) &&
+            now0 - it0->second.last < std::chrono::milliseconds(500);
+        }
+        bool follower_exempted = false;
         for (const auto & obj : filtered_objects_.target_lane_trailing) {
           if (std::max(0.0, obj.initial_twist.linear.x) < 0.5) continue;
-          if (probe_on && std::any_of(cur_lanes.begin(), cur_lanes.end(), [&](const auto & ll) {
+          if (own_follower_exempt && std::any_of(cur_lanes.begin(), cur_lanes.end(), [&](const auto & ll) {
                 return lanelet::utils::isInLanelet(obj.initial_pose, ll);
               })) {
+            follower_exempted = true;
             continue;  // NERO_LC_SIGHT_PROBE: ego's own follower (centre in ego's lane) does not pass; it is no reason to stay centred
           }
           const double s_obj = lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).length;
@@ -997,6 +1032,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           cmd = cap;
           if (ego_lat > cap + 0.05) pulling = true;
         }
+        // NERO_LC_SIGHT_LEAN_FOLLOWER: beside its own follower the robot goes to the hug level at most (never the nose-in over the line)
+        if (follower_exempted && !probe_on && cmd > signal) cmd = signal;
       }
       // NERO_LC_SIGHT lean (see nero_sight_param): while the target lane behind is not seen far enough, hug now (ramped over
       // the next max(8 m, 2 s) instead of toward the far waiting stop) and never further than the hug level (body
@@ -1667,6 +1704,50 @@ bool NormalLaneChange::nero_lc_giveup()
       lanelet::ConstLanelet tn;
       if (!goal_near && rh->getNextLaneletWithinRoute(target_lanes.back(), &tn)) goal_near = rh->isInGoalRouteSection(tn);
     }
+    // NERO_LC_GIVEUP_GOAL_NEAR=<m> (parkrow job 2026-11-26, QUEUE LCREFUSE-1126): "goal near" above tests every target lanelet,
+    // and the target lanes run forward_path_length (300 m) + ego's way along the first target lanelet past that lanelet's end:
+    // a goal up to ~450 m of route beyond the end of ego's lane (across a turn and five more lanelets) still switched the
+    // give-up off (sim 1126-182041: left change 2097179 -> 2097178 before the left turn 1506123, goal on 2096958, 292 m of route
+    // after the lane end: 34.8 + 146.1 + 36.3 + 11.1 + 43.2 + 20.8 = 292.3 m < 300 m -> 2096958 is a target lanelet -> no stage
+    // A, no give-up, 29 s stand at lane_change_left's stop with the lane hidden by the follower). The rule was made for the last
+    // changes into the goal's lane (c13: the keep-right changes right after the turn). With the switch the goal counts as near
+    // only when its route section starts within <m> metres of route after the END of ego's lanes (measured along the target
+    // lanes); farther goals leave the give-up on. The c13 changes (the target lane is in / leads straight into the goal's
+    // section: ~0 m) stay "near" for any <m> >= 0. Nothing else changes: who may give up, when, and every safety check.
+    // Unset = the car.
+    static const double goal_near_m = [] {
+      const char * e = std::getenv("NERO_LC_GIVEUP_GOAL_NEAR");
+      const double m = (e != nullptr && *e != '\0') ? std::atof(e) : -1.0;
+      if (m >= 0.0) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_GIVEUP_GOAL_NEAR] on: the goal keeps a change from being given up only when its section starts within %.0f m "
+          "of route after the end of ego's lanes", m);
+      }
+      return m;
+    }();
+    if (leaves_route && goal_near && goal_near_m >= 0.0) {
+      const double s_ego_t = lanelet::utils::getArcCoordinates(target_lanes, common_data_ptr_->get_ego_pose()).length;
+      double s_goal = 0.0;  // along the target lanes to where the goal's section starts (their end when only their next is in it)
+      for (const auto & l : target_lanes) {
+        if (rh->isInGoalRouteSection(l)) break;
+        s_goal += lanelet::utils::getLaneletLength2d(l);
+      }
+      const double after_end = s_goal - s_ego_t - common_data_ptr_->transient_data.dist_to_terminal_end;
+      if (after_end > goal_near_m) {
+        goal_near = false;
+        static double last_gn_log = 0.0;
+        const double now_g = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now_g - last_gn_log > 5.0) {
+          last_gn_log = now_g;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_GIVEUP_GOAL_NEAR] %s change into %ld: the goal's section starts %.0f m of route after the end of lane %ld "
+            "(> %.0f m): not near, the give-up stays on",
+            direction_ == Direction::LEFT ? "left" : "right", target_lanes.front().id(), after_end, cur.id(), goal_near_m);
+        }
+      }
+    }
     if (leaves_route && !goal_near) {
       auto & gs = nero_giveup_state();
       const auto stamp = getRouteHeader().stamp;
@@ -1710,7 +1791,47 @@ bool NormalLaneChange::nero_lc_giveup()
       size_t nf_n = 0;
       const bool nofit =
         nofit_on && calculation::nero_changes_cannot_fit(common_data_ptr_, current_lanes, nf_window, nf_need, nf_n);
-      if (!same && to_ts <= d_go + d_ret && !status_.is_safe && v_ref >= 3.0) {
+      // NERO_LC_GIVEUP_DUE=1 (parkrow job 2026-11-26, QUEUE LCREFUSE-1126): only a change that is DUE before the end of ego's
+      // lanes is given up, i.e. one toward the preferred lane of the last current lanelet on this module's side (the change the
+      // waiting stop at that lane end belongs to). A keep-right change (NERO_KEEP_RIGHT_LANES prefers the right lane in the
+      // sections before a left turn's commit zone) from a middle lane whose end leaves the route on the OTHER side is not due
+      // there: getLateralIntervalsToPreferredLane(last current lanelet, this side) is empty, so its distance buffer is DBL_MAX
+      // and dist_to_terminal_start is -DBL_MAX. "to_ts <= d_go" then passed on that sentinel the moment the robot reached
+      // 3 m/s, anywhere on the road: 26 Nov 15:44:18 in lane 2097167 (B of three, route turning left from 2097178 285 m on) the
+      // RIGHT change into 2097168, rightly held by the keep-right gate (parked noses in 2097168), was "given up" ("waiting stop
+      // in -1.8e308 m <= 24 m") although it has no waiting stop. Its two marks stayed on lane 2097179 for the rest of the route:
+      // (1) stage A's "lean back to the lane centre" (ret_lane) kept the later LEFT change's NERO_LC_SIGHT lean at 0 (the
+      // robot never looked past its follower), (2) the give-up refused by the mission planner (the waypoint 6 sections on, it
+      // looks 4 on) made the LEFT change's real give-up at the lane end "same lane, same route: never again" -> the robot
+      // waited at lane_change_left's stop behind a follower hiding lane A (takeover 15:45:57; sim 1126-173400 stood 29 s).
+      // Had the mission planner accepted (ego <= 4 sections before the lane end), the robot would have dropped its left turn
+      // for a loop round the block over a keep-right change. With the switch a change that is not due leaves the give-up
+      // state alone (no stage A, no give-up, no refusal); every change that is due behaves as before. No safety check is
+      // touched (NERO_LC_SIGHT and the gap checks hold the change exactly as before). Unset = the car.
+      static const bool due_on = [] {
+        const char * e = std::getenv("NERO_LC_GIVEUP_DUE");
+        const bool on = e != nullptr && std::atoi(e) > 0;
+        if (on) {
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_GIVEUP_DUE] on: only a change due before the end of ego's lanes (toward the preferred lane there) is given up");
+        }
+        return on;
+      }();
+      const bool due = !due_on || !rh->getLateralIntervalsToPreferredLane(cur, direction_).empty();
+      if (!due && !same && !status_.is_safe && v_ref >= 3.0) {
+        static double last_due_log = 0.0;
+        const double now_d = std::chrono::duration<double>(now_s.time_since_epoch()).count();
+        if (now_d - last_due_log > 5.0) {
+          last_due_log = now_d;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_GIVEUP_DUE] %s change into %ld is not due before the end of lane %ld (in %.0f m; the preferred lane there "
+            "is not on that side, no waiting stop): not given up, the give-up state is left alone",
+            direction_ == Direction::LEFT ? "left" : "right", target_lanes.front().id(), cur.id(), to_end);
+        }
+      }
+      if (due && !same && to_ts <= d_go + d_ret && !status_.is_safe && v_ref >= 3.0) {
         if (!(gs.ret_lane == cur.id() && gs.ret_sec == stamp.sec && gs.ret_nanosec == stamp.nanosec)) {
           gs.ret_lane = cur.id();
           gs.ret_sec = stamp.sec;
@@ -1727,7 +1848,7 @@ bool NormalLaneChange::nero_lc_giveup()
       static std::chrono::steady_clock::time_point last_giveup{};
       const bool fast_enough = v_ref >= 3.0 || nofit;
       const bool rested = now_s - last_giveup > std::chrono::seconds(20);
-      if (!same && (to_ts <= d_go || nofit) && !status_.is_safe && fast_enough && rested) {
+      if (due && !same && (to_ts <= d_go || nofit) && !status_.is_safe && fast_enough && rested) {
         // NERO_LC_GIVEUP_NOFIT also arms the 20 s rest only when a change is really given up: a lane with no lane after it
         // (nothing given up, the change waits as before) must not hold the next give-up (stops e16 U-turn: the left change
         // into 2097020 at 14 s held the cannot-fit give-up until 34 s, after its waiting stop had slowed the robot to 0.4 m/s)
