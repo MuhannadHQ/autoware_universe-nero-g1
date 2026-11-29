@@ -54,6 +54,7 @@
 #include <autoware_utils/system/time_keeper.hpp>
 #include "autoware/behavior_path_lane_change_module/utils/nero_wait_fast.hpp"  // NERO_LC_WAIT_FAST (lcwaitcost)
 #include "autoware/behavior_path_lane_change_module/utils/nero_tail_lazy.hpp"  // NERO_LC_TAIL_LAZY (lcjitter)
+#include "autoware/behavior_path_lane_change_module/utils/nero_coll_fast.hpp"  // NERO_LC_COLL_FAST (lcwaitcost3)
 #include "autoware/behavior_path_planner_common/marker_utils/colors.hpp"  // NERO_LC_TAIL_LAZY: the markers' candidate count
 #include <cstring>  // NERO_LC_WAIT_FAST: memcmp
 #include <type_traits>  // NERO_LC_WAIT_FAST
@@ -4847,6 +4848,7 @@ bool NormalLaneChange::get_path_using_path_shifter(
 bool NormalLaneChange::check_candidate_path_safety(
   const LaneChangePath & candidate_path, const lane_change::TargetObjects & target_objects) const
 {
+  NCF_SEG(30, "cs.total");
   const auto is_stuck = common_data_ptr_->transient_data.is_ego_stuck;
   if (utils::lane_change::has_overtaking_turn_lane_object(
         common_data_ptr_, filtered_objects_.target_lane_trailing)) {
@@ -4984,8 +4986,15 @@ bool NormalLaneChange::check_candidate_path_safety(
   }
 
   constexpr size_t decel_sampling_num = 1;
+#ifdef NERO_LC_COLL_PROF
+  const auto ego_predicted_paths = [&] {
+    NCF_SEG(32, "cs.convert");
+    return utils::lane_change::convert_to_predicted_paths(common_data_ptr_, candidate_path, decel_sampling_num);
+  }();
+#else
   const auto ego_predicted_paths = utils::lane_change::convert_to_predicted_paths(
     common_data_ptr_, candidate_path, decel_sampling_num);
+#endif
 
   const auto safety_check_with_normal_rss = isLaneChangePathSafe(
     candidate_path, ego_predicted_paths, target_objects,
@@ -7122,6 +7131,9 @@ struct NeroEgoInterpScope
   const std::vector<std::vector<PoseWithVelocityStamped>> * paths{nullptr};
   const std::vector<std::vector<PoseWithVelocityStamped>> * paths2{nullptr};
   std::vector<std::map<double, NeroEgoInterp>> cache;
+  // NERO_LC_COLL_FAST (4): the interpolated pose + velocity alone (calc_interpolated_pose_with_velocity: what the footprint
+  // version computes first), per (prediction, time)
+  std::vector<std::map<double, std::optional<PoseWithVelocityStamped>>> cache_pose;
   NeroEgoInterpScope * prev{nullptr};
   NeroEgoInterpScope(
     const std::vector<std::vector<PoseWithVelocityStamped>> & p, const std::vector<std::vector<PoseWithVelocityStamped>> * p2,
@@ -7152,6 +7164,7 @@ NeroEgoInterpScope::NeroEgoInterpScope(
     paths = &p;
     paths2 = p2;
     cache.resize(p.size() + (p2 ? p2->size() : 0));
+    if (nero_coll_fast::part_lazy()) cache_pose.resize(cache.size());
     nero_ei_scope() = this;
   } else {
     nero_ei_scope() = nullptr;
@@ -7220,18 +7233,221 @@ bool nero_intersects_bp(const autoware_utils::Polygon2d & a, const autoware_util
   return boost::geometry::intersects(a, b);
 }
 
+// ---- NERO_LC_COLL_FAST (utils/nero_coll_fast.hpp) part (1): one (ego pose, object step) pair of the RSS check proven apart ----
+// The base builds the extended polygon of whichever of the two is behind (a rectangle in that one's pose frame: tf2 / Eigen
+// transforms, a heap polygon) and asks boost::geometry::intersects against the other's polygon. Here the same rectangle's corners
+// are computed with plain arithmetic (within ~1e-9 m of the base's) and the other polygon's own vertices are projected on the
+// rectangle's two edge normals: an axis with >= 1 mm between the two intervals separates the convex hulls, so the base's polygons
+// (inside those hulls up to ~1e-9 m) do not intersect and intersects() is false. Anything else (no such axis, an empty polygon,
+// a pose the arithmetic is not trusted on, "is the object in front" within 1e-6 m of its threshold) = not proven: the base's step.
+struct NeroCfOwed  // the step whose createExtendedPolygon would have written debug.{forward_lon,backward_lon,lat}_offset last
+{
+  bool on{false};
+  bool front{false};
+  bool stopped{false};
+  double lon_offset{0.0}, lat_margin{0.0};
+  geometry_msgs::msg::Pose ego_pose;
+  const utils::path_safety_checker::PoseWithVelocityAndPolygonStamped * obj{nullptr};
+};
+enum class NeroCfWhy { APART, EMPTY, POSE, FRONT, CLOSE };
+// the pose's rotation matrix (row-major), as tf2::Matrix3x3::setRotation / Eigen's toRotationMatrix of the normalised quaternion
+inline bool nero_cf_rot(const geometry_msgs::msg::Quaternion & q, double * m)
+{
+  const double n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+  if (!(n2 > 0.81 && n2 < 1.21)) return false;  // also NaN
+  const double s = 2.0 / n2;
+  const double xs = q.x * s, ys = q.y * s, zs = q.z * s;
+  const double wx = q.w * xs, wy = q.w * ys, wz = q.w * zs;
+  const double xx = q.x * xs, xy = q.x * ys, xz = q.x * zs;
+  const double yy = q.y * ys, yz = q.y * zs, zz = q.z * zs;
+  m[0] = 1.0 - (yy + zz); m[1] = xy - wz; m[2] = xz + wy;
+  m[3] = xy + wz; m[4] = 1.0 - (xx + zz); m[5] = yz - wx;
+  m[6] = xz - wy; m[7] = yz + wx; m[8] = 1.0 - (xx + yy);
+  return true;
+}
+// ego_polygon == nullptr (part (4)): ego's footprint corners computed here from the pose (to_footprint's four corners, within
+// ~1e-9 m), and "apart" then also says the base's FIRST test (the plain polygons) is false:
+// - object in front: ego's footprint lies inside ego's extended rectangle when the RSS length and the lateral margin are >= 0
+//   (required here; both are ego + R (a, b, 0)), so the axis that separates the rectangle from the object separates the footprint;
+// - object not in front: proven on its own, the object's vertices against ego's footprint rectangle on that rectangle's edge
+//   normals. (The object's extended rectangle does NOT always hold the object's polygon: the base places it with the inverse of the
+//   3-D pose applied to (x, y, 0), so an object pose with pitch at map height z shifts it by ~sin(pitch) z along its heading; the
+//   rectangle is reproduced here as the base builds it, and nothing is concluded from it about the plain polygons.)
+NeroCfWhy nero_cf_pair_apart(
+  const geometry_msgs::msg::Pose & ego_pose, const autoware_utils::Polygon2d * ego_polygon,
+  const utils::path_safety_checker::PoseWithVelocityAndPolygonStamped & obj, const double ego_velocity,
+  const autoware::vehicle_info_utils::VehicleInfo & vi, const utils::path_safety_checker::RSSparams & rss,
+  const double hysteresis_factor, NeroCfOwed & out)
+{
+  namespace psc = utils::path_safety_checker;
+  constexpr double front_margin = 1e-6;  // m: isTargetObjectFront's "> 0" decided only this far from 0
+  constexpr double apart_margin = 1e-3;  // m: the clearance a separating axis must show
+  const auto & oo = obj.poly.outer();
+  if ((ego_polygon != nullptr && ego_polygon->outer().empty()) || oo.empty()) return NeroCfWhy::EMPTY;
+  double me[9];
+  if (!nero_cf_rot(ego_pose.orientation, me)) return NeroCfWhy::POSE;
+  // isTargetObjectFront: any vertex of the object ahead of ego's nose along tf2::getYaw's heading = (m00, m10) normalised
+  const double hn2 = me[0] * me[0] + me[3] * me[3];
+  if (!(hn2 > 0.25)) return NeroCfWhy::POSE;
+  const double hn = std::sqrt(hn2);
+  const double cx = me[0] / hn, cy = me[3] / hn;
+  const double btf = vi.max_longitudinal_offset_m;
+  const double nx = ego_pose.position.x + me[0] * btf, ny = ego_pose.position.y + me[3] * btf;
+  double dmax = std::numeric_limits<double>::lowest(), chk = 0.0;
+  for (const auto & p : oo) {
+    const double d = cx * (p.x() - nx) + cy * (p.y() - ny);
+    chk += d;
+    if (d > dmax) dmax = d;
+  }
+  if (!std::isfinite(chk)) return NeroCfWhy::POSE;
+  bool front = false;
+  if (dmax > front_margin) {
+    front = true;
+  } else if (!(dmax < -front_margin)) {
+    return NeroCfWhy::FRONT;
+  }
+  const double object_velocity = obj.velocity;
+  const double v_front = front ? object_velocity : ego_velocity;
+  const double v_rear = front ? ego_velocity : object_velocity;
+  const double rss_dist = psc::calcRssDistance(v_front, v_rear, rss);
+  const double min_lon_length = psc::calc_minimum_longitudinal_length(v_front, v_rear, rss);
+  const double lon_offset = std::max(rss_dist, min_lon_length) * hysteresis_factor;
+  const double lat_margin = rss.lateral_distance_max_threshold * hysteresis_factor;
+  const bool stopped = object_velocity < 0.3;
+  if (ego_polygon == nullptr && !(lon_offset >= 0.0 && lat_margin >= 0.0)) return NeroCfWhy::CLOSE;
+  // the extended rectangle in its pose's frame: x in [bx0, bx1], y in [by0, by1]; the other polygon's own vertices
+  double bx0 = 0.0, bx1 = 0.0, by0 = 0.0, by1 = 0.0;
+  double mo[9];
+  const double * m = me;
+  const geometry_msgs::msg::Pose * bp = &ego_pose;
+  bool other_is_ego = false;
+  if (front) {
+    bx1 = btf + (stopped ? lon_offset / 2 : lon_offset);
+    bx0 = -vi.rear_overhang_m - (stopped ? lon_offset / 2 : 0);
+    by1 = vi.vehicle_width_m / 2.0 + lat_margin;
+    by0 = -by1;
+  } else {
+    if (ego_polygon == nullptr) {  // the base's first test: ego's footprint rectangle against the object's vertices
+      const double det_e = me[0] * me[4] - me[1] * me[3];
+      const double nb2e = me[1] * me[1] + me[4] * me[4];
+      if (!(hn2 < 1.0001 && nb2e > 0.25 && nb2e < 1.0001)) return NeroCfWhy::POSE;
+      const double hw = vi.vehicle_width_m / 2.0;
+      const double fa0 = std::min(-hw * det_e, hw * det_e), fa1 = std::max(-hw * det_e, hw * det_e);
+      const double fb0 = std::min(-vi.rear_overhang_m * det_e, btf * det_e), fb1 = std::max(-vi.rear_overhang_m * det_e, btf * det_e);
+      double a0 = std::numeric_limits<double>::max(), a1 = std::numeric_limits<double>::lowest();
+      double b0 = std::numeric_limits<double>::max(), b1 = std::numeric_limits<double>::lowest();
+      for (const auto & p : oo) {
+        const double qx = p.x() - ego_pose.position.x, qy = p.y() - ego_pose.position.y;
+        const double sa = -me[3] * qx + me[0] * qy;
+        const double sb = me[4] * qx - me[1] * qy;
+        chk += sa + sb;
+        a0 = std::min(a0, sa); a1 = std::max(a1, sa);
+        b0 = std::min(b0, sb); b1 = std::max(b1, sb);
+      }
+      chk += fa0 + fa1 + fb0 + fb1;
+      if (!std::isfinite(chk)) return NeroCfWhy::CLOSE;
+      if (!(a0 - fa1 > apart_margin || fa0 - a1 > apart_margin || b0 - fb1 > apart_margin || fb0 - b1 > apart_margin)) {
+        return NeroCfWhy::CLOSE;
+      }
+    }
+    if (!nero_cf_rot(obj.pose.orientation, mo)) return NeroCfWhy::POSE;
+    double max_x = std::numeric_limits<double>::lowest(), min_x = std::numeric_limits<double>::max();
+    double max_y = std::numeric_limits<double>::lowest(), min_y = std::numeric_limits<double>::max();
+    const double dz = 0.0 - obj.pose.position.z;  // the base transforms (x, y, 0) by the inverse of the 3-D pose
+    for (const auto & p : oo) {
+      const double dx = p.x() - obj.pose.position.x, dy = p.y() - obj.pose.position.y;
+      const double lx = mo[0] * dx + mo[3] * dy + mo[6] * dz;
+      const double ly = mo[1] * dx + mo[4] * dy + mo[7] * dz;
+      chk += lx + ly;
+      max_x = std::max(max_x, lx); min_x = std::min(min_x, lx);
+      max_y = std::max(max_y, ly); min_y = std::min(min_y, ly);
+    }
+    bx1 = max_x + (stopped ? lon_offset / 2 : lon_offset);
+    bx0 = min_x - (stopped ? lon_offset / 2 : 0);
+    by1 = max_y + lat_margin;
+    by0 = min_y - lat_margin;
+    m = mo;
+    bp = &obj.pose;
+    other_is_ego = true;
+  }
+  // a corner (a, b) of the rectangle is bp + (m0 a + m1 b, m3 a + m4 b); on the normal of its x edge (-m3, m0) the corners lie at
+  // b det, on the normal of its y edge (m4, -m1) at a det (det = m0 m4 - m1 m3); both normals are no longer than 1
+  const double det = m[0] * m[4] - m[1] * m[3];
+  const double na2 = m[0] * m[0] + m[3] * m[3], nb2 = m[1] * m[1] + m[4] * m[4];
+  if (!(na2 > 0.25 && na2 < 1.0001 && nb2 > 0.25 && nb2 < 1.0001)) return NeroCfWhy::POSE;
+  const double ra0 = std::min(by0 * det, by1 * det), ra1 = std::max(by0 * det, by1 * det);
+  const double rb0 = std::min(bx0 * det, bx1 * det), rb1 = std::max(bx0 * det, bx1 * det);
+  double oa0 = std::numeric_limits<double>::max(), oa1 = std::numeric_limits<double>::lowest();
+  double ob0 = std::numeric_limits<double>::max(), ob1 = std::numeric_limits<double>::lowest();
+  const auto project = [&](const double x, const double y) {
+    const double qx = x - bp->position.x, qy = y - bp->position.y;
+    const double sa = -m[3] * qx + m[0] * qy;
+    const double sb = m[4] * qx - m[1] * qy;
+    chk += sa + sb;
+    oa0 = std::min(oa0, sa); oa1 = std::max(oa1, sa);
+    ob0 = std::min(ob0, sb); ob1 = std::max(ob1, sb);
+  };
+  if (!other_is_ego) {
+    for (const auto & p : oo) project(p.x(), p.y());
+  } else if (ego_polygon != nullptr) {
+    for (const auto & p : ego_polygon->outer()) project(p.x(), p.y());
+  } else {  // to_footprint's corners: ego + R (a, b, 0) for (front, +-width / 2), (-rear, +-width / 2)
+    const double hw = vi.vehicle_width_m / 2.0;
+    const double ca[4] = {btf, btf, -vi.rear_overhang_m, -vi.rear_overhang_m};
+    const double cb[4] = {hw, -hw, -hw, hw};
+    for (int i = 0; i < 4; ++i) {
+      project(
+        ego_pose.position.x + me[0] * ca[i] + me[1] * cb[i], ego_pose.position.y + me[3] * ca[i] + me[4] * cb[i]);
+    }
+  }
+  chk += ra0 + ra1 + rb0 + rb1;
+  if (!std::isfinite(chk)) return NeroCfWhy::CLOSE;
+  if (!(oa0 - ra1 > apart_margin || ra0 - oa1 > apart_margin || ob0 - rb1 > apart_margin || rb0 - ob1 > apart_margin)) {
+    return NeroCfWhy::CLOSE;
+  }
+  out.on = true;
+  out.front = front;
+  out.stopped = stopped;
+  out.lon_offset = lon_offset;
+  out.lat_margin = lat_margin;
+  if (front) {
+    out.ego_pose = ego_pose;
+  } else {
+    out.obj = &obj;
+  }
+  return NeroCfWhy::APART;
+}
+
+// NERO_LC_COLL_FAST part (3): is_colliding's verdict is "some collided polygon lies in the current or the target lanes". Once a
+// collided polygon does, the later steps cannot change it; of them the base keeps only the three debug fields written by the last
+// step that builds an extended polygon. With this set the step loop stops at that polygon and writes those fields from that last
+// step (found from the end, with the base's own tests and functions).
+struct NeroCfEarly
+{
+  const lanelet::BasicPolygon2d * current{nullptr};
+  const lanelet::BasicPolygon2d * target{nullptr};
+  bool colliding{false};
+};
+bool nero_cf_one_in_lanes(const autoware_utils::Polygon2d & p, const lanelet::BasicPolygon2d & lanes);  // part (2), below
+
 // utils::path_safety_checker::get_collided_polygons (v0.44.2, safety_check.cpp) with #13059's two changes; "rectangle" policy only
-std::vector<autoware_utils::Polygon2d> nero_get_collided_polygons_fast(
+// nero_cf: NERO_LC_COLL_FAST part (1); nero_early: part (3)
+std::vector<autoware_utils::Polygon2d> nero_get_collided_polygons_impl(
   const std::vector<PoseWithVelocityStamped> & predicted_ego_path, const ExtendedPredictedObject & target_object,
   const utils::path_safety_checker::PredictedPathWithPolygon & target_object_path,
   const autoware::vehicle_info_utils::VehicleInfo & vehicle_info, const utils::path_safety_checker::RSSparams & rss_parameters,
   double hysteresis_factor, const double max_velocity_limit, const double yaw_difference_th,
   utils::path_safety_checker::CollisionCheckDebug & debug,
-  utils::path_safety_checker::PredictedPathWithPolygon * owned = nullptr)
+  utils::path_safety_checker::PredictedPathWithPolygon * owned, const bool nero_cf, NeroCfEarly * nero_early)
 {
   using autoware_utils::Polygon2d;
   namespace psc = utils::path_safety_checker;
+  NeroCfOwed nero_owed;
+  size_t nero_i = static_cast<size_t>(-1), nero_early_from = 0;
+  auto & nero_cs = nero_coll_fast::stats();
+  if (nero_cf) ++nero_cs.calls;
   {
+    NCF_SEG(10, "gc.debug_copy");
     debug.ego_predicted_path = predicted_ego_path;
     if (owned == nullptr) debug.obj_predicted_path = target_object_path.path;  // else moved in after the loop (nothing reads it)
     debug.current_obj_pose = target_object.initial_pose;
@@ -7239,16 +7455,64 @@ std::vector<autoware_utils::Polygon2d> nero_get_collided_polygons_fast(
   auto & st = nero_rss_fast_stats();
   ++st.calls;
   auto * cache = nero_ei_scope() ? nero_ei_scope()->find(predicted_ego_path) : nullptr;
+  // NERO_LC_COLL_FAST (4): a step proven apart from ego's interpolated pose alone needs no footprint polygon (the footprint
+  // cache is filled only by the steps that take the base's way)
+  auto * nero_pose_cache = (nero_cf && cache != nullptr && nero_coll_fast::part_lazy())
+                             ? &nero_ei_scope()->cache_pose[static_cast<size_t>(cache - nero_ei_scope()->cache.data())]
+                             : nullptr;
+  // one step proven apart or not, from the pose alone; true = the base's step does nothing but write its three debug fields
+  const auto nero_apart_from_pose = [&](
+                                      const utils::path_safety_checker::PoseWithVelocityAndPolygonStamped & e, bool & no_pose,
+                                      bool & yaw_out) {
+    no_pose = yaw_out = false;
+    auto pit = nero_pose_cache->find(e.time);
+    if (pit == nero_pose_cache->end()) {
+      pit = nero_pose_cache->emplace(e.time, psc::calc_interpolated_pose_with_velocity(predicted_ego_path, e.time)).first;
+    }
+    const auto & pv = pit->second;
+    if (!pv) {
+      no_pose = true;
+      return false;
+    }
+    const double ego_yaw = tf2::getYaw(pv->pose.orientation);
+    const double object_yaw = tf2::getYaw(e.pose.orientation);
+    const double yaw_difference = autoware_utils::normalize_radian(ego_yaw - object_yaw);
+    if (std::abs(yaw_difference) > yaw_difference_th) {
+      yaw_out = true;
+      return false;
+    }
+    NCF_SEG(11, "gc.proof");
+    ++nero_cs.steps;
+    NeroCfOwed o;
+    const auto why = nero_cf_pair_apart(
+      pv->pose, nullptr, e, std::min(pv->velocity, max_velocity_limit), vehicle_info, rss_parameters, hysteresis_factor, o);
+    if (why == NeroCfWhy::APART) {
+      ++nero_cs.apart;
+      nero_owed = o;  // the base's createExtendedPolygon would have written three debug fields here (written after the loop)
+      return true;
+    }
+    ++nero_cs.exact;
+    nero_cs.why_empty += why == NeroCfWhy::EMPTY ? 1 : 0;
+    nero_cs.why_quat += why == NeroCfWhy::POSE ? 1 : 0;
+    nero_cs.why_front += why == NeroCfWhy::FRONT ? 1 : 0;
+    nero_cs.why_close += why == NeroCfWhy::CLOSE ? 1 : 0;
+    return false;
+  };
 
   std::vector<Polygon2d> collided_polygons{};
   collided_polygons.reserve(target_object_path.path.size());
   for (const auto & obj_pose_with_poly : target_object_path.path) {
+    ++nero_i;
     const auto & current_time = obj_pose_with_poly.time;
     const auto & obj_pose = obj_pose_with_poly.pose;
     const auto & obj_polygon = obj_pose_with_poly.poly;
     const auto object_velocity = obj_pose_with_poly.velocity;
 
     const auto & ego_vehicle_info = vehicle_info;
+    if (nero_pose_cache != nullptr) {  // NERO_LC_COLL_FAST (4)
+      bool no_pose = false, yaw_out = false;
+      if (nero_apart_from_pose(obj_pose_with_poly, no_pose, yaw_out) || no_pose || yaw_out) continue;
+    }
     ++st.interp;
     NeroEgoInterp local;
     const NeroEgoInterp * interp_ptr = nullptr;
@@ -7290,11 +7554,40 @@ std::vector<autoware_utils::Polygon2d> nero_get_collided_polygons_fast(
         debug.extended_obj_polygon = obj_polygon;
       }
       collided_polygons.push_back(obj_polygon);
+      if (  // NERO_LC_COLL_FAST (3): the verdict is known
+        nero_early != nullptr && (nero_cf_one_in_lanes(obj_polygon, *nero_early->current) ||
+                                  nero_cf_one_in_lanes(obj_polygon, *nero_early->target))) {
+        nero_early->colliding = true;
+        nero_early_from = nero_i + 1;
+        break;
+      }
       continue;
     }
 
+    if (nero_cf && nero_pose_cache == nullptr) {  // NERO_LC_COLL_FAST (1): proven apart = the base's intersects() below is false
+      NCF_SEG(11, "gc.proof");
+      ++nero_cs.steps;
+      NeroCfOwed o;
+      const auto why = nero_cf_pair_apart(
+        ego_pose, &ego_polygon, obj_pose_with_poly, ego_velocity, ego_vehicle_info, rss_parameters, hysteresis_factor, o);
+      if (why == NeroCfWhy::APART) {
+        ++nero_cs.apart;
+        nero_owed = o;  // the base's createExtendedPolygon would have written three debug fields here (written after the loop)
+        continue;
+      }
+      ++nero_cs.exact;
+      nero_cs.why_empty += why == NeroCfWhy::EMPTY ? 1 : 0;
+      nero_cs.why_quat += why == NeroCfWhy::POSE ? 1 : 0;
+      nero_cs.why_front += why == NeroCfWhy::FRONT ? 1 : 0;
+      nero_cs.why_close += why == NeroCfWhy::CLOSE ? 1 : 0;
+    }
+    NCF_SEG(12, "gc.exact_step");
+
     const bool is_object_front =
       psc::isTargetObjectFront(ego_pose, obj_polygon, ego_vehicle_info.max_longitudinal_offset_m);
+    // NERO_LC_COLL_FAST (1): this step writes the three debug fields itself (createExtendedPolygon below; the object's version
+    // returns before them on an empty polygon): nothing is owed from an earlier step
+    if (is_object_front || !obj_polygon.outer().empty()) nero_owed.on = false;
     const auto & [front_object_velocity, rear_object_velocity] =
       is_object_front ? std::make_pair(object_velocity, ego_velocity) : std::make_pair(ego_velocity, object_velocity);
     const auto rss_dist = psc::calcRssDistance(front_object_velocity, rear_object_velocity, rss_parameters);
@@ -7324,6 +7617,79 @@ std::vector<autoware_utils::Polygon2d> nero_get_collided_polygons_fast(
         debug.is_front = is_object_front;
       }
       collided_polygons.push_back(obj_polygon);
+      if (  // NERO_LC_COLL_FAST (3): the verdict is known
+        nero_early != nullptr && (nero_cf_one_in_lanes(obj_polygon, *nero_early->current) ||
+                                  nero_cf_one_in_lanes(obj_polygon, *nero_early->target))) {
+        nero_early->colliding = true;
+        nero_early_from = nero_i + 1;
+        break;
+      }
+    }
+  }
+  if (nero_early != nullptr && nero_early->colliding) {
+    // NERO_LC_COLL_FAST (3): of the steps left the base keeps only debug.{forward_lon,backward_lon,lat}_offset of the last one that
+    // builds an extended polygon (a step that has an ego pose, passes the yaw test and whose plain polygons do not overlap; the
+    // object's version returns before the fields on an empty polygon): found from the end, written by the base's functions
+    NCF_SEG(14, "gc.early_tail");
+    ++nero_cs.early;
+    const auto & steps = target_object_path.path;
+    nero_cs.early_steps += steps.size() - nero_early_from;
+    for (size_t j = steps.size(); j-- > nero_early_from;) {
+      const auto & e = steps[j];
+      if (nero_pose_cache != nullptr) {  // (4): no pose / the yaw test = not a writer; proven apart = the writer (owed, below)
+        bool no_pose = false, yaw_out = false;
+        if (nero_apart_from_pose(e, no_pose, yaw_out)) break;
+        if (no_pose || yaw_out) continue;
+      }
+      NeroEgoInterp local;
+      const NeroEgoInterp * ip = nullptr;
+      if (cache != nullptr) {
+        auto it = cache->find(e.time);
+        if (it == cache->end()) {
+          it = cache->emplace(e.time, psc::get_interpolated_pose_with_velocity_and_polygon_stamped(predicted_ego_path, e.time, vehicle_info))
+                 .first;
+        }
+        ip = &it->second;
+      } else {
+        local = psc::get_interpolated_pose_with_velocity_and_polygon_stamped(predicted_ego_path, e.time, vehicle_info);
+        ip = &local;
+      }
+      if (!*ip) continue;
+      const auto & ego_pose = (*ip)->pose;
+      const double ego_yaw = tf2::getYaw(ego_pose.orientation);
+      const double object_yaw = tf2::getYaw(e.pose.orientation);
+      const double yaw_difference = autoware_utils::normalize_radian(ego_yaw - object_yaw);
+      if (std::abs(yaw_difference) > yaw_difference_th) continue;
+      if (nero_intersects_bp((*ip)->poly, e.poly)) continue;  // the base: collected (not the first: no debug write)
+      const bool is_object_front = psc::isTargetObjectFront(ego_pose, e.poly, vehicle_info.max_longitudinal_offset_m);
+      if (!is_object_front && e.poly.outer().empty()) continue;  // the object's createExtendedPolygon writes nothing then
+      const auto ego_velocity = std::min((*ip)->velocity, max_velocity_limit);
+      const auto object_velocity = e.velocity;
+      const auto & [front_object_velocity, rear_object_velocity] =
+        is_object_front ? std::make_pair(object_velocity, ego_velocity) : std::make_pair(ego_velocity, object_velocity);
+      const auto rss_dist = psc::calcRssDistance(front_object_velocity, rear_object_velocity, rss_parameters);
+      const auto min_lon_length =
+        psc::calc_minimum_longitudinal_length(front_object_velocity, rear_object_velocity, rss_parameters);
+      const auto & lon_offset = std::max(rss_dist, min_lon_length) * hysteresis_factor;
+      const auto & lat_margin = rss_parameters.lateral_distance_max_threshold * hysteresis_factor;
+      const bool is_stopped_object = object_velocity < 0.3;
+      if (is_object_front) {
+        (void)psc::createExtendedPolygon(ego_pose, vehicle_info, lon_offset, lat_margin, is_stopped_object, debug);
+      } else {
+        (void)psc::createExtendedPolygon(e, lon_offset, lat_margin, is_stopped_object, debug);
+      }
+      nero_owed.on = false;  // a later step wrote the fields
+      break;
+    }
+  }
+  if (nero_owed.on) {  // NERO_LC_COLL_FAST (1): the debug fields of the last step proven apart, by the base's own function
+    NCF_SEG(13, "gc.owed");
+    ++nero_cs.owed;
+    if (nero_owed.front) {
+      (void)psc::createExtendedPolygon(
+        nero_owed.ego_pose, vehicle_info, nero_owed.lon_offset, nero_owed.lat_margin, nero_owed.stopped, debug);
+    } else {
+      (void)psc::createExtendedPolygon(*nero_owed.obj, nero_owed.lon_offset, nero_owed.lat_margin, nero_owed.stopped, debug);
     }
   }
   if (owned != nullptr) debug.obj_predicted_path = std::move(owned->path);
@@ -7373,6 +7739,382 @@ bool nero_same_debug(
          nero_same_polys({b.extended_ego_polygon}, {f.extended_ego_polygon}) &&
          nero_same_polys({b.extended_obj_polygon}, {f.extended_obj_polygon}) &&
          b.ego_predicted_path.size() == f.ego_predicted_path.size() && b.obj_predicted_path.size() == f.obj_predicted_path.size();
+}
+
+// NERO_LC_COLL_FAST check mode: two debug entries bit for bit (every field)
+bool nero_cf_same_pose(const geometry_msgs::msg::Pose & a, const geometry_msgs::msg::Pose & b)
+{
+  const double u[7] = {a.position.x, a.position.y, a.position.z, a.orientation.x, a.orientation.y, a.orientation.z, a.orientation.w};
+  const double w[7] = {b.position.x, b.position.y, b.position.z, b.orientation.x, b.orientation.y, b.orientation.z, b.orientation.w};
+  return std::memcmp(u, w, sizeof(u)) == 0;
+}
+bool nero_cf_same_twist(const geometry_msgs::msg::Twist & a, const geometry_msgs::msg::Twist & b)
+{
+  const double u[6] = {a.linear.x, a.linear.y, a.linear.z, a.angular.x, a.angular.y, a.angular.z};
+  const double w[6] = {b.linear.x, b.linear.y, b.linear.z, b.angular.x, b.angular.y, b.angular.z};
+  return std::memcmp(u, w, sizeof(u)) == 0;
+}
+bool nero_cf_same_debug_full(
+  const utils::path_safety_checker::CollisionCheckDebug & a, const utils::path_safety_checker::CollisionCheckDebug & b)
+{
+  const double u[5] = {a.rss_longitudinal, a.inter_vehicle_distance, a.forward_lon_offset, a.backward_lon_offset, a.lat_offset};
+  const double w[5] = {b.rss_longitudinal, b.inter_vehicle_distance, b.forward_lon_offset, b.backward_lon_offset, b.lat_offset};
+  if (
+    a.unsafe_reason != b.unsafe_reason || a.is_front != b.is_front || a.is_safe != b.is_safe ||
+    std::memcmp(u, w, sizeof(u)) != 0 || !nero_cf_same_twist(a.current_twist, b.current_twist) ||
+    !nero_cf_same_twist(a.object_twist, b.object_twist) || !nero_cf_same_pose(a.expected_ego_pose, b.expected_ego_pose) ||
+    !nero_cf_same_pose(a.current_obj_pose, b.current_obj_pose) || !nero_cf_same_pose(a.expected_obj_pose, b.expected_obj_pose) ||
+    !nero_same_polys({a.extended_ego_polygon}, {b.extended_ego_polygon}) ||
+    !nero_same_polys({a.extended_obj_polygon}, {b.extended_obj_polygon}) || !(a.obj_shape == b.obj_shape) ||
+    a.ego_predicted_path.size() != b.ego_predicted_path.size() || a.obj_predicted_path.size() != b.obj_predicted_path.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.ego_predicted_path.size(); ++i) {
+    const auto & x = a.ego_predicted_path[i];
+    const auto & y = b.ego_predicted_path[i];
+    const double p[2] = {x.time, x.velocity}, q[2] = {y.time, y.velocity};
+    if (std::memcmp(p, q, sizeof(p)) != 0 || !nero_cf_same_pose(x.pose, y.pose)) return false;
+  }
+  for (size_t i = 0; i < a.obj_predicted_path.size(); ++i) {
+    const auto & x = a.obj_predicted_path[i];
+    const auto & y = b.obj_predicted_path[i];
+    const double p[2] = {x.time, x.velocity}, q[2] = {y.time, y.velocity};
+    if (std::memcmp(p, q, sizeof(p)) != 0 || !nero_cf_same_pose(x.pose, y.pose) || !nero_same_polys({x.poly}, {y.poly})) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// NERO_LC_RSS_FAST's port, with NERO_LC_COLL_FAST parts (1) and (3) (never inside the base body of NERO_LC_WAIT_FAST's check)
+std::vector<autoware_utils::Polygon2d> nero_get_collided_polygons_fast(
+  const std::vector<PoseWithVelocityStamped> & predicted_ego_path, const ExtendedPredictedObject & target_object,
+  const utils::path_safety_checker::PredictedPathWithPolygon & target_object_path,
+  const autoware::vehicle_info_utils::VehicleInfo & vehicle_info, const utils::path_safety_checker::RSSparams & rss_parameters,
+  double hysteresis_factor, const double max_velocity_limit, const double yaw_difference_th,
+  utils::path_safety_checker::CollisionCheckDebug & debug,
+  utils::path_safety_checker::PredictedPathWithPolygon * owned = nullptr, NeroCfEarly * early = nullptr)
+{
+  const int cm = (nero_coll_fast::mode() > 0 && !nero_wait_fast::rss_force_base()) ? nero_coll_fast::mode() : 0;
+  const bool pairs = cm > 0 && nero_coll_fast::part_pairs();
+  const bool early_on = cm > 0 && early != nullptr && nero_coll_fast::part_early();
+  if (cm != 2 || (!pairs && !early_on)) {
+    return nero_get_collided_polygons_impl(
+      predicted_ego_path, target_object, target_object_path, vehicle_info, rss_parameters, hysteresis_factor, max_velocity_limit,
+      yaw_difference_th, debug, owned, pairs, early_on ? early : nullptr);
+  }
+  // check: the fast way on a copy of the entry (its counters aside), then the base, which decides
+  auto & rs = nero_rss_fast_stats();
+  const uint64_t keep[6] = {rs.calls, rs.interp, rs.interp_cached, rs.bp_tests, rs.bp_skipped, rs.checked};
+  auto dbg_fast = debug;
+  NeroCfEarly shadow;
+  if (early_on) shadow = *early;
+  const auto fast = nero_get_collided_polygons_impl(
+    predicted_ego_path, target_object, target_object_path, vehicle_info, rss_parameters, hysteresis_factor, max_velocity_limit,
+    yaw_difference_th, dbg_fast, nullptr, pairs, early_on ? &shadow : nullptr);
+  rs.calls = keep[0]; rs.interp = keep[1]; rs.interp_cached = keep[2]; rs.bp_tests = keep[3]; rs.bp_skipped = keep[4];
+  rs.checked = keep[5];
+  auto base = nero_get_collided_polygons_impl(
+    predicted_ego_path, target_object, target_object_path, vehicle_info, rss_parameters, hysteresis_factor, max_velocity_limit,
+    yaw_difference_th, debug, owned, false, nullptr);
+  auto & cs = nero_coll_fast::stats();
+  ++cs.checked;
+  bool same_polys = true, same_verdict = true;
+  if (early_on) {
+    // the base's verdict from its whole list; the fast list is the base's up to the polygon that gave the verdict
+    const bool base_verdict = !base.empty() && (utils::lane_change::is_collided_polygons_in_lanelet(base, *early->current) ||
+                                                utils::lane_change::is_collided_polygons_in_lanelet(base, *early->target));
+    same_verdict = base_verdict == shadow.colliding;
+    same_polys = shadow.colliding
+                   ? (fast.size() <= base.size() &&
+                      nero_same_polys(std::vector<autoware_utils::Polygon2d>(base.begin(), base.begin() + fast.size()), fast))
+                   : nero_same_polys(base, fast);
+  } else {
+    same_polys = nero_same_polys(base, fast);
+  }
+  const bool same_debug = nero_cf_same_debug_full(debug, dbg_fast);
+  if (!same_polys || !same_debug || !same_verdict) {
+    cs.mm_polys += same_polys ? 0 : 1;
+    cs.mm_debug += same_debug ? 0 : 1;
+    cs.mm_verdict += same_verdict ? 0 : 1;
+    RCLCPP_WARN(
+      rclcpp::get_logger("lane_change"),
+      "[NERO_LC_COLL_FAST] MISMATCH polygon pairs (polygons %d debug %d verdict %d): base %zu collided (%s, offsets %.6f %.6f %.6f), "
+      "fast %zu (%s, %.6f %.6f %.6f)", same_polys ? 0 : 1, same_debug ? 0 : 1, same_verdict ? 0 : 1,
+      base.size(), debug.unsafe_reason.c_str(), debug.forward_lon_offset, debug.backward_lon_offset, debug.lat_offset,
+      fast.size(), dbg_fast.unsafe_reason.c_str(), dbg_fast.forward_lon_offset, dbg_fast.backward_lon_offset, dbg_fast.lat_offset);
+  }
+  return base;
+}
+
+// ---- NERO_LC_COLL_FAST part (2): utils::lane_change::is_collided_polygons_in_lanelet, one answer per polygon and lanes polygon ----
+// The collided polygons are the object's own step polygons (5-point boxes): the candidates of one search collide with the same
+// steps and ask the same boost::geometry::disjoint against the same two lanes polygons (current, target). The answer is kept by
+// the polygon's bits per lanes polygon (its address and size) for one candidate search (NERO_LC_WAIT_FAST's search generation;
+// the lanes polygons are set before the search and const within it) or, outside a search, one isLaneChangePathSafe call.
+struct NeroCfLanesMemo
+{
+  struct Hash
+  {
+    size_t operator()(const std::array<uint64_t, 10> & k) const noexcept
+    {
+      uint64_t h = 1469598103934665603ULL;
+      for (const auto x : k) h = (h ^ x) * 1099511628211ULL;
+      return static_cast<size_t>(h ^ (h >> 29));
+    }
+  };
+  uint64_t gen{0};
+  const void * data[2]{nullptr, nullptr};
+  size_t n[2]{0, 0};
+  std::unordered_map<std::array<uint64_t, 10>, bool, Hash> m[2];
+  // part (6): points known to lie inside one lanes polygon (adata, an) with their clearance: x, y, (clearance - margin)^2
+  const void * adata{nullptr};
+  size_t an{0};
+  std::vector<std::array<double, 3>> anchors;
+  void reset(const uint64_t g)
+  {
+    gen = g;
+    for (int i = 0; i < 2; ++i) {
+      data[i] = nullptr;
+      n[i] = 0;
+      m[i].clear();
+    }
+    adata = nullptr;
+    an = 0;
+    anchors.clear();
+  }
+};
+NeroCfLanesMemo *& nero_cf_lanes_memo()
+{
+  static thread_local NeroCfLanesMemo * p = nullptr;
+  return p;
+}
+struct NeroCfLanesScope
+{
+  NeroCfLanesMemo own;
+  NeroCfLanesMemo * prev{nullptr};
+  explicit NeroCfLanesScope(const bool on) : prev(nero_cf_lanes_memo())
+  {
+    if (!on) {
+      nero_cf_lanes_memo() = nullptr;
+    } else if (nero_wait_fast::mode() > 0 && nero_wait_fast::in_search()) {
+      static thread_local NeroCfLanesMemo search;
+      if (search.gen != nero_wait_fast::generation()) search.reset(nero_wait_fast::generation());
+      nero_cf_lanes_memo() = &search;
+    } else {
+      nero_cf_lanes_memo() = &own;
+    }
+  }
+  ~NeroCfLanesScope() { nero_cf_lanes_memo() = prev; }
+};
+// one polygon: !lanes.empty() && !boost::geometry::disjoint(p, lanes), shared when a memo is set and the polygon is a 5-point box
+bool nero_cf_one_in_lanes(const autoware_utils::Polygon2d & p, const lanelet::BasicPolygon2d & lanes)
+{
+  if (lanes.empty()) return false;
+  auto * memo = nero_coll_fast::part_lanes() ? nero_cf_lanes_memo() : nullptr;
+  if (memo == nullptr) return !boost::geometry::disjoint(p, lanes);
+  int slot = -1;
+  for (int i = 0; i < 2 && slot < 0; ++i) {
+    if (memo->data[i] == static_cast<const void *>(lanes.data()) && memo->n[i] == lanes.size()) slot = i;
+  }
+  for (int i = 0; i < 2 && slot < 0; ++i) {
+    if (memo->data[i] == nullptr) {
+      memo->data[i] = lanes.data();
+      memo->n[i] = lanes.size();
+      slot = i;
+    }
+  }
+  auto & cs = nero_coll_fast::stats();
+  ++cs.lanes_tests;
+  if (slot < 0 || p.outer().size() != 5 || !p.inners().empty()) {
+    ++cs.lanes_base;
+    return !boost::geometry::disjoint(p, lanes);
+  }
+  auto & m = memo->m[slot];
+  double v[10];
+  for (size_t i = 0; i < 5; ++i) {
+    v[2 * i] = p.outer()[i].x();
+    v[2 * i + 1] = p.outer()[i].y();
+  }
+  std::array<uint64_t, 10> k{};
+  std::memcpy(k.data(), v, sizeof(v));
+  const auto it = m.find(k);
+  if (it != m.end()) {
+    ++cs.lanes_shared;
+    if (nero_coll_fast::mode() == 2) {
+      ++cs.lanes_checked;
+      if ((!boost::geometry::disjoint(p, lanes)) != it->second) {
+        ++cs.mm_lanes;
+        RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_COLL_FAST] MISMATCH in-lanes: a shared answer is not the base's");
+      }
+    }
+    return it->second;
+  }
+  const bool r = !boost::geometry::disjoint(p, lanes);
+  m.emplace(k, r);
+  return r;
+}
+bool nero_cf_in_lanes(const std::vector<autoware_utils::Polygon2d> & polys, const lanelet::BasicPolygon2d & lanes)
+{
+  NCF_SEG(6, "coll.in_lanes");
+  if (nero_cf_lanes_memo() == nullptr || !nero_coll_fast::part_lanes() || lanes.empty() || polys.empty()) {
+    return utils::lane_change::is_collided_polygons_in_lanelet(polys, lanes);
+  }
+  const auto one = [&](const autoware_utils::Polygon2d & p) { return nero_cf_one_in_lanes(p, lanes); };
+  if (nero_coll_fast::mode() == 2) {  // the base decides
+    const bool base = utils::lane_change::is_collided_polygons_in_lanelet(polys, lanes);
+    const bool fast = std::any_of(polys.begin(), polys.end(), one);
+    if (base != fast) {
+      ++nero_coll_fast::stats().mm_lanes;
+      RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_COLL_FAST] MISMATCH in-lanes: base %d fast %d (%zu polygons)",
+        base ? 1 : 0, fast ? 1 : 0, polys.size());
+    }
+    return base;
+  }
+  return std::any_of(polys.begin(), polys.end(), one);
+}
+
+// ---- NERO_LC_COLL_FAST part (6): utils::isEgoWithinOriginalLane(lanes polygon, pose, parameters, 0.0), the R79 block's and the
+// gap-ahead's "has ego's footprint left its lanes" test (one per predicted ego pose until the leave; ~10 per candidate) ----
+// The base: to_footprint(pose) (5 points, the last = the first), then per point boost::geometry::distance(point, polygon) > 0 =
+// out (the distance is 0 for a point the polygon covers; the lanes polygon has a few hundred edges). Here, in the same order:
+// - a point that repeats an earlier point of the same footprint bit for bit: the same distance, which was not > 0;
+// - a point within (clearance - 1 mm) of an ANCHOR: an earlier point for which the base's distance was 0 (covered) and whose
+//   clearance from the polygon's boundary (every edge, the closing one too: lanelet polygons are open rings) was measured here.
+//   The open disc of that radius around the anchor does not touch the boundary, so the point is in the anchor's region of the plane
+//   (covered) and >= 1 mm from every edge: boost's covered_by is true for it and its distance is 0;
+// - any other point: the base's call; a covered one becomes an anchor.
+// Anchors live as the in-lanes answers do (one search or one isLaneChangePathSafe call) and for one polygon (address and size).
+double nero_cf_clearance(const lanelet::BasicPolygon2d & lp, const double x, const double y)
+{
+  double best = std::numeric_limits<double>::max();
+  const size_t n = lp.size();
+  for (size_t i = 0; i < n; ++i) {
+    const auto & a = lp[i];
+    const auto & b = lp[i + 1 == n ? 0 : i + 1];
+    const double ex = b.x() - a.x(), ey = b.y() - a.y();
+    const double px = x - a.x(), py = y - a.y();
+    const double l2 = ex * ex + ey * ey;
+    double t = l2 > 0.0 ? (px * ex + py * ey) / l2 : 0.0;
+    t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    const double dx = px - t * ex, dy = py - t * ey;
+    const double d2 = dx * dx + dy * dy;
+    if (!(d2 >= best)) best = d2;  // a NaN makes the clearance NaN: no anchor
+  }
+  return std::sqrt(best);
+}
+template <typename Base>
+bool nero_cf_within(
+  const lanelet::BasicPolygon2d & lp, const geometry_msgs::msg::Pose & ps, const double base_link2front,
+  const double base_link2rear, const double vehicle_width, const Base & base)
+{
+  const int cm = (nero_coll_fast::part_leave() && !nero_wait_fast::rss_force_base()) ? nero_coll_fast::mode() : 0;
+  auto * memo = cm > 0 ? nero_cf_lanes_memo() : nullptr;
+  if (memo == nullptr || lp.size() < 3) return base();
+  if (memo->adata == nullptr) {
+    memo->adata = lp.data();
+    memo->an = lp.size();
+  }
+  if (memo->adata != static_cast<const void *>(lp.data()) || memo->an != lp.size()) return base();
+  constexpr double margin = 1e-3;  // m
+  auto & cs = nero_coll_fast::stats();
+  ++cs.leave_calls;
+  const auto vehicle_poly = autoware_utils::to_footprint(ps, base_link2front, base_link2rear, vehicle_width);
+  const auto & pts = vehicle_poly.outer();
+  bool within = true;
+  for (size_t i = 0; i < pts.size(); ++i) {
+    const auto & p = pts[i];
+    ++cs.leave_points;
+    bool repeat = false;
+    for (size_t k = 0; k < i && !repeat; ++k) {
+      const double u[2] = {p.x(), p.y()}, w[2] = {pts[k].x(), pts[k].y()};
+      repeat = std::memcmp(u, w, sizeof(u)) == 0;
+    }
+    if (repeat) {
+      ++cs.leave_repeat;
+      continue;
+    }
+    bool inside = false;
+    for (const auto & a : memo->anchors) {
+      const double dx = p.x() - a[0], dy = p.y() - a[1];
+      if (dx * dx + dy * dy < a[2]) {
+        inside = true;
+        break;
+      }
+    }
+    if (inside) {
+      ++cs.leave_anchor;
+      if (cm == 2) {
+        ++cs.leave_checked;
+        if (boost::geometry::distance(p, lp) > 0.0) {
+          ++cs.mm_leave;
+          RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_COLL_FAST] MISMATCH lane-leave: a point inside an anchor is out");
+        }
+      }
+      continue;
+    }
+    const auto dist = boost::geometry::distance(p, lp);
+    if (dist > 0.0) {  // the base: dist > std::max(outer_margin, 0.0) with outer_margin 0.0
+      within = false;
+      break;
+    }
+    if (memo->anchors.size() < 256) {
+      const double c = nero_cf_clearance(lp, p.x(), p.y());
+      if (c > 2.0 * margin) {
+        memo->anchors.push_back({p.x(), p.y(), (c - margin) * (c - margin)});
+        ++cs.leave_anchors;
+      }
+    }
+  }
+  if (cm == 2) {  // the base decides
+    const bool b = base();
+    ++cs.leave_checked;
+    if (b != within) {
+      ++cs.mm_leave;
+      RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_COLL_FAST] MISMATCH lane-leave: base %d fast %d", b ? 1 : 0,
+        within ? 1 : 0);
+    }
+    return b;
+  }
+  return within;
+}
+
+// ---- NERO_LC_COLL_FAST part (5): autoware_utils::to_hex_string(uuid) (a std::stringstream per call, ~1 us) kept per uuid ----
+// isLaneChangePathSafe's R79 / gap-ahead blocks key their per-car histories and log throttles by the hex string: about four
+// conversions per target-lane car and candidate. The string of a uuid never changes: kept by the uuid's 16 bytes.
+std::string nero_cf_hex(const unique_identifier_msgs::msg::UUID & id)
+{
+  const int cm = (nero_coll_fast::part_hex() && !nero_wait_fast::rss_force_base()) ? nero_coll_fast::mode() : 0;
+  if (cm == 0) return autoware_utils::to_hex_string(id);
+  struct Hash
+  {
+    size_t operator()(const std::array<uint64_t, 2> & k) const noexcept
+    {
+      uint64_t h = (k[0] ^ 1469598103934665603ULL) * 1099511628211ULL;
+      h = (h ^ k[1]) * 1099511628211ULL;
+      return static_cast<size_t>(h ^ (h >> 29));
+    }
+  };
+  static thread_local std::unordered_map<std::array<uint64_t, 2>, std::string, Hash> m;
+  std::array<uint64_t, 2> k{};
+  std::memcpy(k.data(), id.uuid.data(), 16);
+  auto & cs = nero_coll_fast::stats();
+  ++cs.hex_calls;
+  auto it = m.find(k);
+  if (it == m.end()) {
+    if (m.size() > 4000) m.clear();
+    it = m.emplace(k, autoware_utils::to_hex_string(id)).first;
+    if (cm != 2) return it->second;
+  } else {
+    ++cs.hex_shared;
+  }
+  if (cm == 2) {  // the base decides
+    auto base = autoware_utils::to_hex_string(id);
+    ++cs.hex_checked;
+    if (base != it->second) ++cs.mm_hex;
+    return base;
+  }
+  return it->second;
 }
 
 // the call is_colliding makes: the common function (unset / another policy / the base body of NERO_LC_WAIT_FAST's check) or the port
@@ -7476,6 +8218,11 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   // NERO_LC_RSS_FAST (#13059): the ego footprint per (prediction, time) shared by every object checked in this call
   NeroEgoInterpScope nero_ei_scope_guard(
     ego_predicted_paths, r79_ego_predicted_paths, nero_rss_fast_mode() > 0 && !nero_wait_fast::rss_force_base());
+  // NERO_LC_COLL_FAST (2): the collided-polygon-in-lanes answers shared (one search / this call); never in the base body of a check
+  NeroCfLanesScope nero_cf_lanes_scope(
+    (nero_coll_fast::part_lanes() || nero_coll_fast::part_leave()) && !nero_wait_fast::rss_force_base());
+  if (nero_coll_fast::mode() > 0) nero_coll_fast::maybe_print();
+  NCF_SEG(20, "is.body");
   const auto nero_deref = [](const auto & e) -> const ExtendedPredictedObject & {
     if constexpr (std::is_pointer_v<std::decay_t<decltype(e)>>) {
       return *e;
@@ -7594,9 +8341,16 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   };
   static thread_local NeroWithinMemo nero_wm_search;
   NeroWithinMemo nero_wm_call;
+  // NERO_LC_COLL_FAST (6): the test itself (unset: the common function)
+  const auto nero_within_base = [&](const lanelet::BasicPolygon2d & lp, const geometry_msgs::msg::Pose & ps) -> bool {
+    const auto & prm = planner_data_->parameters;
+    return nero_cf_within(lp, ps, prm.base_link2front, prm.base_link2rear, prm.vehicle_width, [&] {
+      return utils::isEgoWithinOriginalLane(lp, ps, prm, 0.0);
+    });
+  };
   const auto nero_within = [&](const lanelet::BasicPolygon2d & lp, const geometry_msgs::msg::Pose & ps) -> bool {
     if (nero_leave_share <= 0 || nero_wait_fast::rss_force_base() || ps.orientation.x != 0.0 || ps.orientation.y != 0.0) {
-      return utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0);
+      return nero_within_base(lp, ps);
     }
     NeroWithinMemo * wm = &nero_wm_call;
     if (nero_wait_fast::mode() > 0 && nero_wait_fast::in_search()) {
@@ -7608,7 +8362,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       }
     }
     if (wm->poly == nullptr) wm->poly = &lp;
-    if (wm->poly != &lp) return utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0);
+    if (wm->poly != &lp) return nero_within_base(lp, ps);
     const double kv[4] = {ps.position.x, ps.position.y, ps.orientation.z, ps.orientation.w};
     std::array<uint64_t, 4> k{};
     std::memcpy(k.data(), kv, sizeof(kv));
@@ -7618,11 +8372,11 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       ++nero_ls.shared;
       if (nero_leave_share == 2) {
         ++nero_ls.checked;
-        if (utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0) != it->second) ++nero_ls.mismatch;
+        if (nero_within_base(lp, ps) != it->second) ++nero_ls.mismatch;
       }
       return it->second;
     }
-    const bool r = utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0);
+    const bool r = nero_within_base(lp, ps);
     wm->m.emplace(k, r);
     const auto now = std::chrono::steady_clock::now();
     if (now - nero_ls.last > std::chrono::seconds(10)) {
@@ -7651,6 +8405,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   if (
     (nero_r79[0] > 0.0 || nero_yield[0] > 0.0) && !(*nero_tr).empty() &&
     !r79_ego_paths.empty()) {
+    NCF_SEG(21, "is.r79");
     const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
     const double t_lc = lane_change_path.info.duration.prepare;
     const double stopped_th = lane_change_parameters_->safety.th_stopped_object_velocity;
@@ -7679,6 +8434,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     };
     std::vector<NeroLeave> leaves;
     if (nero_r79[0] > 0.0 && nero_r79[3] > 0.5) {
+      NCF_SEG(24, "is.r79.leave");
       const auto & lane_poly = common_data_ptr_->lanes_polygon_ptr->current;
       const auto & ego_pose = getEgoPose();
       const double c = std::cos(tf2::getYaw(ego_pose.orientation)), sn = std::sin(tf2::getYaw(ego_pose.orientation));
@@ -7707,7 +8463,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     // (called for every vehicle behind, standing ones too, so a holder's history has no hole when it stops and creeps on)
     const auto measured_hold = [&](const ExtendedPredictedObject & o, const double v_r) {
       if (nero_yield[0] <= 0.0) return false;
-      const std::string uid = autoware_utils::to_hex_string(o.uuid);
+      const std::string uid = nero_cf_hex(o.uuid);
       auto & st = nero_hist[uid];
       auto & hh = st.h;
       // mainlane-4 (Fable review 14:04): a car standing <= th_stopped_object_velocity is not in the target-lane trailing list at all,
@@ -7767,6 +8523,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     std::vector<const ExtendedPredictedObject *> blockers;
     std::unordered_map<const ExtendedPredictedObject *, bool> held_now;
     for (const auto & o : (*nero_tr)) {
+      NCF_SEG(25, "is.r79.hold");
       const double v_r = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
       const bool behind = obj_front_of(o) <= -vi.rear_overhang_m;
       const bool hold = behind && utils::path_safety_checker::filter::is_vehicle(o.classification) &&
@@ -7798,6 +8555,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       return nullptr;
     };
     const auto r79_safe = [&](const ExtendedPredictedObject & o, const int only = -1) {
+      NCF_SEG(26, "is.r79.safe");
       // gapahead_1112u (Fable review C1): a per-path verdict for a path R79 has no prediction of is "not cleared" (fail closed); today
       // r79_ego_paths and ego_predicted_paths always hold the same number of samples, so this never acts
       if (only >= 0 && static_cast<size_t>(only) >= r79_ego_paths.size()) return false;
@@ -7810,8 +8568,8 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
         if (nero_lc_debug_every("r79_shield", 1000)) {
           RCLCPP_INFO(
             logger_, "[NERO_LC_R79] %s is behind %s (%s) in the target lane: shielded",
-            autoware_utils::to_hex_string(o.uuid).substr(0, 6).c_str(),
-            autoware_utils::to_hex_string(b->uuid).substr(0, 6).c_str(),
+            nero_cf_hex(o.uuid).substr(0, 6).c_str(),
+            nero_cf_hex(b->uuid).substr(0, 6).c_str(),
             held_now[b] ? "holding" : "standing");
         }
         return true;
@@ -7819,7 +8577,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       if (nero_r79[0] <= 0.0) return false;  // NERO_LC_R79_YIELD alone: only measured holders leave the check
       const double t_react = nero_r79[1];
       if (nero_yield[0] > 0.0) {  // the speed-up correction of the hold test's history (no new sample)
-        const auto it = nero_hist.find(autoware_utils::to_hex_string(o.uuid));
+        const auto it = nero_hist.find(nero_cf_hex(o.uuid));
         // a car that STOOD within the last <slowed_s> and moves now is starting off: his speed by the time the robot is at the
         // line is unknown, so he is never let out by the constant-speed test (sim D1108 y, mlfix7: the yielder standing 2.95 m
         // behind drove off as the robot launched; judged at his first 1-2 m/s he passed S_crit and the strict hold came ~3 s
@@ -7828,7 +8586,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
           if (nero_lc_debug_every("r79_start", 1000)) {
             RCLCPP_INFO(
               logger_, "[NERO_LC_R79] %s starts off behind (%.1f m/s, %.1f s after its stand): left to the RSS",
-              autoware_utils::to_hex_string(o.uuid).substr(0, 6).c_str(), v_r, now_s - it->second.restart);
+              nero_cf_hex(o.uuid).substr(0, 6).c_str(), v_r, now_s - it->second.restart);
           }
           return false;
         }
@@ -7973,6 +8731,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   std::vector<std::array<double, 3>> ga_leave_dbg;  // NERO_LC_DEBUG: per ego path (found, t, judgeable)
   bool ga_approved_dbg = false;
   if (nero_ga[0] > 0.0 && !ego_predicted_paths.empty() && (!(*nero_tr).empty() || !leading_to_check.empty())) {
+    NCF_SEG(22, "is.ga");
     const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
     const double stopped_th = lane_change_parameters_->safety.th_stopped_object_velocity;
     const double now_s = nero_tail_now(clock_);  // NERO_LC_TAIL_LAZY check mode: one reading per candidate pair; else the clock
@@ -7992,6 +8751,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     std::vector<GaLeave> ga_leaves;
     const auto & lane_poly = common_data_ptr_->lanes_polygon_ptr->current;
     {
+      NCF_SEG(27, "is.ga.leave");
       const auto & ego_pose = getEgoPose();
       const double v0 = std::max(0.0, getEgoVelocity());
       const double a_fast = nero_ga[7];
@@ -8040,9 +8800,10 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     static std::unordered_map<std::string, GaCache> ga_cache;
     if (ga_cache.size() > 200) ga_cache.clear();
     const auto ga_prep = [&](const ExtendedPredictedObject & o) {
+      NCF_SEG(28, "is.ga.prep");
       GaObj g;
       const double v_o = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
-      const std::string uid = autoware_utils::to_hex_string(o.uuid);
+      const std::string uid = nero_cf_hex(o.uuid);
       auto & cc = ga_cache[uid];
       if (
         cc.t >= 0.0 && now_s - cc.t < 0.05 && cc.x == o.initial_pose.position.x && cc.y == o.initial_pose.position.y &&
@@ -8140,7 +8901,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       if (pace_p[0] < 0.0 || !approved_check || !g.ok || k >= ga_leaves.size() || !ga_leaves[k].found) return false;
       const auto & lv = ga_leaves[k];
       if (lv.s < 0.3) return false;  // the footprint is (about to be) out of its lane: the stock check / hold decide
-      const std::string uid = autoware_utils::to_hex_string(o.uuid).substr(0, 6);
+      const std::string uid = nero_cf_hex(o.uuid).substr(0, 6);
       const auto pit = planned.find(uid);
       if (pit == planned.end() || now_s - pit->second > 30.0) return false;  // only a car the change was planned behind
       const double D = lv.s + vi.max_longitudinal_offset_m + need - g.rear_now;  // what its rear must gain on the robot's current nose
@@ -8193,16 +8954,17 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     nero_ld_pp.assign(n_paths, {});
     bool picked = false;
     const auto log_pass = [&](const ExtendedPredictedObject & o, const char * which, const double gap, const double need, const double t) {
-      if (nero_lc_debug_every("gap_ahead_" + autoware_utils::to_hex_string(o.uuid).substr(0, 6), 1000)) {
+      if (nero_lc_debug_every("gap_ahead_" + nero_cf_hex(o.uuid).substr(0, 6), 1000)) {
         RCLCPP_INFO(
           logger_,
           "[NERO_LC_GAP_AHEAD] %s (%s, %.1f m/s) passes ahead of the gap: its rear %.1f m ahead of the robot's nose when the "
           "robot leaves its lane (in %.1f s; need %.1f m%s): left out of the RSS",
-          autoware_utils::to_hex_string(o.uuid).substr(0, 6).c_str(), which,
+          nero_cf_hex(o.uuid).substr(0, 6).c_str(), which,
           std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y), gap, t, need, approved_check ? ", approved" : "");
       }
     };
     if (!approved_check) {  // NERO_LC_DEBUG: why a faster car coming from behind is NOT taken as the passer the gap opens behind
+      NCF_SEG(29, "is.ga.dbg");
       for (size_t j = 0; j < trail_src.size(); ++j) {
         const auto & o = trail_src[j];
         const double v_o = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
@@ -8220,19 +8982,20 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
             }
           }
         }
-        if (!why.empty() && nero_lc_debug_every("gap_ahead_no_" + autoware_utils::to_hex_string(o.uuid).substr(0, 6), 1000)) {
+        if (!why.empty() && nero_lc_debug_every("gap_ahead_no_" + nero_cf_hex(o.uuid).substr(0, 6), 1000)) {
           RCLCPP_INFO(logger_, "[NERO_LC_GAP_AHEAD] %s (behind %.1f m, %.1f m/s) not a passer: %s",
-            autoware_utils::to_hex_string(o.uuid).substr(0, 6).c_str(), -o.dist_from_ego, v_o, why.c_str());
+            nero_cf_hex(o.uuid).substr(0, 6).c_str(), -o.dist_from_ego, v_o, why.c_str());
         }
       }
     }
     for (size_t k = 0; k < n_paths; ++k) {
+      NCF_SEG(31, "is.ga.main");
       for (size_t j = 0; j < trail_src.size(); ++j) {
         if (!r79_pp.empty() && r79_pp[k][j]) continue;  // R79 lets it out on this path
         double gap = 0.0, need = 0.0, t = 0.0;
         if (ga_on_path(g_tr[j], k, gap, need, t)) {
           if (!approved_check) picked = true;
-          if (!approved_check && pace_p[0] >= 0.0) planned[autoware_utils::to_hex_string(trail_src[j].uuid).substr(0, 6)] = now_s;
+          if (!approved_check && pace_p[0] >= 0.0) planned[nero_cf_hex(trail_src[j].uuid).substr(0, 6)] = now_s;
           if (ga_leaves[k].found) log_pass(trail_src[j], "behind", gap, need, t);
           continue;
         }
@@ -8248,7 +9011,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
         if (ga_on_path(g_ld[j], k, gap, need, t)) {
           // a passer that has just gone by (its rear within 10 m of the nose): the gap behind it is still the one being planned
           if (!approved_check && g_ld[j].rear_now - vi.max_longitudinal_offset_m < 10.0) picked = true;
-          if (!approved_check && pace_p[0] >= 0.0) planned[autoware_utils::to_hex_string(leading_to_check[j].uuid).substr(0, 6)] = now_s;
+          if (!approved_check && pace_p[0] >= 0.0) planned[nero_cf_hex(leading_to_check[j].uuid).substr(0, 6)] = now_s;
           if (ga_leaves[k].found) log_pass(leading_to_check[j], "ahead", gap, need, t);
           continue;
         }
@@ -8268,6 +9031,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   }
 
   if (ga_pp_ready) {
+    NCF_SEG(23, "is.tail");
     // NERO_LC_GAP_AHEAD: unsafe only if EVERY ego predicted path collides with ITS OWN object set (the stock check's semantics)
     const auto stopped_obj_vel_th = lane_change_parameters_->safety.th_stopped_object_velocity;
     const auto path_collides = [&](const size_t k, const auto & objs) {
@@ -8302,7 +9066,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
             const auto rp = (o.initial_twist.linear.x <= stopped_obj_vel_th) ? lane_change_parameters_->safety.rss_params_for_parked
                                                                             : rss_params;
             if (is_colliding(lane_change_path, o, ego_predicted_paths[k], rp, is_check_prepare_phase, dd)) {
-              ids += std::string(" ") + tag + autoware_utils::to_hex_string(o.uuid).substr(0, 6) + "(" + nero_first_unsafe(dd) + ")";
+              ids += std::string(" ") + tag + nero_cf_hex(o.uuid).substr(0, 6) + "(" + nero_first_unsafe(dd) + ")";
             }
           }
         };
@@ -8429,6 +9193,7 @@ bool NormalLaneChange::is_colliding(
   // NERO_LC_WAIT_FAST: within one isLaneChangePathSafe call the same (path, object, prediction, RSS set, prepare check) gives the same
   // verdict and the same final debug entry (the body is deterministic and writes the object's entry last-wins): replayed
   if (auto * memo = nero_coll_memo(); memo != nullptr && !memo->busy) {
+    NCF_SEG(0, "coll.outer");
     auto & rs = nero_wait_fast::rss_stats();
     ++rs.coll_calls;
     const NeroCollKey key = nero_coll_key(&lane_change_path, &obj, &ego_predicted_path, selected_rss_param, check_prepare_phase);
@@ -8452,6 +9217,7 @@ bool NormalLaneChange::is_colliding(
     return r;
   }
   constexpr auto is_colliding{true};
+  NCF_SEG(1, "coll.body");
 
   if (lane_change_path.path.points.empty()) {
     return !is_colliding;
@@ -8470,7 +9236,14 @@ bool NormalLaneChange::is_colliding(
   }
 
   constexpr auto is_safe{true};
+#ifdef NERO_LC_COLL_PROF
+  auto current_debug_data = [&] {
+    NCF_SEG(2, "coll.createObjectDebug");
+    return utils::path_safety_checker::createObjectDebug(obj);
+  }();
+#else
   auto current_debug_data = utils::path_safety_checker::createObjectDebug(obj);
+#endif
   constexpr auto hysteresis_factor{1.0};
   // NERO_LC_WAIT_FAST: the object's predicted paths read in place (the base copies them, polygons and all, for every candidate
   // and object); the same selection as getPredictedPathFromObj (all of them, or the first of the highest confidence)
@@ -8651,9 +9424,8 @@ bool NormalLaneChange::is_colliding(
       }
       if (
         collided_polygons.empty() ||
-        (!utils::lane_change::is_collided_polygons_in_lanelet(collided_polygons, current_polygon) &&
-         !utils::lane_change::is_collided_polygons_in_lanelet(
-           collided_polygons, expanded_target_polygon))) {
+        (!nero_cf_in_lanes(collided_polygons, current_polygon) &&
+         !nero_cf_in_lanes(collided_polygons, expanded_target_polygon))) {
         utils::path_safety_checker::updateCollisionCheckDebugMap(debug_data, current_debug_data, is_safe);
         continue;
       }
@@ -8664,13 +9436,16 @@ bool NormalLaneChange::is_colliding(
 
     utils::path_safety_checker::PredictedPathWithPolygon predicted_obj_path;
     predicted_obj_path.confidence = obj_path.confidence;
-    std::copy_if(
-      obj_path.path.begin(), obj_path.path.end(), std::back_inserter(predicted_obj_path.path),
-      [&](const auto & entry) {
-        return !(
-          entry.time < start_time ||
-          (entry.time < prepare_duration && entry.velocity < velocity_threshold));
-      });
+    {
+      NCF_SEG(4, "coll.filter_copy");
+      std::copy_if(
+        obj_path.path.begin(), obj_path.path.end(), std::back_inserter(predicted_obj_path.path),
+        [&](const auto & entry) {
+          return !(
+            entry.time < start_time ||
+            (entry.time < prepare_duration && entry.velocity < velocity_threshold));
+        });
+    }
 
     // NERO_LC_RSS_FAST=1: fewer copies of the same values: the filtered object path moved into the debug entry (the base copies it
     // there), a safe outcome on the LAST predicted path not written twice (the write after the loop writes the same entry), the
@@ -8678,18 +9453,26 @@ bool NormalLaneChange::is_colliding(
     const bool nero_rf_move =
       nero_rss_fast_mode() == 1 && !nero_wait_fast::rss_force_base() && selected_rss_param.extended_polygon_policy == "rectangle";
     const bool nero_last_path = nero_obj_path == obj_predicted_paths.back();
+    NCF_SEG(5, "coll.get_collided+");
+    // NERO_LC_COLL_FAST (3): the step loop stops at the first collided polygon in the current / target lanes (= the verdict below)
+    NeroCfEarly nero_early{&current_polygon, &expanded_target_polygon, false};
     const auto collided_polygons =
       nero_rf_move
         ? nero_get_collided_polygons_fast(
             ego_predicted_path, obj, predicted_obj_path, bpp_param.vehicle_info, selected_rss_param, hysteresis_factor,
             safety_check_max_vel, common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff, current_debug_data.second,
-            &predicted_obj_path)
+            &predicted_obj_path, &nero_early)
         : nero_collided_polygons(
             lane_change_path.path, ego_predicted_path, obj, predicted_obj_path, bpp_param.vehicle_info,
             selected_rss_param, hysteresis_factor, safety_check_max_vel,
             common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff,
             current_debug_data.second);
     if (nero_rf_move) nero_rss_fast_maybe_print();
+    if (nero_early.colliding) {  // NERO_LC_COLL_FAST (3), fast mode only: a collided polygon in the lanes = the unsafe branch below
+      NCF_SEG(7, "coll.debug_update");
+      nero_update_debug_map_move(debug_data, current_debug_data, !is_safe);
+      return is_colliding;
+    }
 
     if (collided_polygons.empty()) {
       if (!(nero_rf_move && nero_last_path)) {
@@ -8699,10 +9482,8 @@ bool NormalLaneChange::is_colliding(
       continue;
     }
 
-    const auto collision_in_current_lanes =
-      utils::lane_change::is_collided_polygons_in_lanelet(collided_polygons, current_polygon);
-    const auto collision_in_target_lanes = utils::lane_change::is_collided_polygons_in_lanelet(
-      collided_polygons, expanded_target_polygon);
+    const auto collision_in_current_lanes = nero_cf_in_lanes(collided_polygons, current_polygon);  // NERO_LC_COLL_FAST (2)
+    const auto collision_in_target_lanes = nero_cf_in_lanes(collided_polygons, expanded_target_polygon);
 
     if (!collision_in_current_lanes && !collision_in_target_lanes) {
       if (!(nero_rf_move && nero_last_path)) {
@@ -8713,6 +9494,7 @@ bool NormalLaneChange::is_colliding(
     }
 
     if (nero_rf_move) {
+      NCF_SEG(7, "coll.debug_update");
       nero_update_debug_map_move(debug_data, current_debug_data, !is_safe);
       return is_colliding;
     }
@@ -8721,6 +9503,7 @@ bool NormalLaneChange::is_colliding(
     return is_colliding;
   }
   if (nero_rss_fast_mode() == 1 && !nero_wait_fast::rss_force_base()) {
+    NCF_SEG(7, "coll.debug_update");
     nero_update_debug_map_move(debug_data, current_debug_data, is_safe);
     return !is_colliding;
   }

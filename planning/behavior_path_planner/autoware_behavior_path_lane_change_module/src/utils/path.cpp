@@ -16,6 +16,7 @@
 #include "autoware/behavior_path_lane_change_module/utils/nero_geom_fast.hpp"  // NERO_LC_GEOM_FAST (gapperf_1117)
 #include "autoware/behavior_path_lane_change_module/utils/nero_wait_fast.hpp"  // NERO_LC_WAIT_FAST (lcwaitcost)
 #include "autoware/behavior_path_lane_change_module/utils/nero_tail_lazy.hpp"  // NERO_LC_TAIL_LAZY (lcjitter)
+#include "autoware/behavior_path_lane_change_module/utils/nero_arc_nocopy.hpp"  // NERO_LC_ARC_NOCOPY (lcwaitcost3)
 
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/calculation.hpp"
@@ -38,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -159,6 +161,109 @@ lanelet::ArcCoordinates nero_arc_on(const lanelet::ConstLanelets & lanes, const 
   e.arc = lanelet::utils::getArcCoordinates(lanes, pose);
   memo.push_back(e);
   return e.arc;
+}
+// NERO_LC_TL_POSE_MEMO (lcwaitcost3, 2026-11-28): the target lanelet's front / back poses of the shared
+// getArcLengthToTargetLanelet below (NERO_LC_WAIT_FAST) depend on that lanelet only, but were built for every prepare metric:
+// a copy of its centerline and two lanelet::utils::getLaneletAngle scans of it each (research r2, ls_lc dense: 1.3-3.1 ms of a
+// creeping frenet cycle with 57 metrics). Built once per search (key: the search generation, the lanelet's data object and id);
+// the same function on the same inputs. 0 / unset = built per call as before; 2 = check (rebuilt on every hit, compared bit for
+// bit, the rebuilt poses used).
+int nero_tl_pose_memo_mode()
+{
+  static const int m = [] {
+    const char * v = std::getenv("NERO_LC_TL_POSE_MEMO");
+    int r = (v != nullptr && *v != '\0') ? std::atoi(v) : 0;
+    if (r < 0 || r > 2) r = 0;
+    if (r > 0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"), "[NERO_LC_TL_POSE_MEMO] %d: the target lanelet's front / back poses once per search%s",
+        r, r == 2 ? " (check mode)" : "");
+    }
+    return r;
+  }();
+  return m;
+}
+struct NeroTlPoseStats
+{
+  uint64_t calls{0}, hits{0}, checked{0}, mismatch{0};
+  std::chrono::steady_clock::time_point last{std::chrono::steady_clock::now()};
+  ~NeroTlPoseStats()
+  {
+    if (calls > 0) {
+      std::fprintf(
+        stderr, "[NERO_LC_TL_POSE_MEMO] total: calls %lu, reused %lu | check: %lu MISMATCH %lu\n", static_cast<unsigned long>(calls),
+        static_cast<unsigned long>(hits), static_cast<unsigned long>(checked), static_cast<unsigned long>(mismatch));
+    }
+  }
+};
+NeroTlPoseStats & nero_tl_pose_stats()
+{
+  static NeroTlPoseStats s;
+  return s;
+}
+void nero_tl_poses(const lanelet::ConstLanelet & tl, Pose & front_pose, Pose & back_pose)
+{
+  const auto build = [&tl](Pose & f, Pose & b) {
+    const auto cl = tl.centerline().basicLineString();
+    // lcjitter 2026-11-28: the same poses as the base (with the lane's yaw at that point: getClosestLanelet breaks ties by it)
+    f = autoware::behavior_path_planner::utils::to_geom_msg_pose(cl.front(), tl);
+    b = autoware::behavior_path_planner::utils::to_geom_msg_pose(cl.back(), tl);
+  };
+  const int m = nero_tl_pose_memo_mode();
+  if (m <= 0) {
+    build(front_pose, back_pose);
+    return;
+  }
+  struct Entry
+  {
+    bool valid{false};
+    uint64_t gen{0};
+    const void * data{nullptr};
+    int64_t id{0};
+    Pose f, b;
+  };
+  static thread_local Entry c;
+  auto & st = nero_tl_pose_stats();
+  ++st.calls;
+  const uint64_t gen = nero_wait_fast::generation();
+  const void * data = tl.constData().get();
+  if (c.valid && c.gen == gen && c.data == data && c.id == tl.id()) {
+    ++st.hits;
+    if (m == 2) {
+      build(front_pose, back_pose);
+      ++st.checked;
+      const auto same = [](const Pose & x, const Pose & y) {
+        const double u[7] = {x.position.x,    x.position.y,    x.position.z,   x.orientation.x,
+                             x.orientation.y, x.orientation.z, x.orientation.w};
+        const double w[7] = {y.position.x,    y.position.y,    y.position.z,   y.orientation.x,
+                             y.orientation.y, y.orientation.z, y.orientation.w};
+        return std::memcmp(u, w, sizeof(u)) == 0;
+      };
+      if (!same(front_pose, c.f) || !same(back_pose, c.b)) {
+        ++st.mismatch;
+        RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_TL_POSE_MEMO] MISMATCH lanelet %ld", static_cast<long>(tl.id()));
+      }
+    } else {
+      front_pose = c.f;
+      back_pose = c.b;
+    }
+  } else {
+    build(front_pose, back_pose);
+    c.valid = true;
+    c.gen = gen;
+    c.data = data;
+    c.id = tl.id();
+    c.f = front_pose;
+    c.b = back_pose;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - st.last >= std::chrono::seconds(10)) {
+    st.last = now;
+    RCLCPP_INFO(
+      rclcpp::get_logger("lane_change"), "[NERO_LC_TL_POSE_MEMO] calls %lu, reused %lu | check: %lu MISMATCHES %lu",
+      static_cast<unsigned long>(st.calls), static_cast<unsigned long>(st.hits), static_cast<unsigned long>(st.checked),
+      static_cast<unsigned long>(st.mismatch));
+  }
 }
 std::shared_ptr<const PathWithLaneId> nero_centerline(
   const autoware::route_handler::RouteHandler & rh, const lanelet::ConstLanelets & lanes, const double s_start,
@@ -479,6 +584,17 @@ bool check_out_of_bound_paths(
   return boost::geometry::disjoint(path_ls, lane_boundary);  // Remove if disjoint
 }
 
+// the end calc_limit measures to: the goal (target lane in the goal section) or the target lanes' path end
+geometry_msgs::msg::Point calc_limit_end(const CommonDataPtr & common_data_ptr)
+{
+  if (common_data_ptr->lanes_ptr->target_lane_in_goal_section) {
+    return common_data_ptr->route_handler_ptr->getGoalPose().position;
+  }
+  return common_data_ptr->target_lanes_path.points.back().point.pose.position;
+}
+
+double calc_limit_from_dist(const CommonDataPtr & common_data_ptr, const double dist_to_target_end);
+
 double calc_limit(const CommonDataPtr & common_data_ptr, const Pose & lc_end_pose)
 {
   const auto dist_to_target_end = std::invoke([&]() {
@@ -491,7 +607,11 @@ double calc_limit(const CommonDataPtr & common_data_ptr, const Pose & lc_end_pos
       common_data_ptr->target_lanes_path.points, lc_end_pose.position,
       common_data_ptr->target_lanes_path.points.back().point.pose.position);
   });
+  return calc_limit_from_dist(common_data_ptr, dist_to_target_end);
+}
 
+double calc_limit_from_dist(const CommonDataPtr & common_data_ptr, const double dist_to_target_end)
+{
   // v2 = u2 + 2ad
   // u = sqrt(2ad)
   return std::clamp(
@@ -607,10 +727,9 @@ bool get_prepare_segment(
       return utils::getArcLengthToTargetLanelet(current_lanes, target_lanes.front(), lc_start_pose);
     }
     const auto & tl = target_lanes.front();
-    const auto cl = tl.centerline().basicLineString();
-    // lcjitter 2026-11-28: the same poses as the base (with the lane's yaw at that point: getClosestLanelet breaks ties by it)
-    const Pose front_pose = autoware::behavior_path_planner::utils::to_geom_msg_pose(cl.front(), tl);
-    const Pose back_pose = autoware::behavior_path_planner::utils::to_geom_msg_pose(cl.back(), tl);
+    Pose front_pose;
+    Pose back_pose;
+    nero_tl_poses(tl, front_pose, back_pose);  // NERO_LC_TL_POSE_MEMO: once per search (0 = built here as before)
     const double arc_pose = nero_arc_on(current_lanes, lc_start_pose).length;
     const double arc_front = nero_arc_on(current_lanes, front_pose).length;
     const double arc_back = nero_arc_on(current_lanes, back_pose).length;
@@ -820,6 +939,41 @@ struct Canon
 namespace
 {
 constexpr size_t kTailGuard = 2;      // the cut candidate's last points that nearest searches must not reach
+// NERO_LC_TAIL_BOUND (lcwaitcost3, 2026-11-28; see nero_lazy_exceeds_bound)
+int nero_tail_bound_mode()
+{
+  static const int m = [] {
+    const char * v = std::getenv("NERO_LC_TAIL_BOUND");
+    int r = (v != nullptr && *v != '\0') ? std::atoi(v) : 0;
+    if (r < 0 || r > 2) r = 0;
+    if (r > 0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_TAIL_BOUND] %d: the lazy candidates' footprint-vs-bound test reads the canon's flags for the knots before the cut%s", r,
+        r == 2 ? " (check mode)" : "");
+    }
+    return r;
+  }();
+  return m;
+}
+struct NeroTailBoundStats
+{
+  uint64_t calls{0}, skipped{0}, checked{0}, mismatch{0};
+  ~NeroTailBoundStats()
+  {
+    if (calls > 0) {
+      std::fprintf(
+        stderr, "[NERO_LC_TAIL_BOUND] total: candidates %lu, points read from the canon %lu | check: %lu MISMATCH %lu\n",
+        static_cast<unsigned long>(calls), static_cast<unsigned long>(skipped), static_cast<unsigned long>(checked),
+        static_cast<unsigned long>(mismatch));
+    }
+  }
+};
+NeroTailBoundStats & nero_tail_bound_stats()
+{
+  static NeroTailBoundStats s;
+  return s;
+}
 constexpr size_t kTailMinKnots = 12;  // a shorter tail is not worth cutting
 
 inline uint64_t tl_bits(const double v)
@@ -1220,13 +1374,47 @@ bool nero_lazy_exceeds_bound(
     return false;
   }
   // the candidate's own points up to the cut, then the knots after it (the same poses as the base candidate's points there)
-  if (utils::lane_change::nero_path_footprint_exceeds_bound_range(
-        common_data_ptr, path, ego_info, 0, info.n_shifted_head, nullptr)) {
-    return true;
+  const auto as_built = [&]() {
+    if (utils::lane_change::nero_path_footprint_exceeds_bound_range(
+          common_data_ptr, path, ego_info, 0, info.n_shifted_head, nullptr)) {
+      return true;
+    }
+    ++nero_tail_lazy::stats().bound_tail_calls;
+    const auto & any_from = tl_bound_flags(*info.canon, common_data_ptr, ego_info);
+    return info.j_cut < any_from.size() && any_from[info.j_cut] != 0;
+  };
+  // NERO_LC_TAIL_BOUND (lcwaitcost3): the candidate's last n_canon_suffix points ARE canon knots [j_cut - n, j_cut) (the guard
+  // knots compared equal field by field at the build, then the knots copied from the canon up to the cut) and the test is per point
+  // on its pose alone: their verdicts are the canon's flags, which the tail reads anyway. The own points are tested up to them.
+  // 0 / unset = as built; 2 = check (both, the as-built verdict used).
+  const int tb = nero_tail_bound_mode();
+  if (tb <= 0 || info.n_canon_suffix == 0 || info.n_canon_suffix > info.n_shifted_head || info.n_canon_suffix > info.j_cut) {
+    return as_built();
   }
-  ++nero_tail_lazy::stats().bound_tail_calls;
-  const auto & any_from = tl_bound_flags(*info.canon, common_data_ptr, ego_info);
-  return info.j_cut < any_from.size() && any_from[info.j_cut] != 0;
+  const auto split = [&]() {
+    const size_t own = info.n_shifted_head - info.n_canon_suffix;
+    if (utils::lane_change::nero_path_footprint_exceeds_bound_range(common_data_ptr, path, ego_info, 0, own, nullptr)) {
+      return true;
+    }
+    ++nero_tail_lazy::stats().bound_tail_calls;
+    const auto & any_from = tl_bound_flags(*info.canon, common_data_ptr, ego_info);
+    const size_t from = info.j_cut - info.n_canon_suffix;
+    return from < any_from.size() && any_from[from] != 0;
+  };
+  auto & bs = nero_tail_bound_stats();
+  ++bs.calls;
+  if (tb == 2) {
+    const bool ref = as_built();
+    const bool fast = split();
+    ++bs.checked;
+    if (ref != fast) {
+      ++bs.mismatch;
+      RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_TAIL_BOUND] MISMATCH as built %d split %d", ref ? 1 : 0, fast ? 1 : 0);
+    }
+    return ref;
+  }
+  bs.skipped += info.n_canon_suffix;
+  return split();
 }
 
 std::string nero_lazy_diff(const LaneChangePath & base, const LaneChangePath & lazy, const bool head_only)
@@ -1610,6 +1798,7 @@ LaneChangePath nero_lazy_candidate_path(
   info.guard = kTailGuard;
   info.n_shifted_head = candidate_path->shifted_path.path.points.size();
   info.n_path_head = candidate_path->path.points.size();
+  info.n_canon_suffix = std::min(info.n_shifted_head, kTailGuard + (j_cut - j_build));
   return std::move(*candidate_path);
 }
 
@@ -1966,8 +2155,39 @@ std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
     }
   }
 
+  // NERO_LC_ARC_NOCOPY (utils/nero_arc_nocopy.hpp): every group's distance to the same end on the same path, without the
+  // library's whole-path copies; the end's segment and offset computed once for the search
+  const int nero_arc = nero_arc::mode();
+  const auto & nero_tl_points = common_data_ptr->target_lanes_path.points;
+  std::optional<nero_arc::End> nero_arc_end;
+  if (nero_arc > 0 && !nero_tl_points.empty() && !trajectory_groups.empty()) {
+    nero_arc_end = nero_arc::end_of(nero_tl_points, calc_limit_end(common_data_ptr));
+  }
   const auto limit_vel = [&](TrajectoryGroup & group) {
-    const auto max_vel = calc_limit(common_data_ptr, group.lane_changing.poses.back());
+    double max_vel = 0.0;
+    if (nero_arc_end) {
+      auto & st = nero_arc::stats();
+      ++st.calls;
+      const double fast =
+        nero_arc::signed_arc_length(nero_tl_points, group.lane_changing.poses.back().position, *nero_arc_end);
+      if (nero_arc == 2) {
+        const double ref = autoware::motion_utils::calcSignedArcLength(
+          nero_tl_points, group.lane_changing.poses.back().position, calc_limit_end(common_data_ptr));
+        ++st.checked;
+        if (std::memcmp(&ref, &fast, sizeof(double)) != 0) {
+          ++st.mismatch;
+          if (st.mismatch <= 20) {
+            RCLCPP_WARN(get_logger(), "[NERO_LC_ARC_NOCOPY] MISMATCH calc_limit distance: library %.17g fast %.17g", ref, fast);
+          }
+        }
+        max_vel = calc_limit(common_data_ptr, group.lane_changing.poses.back());
+      } else {
+        max_vel = calc_limit_from_dist(common_data_ptr, fast);
+      }
+      nero_arc::maybe_print();
+    } else {
+      max_vel = calc_limit(common_data_ptr, group.lane_changing.poses.back());
+    }
     for (auto & vel : group.lane_changing.longitudinal_velocities) {
       vel = std::clamp(vel, 0.0, max_vel);
     }

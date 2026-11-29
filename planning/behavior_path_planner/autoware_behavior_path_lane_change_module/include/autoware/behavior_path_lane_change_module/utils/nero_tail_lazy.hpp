@@ -221,6 +221,8 @@ struct Info
   size_t guard{0};               // the candidate's last <guard> points are canon knots [j_cut - guard, j_cut)
   size_t n_shifted_head{0};      // points of shifted_path.path as built (before the tail)
   size_t n_path_head{0};         // points of path as built
+  size_t n_canon_suffix{0};      // NERO_LC_TAIL_BOUND: the last points of shifted_path.path as built that are canon knots
+                                 // [j_cut - n_canon_suffix, j_cut) (the guard knots checked equal + the knots appended to the cut)
   const char * why{""};          // built the base way: the reason
 };
 }  // namespace autoware::behavior_path_planner::utils::lane_change::nero_tail_lazy
