@@ -203,6 +203,26 @@ bool nero_approved_pred_fix()
   }();
   return on;
 }
+// NERO_LC_STAND_PASSER=<v_max m/s> (lcstream 2026-11-27, QUEUE LCWAIT-1126; 26 Nov 16:09:00.67 U-turn exit 2097203 -> 2097204, takeover
+// 16:09:03.4). From a near stand at the lane-change wait point a change was approved with a target-lane car closing from behind at 6.2 m/s
+// (sim ls_wait 1127-005644: c6fd 34 m back); the approved path's check (NERO_LC_APPROVED_PRED_FIX's prediction rebuilt from the robot)
+// called it unsafe in the next cycle -> NERO hold (stop on the merge path), then NERO_LC_GAP_AHEAD_PACE crept the robot toward the line
+// while the car passed 1.3-1.9 m from its body (field: creep 0.4 m/s, stop 0.9 m ahead, cancel 16:09:03.17). First wrong stage: the
+// CANDIDATE was judged on the frozen-clock frenet prediction (lane-leave 9 s out from a crawl, the car 'passes first'), the approved path
+// on the rebuilt one (leave ~5 s): two predictions of one manoeuvre, one approves, the other holds. With the switch, while the robot is
+// slower than <v_max>: (1) a FRENET candidate is judged on the same rebuilt prediction as the approved path (the RSS, R79 and the
+// GAP_AHEAD leave), so a change the approved check would hold at once is not approved; (2) NERO_LC_GAP_AHEAD does not take a car as the
+// passer the gap opens behind while its front is still behind the robot's rear (it stays in the R79 / RSS checks): from a stand the
+// change is approved once that car is beside or ahead, so the robot never creeps toward the line while a closing car comes up beside it.
+// Nothing is loosened: both parts only refuse. Needs NERO_LC_APPROVED_PRED_FIX for (1). Unset / <= 0 = the car.
+double nero_stand_passer_v()
+{
+  static const double v = [] {
+    const char * e = std::getenv("NERO_LC_STAND_PASSER");
+    return e != nullptr ? std::atof(e) : -1.0;
+  }();
+  return v;
+}
 double nero_pred_launch_acc()
 {
   static const double a = [] {
@@ -4321,15 +4341,47 @@ bool NormalLaneChange::check_candidate_path_safety(
     }
   }
 
-  if (!safety_check_with_normal_rss.is_safe && is_stuck) {
+  bool nero_safe = safety_check_with_normal_rss.is_safe;
+  if (!nero_safe && is_stuck) {
     const auto safety_check_with_stuck_rss = isLaneChangePathSafe(
       candidate_path, ego_predicted_paths, target_objects,
       common_data_ptr_->lc_param_ptr->safety.rss_params_for_stuck,
       lane_change_debug_.collision_check_objects);
-    return safety_check_with_stuck_rss.is_safe;
+    nero_safe = safety_check_with_stuck_rss.is_safe;
   }
 
-  return safety_check_with_normal_rss.is_safe;
+  // NERO_LC_STAND_PASSER (1): near a stand a frenet candidate the stock prediction clears is judged again on the approved check's rebuilt
+  // prediction (s3: only then, so a wait where every candidate is unsafe costs what it costs the car; the same RSS sets, the stuck set
+  // only when the stock verdict needed it)
+  if (
+    nero_safe && nero_stand_passer_v() > 0.0 && nero_approved_pred_fix() && getEgoVelocity() < nero_stand_passer_v() &&
+    candidate_path.type == lane_change::PathType::FrenetPlanner && !ego_predicted_paths.empty()) {
+    const double res = lane_change_parameters_->safety.collision_check.prediction_time_resolution;
+    auto pp = ego_predicted_paths;
+    const double prep = nero_rebuild_approved_prediction(pp.front(), candidate_path, getEgoPose(), getEgoVelocity(), res);
+    if (prep >= 0.0) {
+      for (size_t k = 1; k < pp.size(); ++k) pp[k] = pp.front();
+      nero_prep_override = prep;
+      bool safe2 = isLaneChangePathSafe(
+                     candidate_path, pp, target_objects, common_data_ptr_->lc_param_ptr->safety.rss_params,
+                     lane_change_debug_.collision_check_objects)
+                     .is_safe;
+      if (!safe2 && is_stuck && !safety_check_with_normal_rss.is_safe) {
+        safe2 = isLaneChangePathSafe(
+                  candidate_path, pp, target_objects, common_data_ptr_->lc_param_ptr->safety.rss_params_for_stuck,
+                  lane_change_debug_.collision_check_objects)
+                  .is_safe;
+      }
+      nero_prep_override = -1.0;
+      if (nero_lc_debug_every("stand_passer_pred", 1000)) {
+        RCLCPP_INFO(logger_, "[NERO_LC_STAND_PASSER] frenet candidate judged on the rebuilt prediction at v %.2f: %zu poses, end %.1f s, "
+          "prepare left %.1f s: %s", getEgoVelocity(), pp.front().size(),
+          pp.front().empty() ? 0.0 : static_cast<double>(pp.front().back().time), prep, safe2 ? "safe" : "unsafe");
+      }
+      nero_safe = safe2;
+    }
+  }
+  return nero_safe;
 }
 
 std::optional<PathWithLaneId> NormalLaneChange::compute_terminal_lane_change_path() const
@@ -6533,7 +6585,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     struct GaObj
     {
       bool ok{false};
-      double v_o{0.0}, a_eff{0.0}, rear_now{0.0};
+      double v_o{0.0}, a_eff{0.0}, rear_now{0.0}, front_now{0.0};
       std::string why;  // NERO_LC_DEBUG: the first test it failed
     };
     // per object and input the result is the same for every candidate of a cycle: cached (planner cost)
@@ -6554,6 +6606,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
         cc.v == v_o) {
         g = cc.g;
         g.rear_now = o.dist_from_ego - 0.5 * o.shape.dimensions.x;
+        g.front_now = o.dist_from_ego + 0.5 * o.shape.dimensions.x;
         return g;
       }
       const auto remember = [&](const GaObj & r) {
@@ -6597,6 +6650,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       g.v_o = v_o;
       g.a_eff = std::min(a_m, 0.0);  // its measured slowing, never a credit for speeding up
       g.rear_now = o.dist_from_ego - 0.5 * o.shape.dimensions.x;  // along the current lanes, ego base_link = 0
+      g.front_now = o.dist_from_ego + 0.5 * o.shape.dimensions.x;
       return remember(g);
     };
     // on ego predicted path k: true = it has passed ahead of the gap when the robot leaves its lane on that path
@@ -6604,7 +6658,26 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       if (!g.ok || k >= ga_leaves.size()) return false;
       const auto & lv = ga_leaves[k];
       if (!lv.found) return lv.judgeable;  // the path stays in its lane >= 2 s: no merge conflict with him on it
-      if (!approved_check && lv.t > nero_ga[5]) return false;  // too far ahead to commit to (knife edges from a stand)
+      // NERO_LC_STAND_PASSER (3, s2): near a stand a passer already beside or ahead (front past the robot's rear) is judged without the
+      // horizon: no knife edge is left (it is past and faster); a frenet leave from a stand lies ~7 s out at the 0.5 m/s2 launch, so the
+      // horizon held the robot ~3 s after the car had passed (sim ls_wait 1127-011254: the RSS's lead-car minimum, 3 m + 1 s x 8 m/s)
+      const bool nero_sp_beside = nero_stand_passer_v() > 0.0 && getEgoVelocity() < nero_stand_passer_v() &&
+                                  g.front_now >= -vi.rear_overhang_m;
+      if (!approved_check && lv.t > nero_ga[5] && !nero_sp_beside) return false;  // too far ahead to commit to (knife edges from a stand)
+      if (!approved_check && lv.t > nero_ga[5] && nero_sp_beside && nero_lc_debug_every("stand_passer_beside", 1000)) {
+        RCLCPP_INFO(logger_, "[NERO_LC_STAND_PASSER] passer beside / ahead at a near stand judged past the %.0f s horizon (leave in %.1f s, its "
+          "front %.1f m ahead of the robot's rear, %.1f m/s)", nero_ga[5], lv.t, g.front_now + vi.rear_overhang_m, g.v_o);
+      }
+      // NERO_LC_STAND_PASSER (2): near a stand, not while its front is still behind the robot's rear (R79 / RSS judge it)
+      if (
+        !approved_check && nero_stand_passer_v() > 0.0 && getEgoVelocity() < nero_stand_passer_v() &&
+        g.front_now < -vi.rear_overhang_m) {
+        if (nero_lc_debug_every("stand_passer_ref", 1000)) {
+          RCLCPP_INFO(logger_, "[NERO_LC_STAND_PASSER] no passer while still behind at a near stand: its front %.1f m behind the "
+            "robot's rear, %.1f m/s (robot %.2f m/s): left to R79 / RSS", -g.front_now - vi.rear_overhang_m, g.v_o, getEgoVelocity());
+        }
+        return false;
+      }
       const double t_stop = g.a_eff < -1e-3 ? -g.v_o / g.a_eff : 1e9;
       const double tt = std::min(lv.t, t_stop);
       const double x_rear = g.rear_now + g.v_o * tt + 0.5 * g.a_eff * tt * tt;
