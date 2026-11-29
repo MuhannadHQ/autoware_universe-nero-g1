@@ -594,6 +594,8 @@ private:
   // something: it, or the head of the row of standing vehicles it stands in (gaps <= the queue rule's), stands within the
   // stop-line rule's distance of a stop line / junction, or a vehicle ahead in that row moves; else it is a parked row
   bool neroWaiting(const AvoidancePlanningData & data, const ObjectData & od) const;
+  // NERO_SOA_STOP_SIGN_FIRST (turnenv): hold the module "not ready" while the robot has a stop sign to stop at before the target
+  bool neroStopSignHold(const AvoidancePlanningData & data) const;
 
   // ---- nero (2026-10-25, passstart job): an object ahead makes the pass unsafe in the last metres before the shift
   // starts (scene.cpp, NERO_SOA_ONCOMING_START_YIELD). The unsafe object ahead in this cycle's safety check, or "".

@@ -23,6 +23,7 @@
 #include "autoware/behavior_path_static_obstacle_avoidance_module/data_structs.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/utils.hpp"
 #include "nero_squeeze.hpp"  // NERO_SOA_SQUEEZE (mainlane-12)
+#include "nero_room.hpp"  // NERO_SOA_TURN_ENTRY_HARD (turnenv)
 
 #include <mutex>
 #include <Eigen/Dense>
@@ -1843,7 +1844,59 @@ std::optional<double> getAvoidMargin(
     if (const char * v = std::getenv("NERO_SOA_INLANE_SOFT")) std::sscanf(v, "%lf,%lf", &tol, &keep);
     return keep;
   }();
-  const double stock = std::min(soft_lateral_distance_limit, max_avoid_margin);
+  // NERO_SOA_TURN_ENTRY_HARD=1[,<keep_m>] (turnenv 2026-11-27, QUEUE TURNENV-1126 (a); 26 Nov 16:04 right turn 1412239, 3f8b): beside a
+  // turn-entry room that NERO_SOA_TURN_ENTRY_ROOM gave (the outer side of a turn, over the mouth of the approach lane's neighbour, here
+  // the opposite lane 1017589) the margin to an object on the turn's inner side is the hard margin + keep_m (default 0.0; a vehicle
+  // carrying a fragment's history keeps NERO_SOA_INLANE_SOFT's keep_m) and not the soft margin on top: the soft margin only took the
+  // robot further into the mouth (field: the operator passed 3f8b 0.34 m off its corner inside the lane; the module swung 1.9 m). Within
+  // the own lane the soft margin stays as far as the lane goes (NERO_SOA_INLANE_SOFT's own measure), the hard margin is never cut, and
+  // nothing changes where no room was given (TURN_EXIT rooms, straight lanes, the opposite lane of a street). Unset = the car.
+  static const double nero_teh_keep = [] {
+    const char * v = std::getenv("NERO_SOA_TURN_ENTRY_HARD");
+    int on = 0;
+    double keep = 0.0;
+    if (v == nullptr || std::sscanf(v, "%d,%lf", &on, &keep) < 1 || on <= 0) return -1.0;
+    return std::max(keep, 0.0);
+  }();
+  double nero_teh_cap = std::numeric_limits<double>::infinity();
+  if (nero_teh_keep >= 0.0 && !object.overhang_points.empty()) {
+    const bool on_right = utils::static_obstacle_avoidance::isOnRight(object);
+    const auto & op = object.overhang_points.front().second;
+    lanelet::Id turn_id = 0;
+    if (nero_room::beside(op.x, op.y, on_right, &turn_id)) {  // object on the right -> the room on the left
+      static const double frag_keep = [] {
+        double tol = 0.0, keep = 0.15;
+        if (const char * v = std::getenv("NERO_SOA_INLANE_SOFT")) std::sscanf(v, "%lf,%lf", &tol, &keep);
+        return keep;
+      }();
+      const double keep = nero_frag::carried(object) ? std::max(nero_teh_keep, frag_keep) : nero_teh_keep;
+      double inlane = -1.0;  // the margin that keeps the body inside the own lane's line (as NERO_SOA_INLANE_SOFT measures it)
+      lanelet::ConstLanelet ll;
+      geometry_msgs::msg::Pose pose;
+      pose.position = op;
+      pose.orientation = object.object.kinematics.initial_pose_with_covariance.pose.orientation;
+      if (planner_data->route_handler && planner_data->route_handler->getClosestLaneletWithinRoute(pose, &ll)) {
+        const lanelet::BasicPoint2d q(op.x, op.y);
+        if (boost::geometry::within(q, ll.polygon2d().basicPolygon())) {
+          const double room = on_right ? boost::geometry::distance(ll.leftBound2d().basicLineString(), q)
+                                       : boost::geometry::distance(ll.rightBound2d().basicLineString(), q);
+          inlane = room - 0.5 * vehicle_width;
+        }
+      }
+      nero_teh_cap = std::max(min_avoid_margin + keep, inlane);
+      const double stock0 = std::min(soft_lateral_distance_limit, max_avoid_margin);
+      if (nero_teh_cap < stock0) {
+        static rclcpp::Clock teh_clock(RCL_STEADY_TIME);
+        RCLCPP_INFO_THROTTLE(
+          rclcpp::get_logger("static_obstacle_avoidance"), teh_clock, 1000,
+          "[NERO_SOA_TURN_ENTRY_HARD] %02x%02x beside turn %ld's entry room: margin %.2f (hard %.2f + keep %.2f; in-lane %.2f) instead "
+          "of %.2f",
+          object.object.object_id.uuid[0], object.object.object_id.uuid[1], turn_id, nero_teh_cap, min_avoid_margin, keep, inlane,
+          stock0);
+      }
+    }
+  }
+  const double stock = std::min({soft_lateral_distance_limit, max_avoid_margin, nero_teh_cap});
   if (nero_inlane_tol && !object.overhang_points.empty() && planner_data->route_handler) {
     const auto & op = object.overhang_points.front().second;
     geometry_msgs::msg::Pose pose;
@@ -2483,6 +2536,124 @@ Polygon2d capKept(
 }
 }  // namespace nero_env_cap
 
+// nero turnenv: NERO_SOA_OWN_ENVELOPE=<on 0|1>[,<debug 0|1|2>[,<min_ratio>]] (QUEUE TURNENV-1126, 26 Nov 16:04 right turn 1412239: 3f8b
+// parked at 148 deg to the turn on a 10 m radius). Stock's envelope of an object is the box of its polygon in the frame of the path pose
+// nearest it (createEnvelopePolygon), and the kept envelope re-boxes the union with the registered one in the CURRENT nearest pose's frame.
+// For a vehicle standing skewed to the path that box is up to 2.2x the body (3f8b: 4.98 x 4.05 m for 4.67 x 1.91; its corner read
+// +0.74..0.97 m into the path for a body corner at +0.35 + buffer 0.1), and the re-boxing grows it each time the path's frame turns
+// (field 16:04:28-32: 4.26 x 5.09 -> 5.30 x 6.07 m with the box still). With on = 1, for a CAR / TRUCK / BUS / TRAILER with a
+// bounding-box shape whose stock one-shot envelope is more than min_ratio (1.10) x the area of its own box + buffer:
+//  (1) the one-shot envelope is the object's own box expanded by envelope_buffer_margin (expand_polygon, as stock expands its box: every
+//      side out by the buffer); it is never nearer than the box + buffer, and it removes only what the box does not cover (at a skewed
+//      corner its mitre reaches up to 0.04 m further than stock's side, never less);
+//  (2) the kept envelope is the convex hull of the union of the one-shot and the registered one: no frame, so the path's rotation
+//      grows nothing; a box that really moves or turns still widens it (stock's 5x area limit and error-ellipse branch unchanged);
+//  (3) with NERO_SOA_ENVELOPE_CAP the kept part is cut to the own box + buffer + cap (instead of the path-aligned box of it).
+// Every other object, and every object while unset / 0, is stock. debug 1 (also with on = 0, i.e. on stock's envelope): one
+// [NERO_SOA_OWNENV_OVH] line per vehicle near the path and cycle: the envelope's reach toward the path as the module reads it (its
+// overhang) against the own box + buffer read the same way (corner excess), its sides and area; debug 2: also [NERO_SOA_OWNENV], the
+// kept-envelope branch per cycle.
+namespace nero_own_env
+{
+struct Cfg
+{
+  bool on{false};
+  int debug{0};
+  double min_ratio{1.10};
+};
+const Cfg & cfg()
+{
+  static const Cfg c = [] {
+    Cfg o;
+    const char * e = std::getenv("NERO_SOA_OWN_ENVELOPE");
+    if (e == nullptr || *e == '\0') return o;
+    int on = 0, d = 0;
+    double r = 1.10;
+    const int n = std::sscanf(e, "%d,%d,%lf", &on, &d, &r);
+    if (n < 1) return o;
+    o.on = on > 0;
+    if (n >= 2) o.debug = d;
+    if (n >= 3 && r >= 1.0) o.min_ratio = r;
+    RCLCPP_INFO(
+      rclcpp::get_logger("static_obstacle_avoidance"), "[NERO_SOA_OWN_ENVELOPE] on %d debug %d min_ratio %.2f", o.on ? 1 : 0,
+      o.debug, o.min_ratio);
+    return o;
+  }();
+  return c;
+}
+bool isVehicleBox(const ObjectData & o)
+{
+  using autoware_perception_msgs::msg::ObjectClassification;
+  if (o.object.shape.type != autoware_perception_msgs::msg::Shape::BOUNDING_BOX) return false;
+  const auto t = utils::getHighestProbLabel(o.object.classification);
+  return t == ObjectClassification::CAR || t == ObjectClassification::TRUCK || t == ObjectClassification::BUS ||
+         t == ObjectClassification::TRAILER;
+}
+// the object's own box + buffer (box corners offset outward by buffer on every side, as stock's expand_polygon)
+Polygon2d ownBox(const ObjectData & o, const double buffer)
+{
+  auto poly = autoware_utils::to_polygon2d(o.object);
+  boost::geometry::correct(poly);
+  return autoware_utils::expand_polygon(poly, buffer);
+}
+// a convex outline with no repeated or collinear corners (expand_polygon divides by the corner's angle)
+Polygon2d hull(const Polygon2d & in)
+{
+  Polygon2d h;
+  boost::geometry::convex_hull(in, h);
+  Polygon2d out;
+  const auto & r = h.outer();
+  const size_t n = r.size() > 0 && boost::geometry::equals(r.front(), r.back()) ? r.size() - 1 : r.size();
+  for (size_t i = 0; i < n; ++i) {
+    const auto & a = r.at((i + n - 1) % n);
+    const auto & b = r.at(i);
+    const auto & c = r.at((i + 1) % n);
+    const double ux = b.x() - a.x(), uy = b.y() - a.y(), vx = c.x() - b.x(), vy = c.y() - b.y();
+    const double lu = std::hypot(ux, uy), lv = std::hypot(vx, vy);
+    if (lu < 1e-3 || lv < 1e-3) continue;
+    if (std::abs(ux * vy - uy * vx) / (lu * lv) < 1e-3) continue;  // collinear within 0.06 deg
+    out.outer().push_back(b);
+  }
+  if (out.outer().size() < 3) return h;
+  out.outer().push_back(out.outer().front());
+  boost::geometry::correct(out);
+  return out;
+}
+// extent of a polygon in the frame of the path pose: lon [lo hi], lat [lo hi] (left +)
+std::array<double, 4> extent(const Polygon2d & poly, const Pose & pose)
+{
+  const double yaw = tf2::getYaw(pose.orientation);
+  const double c = std::cos(yaw), s = std::sin(yaw);
+  std::array<double, 4> e{1e18, -1e18, 1e18, -1e18};
+  for (const auto & p : poly.outer()) {
+    const double dx = p.x() - pose.position.x, dy = p.y() - pose.position.y;
+    const double lo = dx * c + dy * s, la = -dx * s + dy * c;
+    e[0] = std::min(e[0], lo);
+    e[1] = std::max(e[1], lo);
+    e[2] = std::min(e[2], la);
+    e[3] = std::max(e[3], la);
+  }
+  return e;
+}
+void debugLine(
+  const ObjectData & o, const Pose & pose, const char * branch, const Polygon2d & stock_one_shot, const Polygon2d & own,
+  const Polygon2d & result, const bool used)
+{
+  if (cfg().debug < 2) return;
+  const auto es = extent(stock_one_shot, pose), eo = extent(own, pose), er = extent(result, pose);
+  // toward the path: an object right of the path reaches in with its max lat, one left of it with its min lat
+  const bool right = 0.5 * (eo[2] + eo[3]) < 0.0;
+  const double reach_r = right ? er[3] : -er[2], reach_o = right ? eo[3] : -eo[2], reach_s = right ? es[3] : -es[2];
+  const auto & u = o.object.object_id.uuid;
+  RCLCPP_INFO(
+    rclcpp::get_logger("static_obstacle_avoidance"),
+    "[NERO_SOA_OWNENV] id %02x%02x %s %s stock one-shot %.2f x %.2f reach %+.2f | own box+buf reach %+.2f | kept %.2f x %.2f reach "
+    "%+.2f lon [%.2f %.2f] corner excess %+.2f%s",
+    u[0], u[1], used ? "OWN" : "stock", branch, es[1] - es[0], es[3] - es[2], reach_s, reach_o, er[1] - er[0], er[3] - er[2],
+    reach_r, er[0], er[1], reach_r - reach_o, right ? " (right)" : " (left)");
+}
+}  // namespace nero_own_env
+
 void fillObjectEnvelopePolygon(
   ObjectData & object_data, const ObjectDataArray & registered_objects, const Pose & closest_pose,
   const std::shared_ptr<AvoidanceParameters> & parameters)
@@ -2498,16 +2669,45 @@ void fillObjectEnvelopePolygon(
     registered_objects.begin(), registered_objects.end(),
     [&id](const auto & o) { return o.object.object_id == id; });
 
+  // NERO_SOA_OWN_ENVELOPE (turnenv): own = this object's envelope is its own box + buffer and its kept envelope the hull of the union
+  const auto & oe = nero_own_env::cfg();
+  const bool own_cand = (oe.on || oe.debug > 0) && nero_own_env::isVehicleBox(object_data);
+  const auto stock_one_shot = createEnvelopePolygon(object_data, closest_pose, envelope_buffer_margin);
+  Polygon2d own_poly{};
+  bool own_skew = false;
+  if (own_cand) {
+    own_poly = nero_own_env::ownBox(object_data, envelope_buffer_margin);
+    const double a_own = boost::geometry::area(own_poly);
+    own_skew = a_own > 1e-3 && boost::geometry::area(stock_one_shot) > oe.min_ratio * a_own;
+  }
+  const bool own = oe.on && own_skew;
+  const auto nero_dbg = [&](const char * branch) {
+    if (own_cand && (own_skew || oe.debug >= 2)) {
+      nero_own_env::debugLine(object_data, closest_pose, branch, stock_one_shot, own_poly, object_data.envelope_poly, own);
+    }
+  };
+  const auto nero_cap = [&](const Polygon2d & kept, const Polygon2d & one_shot, const char * branch) {
+    if (!own) {
+      return nero_env_cap::capKept(kept, object_data, closest_pose, envelope_buffer_margin, one_shot, branch);
+    }
+    // own: the kept part cut to the own box + buffer + cap, its hull (never smaller than the one-shot: the cut contains it)
+    const auto cap_poly = nero_own_env::ownBox(object_data, envelope_buffer_margin + nero_env_cap::cfg().cap);
+    std::vector<Polygon2d> cut;
+    boost::geometry::intersection(kept, cap_poly, cut);
+    if (cut.empty()) return one_shot;
+    boost::geometry::correct(cut.front());
+    return nero_own_env::hull(cut.front());
+  };
+
   if (same_id_obj == registered_objects.end()) {
-    object_data.envelope_poly =
-      createEnvelopePolygon(object_data, closest_pose, envelope_buffer_margin);
+    object_data.envelope_poly = own ? own_poly : stock_one_shot;
     object_data.error_eclipse_max =
       calcErrorEclipseLongRadius(object_data.object.kinematics.initial_pose_with_covariance);
+    nero_dbg("new");
     return;
   }
 
-  const auto one_shot_envelope_poly =
-    createEnvelopePolygon(object_data, closest_pose, envelope_buffer_margin);
+  const auto & one_shot_envelope_poly = own ? own_poly : stock_one_shot;
   const double error_eclipse_long_radius =
     calcErrorEclipseLongRadius(object_data.object.kinematics.initial_pose_with_covariance);
 
@@ -2515,9 +2715,11 @@ void fillObjectEnvelopePolygon(
     if (error_eclipse_long_radius < same_id_obj->error_eclipse_max) {
       object_data.error_eclipse_max = error_eclipse_long_radius;
       object_data.envelope_poly = one_shot_envelope_poly;
+      nero_dbg("eclipse-new");
       return;
     }
     object_data.envelope_poly = same_id_obj->envelope_poly;
+    nero_dbg("eclipse-kept");
     return;
   }
 
@@ -2527,9 +2729,9 @@ void fillObjectEnvelopePolygon(
   if (boost::geometry::within(one_shot_envelope_poly, same_id_obj->envelope_poly)) {
     object_data.envelope_poly = same_id_obj->envelope_poly;
     if (nero_env_cap::cfg().on) {
-      object_data.envelope_poly = nero_env_cap::capKept(
-        same_id_obj->envelope_poly, object_data, closest_pose, envelope_buffer_margin, one_shot_envelope_poly, "within");
+      object_data.envelope_poly = nero_cap(same_id_obj->envelope_poly, one_shot_envelope_poly, "within");
     }
+    nero_dbg("within");
     return;
   }
 
@@ -2539,12 +2741,15 @@ void fillObjectEnvelopePolygon(
   // If union fails, use the current envelope
   if (unions.empty()) {
     object_data.envelope_poly = one_shot_envelope_poly;
+    nero_dbg("union-failed");
     return;
   }
 
   boost::geometry::correct(unions.front());
 
-  const auto multi_step_envelope_poly = createEnvelopePolygon(unions.front(), closest_pose, 0.0);
+  // NERO_SOA_OWN_ENVELOPE: the hull of the union (no frame) instead of its box in the current nearest pose's frame
+  const auto multi_step_envelope_poly =
+    own ? nero_own_env::hull(unions.front()) : createEnvelopePolygon(unions.front(), closest_pose, 0.0);
 
   const auto object_polygon = autoware_utils::to_polygon2d(object_data.object);
   const auto object_polygon_area = boost::geometry::area(object_polygon);
@@ -2555,14 +2760,15 @@ void fillObjectEnvelopePolygon(
   if (envelope_polygon_area < object_polygon_area * THRESHOLD) {
     object_data.envelope_poly = multi_step_envelope_poly;
     if (nero_env_cap::cfg().on) {
-      object_data.envelope_poly = nero_env_cap::capKept(
-        multi_step_envelope_poly, object_data, closest_pose, envelope_buffer_margin, one_shot_envelope_poly, "union");
+      object_data.envelope_poly = nero_cap(multi_step_envelope_poly, one_shot_envelope_poly, "union");
     }
+    nero_dbg("union");
     return;
   }
 
   // use latest one-shot envelope polygon.
   object_data.envelope_poly = one_shot_envelope_poly;
+  nero_dbg("one-shot");
 }
 
 // nero camwall: NERO_SOA_UNKNOWN_STILL_CLOCK=<cap_v>,<keep_s> (QUEUE WALL130): a STILL UNKNOWN keeps its stop clock (1) across
@@ -3346,6 +3552,30 @@ void filterTargetObjects(
     o.overhang_points =
       utils::static_obstacle_avoidance::calcEnvelopeOverhangDistance(o, data.reference_path);
     o.to_road_shoulder_distance = filtering_utils::getRoadShoulderDistance(o, data, planner_data);
+    // NERO_SOA_OWN_ENVELOPE debug: the envelope's reach toward the path (the module's overhang) against the object's own box + buffer
+    // read the same way, and the envelope's sides in the frame of the path pose nearest the object
+    if (nero_own_env::cfg().debug > 0 && nero_own_env::isVehicleBox(o) && !o.overhang_points.empty() && o.longitudinal > -10.0 &&
+        o.longitudinal < 40.0 && std::abs(o.overhang_points.front().first) < 3.0) {
+      const auto & op = parameters->object_parameters.at(utils::getHighestProbLabel(o.object.classification));
+      ObjectData tmp = o;
+      tmp.envelope_poly = nero_own_env::ownBox(o, op.envelope_buffer_margin * o.distance_factor);
+      const auto own_ovh = calcEnvelopeOverhangDistance(tmp, data.reference_path);
+      const auto idx = autoware::motion_utils::findNearestIndex(data.reference_path.points, o.getPosition());
+      const auto npose = autoware_utils::get_pose(data.reference_path.points.at(idx));
+      const auto e = nero_own_env::extent(o.envelope_poly, npose);
+      // whether the rule applies to it (its stock one-shot vs its own box + buffer, at this path pose)
+      const double a_stock = boost::geometry::area(createEnvelopePolygon(o, npose, op.envelope_buffer_margin * o.distance_factor));
+      const bool applied = nero_own_env::cfg().on && a_stock > nero_own_env::cfg().min_ratio * boost::geometry::area(tmp.envelope_poly);
+      const double env = o.overhang_points.front().first, own = own_ovh.empty() ? env : own_ovh.front().first;
+      const bool right = isOnRight(o);
+      RCLCPP_INFO(
+        rclcpp::get_logger("static_obstacle_avoidance"),
+        "[NERO_SOA_OWNENV_OVH] id %02x%02x %s %s lon %.2f envelope reach %+.2f | own box+buf %+.2f | corner excess %+.2f | sides %.2f x "
+        "%.2f (lon x lat at the nearest path pose) area %.2f | shoulder %.2f",
+        o.object.object_id.uuid[0], o.object.object_id.uuid[1], applied ? "OWN" : "stock", right ? "R" : "L", o.longitudinal, right ? env : -env,
+        right ? own : -own, right ? env - own : own - env, e[1] - e[0], e[3] - e[2], boost::geometry::area(o.envelope_poly),
+        o.to_road_shoulder_distance);
+    }
 
     if (filtering_utils::isUnknownTypeObject(o)) {
       // TARGET: UNKNOWN

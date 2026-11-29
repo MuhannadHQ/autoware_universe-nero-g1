@@ -18,6 +18,7 @@
 
 #include "nero_proj.hpp"
 #include "nero_squeeze.hpp"  // NERO_SOA_SQUEEZE (mainlane-12)
+#include "nero_room.hpp"  // NERO_SOA_TURN_ENTRY_HARD (turnenv)
 #include "nero_side_fast.hpp"  // NERO_SOA_SIDE_FAST (sideperf_1117)
 
 #include "autoware/behavior_path_planner_common/interface/scene_module_visitor.hpp"
@@ -760,6 +761,7 @@ size_t expand(
       dT.middle_lanes.begin(), dT.middle_lanes.end(), [&](const auto & l) { return l.id() == T.id(); });
     if (dT.left_lane.id() != T.id() && dT.right_lane.id() != T.id() && !t_in_middle) dT.middle_lanes.push_back(T);
     ++given;
+    nero_room::add(T, left);  // NERO_SOA_TURN_ENTRY_HARD reads it (utils.cpp getAvoidMargin)
     if (c.debug) {
       RCLCPP_INFO_THROTTLE(
         logger, clock, 1000, "[NERO_SOA_TURN_ENTRY] turn %ld after %ld: room on the %s (kept)", T.id(), I.id(),
@@ -769,6 +771,69 @@ size_t expand(
   return given;
 }
 }  // namespace nero_tn
+
+// nero turnenv: NERO_SOA_STOP_SIGN_FIRST=<on>[,<debug>] (QUEUE TURNENV-1126 (b), 26 Nov 16:04 #8: the robot shifted for 3f8b, parked past the
+// stop sign of right turn 1412239, from 13-14 m before the line, into the opposite lane 1017589's mouth, and stood at the line shifted;
+// with a car coming out of that mouth it stood 1.1 m into it). The module plans every line for its nominal avoidance speed (5.56 m/s), so
+// it starts the shift as if the robot drove through the line. With on = 1: while the robot is before a stop-sign stop line on its route
+// (traffic_sign stop_sign ref_line; the robot always stops there) that it has not yet stopped at, and the first target that needs
+// avoiding lies beyond that line with its from-rest avoidance start (the module's own calcDistanceToStopLine: min avoidance distance +
+// constant + prepare + stop buffer before its near end) at or past where the robot's base stands at the line (- tol 0.5 m), the module is
+// held "not ready" (as upstream's wait-and-see holds an ambiguous vehicle): no new line is executed, the robot drives its lane to the
+// line. Once it has stood at the line (v < 0.1 m/s, front within 1.5 m of it) the line is released (kept per line position) and the
+// module plans the shift from rest, the way it does from a start at the line (te_v1). A target before the line, a robot already shifted,
+// or no start from rest at the line (with the close-distance policy: the target's near end less than 0.5 m beyond the robot's front
+// at the line; with "ignore": its from-rest start before the robot's stand there): stock. Once held for a line, the hold stays until
+// the robot has stood there. While held, the module's wait point is no nearer than the robot's stand at the line (short_m, default
+// 1.4 m, before it when the target's near end is < 3 m beyond the line: the stop line module counts a stop within its
+// hold_stop_margin_distance, 2.0 m on the car) and no prepare slow-down is inserted (the stop sign stops it); standing there releases
+// it, and the stop counts as NERO_SOA_STILL_SHARP_S's dwell. NERO_SOA_STOP_SIGN_FIRST=<on>[,<debug>[,<short_m>]]. Unset / 0 = the car.
+// debug 1: a line per change of the hold state.
+namespace nero_ssf
+{
+struct Cfg
+{
+  bool on{false};
+  int debug{0};
+  double short_m{1.4};  // stop this far before the line when the target's near end is < 3 m beyond it (0 = at the line)
+};
+const Cfg & cfg()
+{
+  static const Cfg c = [] {
+    Cfg k;
+    const char * v = std::getenv("NERO_SOA_STOP_SIGN_FIRST");
+    if (v == nullptr || *v == '\0') return k;
+    int on = 0, d = 0;
+    double sh = 1.4;
+    const int n = std::sscanf(v, "%d,%d,%lf", &on, &d, &sh);
+    if (n < 1) return k;
+    k.on = on > 0;
+    k.debug = d;
+    if (n >= 3) k.short_m = std::clamp(sh, 0.0, 1.8);
+    return k;
+  }();
+  return c;
+}
+// this cycle's hold: true + where the robot's base stands with its front at the line (fillEgoStatus keeps the module's own wait point
+// for the held target no nearer than that: it stops the robot where the stop sign stops it anyway, never short of the line)
+struct Hold
+{
+  bool on{false};
+  double base_at_line{0.0};
+  bool at_line{false};  // last cycle: the robot stood at a stop-sign line it was held for (released)
+};
+Hold & hold()
+{
+  static Hold h;
+  return h;
+}
+// the released stop-sign lines (the midpoint of each line the robot has stood at), process-wide: the module instance may be replaced
+std::vector<std::pair<double, double>> & released()
+{
+  static std::vector<std::pair<double, double>> r;
+  return r;
+}
+}  // namespace nero_ssf
 
 // stock combineDrivableLanes with the lanelet match by id only, plus the previous module's elements before the first
 // shared one kept in front
@@ -2399,6 +2464,115 @@ bool StaticObstacleAvoidanceModule::canYieldManeuver(const AvoidancePlanningData
   return true;
 }
 
+// NERO_SOA_STOP_SIGN_FIRST (turnenv): true = hold the module "not ready" this cycle (see nero_ssf above)
+bool StaticObstacleAvoidanceModule::neroStopSignHold(const AvoidancePlanningData & data) const
+{
+  nero_ssf::hold().on = false;
+  nero_ssf::hold().at_line = false;
+  const auto & ref = data.reference_path.points;
+  if (ref.size() < 2 || data.target_objects.empty() || helper_->isShifted()) return false;
+  const double base2front = planner_data_->parameters.base_link2front;
+  // the nearest stop-sign line ahead of the robot's front (or up to 0.5 m behind it)
+  double d_line = std::numeric_limits<double>::infinity();
+  std::pair<double, double> mid{0.0, 0.0};
+  for (const auto * lls : {&data.current_lanelets, &data.extend_lanelets}) {
+    for (const auto & llt : *lls) {
+      for (const auto & ts : llt.regulatoryElementsAs<lanelet::TrafficSign>()) {
+        if (ts->type().find("stop") == std::string::npos) continue;
+        for (const auto & l : ts->refLines()) {
+          if (l.empty()) continue;
+          const double x = 0.5 * (l.front().x() + l.back().x()), y = 0.5 * (l.front().y() + l.back().y());
+          // only a line within 60 m of the robot is projected (the route's stop signs: usually none or one per cycle)
+          if (std::hypot(x - getEgoPosition().x, y - getEgoPosition().y) > 60.0) continue;
+          const double s = nero_mu::calcSignedArcLength(ref, getEgoPosition(), autoware_utils::create_point(x, y, 0.0));
+          if (s - base2front > -0.5 && s < d_line && s < 60.0) {
+            d_line = s;
+            mid = {x, y};
+          }
+        }
+      }
+    }
+  }
+  static rclcpp::Clock dbg_clock(RCL_STEADY_TIME);
+  static int last_state = -1;  // 0 none, 1 hold, 2 released, 3 stock (start before the line)
+  const auto say = [&](const int st, const std::string & msg) {
+    if (nero_ssf::cfg().debug > 0 && st != last_state) {
+      RCLCPP_INFO(getLogger(), "[NERO_SOA_STOP_SIGN_FIRST] %s", msg.c_str());
+    }
+    last_state = st;
+  };
+  if (!std::isfinite(d_line)) {
+    say(0, "no stop-sign line ahead");
+    return false;
+  }
+  auto & rel = nero_ssf::released();
+  const auto is_released = [&]() {
+    return std::any_of(rel.begin(), rel.end(), [&](const auto & q) {
+      return std::hypot(q.first - mid.first, q.second - mid.second) < 0.5;
+    });
+  };
+  const double front_to_line = d_line - base2front;
+  const double release_m = std::max(1.5, nero_ssf::cfg().short_m + 0.5);  // standing this near the line = the stop at it
+  if (getEgoSpeed() < 0.1 && front_to_line < release_m && !is_released()) {
+    rel.push_back(mid);
+    if (rel.size() > 16) rel.erase(rel.begin());
+  }
+  if (is_released()) {
+    nero_ssf::hold().at_line = getEgoSpeed() < 0.1 && front_to_line < release_m;
+    char b[160];
+    std::snprintf(b, sizeof(b), "released: the robot has stood at the stop-sign line (%.1f m ahead of its front)", front_to_line);
+    say(2, b);
+    return false;
+  }
+  const ObjectData * o = nullptr;
+  for (const auto & t : data.target_objects) {
+    if (t.avoid_required && t.longitudinal > 0.0) {
+      o = &t;
+      break;
+    }
+  }
+  if (o == nullptr || o->longitudinal <= d_line) {
+    say(0, "no target beyond the stop-sign line");
+    return false;
+  }
+  const double base_at_line = d_line - base2front;  // where the base stands with the front at the line
+  char b[320];
+  // once held for this line, the hold stays until the robot has stood there (the from-line test below reads distances that move by
+  // +-0.1 m with the path's resampling; a flip back to stock near the line planned the shift from 1 m before it, sim 1127-042624)
+  static std::pair<double, double> held_mid{1e18, 1e18};
+  const bool was_held = std::hypot(held_mid.first - mid.first, held_mid.second - mid.second) < 0.5;
+  // can the module start this target's shift from rest at the line? With a close-distance policy (NERO_SOA_CLOSE_VEHICLE_POLICY, on the
+  // car "auto") it plans a stopped robot's line over the whole distance to the near end (te_v1: 1.2-1.5 m from the line past 3f8b), so
+  // the near end must lie at least 1 m beyond the front at the line; with "ignore" the module's own from-rest start must be past it
+  const bool close_ok = parameters_->policy_close_distance_avoidance != "ignore";
+  const bool from_line =
+    was_held || (close_ok ? o->longitudinal - base_at_line >= base2front + 0.5 : o->to_stop_line >= base_at_line - 0.5);
+  if (!from_line) {
+    std::snprintf(
+      b, sizeof(b), "%s: no start from rest at the stop-sign line (near end %.1f m, from-rest start %.1f m, the robot's stand %.1f m, "
+      "close-distance policy %s): stock (the shift may start before the line)", to_hex_string(o->object.object_id).substr(0, 4).c_str(),
+      o->longitudinal, o->to_stop_line, base_at_line, parameters_->policy_close_distance_avoidance.c_str());
+    say(3, b);
+    return false;
+  }
+  nero_ssf::hold().on = true;
+  // a target whose near end lies < 3 m beyond the line: the robot stops short_m before the line (within the stop line module's
+  // hold_stop_margin_distance, 2.0 m on the car, so the stop line counts it as its stop): the from-rest line then has short_m more
+  // room (sim 1127-043552: from the line itself 1.1 m over 1.5 m, a 0.3 m overshoot to 1.50; te_v1, 1.4 m before the line: 1.11, clean)
+  const bool tight = o->longitudinal - d_line < 3.0;
+  nero_ssf::hold().base_at_line = tight ? base_at_line - nero_ssf::cfg().short_m : base_at_line;
+  held_mid = mid;
+  std::snprintf(
+    b, sizeof(b), "%s: hold the shift until the stop at the stop-sign line %.1f m ahead of the front (its near end %.1f m, from-rest "
+    "start %.1f m >= the stand at the line %.1f m; v %.2f)", to_hex_string(o->object.object_id).substr(0, 4).c_str(), front_to_line,
+    o->longitudinal, o->to_stop_line, base_at_line, getEgoSpeed());
+  say(1, b);
+  if (nero_ssf::cfg().debug >= 2) {
+    RCLCPP_INFO_THROTTLE(getLogger(), dbg_clock, 1000, "[NERO_SOA_STOP_SIGN_FIRST] %s", b);
+  }
+  return true;
+}
+
 void StaticObstacleAvoidanceModule::fillShiftLine(
   AvoidancePlanningData & data, DebugData & debug) const
 {
@@ -2497,6 +2671,14 @@ void StaticObstacleAvoidanceModule::fillShiftLine(
       RCLCPP_INFO_THROTTLE(
         getLogger(), *clock_, 2000, "[NERO_SOA] standing still behind the object: sharper move allowed");
     }
+  }
+  // NERO_SOA_STOP_SIGN_FIRST: standing at the stop-sign line the shift waited for, the stop sign's own stop is that dwell: the from-rest
+  // line may be as sharp as after STILL_SHARP's wait at once (the stop line still holds the robot until its own release). Without it
+  // the robot stood 4.7 s at the line, 2.8 s beyond the stop line's own stop (sim 1127-043552).
+  if (nero_ssf::cfg().on && nero_ssf::hold().at_line && !data.comfortable && getEgoSpeed() < 0.1 && !data.target_objects.empty()) {
+    data.comfortable = true;
+    RCLCPP_INFO_THROTTLE(
+      getLogger(), *clock_, 2000, "[NERO_SOA_STOP_SIGN_FIRST] standing at the stop-sign line it waited for: the from-rest line is allowed");
   }
   data.safe = isSafePath(data.candidate_path, debug);
   // NERO_SOA_SQUEEZE field 13 (mainlane-14): in a squeeze, new lines that would pass a standing squeeze vehicle under veh_clear (one cycle's
@@ -2601,7 +2783,12 @@ void StaticObstacleAvoidanceModule::fillShiftLine(
   if (nero_soa::env().gap) {
     neroGapTiming(data, debug);  // NERO_SOA_GAP: unsafe now may be safe at a lower approach speed
   }
-  const auto avoidance_ready = helper_->isReady(data.target_objects);
+  auto avoidance_ready = helper_->isReady(data.target_objects);
+  nero_ssf::hold().on = false;
+  if (!avoidance_ready.first) nero_ssf::hold().at_line = false;
+  if (nero_ssf::cfg().on && avoidance_ready.first && neroStopSignHold(data)) {
+    avoidance_ready.first = false;  // NERO_SOA_STOP_SIGN_FIRST: the shift waits for the stop at the stop sign
+  }
   data.ready = helper_->isReady(data.new_shift_line, path_shifter_.getLastShiftLength()) &&
                avoidance_ready.first;
   data.request_operator = avoidance_ready.second;
@@ -2700,6 +2887,11 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
       data.avoid_required = true;
       data.stop_target_object = o;
       data.to_stop_line = o.to_stop_line;
+      // NERO_SOA_STOP_SIGN_FIRST: while the shift waits for the stop at the stop sign, the module's wait point is no nearer than the
+      // robot's stand at that line (where the stop sign stops it anyway)
+      if (nero_ssf::cfg().on && nero_ssf::hold().on && data.to_stop_line < nero_ssf::hold().base_at_line) {
+        data.to_stop_line = nero_ssf::hold().base_at_line;
+      }
       break;
     }
   }
@@ -10045,6 +10237,13 @@ void StaticObstacleAvoidanceModule::insertPrepareVelocity(ShiftedPath & shifted_
 
   // insert slow down speed only when no shift line is approved.
   if (!path_shifter_.getShiftLines().empty()) {
+    return;
+  }
+
+  // NERO_SOA_STOP_SIGN_FIRST: while the shift waits for the stop at a stop sign, the stop sign brings the robot to rest before the
+  // target; the prepare slow-down (velocity_map's lowest speed before the target) only made a -2.3 m/s2 brake and a 7 s crawl to the
+  // line (sim 1127-042624)
+  if (nero_ssf::cfg().on && nero_ssf::hold().on) {
     return;
   }
 
