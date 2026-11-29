@@ -348,6 +348,7 @@ private:
   mutable std::vector<size_t> nero_ra_cover_;
   std::unordered_map<std::string, double> nero_ra_seen_;  // target uuid -> the last time [s] it was a target
   std::unordered_map<std::string, double> nero_ra_low_;  // target uuid -> since when [s] its need is smaller than its memory
+  double nero_ml_until_{-1.0};  // anchorped research: NERO_SOA_ANCHOR_MEMLOG logs the memory every cycle until this time [s]
 
   double base_offset_{0.0};
 };

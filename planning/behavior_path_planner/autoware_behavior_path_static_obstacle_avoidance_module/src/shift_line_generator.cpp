@@ -88,6 +88,46 @@ void log(const char * stage, const std::string & body)
 }
 }  // namespace nero_pipe
 
+namespace nero_ml
+{
+// NERO_SOA_ANCHOR_MEMLOG=1 (anchorped 2026-11-27, RESEARCH LOG ONLY, never on the car): the anchor's memory line by line with its
+// owner (pedestrian / target / ahead) whenever a target's memory is dropped or capped and for 2 s after, and the raw lines of every
+// cycle that re-plans. Unset = nothing logged.
+int level()
+{
+  static const int v = [] {
+    const char * e = std::getenv("NERO_SOA_ANCHOR_MEMLOG");
+    return e != nullptr ? std::atoi(e) : 0;
+  }();
+  return v;
+}
+bool on() { return level() > 0; }
+bool every() { return level() > 1; }  // =2: every cycle, with the smaller-need timers
+}  // namespace nero_ml
+
+namespace nero_ap
+{
+// NERO_SOA_ANCHOR_PED_PLACE=1 (anchorped 2026-11-27, QUEUE ANCHORPED-1127; needs NERO_SOA_REPLAN_ANCHOR): when a pedestrian's lines leave
+// the anchor's memory (not a target for absent_s, still ahead), the lines filed under other targets that carry its level go with them
+// when they reach that level AT THE PEDESTRIAN'S PLACE (its plateau span on the path: from the front constant distance before its near
+// end to the rear constant distance after it), not only when they touch one of its own lines. The module leaves that span between a
+// pedestrian's avoid line and its return; when only its return is filed under its own id, a merged avoid line filed under the parked
+// car before it ends 4 m short of it and the touch test (1.0 m) misses it (mk_great s0 sim 1127-071234, 14.50 s: 70c7 left, cfc0's
+// [5.13>15.93 0.70>1.70] stayed and was registered; the robot went 0.88 m over the centre line for nobody). Same conditions as the
+// touch: the level, a line that has not started or is a ramp away from the centre, never a vehicle's that is out of the list.
+// Logs [NERO_SOA_ANCHOR_PED]. Unset = the car.
+bool place()
+{
+  static const bool v = [] {
+    const char * e = std::getenv("NERO_SOA_ANCHOR_PED_PLACE");
+    const bool on = e != nullptr && std::atoi(e) > 0;
+    std::fprintf(stderr, "[NERO_SOA] anchor_ped_place=%d\n", on ? 1 : 0);
+    return on;
+  }();
+  return v;
+}
+}  // namespace nero_ap
+
 namespace
 {
 // NERO_SOA_NO_CHATTER (session 5, upstream #11046 without changing ObjectData's layout, which avoidance_by_lane_change
@@ -2543,6 +2583,27 @@ void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const 
         name().c_str(), r.level, now - seen->second, r.lon);
     }
   }
+  if (nero_ml::on()) {
+    if (!drop.empty() || !smaller.empty()) nero_ml_until_ = now + 2.0;
+    if (nero_ml::every() || (now <= nero_ml_until_ + 1.0e-3 && nero_ml_until_ <= now + 2.5)) {
+      std::ostringstream ss;
+      ss << std::fixed << std::setprecision(2) << "drop " << drop.size() << " cap " << smaller.size() << " targets";
+      for (const auto & t : targets) ss << " " << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(static_cast<unsigned char>(t[0])) << std::setw(2) << static_cast<int>(static_cast<unsigned char>(t[1])) << std::dec << std::setfill(' ');
+      ss << " | low";
+      for (const auto & [k, t0] : nero_ra_low_) ss << " " << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(static_cast<unsigned char>(k[0])) << std::setw(2) << static_cast<int>(static_cast<unsigned char>(k[1])) << std::dec << std::setfill(' ') << "@" << (now - t0);
+      ss << " | memory:";
+      for (const auto & al : raw_registered_) {
+        ss << nero_pipe::lines(AvoidLineArray{al});
+        if (!nero_uuid_zero(al)) {
+          const auto o = reg.find(nero_uuid_key(al));
+          if (o != reg.end()) ss << (o->second.pedestrian ? "P" : "V") << (o->second.ahead ? "a" : "b") << o->second.level;
+          ss << (std::find(targets.begin(), targets.end(), nero_uuid_key(al)) != targets.end() ? "T" : "-");
+        }
+      }
+      ss << " | current:" << nero_pipe::lines(current);
+      RCLCPP_INFO(rclcpp::get_logger("static_obstacle_avoidance"), "[NERO_SOA_ANCHOR_MEMLOG] %s", ss.str().c_str());
+    }
+  }
   if (drop.empty() && smaller.empty()) {
     return;
   }
@@ -2566,6 +2627,23 @@ void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const 
       }
     }
     size_t carried = 0;
+    // NERO_SOA_ANCHOR_PED_PLACE: each gone pedestrian's place on the path [lo, hi] (metres from ego)
+    std::vector<std::pair<double, double>> places;
+    size_t carried_place = 0;
+    std::string placed;
+    if (nero_ap::place()) {
+      for (const auto & g : gone) {
+        const auto rit = reg.find(g.first);
+        if (rit == reg.end()) continue;
+        for (const auto & al : raw_registered_) {
+          if (nero_uuid_zero(al) || nero_uuid_key(al) != g.first) continue;
+          places.emplace_back(
+            rit->second.lon - helper_->getFrontConstantDistance(al.object),
+            rit->second.lon + helper_->getRearConstantDistance(al.object));
+          break;
+        }
+      }
+    }
     for (bool grew = true; grew;) {
       grew = false;
       for (size_t i = 0; i < raw_registered_.size(); ++i) {
@@ -2590,7 +2668,24 @@ void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const 
             break;
           }
         }
+        if (out.at(i) != 0) continue;
+        for (const auto & [lo, hi] : places) {  // NERO_SOA_ANCHOR_PED_PLACE: it reaches the level at the pedestrian's place
+          if (m.start_longitudinal < hi + 1.0 && m.end_longitudinal > lo - 1.0) {
+            out.at(i) = 1;
+            grew = true;
+            ++carried_place;
+            placed += nero_pipe::lines(AvoidLineArray{m});
+            break;
+          }
+        }
       }
+    }
+    if (carried_place > 0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("static_obstacle_avoidance"),
+        "[NERO_SOA_ANCHOR_PED] with the pedestrian(s): %zu line(s) filed under other targets reach the level %.2f at its place "
+        "(%.1f>%.1f m) and leave the memory too:%s",
+        carried_place, level_min + c.hyst, places.front().first, places.front().second, placed.c_str());
     }
     if (carried > 0) {
       RCLCPP_INFO(
@@ -2628,6 +2723,11 @@ void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const 
       }
     }
     raw_registered_ = kept;
+    if (nero_ml::on()) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("static_obstacle_avoidance"), "[NERO_SOA_ANCHOR_MEMLOG] kept (%zu out):%s",
+        static_cast<size_t>(std::count(out.begin(), out.end(), 1)), nero_pipe::lines(raw_registered_).c_str());
+    }
   }
   (void)current;
 }
@@ -2739,6 +2839,11 @@ AvoidLineArray ShiftLineGenerator::neroAnchorCandidates(
     return {};
   }
   nero_ra_why_ = why.str();
+  if (nero_ml::on()) {
+    RCLCPP_INFO(
+      rclcpp::get_logger("static_obstacle_avoidance"), "[NERO_SOA_ANCHOR_MEMLOG] re-plan raw:%s | memory:%s | merged:%s",
+      nero_pipe::lines(raw_).c_str(), nero_pipe::lines(raw_registered_).c_str(), nero_pipe::lines(merged).c_str());
+  }
   debug.step4_new_shift_line = plan;
   return plan;
 }
