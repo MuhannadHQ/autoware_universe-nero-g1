@@ -429,6 +429,16 @@ private:
   mutable std::unordered_map<std::string, double> nero_approved_;
   // NERO_SOA_HOLD_IN_LANE at (nearly) standstill: stop where ego is (set in fillEgoStatus, used in updateEgoBehavior)
   mutable bool nero_hold_now_{false};
+  // ---- nero (2026-11-27, holdreach): NERO_SOA_HOLD_REACH / NERO_SOA_HOLD_CROSSING (scene.cpp, namespaces nero_hreach / nero_hcross)
+  mutable bool nero_hold_moving_{false};     // this cycle NERO_SOA_HOLD_IN_LANE keeps "unsafe" while ego moves (stop: insertStopPoint)
+  mutable bool nero_hold_latched_{false};    // the hold's stop was placed (feasible) and the hold has lasted since
+  mutable bool nero_forced_unsafe_{false};   // this cycle a rule other than the safety check made the verdict unsafe
+  mutable std::string nero_unsafe_id_;       // isSafePath's unsafe object of its last call ("" = none: safe or hysteresis only)
+  mutable bool nero_unsafe_crossing_{false};  // ... ahead, crossing the path, its conflict with the robot's body inside its lane
+  mutable std::string nero_unsafe_why_;      // ... in words (debug)
+  mutable bool nero_streak_crossing_{false};  // every object behind the current unsafe streak was such a crossing object
+  mutable std::string nero_streak_who_;      // the streak's objects (debug)
+  mutable double nero_hold_cand_m_{-1.0};    // the hold guard's distance on the candidate path (debug)
   // NERO_SOA_STILL_SHARP_S: since when ego stands still with an avoidance target (s, clock; < 0 = moving)
   mutable double nero_still_since_{-1.0};
 

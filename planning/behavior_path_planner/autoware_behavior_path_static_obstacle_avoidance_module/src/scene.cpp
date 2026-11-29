@@ -835,6 +835,72 @@ std::vector<std::pair<double, double>> & released()
 }
 }  // namespace nero_ssf
 
+// ---- nero (2026-11-27, holdreach): NERO_SOA_HOLD_IN_LANE's hold put its stop at the robot (n24_1301 sims; field 22 Nov 18:23:20,
+// lane 22033: -3.4 .. -4.0 m/s2 at 7-10 km/h for a crossing car 34 m ahead).
+//  NERO_SOA_HOLD_REACH=<on>[,<debug>]  the hold's stop is judged on the path it is placed on (the module's OUTPUT path, after
+//      NERO_SOA_PATH_FROM_EGO; the hold's guard reads the candidate path, which can stay in the lane metres longer than the output
+//      path starting at the robot's actual offset): placed only when the guard's own bar holds there (reachable at <= 1 m/s2 with
+//      1.0 m to spare); once placed, kept while the hold lasts unless it would need > 2.0 m/s2. Not reachable = no stop (the stock
+//      overwrite: the shift goes on). Unset = the base.
+//  NERO_SOA_HOLD_CROSSING=<on>[,<debug>[,<min_deg>,<max_deg>]]  no hold when every object behind the unsafe verdict is ahead of the
+//      robot, moving across its path (heading 35-145 deg to the path at the object) and its conflict is with the robot's body INSIDE
+//      its lane: holding in the lane cannot remove that conflict (stop lines, intersection, crosswalk, obstacle_stop handle a car
+//      crossing the robot's own lane). A car beside / behind / oncoming / along the lane the body moves into keeps the hold.
+// <on> 0 with <debug> >= 1: the rule's line only (what it would do).
+namespace nero_hreach
+{
+struct Cfg
+{
+  bool on{false};
+  int debug{0};
+};
+const Cfg & cfg()
+{
+  static const Cfg c = [] {
+    Cfg k;
+    const char * v = std::getenv("NERO_SOA_HOLD_REACH");
+    if (v == nullptr || *v == '\0') return k;
+    int on = 0, d = 0;
+    if (std::sscanf(v, "%d,%d", &on, &d) < 1) return k;
+    k.on = on > 0;
+    k.debug = d;
+    return k;
+  }();
+  return c;
+}
+}  // namespace nero_hreach
+namespace nero_hcross
+{
+struct Cfg
+{
+  bool on{false};
+  int debug{0};
+  double min_deg{35.0};
+  double max_deg{145.0};
+};
+const Cfg & cfg()
+{
+  static const Cfg c = [] {
+    Cfg k;
+    const char * v = std::getenv("NERO_SOA_HOLD_CROSSING");
+    if (v == nullptr || *v == '\0') return k;
+    int on = 0, d = 0;
+    double a = 35.0, b = 145.0;
+    const int n = std::sscanf(v, "%d,%d,%lf,%lf", &on, &d, &a, &b);
+    if (n < 1) return k;
+    k.on = on > 0;
+    k.debug = d;
+    if (n >= 4 && a > 0.0 && b < 180.0 && a < b) {
+      k.min_deg = a;
+      k.max_deg = b;
+    }
+    return k;
+  }();
+  return c;
+}
+bool any() { return cfg().on || cfg().debug > 0; }
+}  // namespace nero_hcross
+
 // stock combineDrivableLanes with the lanelet match by id only, plus the previous module's elements before the first
 // shared one kept in front
 std::vector<DrivableLanes> neroCombineDrivableLanesById(
@@ -2681,6 +2747,19 @@ void StaticObstacleAvoidanceModule::fillShiftLine(
       getLogger(), *clock_, 2000, "[NERO_SOA_STOP_SIGN_FIRST] standing at the stop-sign line it waited for: the from-rest line is allowed");
   }
   data.safe = isSafePath(data.candidate_path, debug);
+  // NERO_SOA_HOLD_CROSSING: the unsafe streak's objects (safe_ = the previous cycle's final verdict; a streak runs while it is unsafe,
+  // the safety check's hysteresis can keep it unsafe with no object failing: those cycles keep the streak's objects)
+  if (nero_hcross::any()) {
+    if (data.safe) {
+      nero_streak_crossing_ = false;
+      nero_streak_who_.clear();
+    } else if (!nero_unsafe_id_.empty()) {
+      const bool fresh = safe_ || nero_streak_who_.empty();
+      nero_streak_crossing_ = (fresh || nero_streak_crossing_) && nero_unsafe_crossing_;
+      nero_streak_who_ = fresh ? nero_unsafe_why_ : nero_streak_who_ + " + " + nero_unsafe_why_;
+      if (nero_streak_who_.size() > 600) nero_streak_who_ = nero_streak_who_.substr(nero_streak_who_.size() - 600);
+    }
+  }
   // NERO_SOA_SQUEEZE field 13 (mainlane-14): in a squeeze, new lines that would pass a standing squeeze vehicle under veh_clear (one cycle's
   // candidate, e.g. a second centre line added on a registered one still rising: 0.49 m at the queued car, m14d) give way to the
   // REGISTERED plan when that plan alone keeps the clearance: no yield to a car that will not move, the plan re-judged next cycle
@@ -2870,6 +2949,8 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   data.state = getCurrentModuleState(data);
   nero_hold_now_ = false;
+  nero_hold_moving_ = false;    // NERO_SOA_HOLD_REACH: set below when the hold is taken while moving
+  nero_forced_unsafe_ = false;  // NERO_SOA_HOLD_CROSSING
   if (nero_side::cfg().on && nero_side::cfg().pause) {
     neroSideNeedHard(data, true);  // NERO_SOA_SIDE_LANE: the targets' hard-margin history, every cycle
   }
@@ -2953,6 +3034,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
           "[NERO_SOA_OVL] the pass needs %.1f m of oncoming lane in sight, have %.1f m: wait before the line",
           need.value(), nero_ovl::env().sight_m);
         data.safe = false;  // the stock yield (not yet moving sideways) / NERO_SOA_HOLD_IN_LANE (inside the lane)
+        nero_forced_unsafe_ = true;  // NERO_SOA_HOLD_CROSSING: not the safety check's verdict
       }
     }
     nero_corridor_blocker_ = nero_ovl::env().corridor ? neroCorridorBlocker(data) : "";
@@ -3021,6 +3103,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
       }
       if (!nero_bp_go) {
         data.safe = false;  // not moving sideways yet: the stock yield; already moving sideways: the pause below
+        nero_forced_unsafe_ = true;  // NERO_SOA_HOLD_CROSSING: not the safety check's verdict
       }
     }
     nero_onc_ = neroFindOncoming(data);
@@ -3098,6 +3181,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
       }
       const double dist =
         nero_mu::calcSignedArcLength(pts, getEgoPosition(), stop_idx) - 1.0;
+      nero_hold_cand_m_ = dist + 1.0;  // NERO_SOA_HOLD_REACH debug: the candidate path's last in-lane point
       const double v = getEgoSpeed();
       return dist > 0.0 && v * v <= 2.0 * 1.0 * dist;
     };
@@ -3118,10 +3202,28 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
     };
     const bool nero_in_lane =
       utils::isEgoWithinOriginalLane(data.current_lanelets, getEgoPose(), planner_data_->parameters);
-    if (
+    nero_hold_cand_m_ = -1.0;
+    const bool nero_hold_cond =
       nero_soa::env().hold_in_lane &&
-      ((nero_in_lane && nero_hold_reachable()) || (nero_slow && (nero_in_lane || nero_overhang_ok())))) {
+      ((nero_in_lane && nero_hold_reachable()) || (nero_slow && (nero_in_lane || nero_overhang_ok())));
+    // NERO_SOA_HOLD_CROSSING: the unsafe verdict is only for cars crossing ahead with their conflict inside the lane: no hold
+    bool nero_hc_skip = false;
+    if (nero_hold_cond && nero_hcross::any()) {
+      const bool would = !nero_streak_who_.empty() && nero_streak_crossing_ && !nero_forced_unsafe_ && !nero_onc_ &&
+                         nero_corridor_blocker_.empty();
+      nero_hc_skip = nero_hcross::cfg().on && would;
+      if (would || nero_hcross::cfg().debug >= 1) {
+        RCLCPP_WARN_THROTTLE(
+          getLogger(), *clock_, 500, "[NERO_SOA_HOLD_CROSSING] %s: %s (forced %d oncoming %d corridor '%s') -> %s",
+          would ? "unsafe only for a car crossing ahead" : "unsafe streak", nero_streak_who_.c_str(),
+          nero_forced_unsafe_ ? 1 : 0, nero_onc_ ? 1 : 0, nero_corridor_blocker_.c_str(),
+          nero_hc_skip ? "no hold (the shift goes on, as stock)"
+                       : (would ? "would not hold (rule off)" : "the hold stays"));
+      }
+    }
+    if (nero_hold_cond && !nero_hc_skip) {
       nero_hold_now_ = nero_slow;
+      nero_hold_moving_ = !nero_slow;  // NERO_SOA_HOLD_REACH: insertStopPoint places this hold's stop
       data.yield_required = false;
       data.safe_shift_line = data.new_shift_line;
       if (nero_soa::env().return_away && neroReturnAwayOnly(data)) {
@@ -3135,6 +3237,12 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
       }
       RCLCPP_WARN_THROTTLE(
         getLogger(), *clock_, 1000, "[NERO_SOA] unsafe while still in the lane: hold before the line");
+      if (nero_hreach::cfg().debug >= 1 || nero_hcross::cfg().debug >= 1) {
+        RCLCPP_INFO(
+          getLogger(), "[NERO_SOA_HOLD_DBG] hold: v %.2f in_lane %d slow %d guard (candidate path) last in-lane point %.1f m | %s",
+          getEgoSpeed(), nero_in_lane ? 1 : 0, nero_slow ? 1 : 0, nero_hold_cand_m_,
+          nero_streak_who_.empty() ? (nero_forced_unsafe_ ? "forced unsafe" : "no object") : nero_streak_who_.c_str());
+      }
       return;
     }
     data.safe = true;  // overwrite safety judge.
@@ -3689,6 +3797,7 @@ void StaticObstacleAvoidanceModule::updateEgoBehavior(
   };
 
   insert_velocity();
+  if (!nero_hold_moving_) nero_hold_latched_ = false;  // NERO_SOA_HOLD_REACH: the hold ended
 
   if (nero_cgw_active_) {
     neroInsertCgwStop(path);  // NERO_SOA_CORRIDOR_GIVEWAY: the wait place
@@ -7307,6 +7416,8 @@ bool StaticObstacleAvoidanceModule::isSafePath(
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   const auto & p = planner_data_->parameters;
   nero_side_unsafe_ = false;  // NERO_SOA_SIDE_LANE: set below when A's object fails
+  nero_unsafe_id_.clear();    // NERO_SOA_HOLD_CROSSING: set below when an object fails
+  nero_unsafe_crossing_ = false;
 
   if (force_deactivated_) {
     return false;
@@ -7424,6 +7535,36 @@ bool StaticObstacleAvoidanceModule::isSafePath(
       }
     }
   };
+  // NERO_SOA_HOLD_CROSSING: the failing object, and whether it crosses the robot's path ahead with its conflict inside the lane
+  const auto nero_note_unsafe = [&](
+                                  const utils::path_safety_checker::ExtendedPredictedObject & ob,
+                                  const utils::path_safety_checker::CollisionCheckDebug & dd) {
+    if (!nero_hcross::any()) return;
+    nero_unsafe_id_ = to_hex_string(ob.uuid).substr(0, 4);
+    nero_unsafe_crossing_ = false;
+    const auto & rp = avoid_data_.reference_path.points;
+    if (rp.size() < 2) return;
+    const auto & q = ob.initial_pose.position;
+    const double v = std::hypot(ob.initial_twist.linear.x, ob.initial_twist.linear.y);
+    const auto & ego = getEgoPose();
+    const double eyaw = tf2::getYaw(ego.orientation);
+    const double lon = std::cos(eyaw) * (q.x - ego.position.x) + std::sin(eyaw) * (q.y - ego.position.y);
+    const size_t seg = nero_mu::findNearestSegmentIndex(rp, q);
+    const double pyaw = tf2::getYaw(rp.at(seg).point.pose.orientation);
+    const double rel =
+      std::abs(autoware_utils::normalize_radian(tf2::getYaw(ob.initial_pose.orientation) - pyaw)) * 180.0 / M_PI;
+    const bool ahead = lon - 0.5 * ob.shape.dimensions.x > p.base_link2front;
+    const bool across = v > 0.5 && rel >= nero_hcross::cfg().min_deg && rel <= nero_hcross::cfg().max_deg;
+    const bool conflict_in_lane =
+      utils::isEgoWithinOriginalLane(avoid_data_.current_lanelets, dd.expected_ego_pose, planner_data_->parameters);
+    nero_unsafe_crossing_ = ahead && across && conflict_in_lane;
+    char buf[200];
+    std::snprintf(
+      buf, sizeof(buf), "%s %.1f m ahead %.1f m/s heading %.0f deg to the path (%s), conflict (%.1f, %.1f) %s the lane, %s",
+      nero_unsafe_id_.c_str(), lon, v, rel, across ? "across" : "along", dd.expected_ego_pose.position.x,
+      dd.expected_ego_pose.position.y, conflict_in_lane ? "inside" : "outside", dd.unsafe_reason.c_str());
+    nero_unsafe_why_ = buf;
+  };
   size_t nero_idx = 0;
   for (const auto & object : safety_check_target_objects) {
     ++nero_idx;
@@ -7497,6 +7638,7 @@ bool StaticObstacleAvoidanceModule::isSafePath(
       if (!ok) {
         nero_squeeze::lastUnsafeWasSqueeze() = true;  // field 13: this path failed only on a squeeze vehicle's clearance
         if (nero_plan_out) nero_scan_rest(nero_idx);  // NERO_SOA_SIDE_LANE: a car behind may be unsafe too
+        nero_note_unsafe(object, current_debug_data.second);  // NERO_SOA_HOLD_CROSSING (a standing vehicle: never "across")
         safe_count_ = 0;
         return false;
       }
@@ -7547,6 +7689,7 @@ bool StaticObstacleAvoidanceModule::isSafePath(
           nero_side_out_safe_ = false;
           nero_side_out_count_ = 0;
         }
+        nero_note_unsafe(object, current_debug_data.second);  // NERO_SOA_HOLD_CROSSING
 
         safe_count_ = 0;
         return false;
@@ -10190,6 +10333,29 @@ void StaticObstacleAvoidanceModule::insertStopPoint(
 
   const auto stop_distance = nero_mu::calcSignedArcLength(
     shifted_path.path.points, getEgoPosition(), stop_idx);
+
+  // NERO_SOA_HOLD_REACH: NERO_SOA_HOLD_IN_LANE's stop (moving) only where its own bar holds on THIS path: reachable at <= 1 m/s2 with
+  // the guard's 1.0 m margin (v^2 <= 2 * 1.0 * (d - 1.0)); once placed, kept while the hold lasts unless it would need more than
+  // 2.0 m/s2 (v^2 > 2 * 2.0 * d: the output path's stop jumped to the robot); the end of a stop it is meeting never trips that
+  if (nero_hold_moving_ && (nero_hreach::cfg().on || nero_hreach::cfg().debug >= 1)) {
+    const double v = getEgoSpeed();
+    const double need = 1.0 + v * v / (2.0 * 1.0);
+    const double need_kept = v * v / (2.0 * 2.0);
+    const bool ok = stop_distance >= need || (nero_hold_latched_ && stop_distance >= need_kept);
+    if (!ok || nero_hreach::cfg().debug >= 1) {
+      RCLCPP_WARN(
+        getLogger(),
+        "[NERO_SOA_HOLD_REACH] the hold's stop %.1f m ahead on the output path (the guard read %.1f m on the candidate), v %.2f a %.2f: "
+        "needs %.1f m (%.1f m once placed)%s -> %s",
+        stop_distance, nero_hold_cand_m_, v, planner_data_->self_acceleration->accel.accel.linear.x, need, need_kept,
+        nero_hold_latched_ ? " (placed before)" : "",
+        ok ? "placed" : (nero_hreach::cfg().on ? "no stop (the shift goes on, as stock)" : "placed (rule off)"));
+    }
+    if (nero_hreach::cfg().on) {
+      nero_hold_latched_ = ok;
+      if (!ok) return;
+    }
+  }
 
   // If we don't need to consider deceleration constraints, insert a deceleration point
   // and return immediately
