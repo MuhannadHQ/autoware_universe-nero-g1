@@ -39,6 +39,11 @@
 //   6. release: the vehicle stood again for 1.5 s, fell behind ego, moved beyond d_side + 1 m, or is a lead in the band driving
 //      away ahead along the path (obstacle_cruise / obstacle_stop's).
 //   NERO_CRUISE_KERB_DEBUG=1: one line per judged starter per cycle ([NERO_KERB] ...); events are logged whenever the switch is set.
+//   NERO_CRUISE_KERB_DEBUG=3 (kerbcruise): + the gate that drops each vehicle within 50 m ([NERO_KERB3] ... gate anchor|reach|centre|band|kerb).
+//   NERO_CRUISE_KERB_ONCOMING="max_deg,v_min" (kerbcruise 2026-11-27, e.g. 30,0.5): a moved vehicle that KEEPS AN ONCOMING LANE (its centre in a
+//   non-route road lanelet running > 135 deg against the path, box axis and 1 s motion within max_deg of the lanelet, >= v_min m/s along it)
+//   is neither counted toward a start nor claimed ([NERO_KERB] <id> oncoming ...); judged as before the moment it leaves / turns across that
+//   lane. Unset = the car (nero_kerb.cpp kerb_oncoming).
 #ifndef NERO_KERB_HPP_
 #define NERO_KERB_HPP_
 

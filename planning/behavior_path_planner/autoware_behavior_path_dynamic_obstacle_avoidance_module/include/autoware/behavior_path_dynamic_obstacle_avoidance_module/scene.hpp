@@ -240,6 +240,7 @@ public:
     int min_count_{0};  // TODO(murooka): The sign needs to be opposite?
 
     void initialize() { current_uuids_.clear(); }
+    bool empty() const { return object_map_.empty() && counter_map_.empty(); }  // NERO (kerbcruise): nothing remembered
     void updateObject(const std::string & uuid, const DynamicAvoidanceObject & object)
     {
       // add/update object
@@ -433,7 +434,8 @@ private:
     const std::vector<geometry_msgs::msg::Pose> & ref_points_for_obj_poly,
     const Polygon2d & obj_points, const geometry_msgs::msg::Point & obj_pos, const double obj_vel,
     const bool is_collision_left, const double obj_normal_vel,
-    const std::optional<DynamicAvoidanceObject> & prev_object) const;
+    const std::optional<DynamicAvoidanceObject> & prev_object,
+    const double max_lat_offset_to_avoid) const;  // NERO_DOA_LEAN_GUARD: the lean's cap for this object
   std::optional<MinMaxValue> calcMinMaxLateralOffsetToAvoidUnregulatedObject(
     const std::vector<geometry_msgs::msg::Pose> & ref_points_for_obj_poly,
     const std::optional<DynamicAvoidanceObject> & prev_object,

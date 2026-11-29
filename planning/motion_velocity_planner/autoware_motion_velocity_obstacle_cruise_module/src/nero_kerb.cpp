@@ -264,7 +264,84 @@ bool at_kerb(const route_handler::RouteHandler & rh, const Anchor & a)
   }
   return true;
 }
+
+// NERO_CRUISE_KERB_ONCOMING (see kerb_oncoming): the non-route road lanelet running against the robot's path (> 135 deg) that holds
+// (x, y) with the box axis and the measured motion both within max_deg of its local direction, moving along it forward at >= v_min;
+// its id, else 0
+int64_t oncoming_lane(
+  const route_handler::RouteHandler & rh, const double x, const double y, const double yaw, const double mdir, const double mv,
+  const double path_yaw, const double max_deg, const double v_min, double & lane_dir)
+{
+  const auto map = rh.getLaneletMapPtr();
+  if (!map || mv < v_min) {
+    return 0;
+  }
+  const double lim = max_deg * M_PI / 180.0;
+  const lanelet::BasicPoint2d p(x, y);
+  for (const auto & [dist, ll] : lanelet::geometry::findWithin2d(map->laneletLayer, p, 0.0)) {
+    if (rh.isRouteLanelet(ll) || ll.attributeOr(lanelet::AttributeName::Subtype, "") != std::string("road")) {
+      continue;
+    }
+    const auto c = ll.centerline2d();
+    if (c.size() < 2) {
+      continue;
+    }
+    size_t bi = 0;
+    double bd = std::numeric_limits<double>::max();
+    for (size_t i = 0; i + 1 < c.size(); ++i) {  // the nearest centreline segment
+      const double dx = c[i + 1].x() - c[i].x(), dy = c[i + 1].y() - c[i].y(), l2 = std::max(dx * dx + dy * dy, 1e-9);
+      const double u = std::clamp(((x - c[i].x()) * dx + (y - c[i].y()) * dy) / l2, 0.0, 1.0);
+      const double d = std::hypot(x - (c[i].x() + u * dx), y - (c[i].y() + u * dy));
+      if (d < bd) {
+        bd = d;
+        bi = i;
+      }
+    }
+    const double dir = std::atan2(c[bi + 1].y() - c[bi].y(), c[bi + 1].x() - c[bi].x());
+    if (
+      std::abs(std::remainder(dir - path_yaw, 2.0 * M_PI)) > 0.75 * M_PI &&  // runs against the robot's path
+      std::abs(std::remainder(yaw - dir, M_PI)) <= lim &&                   // the box lies along it (either way: tracker flips)
+      std::abs(std::remainder(mdir - dir, 2.0 * M_PI)) <= lim) {            // and the car moves along it, forward
+      lane_dir = dir;
+      return ll.id();
+    }
+  }
+  return 0;
+}
 }  // namespace
+
+// NERO_CRUISE_KERB_ONCOMING="max_deg,v_min" (kerbcruise 2026-11-27, KERBCRUISE-1123, 23 Nov 15:40:26.02 #7 "should have leaned right to
+// make wsy"): a vehicle that left its anchor and now KEEPS AN ONCOMING LANE is an oncoming car, not a kerb start: while its centre lies
+// in a non-route road lanelet that runs against the robot's path (> 135 deg), its box axis and its measured motion over the last 1 s
+// are both within max_deg of that lanelet's direction and it moves >= v_min m/s along it, the rule neither counts it toward a start
+// nor claims it (an ask it holds is dropped: "unask"); the stock modules judge it as every oncoming car (obstacle_cruise /
+// obstacle_stop / dynamic_obstacle_stop / obstacle_slow_down). The anchor and a start already made are kept: the moment it leaves
+// that lane or turns across it (axis or motion > max_deg off the lane, or slower than v_min) it is judged exactly as before.
+// 3ed4 stood angled (44 deg) in the oncoming lane's far edge at the left row's mouth, so its anchor passed the kerb test; it then
+// drove out along 1009523 toward the robot (yaw 7-16 deg off the lane, 1.5-2.1 m/s): start + confirm + ask 1.50 -> 0 km/h, a firm
+// brake and a 7 s stand. A pull-out / reverse-out across the robot's way, or into the robot's own lane (a route lanelet), never keeps
+// an oncoming lane and starts as before. max_deg 30 = upstream dynamic_obstacle_avoidance's max_oncoming_object_angle (0.523 rad).
+// Unset = the car.
+struct KerbOncoming
+{
+  bool on{false};
+  double max_deg{30.0};
+  double v_min{0.5};
+};
+const KerbOncoming & kerb_oncoming()
+{
+  static const KerbOncoming p = [] {
+    KerbOncoming r;
+    if (const char * e = std::getenv("NERO_CRUISE_KERB_ONCOMING")) {
+      r.on = std::sscanf(e, "%lf,%lf", &r.max_deg, &r.v_min) >= 1 && r.max_deg > 0.0;
+      std::fprintf(
+        stderr, "[NERO_CRUISE_KERB_ONCOMING] %s: a moved vehicle keeping an oncoming lane (axis and motion within %.0f deg, >= %.2f m/s) "
+        "is no kerb start\n", r.on ? "on" : "off (not understood)", r.max_deg, r.v_min);
+    }
+    return r;
+  }();
+  return p;
+}
 
 // NERO_CRUISE_KERB_TOWARD=1 (parkrow 2026-11-26, KERBJUMP-1126, 26 Nov 15:44:10.69): a vehicle standing across the robot's way
 // (its axis >= 45 deg to the path: parked perpendicular / crosswise, its own motion is sideways to the path) starts only when its
@@ -415,6 +492,15 @@ void nero_kerb(
       tr.h.pop_front();
     }
     const auto & H = tr.h;
+    // NERO_CRUISE_KERB_DEBUG=3 (kerbcruise): the gate that stops a vehicle within 50 m, once per objects message
+    const bool dbg3 = P.debug_level >= 3 && std::hypot(x - ex, y - ey) < 50.0;
+    const auto gate3 = [&](const char * g, const double band) {
+      if (dbg3) {
+        RCLCPP_INFO(
+          logger, "[NERO_KERB3] %s gate %s anchor %d ayaw %.0f kerb %d band %.2f yaw %.0f v %.2f st %d", id.substr(0, 8).c_str(), g,
+          tr.a.has_value(), tr.a ? tr.a->yaw * 180.0 / M_PI : 0.0, tr.a ? tr.a->kerb : -2, band, yaw * 180.0 / M_PI, vx, tr.st.has_value());
+      }
+    };
     // 1. standing anchor
     {
       static thread_local std::vector<const Sample *> win;  // reused buffers (no allocation per object per cycle)
@@ -492,6 +578,7 @@ void nero_kerb(
       }
     }
     if (!tr.a || t - tr.a->t_conf > kTKeep) {
+      gate3("anchor", -1.0);
       continue;
     }
     auto & A = *tr.a;
@@ -500,6 +587,7 @@ void nero_kerb(
       // too far to be beside the band within kAlongMax (exact: the path distance is >= the straight one): skip the projections
       const double reach = kAlongMax + rear + l / 2.0 + P.d_side + ew / 2.0 + std::hypot(l, w) / 2.0 + std::abs(d_e) + 1.0;
       if (std::hypot(x - ex, y - ey) > reach) {
+        gate3("reach", -1.0);
         continue;
       }
     }
@@ -508,6 +596,7 @@ void nero_kerb(
       // the same tests as below, decided from the centre before the corners (exact: every corner lies within half the box diagonal
       // of the centre, and a box across the path has its centre within that of it)
       if (s_o - s_e >= kAlongMax || s_o - s_e + l / 2.0 <= -rear || std::abs(d_o) - std::hypot(l, w) / 2.0 - ew / 2.0 > P.d_side) {
+        gate3("centre", -1.0);
         continue;
       }
     }
@@ -538,12 +627,14 @@ void nero_kerb(
         continue;
       }
     } else if (!(0.0 < dband && dband <= P.d_side && front_along > -rear && s_o - s_e < kAlongMax)) {
+      gate3("band", dband);
       continue;
     }
     if (A.kerb < 0) {
       A.kerb = (!planner_data->route_handler || at_kerb(*planner_data->route_handler, A)) ? 1 : 0;
     }
     if (A.kerb == 0) {
+      gate3("kerb", dband);
       continue;
     }
     // 3. start: both ends away from the anchor, rigid sustained motion
@@ -621,7 +712,37 @@ void nero_kerb(
         id.substr(0, 8).c_str(), dband, front_along, A.kerb, dfr, dbk, thr, rigid, h5 != nullptr, h10 != nullptr, age,
         std::abs(l - A.l), frozen, vpos, tr.cnt);
     }
+    // NERO_CRUISE_KERB_ONCOMING (see kerb_oncoming): judged only for a vehicle that would count toward a start or holds one
+    int64_t onc_ll = 0;
+    if (kerb_oncoming().on && planner_data->route_handler && (ok || tr.st)) {
+      const Sample * m10 = sample_ago(H, t, 1.0, 0.15);
+      if (m10) {
+        const double mdt = std::max(t - m10->t, 1e-3);
+        const double mv = std::hypot(x - m10->x, y - m10->y) / mdt;
+        double lane_dir = 0.0;
+        onc_ll = oncoming_lane(
+          *planner_data->route_handler, x, y, yaw, std::atan2(y - m10->y, x - m10->x), mv, path_yaw, kerb_oncoming().max_deg,
+          kerb_oncoming().v_min, lane_dir);
+        if (onc_ll != 0) {
+          static std::map<std::string, double> last_onc;
+          double & lo = last_onc[id];
+          if (t - lo > 2.0 || (tr.st && tr.st->ask >= 0.0)) {
+            lo = t;
+            std::snprintf(
+              buf, sizeof(buf), "lane %ld dir %.0f axis %.0f motion %.0f v %.2f band %.2f along %.1f d %.2f/%.2f: keeps an oncoming "
+              "lane, %s", static_cast<long>(onc_ll), lane_dir * 180.0 / M_PI, yaw * 180.0 / M_PI,
+              std::atan2(y - m10->y, x - m10->x) * 180.0 / M_PI, mv, dband, s_o - s_e, dfr, dbk,
+              tr.st ? (tr.st->ask >= 0.0 ? "unask" : "no claim") : "no start");
+            log_event(id, "oncoming", buf);
+          }
+        }
+      }
+    }
     if (!tr.st) {
+      if (onc_ll != 0) {
+        tr.cnt = 0;
+        continue;
+      }
       tr.cnt = ok ? tr.cnt + 1 : 0;
       if (tr.cnt < kNStart) {
         continue;
@@ -650,6 +771,10 @@ void nero_kerb(
       }
     } else {
       st.still = 0.0;
+    }
+    if (onc_ll != 0) {  // NERO_CRUISE_KERB_ONCOMING: it keeps an oncoming lane: no confirm, no claim this cycle (the start stays)
+      st.ask = -1.0;
+      continue;
     }
     // 4. evidence level
     const double net = st.dir * (dfr + dbk) / 2.0;

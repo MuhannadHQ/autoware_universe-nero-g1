@@ -18,6 +18,8 @@
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
 #include "autoware/object_recognition_utils/predicted_path_utils.hpp"
 #include "autoware/signal_processing/lowpass_filter_1d.hpp"
+#include "autoware/motion_utils/trajectory/interpolation.hpp"
+#include "autoware/motion_utils/trajectory/trajectory.hpp"
 #include "autoware_utils/geometry/boost_polygon_utils.hpp"
 
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
@@ -29,10 +31,14 @@
 #include <boost/geometry/algorithms/difference.hpp>
 #include <boost/geometry/algorithms/union.hpp>
 
+#include <lanelet2_core/geometry/LineString.h>
 #include <lanelet2_core/geometry/Point.h>
 #include <lanelet2_core/geometry/Polygon.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <string>
@@ -100,11 +106,99 @@ void appendExtractedPolygonMarker(
   marker_array.markers.push_back(marker);
 }
 
+// NERO_DOA_PATH_LEAN="margin_m[,shift_tol_m[,ramp_s]]" (kerbcruise 2026-11-27, KERBCRUISE-1123): this module (launched by kerbcruise for slow
+// oncoming vehicles: "should have leaned right to make wsy", 23 Nov 15:40 #7) leans the robot inside its own lane. Upstream leans by CUTTING
+// THE DRIVABLE AREA on the vehicle's side; on nero-g0-002 (0.82 m wide, path_optimizer soft collision constraints + its outside-drivable-area
+// stop) a cut that tightens faster than the robot follows gives a stop at the cut (kc_1540 fast, 1127-160536: stop 0.2 m ahead, cmd -3.4).
+// With this switch a vehicle target is not cut out of the drivable area: the module SHIFTS ITS OUTPUT PATH by the lean the guarded cut would
+// demand (vehicle half width - the cut's inner offset, <= max_lat_offset_to_avoid), ramped in over ramp_s x the closing speed (>= 8 m) before
+// the vehicle's avoid range and out over ramp_s x the robot's speed (>= 5 m) after it (smoothstep; leans to both sides cancel), as static
+// avoidance leans for parked cars; the drivable area stays the previous modules'. Two guards, both needed on nero-g0-002:
+//  (a) one lean at a time: where the input path is already shifted from the lane centre (reference path) by > shift_tol between the robot and
+//      the vehicle's far end (static_obstacle_avoidance, lane change, side shift move the robot), no cut: the cut is measured from the INPUT
+//      path, so it stacked on static avoidance's own 0.80 m shift for the same car and left a 0.69-0.76 m corridor -> path_optimizer's
+//      stop at the drivable-area edge, cmd -3.4 (kc_1540 over1, 1127-155120);
+//  (b) room: the lean never takes the body closer than margin_m to its own lane's other bound (the input path's lanelets between the robot
+//      and the vehicle's far end): cap = min(max_lat_offset_to_avoid, room - vehicle half width - margin_m), no cut when the cap is < 0.05.
+// Logs [NERO_DOA] rows (lean / guard / path lean) at most once per second per vehicle. Unset = the module registers nothing (inert).
+struct NeroLeanGuard
+{
+  bool on{false};
+  double margin{0.3};
+  double shift_tol{0.05};
+  double ramp_s{2.0};
+};
+const NeroLeanGuard & nero_lean_guard()
+{
+  static const NeroLeanGuard g = [] {
+    NeroLeanGuard r;
+    if (const char * e = std::getenv("NERO_DOA_PATH_LEAN")) {
+      r.on = std::sscanf(e, "%lf,%lf,%lf", &r.margin, &r.shift_tol, &r.ramp_s) >= 1;
+    }
+    return r;
+  }();
+  return g;
+}
+// NERO_DOA_PATH_LEAN: where each vehicle's lean ends (its avoid range's far end, a world point), to ease the lean out after the vehicle passed
+struct NeroLeanEnd
+{
+  double lean;
+  bool right;
+  geometry_msgs::msg::Point end;
+  double d_out;
+  double t;
+  bool guarded{false};  // a guard dropped it (another module shifts / no room): the memory goes, never stacks on that shift
+};
+std::unordered_map<std::string, NeroLeanEnd> & nero_lean_ends()
+{
+  static std::unordered_map<std::string, NeroLeanEnd> m;
+  return m;
+}
+
+// cumulative arc lengths of a path, and the (arc length, signed lateral offset + left) of a point on it: the nearest segment, no path copy
+// (motion_utils' point versions copy the path per call: nero_lint)
+template <class Pts>
+std::vector<double> nero_cum(const Pts & pts)
+{
+  std::vector<double> c(pts.size(), 0.0);
+  for (size_t i = 1; i < pts.size(); ++i) {
+    c[i] = c[i - 1] + autoware_utils::calc_distance2d(pts[i - 1], pts[i]);
+  }
+  return c;
+}
+template <class Pts>
+std::pair<double, double> nero_project(const Pts & pts, const std::vector<double> & cum, const geometry_msgs::msg::Point & q)
+{
+  double best = std::numeric_limits<double>::max(), bs = 0.0, bl = 0.0;
+  for (size_t i = 0; i + 1 < pts.size(); ++i) {
+    const auto a = autoware_utils::get_point(pts[i]);
+    const auto b = autoware_utils::get_point(pts[i + 1]);
+    const double dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+    if (l2 < 1e-12) {
+      continue;
+    }
+    const double u = std::clamp(((q.x - a.x) * dx + (q.y - a.y) * dy) / l2, 0.0, 1.0);
+    const double d = std::hypot(q.x - (a.x + u * dx), q.y - (a.y + u * dy));
+    if (d < best) {
+      best = d;
+      bs = cum[i] + u * std::sqrt(l2);
+      bl = std::copysign(d, dx * (q.y - a.y) - dy * (q.x - a.x));
+    }
+  }
+  return {bs, bl};
+}
+
+double nero_smoothstep(const double u)
+{
+  const double x = std::clamp(u, 0.0, 1.0);
+  return x * x * (3.0 - 2.0 * x);
+}
+
 bool isEndPointsConnected(
   const lanelet::ConstLanelet & left_lane, const lanelet::ConstLanelet & right_lane)
 {
-  const auto & left_back_point_2d = right_lane.leftBound2d().back().basicPoint();
-  const auto & right_back_point_2d = left_lane.rightBound2d().back().basicPoint();
+  const auto left_back_point_2d = right_lane.leftBound2d().back().basicPoint();  // upstream #11925 (no dangling reference)
+  const auto right_back_point_2d = left_lane.rightBound2d().back().basicPoint();
 
   constexpr double epsilon = 1e-5;
   return (right_back_point_2d - left_back_point_2d).norm() < epsilon;
@@ -318,6 +412,44 @@ size_t getNearestIndexFromSegmentIndex(
   }
   return seg_idx + 1;
 }
+
+// NERO_DOA_PATH_LEAN (kerbcruise): could upstream's 1.b velocity and 1.c crossing checks keep this (regulated, moving) object? Evaluated at
+// every index upstream's obj_idx can take (the nearest path point and its two neighbours: findNearestSegmentIndex gives n-1 or n,
+// getNearestIndexFromSegmentIndex seg or seg + 1), on the path itself (no copy): false only when upstream rejects it for sure
+bool nero_may_register(
+  const std::vector<PathPointWithLaneId> & path, const PredictedObject & obj, const double v_norm, const double min_v,
+  const double max_v, const double max_ang_over, const double max_ang_onc, const double min_v_over, const double min_v_onc)
+{
+  if (path.size() < 2) {
+    return true;
+  }
+  const auto & p = obj.kinematics.initial_pose_with_covariance.pose;
+  size_t n = 0;
+  double best = std::numeric_limits<double>::max();
+  for (size_t i = 0; i < path.size(); ++i) {
+    const auto & q = path[i].point.pose.position;
+    const double d = (q.x - p.position.x) * (q.x - p.position.x) + (q.y - p.position.y) * (q.y - p.position.y);
+    if (d < best) {
+      best = d;
+      n = i;
+    }
+  }
+  for (size_t k = (n == 0 ? 0 : n - 1); k <= std::min(n + 1, path.size() - 1); ++k) {
+    const auto [tan, nor] = projectObstacleVelocityToTrajectory(path, obj, k);
+    (void)nor;
+    if (std::abs(tan) < min_v || max_v < std::abs(tan)) {
+      continue;
+    }
+    const double ang = calcDiffAngleAgainstPath(path, p, k);
+    const double max_ang = 0.0 <= tan ? max_ang_over : max_ang_onc;
+    const double min_vc = 0.0 <= tan ? min_v_over : min_v_onc;
+    if (min_vc < v_norm && max_ang < std::abs(ang) && max_ang < M_PI - std::abs(ang)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 }  // namespace
 
 DynamicObstacleAvoidanceModule::DynamicObstacleAvoidanceModule(
@@ -338,6 +470,9 @@ DynamicObstacleAvoidanceModule::DynamicObstacleAvoidanceModule(
 bool DynamicObstacleAvoidanceModule::isExecutionRequested() const
 {
   RCLCPP_DEBUG(getLogger(), "DYNAMIC AVOIDANCE isExecutionRequested.");
+  if (nero_lean_guard().on && getCurrentStatus() != ModuleStatus::RUNNING && target_objects_.empty()) {
+    return false;  // NERO (kerbcruise): upstream's answer below without its path copy
+  }
 
   const auto input_path = getPreviousModuleOutput().path;
   if (input_path.points.size() < 2) {
@@ -371,6 +506,48 @@ void DynamicObstacleAvoidanceModule::updateData()
 
   info_marker_.markers.clear();
   debug_marker_.markers.clear();
+
+  // NERO (kerbcruise): on nero-g0-002 this module is launched only for NERO_DOA_PATH_LEAN; without the switch it registers nothing and is never
+  // requested (unset = the car as before the launch, the rollback is the switch)
+  if (!nero_lean_guard().on) {
+    target_objects_.clear();
+    return;
+  }
+  // NERO_DOA_PATH_LEAN: nothing can become a target this cycle (not running, nothing remembered by the target manager, no object of an
+  // avoided type that could pass upstream's own 1.a-1.c checks): upstream's cycle would register nothing and change nothing, so skip
+  // its fixed work (two path copies, the lateral feasible paths, the manager)
+  if (getCurrentStatus() != ModuleStatus::RUNNING && target_objects_manager_.empty()) {
+    const auto & path = getPreviousModuleOutput().path.points;
+    bool any = false;
+    for (const auto & o : planner_data_->dynamic_object->objects) {
+      if (o.classification.empty()) {
+        continue;
+      }
+      const auto type = getObjectType(o.classification.front().label);
+      if (type == ObjectType::UNREGULATED) {
+        any = true;  // pedestrian-type targets: upstream's path, no shortcut
+        break;
+      }
+      if (type != ObjectType::REGULATED || o.kinematics.predicted_paths.empty()) {
+        continue;
+      }
+      const double v = std::hypot(
+        o.kinematics.initial_twist_with_covariance.twist.linear.x, o.kinematics.initial_twist_with_covariance.twist.linear.y);
+      if (
+        v >= parameters_->min_obstacle_vel &&
+        nero_may_register(
+          path, o, v, parameters_->min_obstacle_vel, parameters_->max_obstacle_vel,
+          parameters_->max_overtaking_crossing_object_angle, parameters_->max_oncoming_crossing_object_angle,
+          parameters_->min_overtaking_crossing_object_vel, parameters_->min_oncoming_crossing_object_vel)) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) {
+      target_objects_.clear();
+      return;
+    }
+  }
 
   const auto prev_objects = target_objects_manager_.getValidObjects();
   target_objects_manager_.initialize();
@@ -407,14 +584,79 @@ BehaviorModuleOutput DynamicObstacleAvoidanceModule::plan()
     throw std::runtime_error("input path is empty");
   }
 
-  const auto ego_path_reserve_poly = calcEgoPathReservePoly(input_path);
+  // NERO (kerbcruise): the reserve polygon is used only by UNREGULATED (pedestrian) targets: computed only then (upstream computed it every
+  // cycle, ~0.5 ms, and it was the SIGSEGV site of 1127-153331)
+  std::optional<EgoPathReservePoly> ego_path_reserve_poly_opt;
 
   // create obstacles to avoid (= extract from the drivable area)
   std::vector<DrivableAreaInfo::Obstacle> obstacles_for_drivable_area;
+  // NERO_DOA_PATH_LEAN: per path point, the lean to the right (vehicles on the left) and to the left (vehicles on the right)
+  const bool nero_path_lean = nero_lean_guard().on;
+  std::vector<double> lean_right, lean_left, path_s;
+  if (nero_path_lean) {
+    lean_right.assign(input_path.points.size(), 0.0);
+    lean_left.assign(input_path.points.size(), 0.0);
+    path_s = nero_cum(input_path.points);
+  }
+  // the return: a vehicle stops being a target once its far end is behind the robot; its lean keeps easing out from where its avoid range
+  // ended (world point), over d_out of the robot's travel, instead of the path stepping back to the centre
+  auto & nero_ends = nero_lean_ends();
+  std::unordered_map<std::string, bool> nero_seen;
   for (const auto & object : target_objects_) {
+    if (nero_path_lean && getObjectType(object.label) == ObjectType::REGULATED) {
+      if (!object.lon_offset_to_avoid || !object.lat_offset_to_avoid || input_path.points.size() < 2) {
+        continue;
+      }
+      const double half = planner_data_->parameters.vehicle_width / 2.0;
+      const double inner = object.lat_offset_to_avoid->min_value;  // the cut's inner offset from the input path (+ left)
+      const double lean = std::clamp(
+        object.is_collision_left ? half - inner : half + inner, 0.0, parameters_->max_lat_offset_to_avoid);
+      if (lean < 0.02) {
+        continue;
+      }
+      const double s_obj = nero_project(input_path.points, path_s, object.pose.position).first;
+      const double s0 = s_obj + object.lon_offset_to_avoid->min_value;
+      const double s1 = s_obj + object.lon_offset_to_avoid->max_value;
+      const double v_ego = std::max(getEgoSpeed(), 0.0);
+      const double d_in = std::max(8.0, nero_lean_guard().ramp_s * (v_ego + std::abs(object.vel)));
+      const double d_out = std::max(5.0, nero_lean_guard().ramp_s * v_ego);
+      auto & prof = object.is_collision_left ? lean_right : lean_left;
+      nero_seen[object.uuid] = true;
+      nero_ends[object.uuid] = NeroLeanEnd{
+        lean, object.is_collision_left,
+        autoware::motion_utils::calcInterpolatedPose(input_path.points, std::clamp(s1, 0.0, path_s.back())).position,
+        d_out, clock_->now().seconds(), false};
+      for (size_t i = 0; i < prof.size(); ++i) {
+        const double q = path_s[i];
+        double f = 0.0;
+        if (q < s0) {
+          f = nero_smoothstep((q - (s0 - d_in)) / d_in);
+        } else if (q <= s1) {
+          f = 1.0;
+        } else {
+          f = 1.0 - nero_smoothstep((q - s1) / d_out);
+        }
+        prof[i] = std::max(prof[i], lean * f);
+      }
+      static std::unordered_map<std::string, double> last_pl;
+      const double now = clock_->now().seconds();
+      double & l = last_pl[object.uuid];
+      if (now - l >= 1.0) {
+        l = now;
+        const double s_ego = nero_project(input_path.points, path_s, getEgoPose().position).first;
+        RCLCPP_INFO(
+          getLogger(), "[NERO_DOA] %s path lean %.2f m to the %s over %.1f>%.1f m ahead (ramp in %.1f m, out %.1f m), v %.2f m/s",
+          object.uuid.substr(0, 8).c_str(), lean, object.is_collision_left ? "right" : "left", s0 - s_ego, s1 - s_ego, d_in, d_out,
+          object.vel);
+      }
+      continue;  // no drivable-area cut for a vehicle under NERO_DOA_PATH_LEAN
+    }
     const auto obstacle_poly = [&]() {
       if (getObjectType(object.label) == ObjectType::UNREGULATED) {
-        return calcPredictedPathBasedDynamicObstaclePolygon(object, ego_path_reserve_poly);
+        if (!ego_path_reserve_poly_opt) {
+          ego_path_reserve_poly_opt.emplace(calcEgoPathReservePoly(input_path));
+        }
+        return calcPredictedPathBasedDynamicObstaclePolygon(object, *ego_path_reserve_poly_opt);
       }
 
       if (parameters_->polygon_generation_method == PolygonGenerationMethod::EGO_PATH_BASE) {
@@ -450,8 +692,56 @@ BehaviorModuleOutput DynamicObstacleAvoidanceModule::plan()
   current_drivable_area_info.enable_expanding_hatched_road_markings =
     parameters_->use_hatched_road_markings;
 
+  if (nero_path_lean && input_path.points.size() >= 2) {  // returns of vehicles no longer targets
+    const double now = clock_->now().seconds();
+    const double s_ego = nero_project(input_path.points, path_s, getEgoPose().position).first;
+    const auto & ref_points = getPreviousModuleOutput().reference_path.points;
+    // another module shifts the input path at the robot (its offset from the lane centre there): one lean at a time, no eased return on top
+    const bool shifted_here =
+      !nero_ends.empty() && ref_points.size() >= 2 &&
+      std::abs(nero_project(
+                 ref_points, nero_cum(ref_points),
+                 autoware::motion_utils::calcInterpolatedPose(input_path.points, std::clamp(s_ego, 0.0, path_s.back())).position)
+                 .second) > nero_lean_guard().shift_tol;
+    for (auto it = nero_ends.begin(); it != nero_ends.end();) {
+      const auto & e = it->second;
+      if (nero_seen.count(it->first)) {
+        ++it;
+        continue;
+      }
+      const double s_end = nero_project(input_path.points, path_s, e.end).first;
+      // gone: guarded (another module shifts here / no room), fully eased out, too old, or dropped before it passed (> 0.5 s: not a
+      // one-cycle flicker of the target filters)
+      if (
+        e.guarded || shifted_here || s_ego - s_end > e.d_out + 1.0 || now - e.t > 30.0 || (s_end > s_ego && now - e.t > 0.5)) {
+        it = nero_ends.erase(it);
+        continue;
+      }
+      auto & prof = e.right ? lean_right : lean_left;
+      for (size_t i = 0; i < prof.size(); ++i) {
+        const double f = path_s[i] <= s_end ? 1.0 : 1.0 - nero_smoothstep((path_s[i] - s_end) / e.d_out);
+        prof[i] = std::max(prof[i], e.lean * f);
+      }
+      ++it;
+    }
+  }
+
   BehaviorModuleOutput output;
   output.path = input_path;
+  if (nero_path_lean) {  // NERO_DOA_PATH_LEAN: the lean as a lateral shift of the path (+ left)
+    bool any = false;
+    for (size_t i = 0; i < output.path.points.size(); ++i) {
+      const double o = lean_left[i] - lean_right[i];
+      if (std::abs(o) > 1e-4) {
+        any = true;
+        auto & p = output.path.points[i].point.pose;
+        p = autoware_utils::calc_offset_pose(p, 0.0, o, 0.0);
+      }
+    }
+    if (any) {
+      autoware::motion_utils::insertOrientation(output.path.points, true);
+    }
+  }
   output.drivable_area_info = utils::combineDrivableAreaInfo(
     current_drivable_area_info, getPreviousModuleOutput().drivable_area_info);
   output.reference_path = getPreviousModuleOutput().reference_path;
@@ -514,6 +804,29 @@ void DynamicObstacleAvoidanceModule::registerRegulatedObjects(
   const auto & predicted_objects = planner_data_->dynamic_object->objects;
 
   for (const auto & predicted_object : predicted_objects) {
+    // NERO_DOA_PATH_LEAN (kerbcruise): the cheap checks first (the same targets: |tangent speed| <= speed), and no object without a
+    // predicted path (upstream dereferences max_element of an empty list); upstream copied every object's path and searched the whole
+    // input path before them, every cycle, for every object (f24_road: 371)
+    if (nero_lean_guard().on) {
+      const double v_norm = std::hypot(
+        predicted_object.kinematics.initial_twist_with_covariance.twist.linear.x,
+        predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y);
+      if (
+        predicted_object.classification.empty() || predicted_object.kinematics.predicted_paths.empty() ||
+        getObjectType(predicted_object.classification.front().label) != ObjectType::REGULATED ||
+        v_norm < parameters_->min_obstacle_vel) {
+        continue;
+      }
+      // then upstream's own 1.b / 1.c (the same calls on the same inputs, at every index upstream can pick), before its per-object
+      // allocations below (the uuid string, a full copy of the previous object, the predicted path copy): with oncoming-only params every
+      // same-direction mover stops here
+      if (!nero_may_register(
+            input_path.points, predicted_object, v_norm, parameters_->min_obstacle_vel, parameters_->max_obstacle_vel,
+            parameters_->max_overtaking_crossing_object_angle, parameters_->max_oncoming_crossing_object_angle,
+            parameters_->min_overtaking_crossing_object_vel, parameters_->min_oncoming_crossing_object_vel)) {
+        continue;
+      }
+    }
     const auto obj_uuid = autoware_utils::to_hex_string(predicted_object.object_id);
     const auto & obj_pose = predicted_object.kinematics.initial_pose_with_covariance.pose;
     const double obj_vel_norm = std::hypot(
@@ -609,6 +922,12 @@ void DynamicObstacleAvoidanceModule::registerUnregulatedObjects(
   const auto & predicted_objects = planner_data_->dynamic_object->objects;
 
   for (const auto & predicted_object : predicted_objects) {
+    if (  // NERO_DOA_PATH_LEAN (kerbcruise): the label check first, no object without a predicted path (see registerRegulatedObjects)
+      nero_lean_guard().on &&
+      (predicted_object.classification.empty() || predicted_object.kinematics.predicted_paths.empty() ||
+       getObjectType(predicted_object.classification.front().label) != ObjectType::UNREGULATED)) {
+      continue;
+    }
     const auto obj_uuid = autoware_utils::to_hex_string(predicted_object.object_id);
     const auto & obj_pose = predicted_object.kinematics.initial_pose_with_covariance.pose;
     const double obj_vel_norm = std::hypot(
@@ -684,6 +1003,7 @@ void DynamicObstacleAvoidanceModule::determineWhetherToAvoidAgainstRegulatedObje
   const std::vector<DynamicAvoidanceObject> & prev_objects)
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
+  std::vector<double> nero_in_cum, nero_ref_cum;  // NERO_DOA_PATH_LEAN: arc lengths, filled at the first guarded object of this cycle
 
   const auto & input_path = getPreviousModuleOutput().path;
   const auto input_points = toGeometryPoints(input_path.points);  // for efficient computation
@@ -823,6 +1143,70 @@ void DynamicObstacleAvoidanceModule::determineWhetherToAvoidAgainstRegulatedObje
       continue;
     }
 
+    // NERO_DOA_PATH_LEAN (see nero_lean_guard): one lean at a time + room inside the own lane
+    double lean_cap = parameters_->max_lat_offset_to_avoid;
+    if (nero_lean_guard().on) {
+      static std::unordered_map<std::string, double> last_log;
+      const double now = clock_->now().seconds();
+      char gbuf[300];
+      const auto log_once = [&]() {
+        double & l = last_log[obj_uuid];
+        if (now - l >= 1.0) {
+          l = now;
+          RCLCPP_INFO(getLogger(), "[NERO_DOA] %s %s", obj_uuid.substr(0, 8).c_str(), gbuf);
+        }
+      };
+      const auto & ref_points = getPreviousModuleOutput().reference_path.points;
+      if (nero_in_cum.empty()) {  // once per cycle (the input path and the lane centre)
+        nero_in_cum = nero_cum(input_path.points);
+        nero_ref_cum = nero_cum(ref_points);
+      }
+      const size_t ego_idx = planner_data_->findEgoIndex(input_path.points);
+      const double far_lon = lat_lon_offset.max_lon_offset;
+      double max_shift = 0.0, min_room = std::numeric_limits<double>::max();
+      const auto & rh = planner_data_->route_handler;
+      for (size_t i = ego_idx; i < input_path.points.size(); ++i) {
+        const auto & pp = input_path.points.at(i);
+        const double lon = nero_in_cum[i] - nero_in_cum[lat_lon_offset.nearest_idx];
+        if (lon > far_lon + 1.0) {
+          break;
+        }
+        if (ref_points.size() >= 2) {
+          max_shift =
+            std::max(max_shift, std::abs(nero_project(ref_points, nero_ref_cum, pp.point.pose.position).second));
+        }
+        if (!pp.lane_ids.empty()) {
+          const auto ll = rh->getLaneletsFromId(pp.lane_ids.front());
+          const lanelet::BasicPoint2d q(pp.point.pose.position.x, pp.point.pose.position.y);
+          const double d = is_collision_left ? lanelet::geometry::distance2d(ll.rightBound2d(), q)
+                                             : lanelet::geometry::distance2d(ll.leftBound2d(), q);
+          min_room = std::min(min_room, d);
+        }
+      }
+      if (max_shift > nero_lean_guard().shift_tol) {
+        if (const auto it = nero_lean_ends().find(obj_uuid); it != nero_lean_ends().end()) {
+          it->second.guarded = true;
+        }
+        std::snprintf(
+          gbuf, sizeof(gbuf), "guard: the path is already shifted %.2f m from the lane centre here (another module): no lean", max_shift);
+        log_once();
+        continue;
+      }
+      if (min_room < std::numeric_limits<double>::max()) {
+        lean_cap = std::min(lean_cap, min_room - planner_data_->parameters.vehicle_width / 2.0 - nero_lean_guard().margin);
+      }
+      if (lean_cap < 0.05) {
+        if (const auto it = nero_lean_ends().find(obj_uuid); it != nero_lean_ends().end()) {
+          it->second.guarded = true;
+        }
+        std::snprintf(
+          gbuf, sizeof(gbuf), "guard: %.2f m to the own lane's %s bound leaves no lean (margin %.2f): no lean", min_room,
+          is_collision_left ? "right" : "left", nero_lean_guard().margin);
+        log_once();
+        continue;
+      }
+    }
+
     // 2.h. calculate longitudinal and lateral offset to avoid to generate object polygon by
     // "ego_path_base"
     const auto obj_points = autoware_utils::to_polygon2d(object.pose, object.shape);
@@ -831,7 +1215,7 @@ void DynamicObstacleAvoidanceModule::determineWhetherToAvoidAgainstRegulatedObje
       time_while_collision);
     const auto lat_offset_to_avoid = calcMinMaxLateralOffsetToAvoidRegulatedObject(
       ref_points_for_obj_poly, obj_points, object.pose.position, object.vel, is_collision_left,
-      object.lat_vel, prev_object);
+      object.lat_vel, prev_object, lean_cap);
 
     if (!lat_offset_to_avoid) {
       RCLCPP_INFO_EXPRESSION(
@@ -842,6 +1226,19 @@ void DynamicObstacleAvoidanceModule::determineWhetherToAvoidAgainstRegulatedObje
       continue;
     }
 
+    if (nero_lean_guard().on) {
+      static std::unordered_map<std::string, double> last_lean;
+      const double now = clock_->now().seconds();
+      double & l = last_lean[obj_uuid];
+      if (now - l >= 1.0) {
+        l = now;
+        RCLCPP_INFO(
+          getLogger(),
+          "[NERO_DOA] %s lean: %s side, v %.2f m/s, cut %.2f m from the path (cap %.2f), ttc %.1f s, %.1f m ahead",
+          obj_uuid.substr(0, 8).c_str(), is_collision_left ? "left" : "right", object.vel, lat_offset_to_avoid->min_value,
+          lean_cap, time_to_collision, signed_dist_ego_to_obj);
+      }
+    }
     const bool should_be_avoided = true;
     target_objects_manager_.updateObjectVariables(
       obj_uuid, lon_offset_to_avoid, *lat_offset_to_avoid, is_collision_left, should_be_avoided,
@@ -1460,7 +1857,7 @@ DynamicObstacleAvoidanceModule::calcMinMaxLateralOffsetToAvoidRegulatedObject(
   const std::vector<geometry_msgs::msg::Pose> & ref_points_for_obj_poly,
   const Polygon2d & obj_points, const geometry_msgs::msg::Point & obj_pos, const double obj_vel,
   const bool is_collision_left, const double obj_normal_vel,
-  const std::optional<DynamicAvoidanceObject> & prev_object) const
+  const std::optional<DynamicAvoidanceObject> & prev_object, const double max_lat_offset_to_avoid) const
 {
   const bool enable_lowpass_filter = [&]() {
     if (
@@ -1520,7 +1917,7 @@ DynamicObstacleAvoidanceModule::calcMinMaxLateralOffsetToAvoidRegulatedObject(
       (parameters_->lat_offset_from_obstacle + lat_abs_offset_to_shift) *
         (is_collision_left ? 1.0 : -1.0);
     const double min_bound_lat_abs_offset_limit =
-      planner_data_->parameters.vehicle_width / 2.0 - parameters_->max_lat_offset_to_avoid;
+      planner_data_->parameters.vehicle_width / 2.0 - max_lat_offset_to_avoid;  // the parameter unless NERO_DOA_PATH_LEAN caps it
 
     if (is_collision_left) {
       return std::max(raw_min_bound_lat_offset, min_bound_lat_abs_offset_limit);
@@ -1929,8 +2326,8 @@ DynamicObstacleAvoidanceModule::calcEgoPathReservePoly(const PathWithLaneId & eg
 
     autoware_utils::MultiPolygon2d output_poly;
     boost::geometry::union_(path_poly, steer_poly, output_poly);
-    if (output_poly.size() != 1) {
-      assert(false);
+    if (output_poly.empty()) {  // NERO (kerbcruise): a degenerate buffer (half width < max_lat_offset_to_avoid) gave no polygon: SIGSEGV
+      return autoware_utils::Polygon2d{};
     }
     return output_poly[0];
   };
