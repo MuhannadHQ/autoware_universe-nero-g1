@@ -135,6 +135,8 @@ ElasticBandSmoother::ElasticBandSmoother(const rclcpp::NodeOptions & node_option
             f.behavior == autoware_internal_planning_msgs::msg::PlanningFactor::SHIFT_LEFT ||
             f.behavior == autoware_internal_planning_msgs::msg::PlanningFactor::SHIFT_RIGHT) {
             nero_sp_shift_stamp_ = now();
+            nero_sp_shift_dir_ =
+              f.behavior == autoware_internal_planning_msgs::msg::PlanningFactor::SHIFT_LEFT ? 1 : -1;
             return;
           }
         }
@@ -143,6 +145,12 @@ ElasticBandSmoother::ElasticBandSmoother(const rclcpp::NodeOptions & node_option
   std::fprintf(
     stderr, "[NERO_EB_ROUTE_START_FIX] %s (%.1f m, only a join turning >= %.1f deg within its first 3 m)\n",
     nero_fix_m_ > 0.0 ? "on" : "off", nero_fix_m_, nero_fix_min_turn_deg_);
+  // routestart 2026-11-28 (parked_ahead_8): NERO_EB_ROUTE_START_AIM=1 - the route-start fix acts only on a turn that bleeds off the robot's
+  // aim at the lane: its first 3 m turn AGAINST the side start_planner shifts the robot to (REOFF: right of the lane, SHIFT_LEFT, aimed 33 deg
+  // at it, the arc turns right). A turn the same way as the shift is another module's swerve stacked on the join (static avoidance round a
+  // car parked ahead: joinrest_1128 kept it unsmoothed, steer 0.121 -> 0.211 rad): smoothed as stock. Unset = joinrest_1128.
+  if (const char * a = std::getenv("NERO_EB_ROUTE_START_AIM"); a && *a && std::string(a) != "0") nero_fix_aim_ = nero_fix_m_ > 0.0;
+  std::fprintf(stderr, "[NERO_EB_ROUTE_START_AIM] %s\n", nero_fix_aim_ ? "on: the fix only on a turn against start_planner's shift" : "off");
 
   // reset planners
   initializePlanning();
@@ -306,8 +314,18 @@ std::optional<geometry_msgs::msg::Point> ElasticBandSmoother::neroRouteStartFixU
     const auto p0 = autoware::motion_utils::calcLongitudinalOffsetPose(input_traj_points, 0, std::max(0.0, s_start));
     const auto p3 = autoware::motion_utils::calcLongitudinalOffsetPose(input_traj_points, 0, std::max(0.0, s_start) + 3.0);
     if (!p0 || !p3) return std::nullopt;
-    const double turn = std::abs(autoware_utils::normalize_radian(tf2::getYaw(p3->orientation) - tf2::getYaw(p0->orientation)));
+    const double signed_turn =
+      autoware_utils::normalize_radian(tf2::getYaw(p3->orientation) - tf2::getYaw(p0->orientation));
+    const double turn = std::abs(signed_turn);
     if (turn < nero_fix_min_turn_deg_ * M_PI / 180.0) return std::nullopt;
+    // routestart: NERO_EB_ROUTE_START_AIM - only a turn against start_planner's shift (bleeding off the robot's aim at the lane)
+    if (nero_fix_aim_ && (nero_sp_shift_dir_ == 0 || signed_turn * nero_sp_shift_dir_ > 0.0)) {
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "[NERO_EB_ROUTE_START_AIM] the first 3 m turn %.1f deg the way start_planner shifts (%s): smoothed as stock", signed_turn * 180.0 / M_PI,
+        nero_sp_shift_dir_ > 0 ? "left" : (nero_sp_shift_dir_ < 0 ? "right" : "unknown"));
+      return std::nullopt;
+    }
   }
   const auto p = autoware::motion_utils::calcLongitudinalOffsetPoint(input_traj_points, 0, s_end);
   if (!p) return std::nullopt;

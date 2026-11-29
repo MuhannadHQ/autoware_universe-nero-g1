@@ -119,6 +119,9 @@ private:
   // only while start_planner shifts (its planning factor SHIFT_LEFT / SHIFT_RIGHT, fresh): its join from the robot is the input path
   rclcpp::Subscription<autoware_internal_planning_msgs::msg::PlanningFactorArray>::SharedPtr nero_sp_sub_;
   rclcpp::Time nero_sp_shift_stamp_{0, 0, RCL_ROS_TIME};
+  // routestart (2026-11-28): NERO_EB_ROUTE_START_AIM=1 - the side start_planner shifts the robot to (+1 left / -1 right, 0 unknown)
+  int nero_sp_shift_dir_{0};
+  bool nero_fix_aim_{false};
   std::optional<geometry_msgs::msg::Point> neroRouteStartFixUntil(
     const std::vector<TrajectoryPoint> & input_traj_points, const geometry_msgs::msg::Pose & ego_pose);
 
