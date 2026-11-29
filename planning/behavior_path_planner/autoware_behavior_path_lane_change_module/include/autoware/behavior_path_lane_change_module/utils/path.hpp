@@ -16,9 +16,11 @@
 
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/path.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/nero_tail_lazy.hpp"  // NERO_LC_TAIL_LAZY (lcjitter)
 
 #include <autoware/behavior_path_planner_common/utils/utils.hpp>
 
+#include <string>
 #include <vector>
 
 namespace autoware::behavior_path_planner::utils::lane_change
@@ -161,6 +163,30 @@ void append_target_ref_to_candidate(LaneChangePath & frenet_candidate, const dou
 // NERO_LC_WAIT_FAST (nero_wait_fast.hpp): the target-lane reference of a frenet candidate the search keeps (get_candidate_path leaves
 // it out of the candidate's group copy in that mode); a no-op otherwise
 void nero_fill_frenet_ref(LaneChangePath & candidate_path, const TrajectoryGroup & trajectory_group);
+
+// NERO_LC_TAIL_LAZY (utils/nero_tail_lazy.hpp; design and proof: /work/ahmed/lcjitter/research/fable/TAIL.md)
+// get_candidate_path (path-shifter variant) without the target-lane tail: the candidate's paths hold the base candidate's
+// points up to a cut at least `tail_margin` metres of target-lane reference past the lane-changing end (info.head), bit for
+// bit; or, where that cannot be guaranteed (info.why), the base candidate itself. Throws what get_candidate_path throws.
+LaneChangePath nero_lazy_candidate_path(
+  const CommonDataPtr & common_data_ptr, const LaneChangePhaseMetrics & prep_metric,
+  const LaneChangePhaseMetrics & lc_metric, const PathWithLaneId & prep_segment,
+  const std::vector<std::vector<int64_t>> & sorted_lane_ids, const double shift_length, const double tail_margin,
+  nero_tail_lazy::Info & info);
+// the tail appended (no-op unless info.head): the candidate is then the base candidate
+void nero_lazy_append_tail(LaneChangePath & candidate_path, nero_tail_lazy::Info & info);
+// true when every point the cut candidate lacks, and its last info.guard points, are farther from q than sqrt(d2) (a
+// nearest-point search for q over the whole candidate then ends where it ends on the cut one, before the guard points)
+bool nero_lazy_tail_farther(
+  const nero_tail_lazy::Info & info, const geometry_msgs::msg::Point & q, const double d2);
+// path_footprint_exceeds_target_lane_bound for a candidate built the lazy way (cut or with its tail): its own points up to
+// the cut tested as the base tests them, the tail's verdict from the centerline's shared flags
+bool nero_lazy_exceeds_bound(
+  const CommonDataPtr & common_data_ptr, const LaneChangePath & candidate_path, const nero_tail_lazy::Info & info,
+  const autoware::vehicle_info_utils::VehicleInfo & ego_info);
+// check mode: the first difference between the base candidate and the lazy one (bit for bit; the shift line's random id
+// aside); with head_only the lazy candidate's points are compared with the base's first ones. Empty = identical.
+std::string nero_lazy_diff(const LaneChangePath & base, const LaneChangePath & lazy, const bool head_only);
 }  // namespace autoware::behavior_path_planner::utils::lane_change
 
 #endif  // AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__UTILS__PATH_HPP_

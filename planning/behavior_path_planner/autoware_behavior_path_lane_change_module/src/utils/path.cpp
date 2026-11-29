@@ -15,6 +15,7 @@
 #include "autoware/behavior_path_lane_change_module/utils/path.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/nero_geom_fast.hpp"  // NERO_LC_GEOM_FAST (gapperf_1117)
 #include "autoware/behavior_path_lane_change_module/utils/nero_wait_fast.hpp"  // NERO_LC_WAIT_FAST (lcwaitcost)
+#include "autoware/behavior_path_lane_change_module/utils/nero_tail_lazy.hpp"  // NERO_LC_TAIL_LAZY (lcjitter)
 
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/calculation.hpp"
@@ -22,6 +23,7 @@
 #include "autoware/behavior_path_planner_common/utils/path_utils.hpp"
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
 
+#include <autoware/motion_utils/resample/resample.hpp>  // NERO_LC_TAIL_LAZY
 #include <autoware/motion_utils/trajectory/path_shift.hpp>
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware_frenet_planner/frenet_planner.hpp>
@@ -42,7 +44,11 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <sstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -90,7 +96,7 @@ struct NeroArcEntry
 {
   uint64_t gen{0};
   std::vector<int64_t> ids;
-  std::array<uint64_t, 3> key{};
+  std::array<uint64_t, 7> key{};  // lcjitter: position AND orientation (lanelet2's getClosestLanelet breaks distance ties by yaw)
   lanelet::ArcCoordinates arc{};
 };
 struct NeroClEntry
@@ -121,9 +127,12 @@ lanelet::ArcCoordinates nero_arc_on(const lanelet::ConstLanelets & lanes, const 
   if (mode <= 0) return lanelet::utils::getArcCoordinates(lanes, pose);
   auto & st = nero_wait_fast::stats();
   ++st.arc_calls;
-  // getArcCoordinates reads the pose's position only
-  const double v[3] = {pose.position.x, pose.position.y, pose.position.z};
-  std::array<uint64_t, 3> key{};
+  // lcjitter 2026-11-28: keyed on the whole pose: getArcCoordinates -> getClosestLanelet breaks a distance tie between lanelets by the
+  // pose's yaw (lcwaitcost keyed the position only and built the target lanelet's front / back poses without their yaw: c01_uturnq check
+  // 1128-015914 "arc to target lanelet 6696 mismatch 8")
+  const double v[7] = {pose.position.x,    pose.position.y,    pose.position.z,   pose.orientation.x,
+                       pose.orientation.y, pose.orientation.z, pose.orientation.w};
+  std::array<uint64_t, 7> key{};
   std::memcpy(key.data(), v, sizeof(v));
   static thread_local std::vector<NeroArcEntry> memo;
   const uint64_t gen = nero_wait_fast::generation();
@@ -599,14 +608,9 @@ bool get_prepare_segment(
     }
     const auto & tl = target_lanes.front();
     const auto cl = tl.centerline().basicLineString();
-    Pose front_pose;
-    front_pose.position.x = cl.front().x();
-    front_pose.position.y = cl.front().y();
-    front_pose.position.z = cl.front().z();
-    Pose back_pose;
-    back_pose.position.x = cl.back().x();
-    back_pose.position.y = cl.back().y();
-    back_pose.position.z = cl.back().z();
+    // lcjitter 2026-11-28: the same poses as the base (with the lane's yaw at that point: getClosestLanelet breaks ties by it)
+    const Pose front_pose = autoware::behavior_path_planner::utils::to_geom_msg_pose(cl.front(), tl);
+    const Pose back_pose = autoware::behavior_path_planner::utils::to_geom_msg_pose(cl.back(), tl);
     const double arc_pose = nero_arc_on(current_lanes, lc_start_pose).length;
     const double arc_front = nero_arc_on(current_lanes, front_pose).length;
     const double arc_back = nero_arc_on(current_lanes, back_pose).length;
@@ -763,6 +767,852 @@ LaneChangePath construct_candidate_path(
   return candidate_path;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// NERO_LC_TAIL_LAZY (utils/nero_tail_lazy.hpp; every reader, bound and proof: /work/ahmed/lcjitter/research/fable/TAIL.md)
+//
+// The base candidate = prepare segment + PathShifter(resamplePathWithSpline(centerline, interval, keep input points,
+// section [0, lane-changing length])). Past the lane-changing length the resampled reference holds exactly the
+// centerline's own points ("knots": the input points the 0.2 m rule keeps), each evaluated on its own (Akima / linear /
+// zero-order hold are computed per query), the PathShifter leaves them unshifted, and the lane-id pass gives each its own
+// ids back. So the points of a candidate past its lane-changing end do not depend on the candidate: they are
+// motion_utils::resamplePath(centerline, knots) from some knot on (the "canon" of the centerline, below).
+// A candidate is built from a centerline cut 3 points past its last knot (Akima's value in a segment reads 3 knots on
+// each side) with the same functions (motion_utils::resamplePath, PathShifter, combinePath); its points before the last
+// are the base's. Whatever cannot be guaranteed cheaply sends the candidate to the base builder.
+namespace nero_tail_lazy
+{
+struct PosKey
+{
+  uint64_t x{0}, y{0};
+  uint32_t idx{0};
+};
+struct Canon
+{
+  // identity: the target lanes, the centerline's arc range, the centerline's content
+  std::vector<int64_t> ids;
+  std::array<uint64_t, 2> key{};
+  std::shared_ptr<const PathWithLaneId> cl;
+  uint64_t gen{0};               // the search that last confirmed the content
+  const void * cl_ptr{nullptr};  // that search's centerline object
+  bool regular{false};           // false: candidates on this centerline are built the base way (why)
+  const char * why{""};
+  double cl_len{0.0};          // calcArcLength of the centerline
+  std::vector<double> s_vec;   // arc length of every centerline point
+  std::vector<double> s_in;    // the knots: the arc lengths resamplePathWithSpline keeps of the input points
+  std::vector<size_t> in_idx;  // their centerline indices
+  PathWithLaneId canon;        // motion_utils::resamplePath(centerline, knots): one point per knot, with the orientations
+                               // PathShifter::generate leaves (insertOrientation)
+  bool same_stage{true};       // those are the resampled orientations, bit for bit
+  std::vector<double> bx0, bx1, by0, by1;  // the box of the knots' positions from each knot to the last
+  std::vector<PosKey> pos;                 // the knots' positions, sorted (exact lookups)
+  PathWithLaneId trunc;                    // the centerline's first points (grown on demand)
+  // footprint-vs-target-bound: is a knot at or after j beyond the bound
+  bool bound_valid{false};
+  int bound_gf{0};
+  int bound_dir{0};
+  uint64_t bound_gen{0};
+  std::shared_ptr<const nero_geom_fast::Bound> bound_obj;
+  double bound_veh[3]{0.0, 0.0, 0.0};
+  std::vector<char> bound_any_from;
+};
+}  // namespace nero_tail_lazy
+
+namespace
+{
+constexpr size_t kTailGuard = 2;      // the cut candidate's last points that nearest searches must not reach
+constexpr size_t kTailMinKnots = 12;  // a shorter tail is not worth cutting
+
+inline uint64_t tl_bits(const double v)
+{
+  uint64_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  return u;
+}
+
+// the first differing field of two path points ("" = bit-identical)
+const char * tl_point_diff(const PathPointWithLaneId & a, const PathPointWithLaneId & b)
+{
+  const auto & p = a.point;
+  const auto & q = b.point;
+  const double u[3] = {p.pose.position.x, p.pose.position.y, p.pose.position.z};
+  const double w[3] = {q.pose.position.x, q.pose.position.y, q.pose.position.z};
+  if (std::memcmp(u, w, sizeof(u)) != 0) return "position";
+  const double o[4] = {p.pose.orientation.x, p.pose.orientation.y, p.pose.orientation.z, p.pose.orientation.w};
+  const double r[4] = {q.pose.orientation.x, q.pose.orientation.y, q.pose.orientation.z, q.pose.orientation.w};
+  if (std::memcmp(o, r, sizeof(o)) != 0) return "orientation";
+  const float f[3] = {p.longitudinal_velocity_mps, p.lateral_velocity_mps, p.heading_rate_rps};
+  const float g[3] = {q.longitudinal_velocity_mps, q.lateral_velocity_mps, q.heading_rate_rps};
+  if (std::memcmp(f, g, sizeof(f)) != 0) return "velocity";
+  if (p.is_final != q.is_final) return "is_final";
+  if (a.lane_ids != b.lane_ids) return "lane_ids";
+  return "";
+}
+bool tl_same_point(const PathPointWithLaneId & a, const PathPointWithLaneId & b)
+{
+  return tl_point_diff(a, b)[0] == '\0';
+}
+bool tl_same_frame(const PathWithLaneId & a, const PathWithLaneId & b)
+{
+  if (
+    a.header.frame_id != b.header.frame_id || a.header.stamp.sec != b.header.stamp.sec ||
+    a.header.stamp.nanosec != b.header.stamp.nanosec || a.left_bound.size() != b.left_bound.size() ||
+    a.right_bound.size() != b.right_bound.size()) {
+    return false;
+  }
+  const auto same = [](const auto & x, const auto & y) {
+    for (size_t i = 0; i < x.size(); ++i) {
+      const double u[3] = {x[i].x, x[i].y, x[i].z};
+      const double w[3] = {y[i].x, y[i].y, y[i].z};
+      if (std::memcmp(u, w, sizeof(u)) != 0) return false;
+    }
+    return true;
+  };
+  return same(a.left_bound, b.left_bound) && same(a.right_bound, b.right_bound);
+}
+bool tl_same_path(const PathWithLaneId & a, const PathWithLaneId & b)
+{
+  if (!tl_same_frame(a, b) || a.points.size() != b.points.size()) return false;
+  for (size_t i = 0; i < a.points.size(); ++i) {
+    if (!tl_same_point(a.points[i], b.points[i])) return false;
+  }
+  return true;
+}
+
+// the canon of a centerline; regular = every assumption the lazy builder makes about resamplePathWithSpline on it holds
+void tl_build_canon(nero_tail_lazy::Canon & c)
+{
+  NERO_TAIL_PROF(canon)
+  c.regular = false;
+  c.why = "";
+  c.s_vec.clear();
+  c.s_in.clear();
+  c.in_idx.clear();
+  c.canon = PathWithLaneId{};
+  c.bx0.clear();
+  c.bx1.clear();
+  c.by0.clear();
+  c.by1.clear();
+  c.pos.clear();
+  c.trunc = PathWithLaneId{};
+  c.bound_valid = false;
+  c.bound_obj.reset();
+  c.bound_any_from.clear();
+
+  const auto & pts = c.cl->points;
+  const size_t n = pts.size();
+  c.cl_len = autoware::motion_utils::calcArcLength(pts);
+  if (n < 8) {
+    c.why = "few centerline points";
+    return;
+  }
+  // resamplePathWithSpline's stop-point branch (calcDistanceToForwardStopPoint: the first |v| < 1e-3) is not taken
+  constexpr double stop_epsilon = 1e-3;
+  for (size_t i = 0; i < n; ++i) {
+    if (std::fabs(pts[i].point.longitudinal_velocity_mps) < stop_epsilon) {
+      c.why = "a stop point on the centerline";
+      return;
+    }
+  }
+  // arc lengths: resamplePathWithSpline's (calcSignedArcLengthPartialSum) and resamplePath's (ds + back) are the same sums;
+  // no two points closer than 1 mm (no overlap removal in resamplePoseVector, no validate_points_duplication failure)
+  c.s_vec = autoware::motion_utils::calcSignedArcLengthPartialSum(pts, 0, n);
+  if (c.s_vec.size() != n) {
+    c.why = "arc sums";
+    return;
+  }
+  double acc = 0.0;
+  for (size_t i = 1; i < n; ++i) {
+    const double ds =
+      autoware_utils::calc_distance2d(pts[i - 1].point.pose.position, pts[i].point.pose.position);
+    if (!(ds >= 1e-3)) {
+      c.why = "centerline points closer than 1 mm";
+      return;
+    }
+    acc = ds + acc;
+    if (tl_bits(acc) != tl_bits(c.s_vec[i])) {
+      c.why = "arc sums differ";
+      return;
+    }
+  }
+  // the knots: resamplePathWithSpline's s_in with keep_input_points (a point's arc is kept unless a kept one is within
+  // 0.2 m; the arcs increase, so the nearest kept one is the last)
+  for (size_t i = 0; i < n; ++i) {
+    const double s = c.s_vec[i];
+    for (size_t k = 0; k < pts[i].lane_ids.size(); ++k) {
+      if (c.s_in.empty() || !(std::abs(c.s_in.back() - s) < 0.2)) {
+        c.s_in.push_back(s);
+        c.in_idx.push_back(i);
+      }
+    }
+  }
+  const size_t m = c.s_in.size();
+  if (m < 8 || c.in_idx.front() != 0) {
+    c.why = "few knots";
+    return;
+  }
+  // motion_utils::resamplePath's pass over the input points with two or more lane ids changes nothing when such a point's
+  // arc length (calcSignedArcLength(points, 0, i): the same running sum as s_vec, checked on the last point) is itself a
+  // resampling arc length
+  if (tl_bits(c.cl_len) != tl_bits(c.s_vec.back())) {
+    c.why = "arc sums differ";
+    return;
+  }
+  {
+    size_t k = 0;
+    for (size_t i = 0; i < n; ++i) {
+      while (k < m && c.in_idx[k] < i) ++k;
+      if (pts[i].lane_ids.size() >= 2 && !(k < m && c.in_idx[k] == i)) {
+        c.why = "a centerline point with two lane ids is not a knot";
+        return;
+      }
+    }
+  }
+  // resamplePath's range checks, and the forward direction resamplePoseVector reads off the first two points
+  if (!(c.cl_len >= c.s_in.back()) || !(acc >= c.s_in.back())) {
+    c.why = "resampling range";
+    return;
+  }
+  if (!autoware_utils::is_driving_forward(pts[0].point.pose, pts[1].point.pose)) {
+    c.why = "centerline not forward";
+    return;
+  }
+  try {
+    c.canon = autoware::motion_utils::resamplePath(*c.cl, c.s_in);
+  } catch (const std::exception &) {
+    c.why = "resampling the knots threw";
+    return;
+  }
+  if (c.canon.points.size() != m) {
+    c.why = "resampling the knots failed";
+    return;
+  }
+  for (size_t k = 0; k < m; ++k) {
+    if (!(autoware_utils::calc_distance2d(
+            c.canon.points[k].point.pose.position, pts[c.in_idx[k]].point.pose.position) < 1e-6)) {
+      c.why = "a knot off the centerline";
+      return;
+    }
+  }
+  // PathShifter::generate and combinePath remove no knot: removeOverlapPoints' test on consecutive knots (1e-8 per
+  // axis), removeFirstInvalidOrientationPoints on the resampled orientations (generate's first pass), insertOrientation
+  // (the orientations generate leaves; the knots are stored with them), and the pass after it when they differ at all
+  for (size_t k = 1; k < m; ++k) {
+    const auto & a = c.canon.points[k - 1].point.pose.position;
+    const auto & b = c.canon.points[k].point.pose.position;
+    constexpr double eps = 1.0E-08;
+    if (std::abs(a.x - b.x) < eps && std::abs(a.y - b.y) < eps) {
+      c.why = "overlapping knots";
+      return;
+    }
+  }
+  auto c2 = c.canon.points;
+  autoware::motion_utils::removeFirstInvalidOrientationPoints(c2);
+  if (c2.size() != m) {
+    c.why = "a knot with an invalid orientation";
+    return;
+  }
+  autoware::motion_utils::insertOrientation(c2, true);
+  c.same_stage = true;
+  for (size_t k = 0; k < m && c.same_stage; ++k) {
+    const auto & a = c2[k].point.pose.orientation;
+    const auto & b = c.canon.points[k].point.pose.orientation;
+    const double u[4] = {a.x, a.y, a.z, a.w};
+    const double w[4] = {b.x, b.y, b.z, b.w};
+    c.same_stage = std::memcmp(u, w, sizeof(u)) == 0;
+  }
+  if (!c.same_stage) {
+    auto c3 = c2;
+    autoware::motion_utils::removeFirstInvalidOrientationPoints(c3);
+    if (c3.size() != m) {
+      c.why = "a knot with an invalid orientation";
+      return;
+    }
+  }
+  c.canon.points = std::move(c2);
+  // no two knots at one position (the lane-id pass gives a tail point the ids of the first reference point at its position)
+  c.pos.resize(m);
+  for (size_t k = 0; k < m; ++k) {
+    const auto & p = c.canon.points[k].point.pose.position;
+    c.pos[k] = {tl_bits(p.x), tl_bits(p.y), static_cast<uint32_t>(k)};
+  }
+  std::sort(c.pos.begin(), c.pos.end(), [](const auto & a, const auto & b) {
+    return a.x != b.x ? a.x < b.x : a.y < b.y;
+  });
+  for (size_t k = 1; k < m; ++k) {
+    if (c.pos[k].x == c.pos[k - 1].x && c.pos[k].y == c.pos[k - 1].y) {
+      c.why = "two knots at one position";
+      return;
+    }
+  }
+  c.bx0.resize(m);
+  c.bx1.resize(m);
+  c.by0.resize(m);
+  c.by1.resize(m);
+  for (size_t k = m; k-- > 0;) {
+    const auto & p = c.canon.points[k].point.pose.position;
+    const bool last = k + 1 == m;
+    c.bx0[k] = last ? p.x : std::min(p.x, c.bx0[k + 1]);
+    c.bx1[k] = last ? p.x : std::max(p.x, c.bx1[k + 1]);
+    c.by0[k] = last ? p.y : std::min(p.y, c.by0[k + 1]);
+    c.by1[k] = last ? p.y : std::max(p.y, c.by1[k + 1]);
+  }
+  c.regular = true;
+}
+
+// the canon of this search's centerline: kept across searches while (lanes, arc range) and the centerline's content match
+std::shared_ptr<nero_tail_lazy::Canon> tl_canon(
+  const lanelet::ConstLanelets & lanes, const double s_start, const double s_end,
+  const std::shared_ptr<const PathWithLaneId> & cl)
+{
+  auto & st = nero_tail_lazy::stats();
+  const double v[2] = {s_start, s_end};
+  std::array<uint64_t, 2> key{};
+  std::memcpy(key.data(), v, sizeof(v));
+  const uint64_t gen = nero_wait_fast::generation();
+  static std::mutex mtx;
+  static std::vector<std::shared_ptr<nero_tail_lazy::Canon>> cache;
+  const std::lock_guard<std::mutex> lock(mtx);
+  for (size_t i = 0; i < cache.size(); ++i) {
+    auto e = cache[i];
+    if (e->key != key || !nero_same_ids(e->ids, lanes)) continue;
+    if (i > 0) {
+      cache.erase(cache.begin() + static_cast<std::ptrdiff_t>(i));
+      cache.insert(cache.begin(), e);
+    }
+    if (e->gen == gen && e->cl_ptr == static_cast<const void *>(cl.get())) return e;
+    if (tl_same_path(*e->cl, *cl)) {
+      if (e->gen != gen) {
+        ++st.canon_kept;
+        if (nero_tail_lazy::mode() == 2) {
+          // check mode: the kept canon against one built now
+          nero_tail_lazy::Canon fresh;
+          fresh.cl = cl;
+          tl_build_canon(fresh);
+          ++st.chk_canon_n;
+          bool same = fresh.regular == e->regular && fresh.s_in.size() == e->s_in.size() &&
+                      fresh.same_stage == e->same_stage && tl_same_path(fresh.canon, e->canon);
+          for (size_t k = 0; same && k < fresh.s_in.size(); ++k) {
+            same = tl_bits(fresh.s_in[k]) == tl_bits(e->s_in[k]) && fresh.in_idx[k] == e->in_idx[k];
+          }
+          if (!same) {
+            ++st.chk_canon;
+            RCLCPP_WARN(
+              rclcpp::get_logger("lane_change"),
+              "[NERO_LC_TAIL_LAZY] MISMATCH canon: kept regular %d (%zu knots), built now regular %d (%zu knots)",
+              e->regular ? 1 : 0, e->s_in.size(), fresh.regular ? 1 : 0, fresh.s_in.size());
+          }
+        }
+      }
+      e->gen = gen;
+      e->cl_ptr = cl.get();
+      e->cl = cl;
+      return e;
+    }
+    // same lanes and range, another centerline (another map): built anew
+    ++st.canon_changed;
+    e->cl = cl;
+    e->gen = gen;
+    e->cl_ptr = cl.get();
+    tl_build_canon(*e);
+    ++st.canon_built;
+    return e;
+  }
+  auto e = std::make_shared<nero_tail_lazy::Canon>();
+  e->ids = nero_lane_ids(lanes);
+  e->key = key;
+  e->cl = cl;
+  e->gen = gen;
+  e->cl_ptr = cl.get();
+  tl_build_canon(*e);
+  ++st.canon_built;
+  cache.insert(cache.begin(), e);
+  if (cache.size() > 64) cache.pop_back();
+  return e;
+}
+
+// true when every knot from j_from on is farther from q than sqrt(d2), with a margin against the last bits of the distance
+bool tl_knots_farther(
+  const nero_tail_lazy::Canon & c, const size_t j_from, const geometry_msgs::msg::Point & q, const double d2)
+{
+  const size_t m = c.canon.points.size();
+  if (j_from >= m) return true;
+  if (!(d2 >= 0.0) || !std::isfinite(d2)) return false;
+  const double need = d2 * (1.0 + 1e-9) + 1e-12;
+  const double dx = std::max({c.bx0[j_from] - q.x, 0.0, q.x - c.bx1[j_from]});
+  const double dy = std::max({c.by0[j_from] - q.y, 0.0, q.y - c.by1[j_from]});
+  if (dx * dx + dy * dy > need) return true;
+  for (size_t j = j_from; j < m; ++j) {
+    const auto & p = c.canon.points[j].point.pose.position;
+    const double ex = p.x - q.x;
+    const double ey = p.y - q.y;
+    if (!(ex * ex + ey * ey > need)) return false;
+  }
+  return true;
+}
+
+// the footprint-vs-target-bound flags of a canon's knots for this module (kept while the bound object, the side and the
+// vehicle are the same; without NERO_LC_GEOM_FAST for one search)
+const std::vector<char> & tl_bound_flags(
+  nero_tail_lazy::Canon & c, const CommonDataPtr & common_data_ptr,
+  const autoware::vehicle_info_utils::VehicleInfo & ego_info)
+{
+  using autoware::route_handler::Direction;
+  const int gf = nero_geom_fast::mode();
+  const int dir = static_cast<int>(common_data_ptr->direction);
+  const bool left = common_data_ptr->direction == Direction::LEFT;
+  const auto bound_obj =
+    (gf > 0 && common_data_ptr->direction != Direction::NONE)
+      ? nero_geom_fast::bound(common_data_ptr->lanes_ptr->target, left)
+      : nullptr;
+  const double veh[3] = {ego_info.wheel_base_m, ego_info.front_overhang_m, ego_info.vehicle_width_m};
+  const uint64_t gen = nero_wait_fast::generation();
+  const bool hit = c.bound_valid && c.bound_gf == gf && c.bound_dir == dir &&
+                   std::memcmp(veh, c.bound_veh, sizeof(veh)) == 0 &&
+                   (gf > 0 ? c.bound_obj == bound_obj : c.bound_gen == gen);
+  if (hit) return c.bound_any_from;
+  NERO_TAIL_PROF(bound_flags)
+  std::vector<char> each;
+  utils::lane_change::nero_path_footprint_exceeds_bound_range(
+    common_data_ptr, c.canon, ego_info, 0, c.canon.points.size(), &each);
+  c.bound_any_from.assign(each.size() + 1, 0);
+  for (size_t k = each.size(); k-- > 0;) {
+    c.bound_any_from[k] = (each[k] != 0 || c.bound_any_from[k + 1] != 0) ? 1 : 0;
+  }
+  c.bound_valid = true;
+  c.bound_gf = gf;
+  c.bound_dir = dir;
+  c.bound_gen = gen;
+  c.bound_obj = bound_obj;
+  std::memcpy(c.bound_veh, veh, sizeof(veh));
+  ++nero_tail_lazy::stats().bound_built;
+  return c.bound_any_from;
+}
+}  // namespace
+
+bool nero_lazy_tail_farther(
+  const nero_tail_lazy::Info & info, const geometry_msgs::msg::Point & q, const double d2)
+{
+  if (!info.canon || info.j_cut < info.guard) return false;
+  return tl_knots_farther(*info.canon, info.j_cut - info.guard, q, d2);
+}
+
+void nero_lazy_append_tail(LaneChangePath & candidate_path, nero_tail_lazy::Info & info)
+{
+  if (!info.head || !info.canon) return;
+  NERO_TAIL_PROF(append)
+  const auto & knots = info.canon->canon.points;
+  const auto first = knots.begin() + static_cast<std::ptrdiff_t>(info.j_cut);
+  auto & shifted = candidate_path.shifted_path.path.points;
+  shifted.insert(shifted.end(), first, knots.end());
+  candidate_path.shifted_path.shift_length.resize(shifted.size(), 0.0);
+  auto & points = candidate_path.path.points;
+  points.insert(points.end(), first, knots.end());
+  info.head = false;
+}
+
+bool nero_lazy_exceeds_bound(
+  const CommonDataPtr & common_data_ptr, const LaneChangePath & candidate_path, const nero_tail_lazy::Info & info,
+  const autoware::vehicle_info_utils::VehicleInfo & ego_info)
+{
+  using autoware::route_handler::Direction;
+  const auto & path = candidate_path.shifted_path.path;
+  if (common_data_ptr->direction == Direction::NONE || path.points.empty()) {
+    return false;
+  }
+  // the candidate's own points up to the cut, then the knots after it (the same poses as the base candidate's points there)
+  if (utils::lane_change::nero_path_footprint_exceeds_bound_range(
+        common_data_ptr, path, ego_info, 0, info.n_shifted_head, nullptr)) {
+    return true;
+  }
+  ++nero_tail_lazy::stats().bound_tail_calls;
+  const auto & any_from = tl_bound_flags(*info.canon, common_data_ptr, ego_info);
+  return info.j_cut < any_from.size() && any_from[info.j_cut] != 0;
+}
+
+std::string nero_lazy_diff(const LaneChangePath & base, const LaneChangePath & lazy, const bool head_only)
+{
+  char b[240];
+  const auto num = [&](const char * what, const double x, const double y) -> std::string {
+    if (tl_bits(x) == tl_bits(y)) return "";
+    std::snprintf(b, sizeof(b), "%s base %.17g lazy %.17g", what, x, y);
+    return b;
+  };
+  const auto pose = [&](const char * what, const geometry_msgs::msg::Pose & x, const geometry_msgs::msg::Pose & y) -> std::string {
+    const double u[7] = {x.position.x,    x.position.y,    x.position.z,   x.orientation.x,
+                         x.orientation.y, x.orientation.z, x.orientation.w};
+    const double w[7] = {y.position.x,    y.position.y,    y.position.z,   y.orientation.x,
+                         y.orientation.y, y.orientation.z, y.orientation.w};
+    if (std::memcmp(u, w, sizeof(u)) == 0) return "";
+    std::snprintf(
+      b, sizeof(b), "%s base (%.17g, %.17g) lazy (%.17g, %.17g)", what, x.position.x, x.position.y, y.position.x,
+      y.position.y);
+    return b;
+  };
+  const auto & i = base.info;
+  const auto & j = lazy.info;
+  std::string d;
+  const auto first = [&](std::string s) {
+    if (d.empty()) d = std::move(s);
+  };
+  first(num("info.longitudinal_acceleration.prepare", i.longitudinal_acceleration.prepare, j.longitudinal_acceleration.prepare));
+  first(num("info.longitudinal_acceleration.lane_changing", i.longitudinal_acceleration.lane_changing, j.longitudinal_acceleration.lane_changing));
+  first(num("info.velocity.prepare", i.velocity.prepare, j.velocity.prepare));
+  first(num("info.velocity.lane_changing", i.velocity.lane_changing, j.velocity.lane_changing));
+  first(num("info.duration.prepare", i.duration.prepare, j.duration.prepare));
+  first(num("info.duration.lane_changing", i.duration.lane_changing, j.duration.lane_changing));
+  first(num("info.length.prepare", i.length.prepare, j.length.prepare));
+  first(num("info.length.lane_changing", i.length.lane_changing, j.length.lane_changing));
+  first(pose("info.lane_changing_start", i.lane_changing_start, j.lane_changing_start));
+  first(pose("info.lane_changing_end", i.lane_changing_end, j.lane_changing_end));
+  first(pose("info.shift_line.start", i.shift_line.start, j.shift_line.start));
+  first(pose("info.shift_line.end", i.shift_line.end, j.shift_line.end));
+  first(num("info.shift_line.start_shift_length", i.shift_line.start_shift_length, j.shift_line.start_shift_length));
+  first(num("info.shift_line.end_shift_length", i.shift_line.end_shift_length, j.shift_line.end_shift_length));
+  first(num("info.shift_line.start_idx", static_cast<double>(i.shift_line.start_idx), static_cast<double>(j.shift_line.start_idx)));
+  first(num("info.shift_line.end_idx", static_cast<double>(i.shift_line.end_idx), static_cast<double>(j.shift_line.end_idx)));
+  first(num("info.lateral_acceleration", i.lateral_acceleration, j.lateral_acceleration));
+  first(num("info.terminal_lane_changing_velocity", i.terminal_lane_changing_velocity, j.terminal_lane_changing_velocity));
+  if (!d.empty()) return d;
+  if (base.type != lazy.type) return "type";
+  const auto points = [&](const char * what, const PathWithLaneId & x, const PathWithLaneId & y) -> std::string {
+    if (!tl_same_frame(x, y)) return std::string(what) + " header / bounds";
+    if (head_only ? y.points.size() > x.points.size() : y.points.size() != x.points.size()) {
+      std::snprintf(b, sizeof(b), "%s size base %zu lazy %zu", what, x.points.size(), y.points.size());
+      return b;
+    }
+    for (size_t k = 0; k < y.points.size(); ++k) {
+      const char * f = tl_point_diff(x.points[k], y.points[k]);
+      if (f[0] == '\0') continue;
+      const auto & p = x.points[k].point;
+      const auto & q = y.points[k].point;
+      std::snprintf(
+        b, sizeof(b), "%s[%zu of %zu / %zu] %s: base (%.17g, %.17g, v %.9g, %zu ids) lazy (%.17g, %.17g, v %.9g, %zu ids)",
+        what, k, x.points.size(), y.points.size(), f, p.pose.position.x, p.pose.position.y,
+        static_cast<double>(p.longitudinal_velocity_mps), x.points[k].lane_ids.size(), q.pose.position.x,
+        q.pose.position.y, static_cast<double>(q.longitudinal_velocity_mps), y.points[k].lane_ids.size());
+      return b;
+    }
+    return "";
+  };
+  first(points("path.points", base.path, lazy.path));
+  first(points("shifted_path.path.points", base.shifted_path.path, lazy.shifted_path.path));
+  if (!d.empty()) return d;
+  const auto & sx = base.shifted_path.shift_length;
+  const auto & sy = lazy.shifted_path.shift_length;
+  if (head_only ? sy.size() > sx.size() : sy.size() != sx.size()) {
+    std::snprintf(b, sizeof(b), "shift_length size base %zu lazy %zu", sx.size(), sy.size());
+    return b;
+  }
+  for (size_t k = 0; k < sy.size(); ++k) {
+    if (tl_bits(sx[k]) != tl_bits(sy[k])) {
+      std::snprintf(b, sizeof(b), "shift_length[%zu] base %.17g lazy %.17g", k, sx[k], sy[k]);
+      return b;
+    }
+  }
+  return "";
+}
+
+LaneChangePath nero_lazy_candidate_path(
+  const CommonDataPtr & common_data_ptr, const LaneChangePhaseMetrics & prep_metric,
+  const LaneChangePhaseMetrics & lc_metric, const PathWithLaneId & prep_segment,
+  const std::vector<std::vector<int64_t>> & sorted_lane_ids, const double shift_length, const double tail_margin,
+  nero_tail_lazy::Info & info)
+{
+  auto & st = nero_tail_lazy::stats();
+  ++st.cands;
+  info = nero_tail_lazy::Info{};
+  const auto full = [&](const char * why, uint64_t & counter) {
+    ++counter;
+    info = nero_tail_lazy::Info{};
+    info.why = why;
+    return get_candidate_path(
+      common_data_ptr, prep_metric, lc_metric, prep_segment, sorted_lane_ids, shift_length);
+  };
+
+  // get_reference_path_from_target_lane's NERO_LC_FIX_13566 form is the one mirrored below
+  static const bool fix_13566 = [] {
+    const char * v = std::getenv("NERO_LC_FIX_13566");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  if (!fix_13566 || nero_wait_fast::mode() <= 0) return full("needs NERO_LC_FIX_13566 and NERO_LC_WAIT_FAST", st.full_other);
+
+  const auto & route_handler = *common_data_ptr->route_handler_ptr;
+  const auto & target_lanes = common_data_ptr->lanes_ptr->target;
+  const double lane_changing_length = lc_metric.length;
+  const auto resample_interval = calc_resample_interval(lane_changing_length, prep_metric.velocity);
+
+  // ---- get_candidate_path / get_reference_path_from_target_lane, in their order, up to the centerline ----
+  if (prep_segment.points.empty()) {
+    throw std::logic_error("Empty prepare segment!");
+  }
+  const auto & lc_start_pose = prep_segment.points.back().point.pose;
+
+  const auto target_lane_length = common_data_ptr->transient_data.target_lane_length;
+  const auto is_goal_in_route = common_data_ptr->lanes_ptr->target_lane_in_goal_section;
+  const auto next_lc_buffer = common_data_ptr->transient_data.next_dist_buffer.min;
+  const auto forward_path_length = common_data_ptr->bpp_param_ptr->forward_path_length;
+  NERO_TAIL_LAP_BEGIN
+  const double s_start = nero_arc_on(target_lanes, lc_start_pose).length;
+  const double s_end = std::invoke([&]() {
+    const auto dist_from_lc_start = s_start + lane_changing_length + forward_path_length;
+    if (is_goal_in_route) {
+      // the goal's arc coordinates on the target lanes: the same value for every candidate of the search (nero_arc_on:
+      // getArcCoordinates once per position and lanes)
+      const double s_goal = nero_arc_on(target_lanes, route_handler.getGoalPose()).length - next_lc_buffer;
+      return std::min(dist_from_lc_start, s_goal);
+    }
+    return std::min(dist_from_lc_start, target_lane_length - next_lc_buffer);
+  });
+  constexpr double epsilon = 1e-4;
+  if (lane_changing_length <= 0.0 || s_end - s_start + epsilon < lane_changing_length) {
+    throw std::logic_error("Empty target reference!");
+  }
+  const auto cl = nero_centerline(route_handler, target_lanes, s_start, s_end);
+  NERO_TAIL_LAP(l_prelude)
+  const auto canon = tl_canon(target_lanes, s_start, s_end, cl);
+  NERO_TAIL_LAP(l_canon)
+  // (the centerline's length is calcArcLength(cl->points), kept with the canon)
+  if (cl->points.size() < 2 || canon->cl_len + epsilon < lane_changing_length) {
+    throw std::logic_error("Empty target reference!");
+  }
+  if (!canon->regular) {
+    // said once per reason
+    static std::vector<const char *> said;
+    if (std::find(said.begin(), said.end(), canon->why) == said.end()) {
+      said.push_back(canon->why);
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_TAIL_LAZY] candidates on a target-lane centerline are built the base way: %s (first lane %ld, arc %.2f to "
+        "%.2f, %zu points)",
+        canon->why, target_lanes.empty() ? 0L : static_cast<long>(target_lanes.front().id()), s_start, s_end,
+        cl->points.size());
+    }
+    return full(canon->why, st.full_irregular);
+  }
+  if (!(resample_interval > 1e-3) || !(tail_margin >= 0.0)) return full("resample interval", st.full_other);
+  const auto & c = *canon;
+
+  // ---- where to cut ----
+  // jc0 = the first knot past the lane-changing length. The candidate is CONSTRUCTED on the reference up to knot
+  // j_build = jc0 + kTailGuard + 1: the knots jc0 .. j_build - 1 are kept (the last kTailGuard of them are the guard of the
+  // construction's nearest searches) and knot j_build is resampled only to give its predecessor its orientation.
+  // The knots j_build .. j_cut - 1 (tail_margin of reference for the safety check) come from the canon, like the tail.
+  const auto & s_in = c.s_in;
+  const size_t n_in = s_in.size();
+  const double end_s = std::min(lane_changing_length, c.s_vec.back());
+  const size_t jc0 = static_cast<size_t>(std::upper_bound(s_in.begin(), s_in.end(), end_s) - s_in.begin());
+  const size_t j1 =
+    static_cast<size_t>(std::lower_bound(s_in.begin(), s_in.end(), end_s + tail_margin) - s_in.begin());
+  const size_t j_build = jc0 + kTailGuard + 1;
+  const size_t j_cut = std::max(j1 + 1, j_build);
+  if (j_cut + kTailMinKnots > n_in || c.in_idx[j_build] + 4 > cl->points.size()) {
+    return full("short tail", st.full_short);
+  }
+
+  // ---- the target-lane reference up to knot j_build: resamplePathWithSpline's arc lengths (no stop point: the canon is
+  // regular), then motion_utils::resamplePath on the centerline's first points ----
+  const auto any_close = [](const double * first, const double * last, const double x) {
+    constexpr double eps = 0.2;
+    for (auto it = std::lower_bound(first, last, x - 0.25); it != last && *it <= x + 0.25; ++it) {
+      if (std::abs(*it - x) < eps) return true;
+    }
+    return false;
+  };
+  std::vector<double> arcs;
+  arcs.reserve(jc0 + 48 + kTailGuard + 2);
+  arcs.insert(arcs.end(), s_in.begin(), s_in.begin() + static_cast<std::ptrdiff_t>(jc0));
+  {
+    // the samples 0, interval, 2 interval, ... < end_s, then end_s, each kept unless a knot or a kept sample is within
+    // 0.2 m (the kept samples increase: they sit at arcs[jc0 ..])
+    const double * k0 = s_in.data();
+    const double * k1 = s_in.data() + n_in;
+    for (double s = 0.0; s < end_s; s += resample_interval) {
+      if (!any_close(k0, k1, s) && !any_close(arcs.data() + jc0, arcs.data() + arcs.size(), s)) arcs.push_back(s);
+    }
+    if (!any_close(k0, k1, end_s) && !any_close(arcs.data() + jc0, arcs.data() + arcs.size(), end_s)) {
+      arcs.push_back(end_s);
+    }
+  }
+  std::inplace_merge(arcs.begin(), arcs.begin() + static_cast<std::ptrdiff_t>(jc0), arcs.end());
+  const size_t n_le = arcs.size();  // the arc lengths within the lane-changing length
+  arcs.insert(
+    arcs.end(), s_in.begin() + static_cast<std::ptrdiff_t>(jc0), s_in.begin() + static_cast<std::ptrdiff_t>(j_build) + 1);
+
+  const size_t m_need = c.in_idx[j_build] + 4;
+  if (canon->trunc.points.size() < m_need) {
+    const size_t m_new = std::min(cl->points.size(), m_need + 24);
+    canon->trunc.header = cl->header;
+    canon->trunc.left_bound = cl->left_bound;
+    canon->trunc.right_bound = cl->right_bound;
+    canon->trunc.points.assign(cl->points.begin(), cl->points.begin() + static_cast<std::ptrdiff_t>(m_new));
+  }
+
+  const size_t n_ref = arcs.size();
+  if (n_ref < kTailGuard + 4) return full("short reference", st.full_short);
+  const size_t n_int = n_ref - 1 - kTailGuard;  // the points the construction's nearest searches may end on
+  const size_t j_guard = j_build - kTailGuard;
+  const auto guard_ok = [&](const size_t idx, const geometry_msgs::msg::Point & at, const geometry_msgs::msg::Point & q) {
+    return idx < n_int && tl_knots_farther(c, j_guard, q, autoware_utils::calc_squared_distance2d(at, q));
+  };
+
+  std::optional<LaneChangePath> candidate_path;
+  std::optional<double> yaw_diff_opt;
+  constexpr auto yaw_diff_th = autoware_utils::deg2rad(5.0);
+  std::string thrown;  // an exception of get_candidate_path's own, raised below as the base raises it
+  try {
+    NERO_TAIL_LAP(l_arcs)
+    const auto target_lane_reference_path = autoware::motion_utils::resamplePath(canon->trunc, arcs);
+    NERO_TAIL_LAP(l_resample)
+    if (target_lane_reference_path.points.size() != n_ref) return full("resampling", st.full_other);
+    const auto & ref_pts = target_lane_reference_path.points;
+
+    const auto lc_end_pose = std::invoke([&]() {
+      const auto dist_to_lc_start = nero_arc_on(target_lanes, lc_start_pose).length;
+      const auto dist_to_lc_end = dist_to_lc_start + lc_metric.length;
+      return route_handler.get_pose_from_2d_arc_length(target_lanes, dist_to_lc_end);
+    });
+
+    NERO_TAIL_LAP(l_endpose)
+    const auto shift_line = get_lane_changing_shift_line(
+      lc_start_pose, lc_end_pose, target_lane_reference_path, shift_length);
+    if (
+      !guard_ok(shift_line.start_idx, ref_pts[shift_line.start_idx].point.pose.position, lc_start_pose.position) ||
+      !guard_ok(shift_line.end_idx, ref_pts[shift_line.end_idx].point.pose.position, lc_end_pose.position)) {
+      return full("shift line near the tail", st.full_guard);
+    }
+
+    LaneChangeInfo lane_change_info{prep_metric, lc_metric, lc_start_pose, lc_end_pose, shift_line};
+
+    if (
+      lane_change_info.length.sum() + common_data_ptr->transient_data.next_dist_buffer.min >
+      common_data_ptr->transient_data.dist_to_terminal_end) {
+      thrown = "invalid candidate path length!";
+    } else {
+      // ---- construct_candidate_path on the cut reference ----
+      // PathShifter::generate returns early (the reference unshifted, its resampled orientations kept) for a shift line of
+      // less than two points; the canon holds the orientations generate leaves otherwise
+      if (!c.same_stage && !(shift_line.end_idx >= shift_line.start_idx + 2)) {
+        return full("unshifted with other orientations", st.full_other);
+      }
+      const auto terminal_lane_changing_velocity = lane_change_info.terminal_lane_changing_velocity;
+      NERO_TAIL_LAP(l_shiftline)
+      auto shifted_path = get_shifted_path(target_lane_reference_path, lane_change_info);
+      NERO_TAIL_LAP(l_shifter)
+      if (shifted_path.path.points.size() != n_ref || shifted_path.shift_length.size() != n_ref) {
+        return full("points removed by the path shifter", st.full_removed);
+      }
+      const auto lc_end_idx_opt = autoware::motion_utils::findNearestIndex(
+        shifted_path.path.points, lane_change_info.lane_changing_end);
+      if (!lc_end_idx_opt) return full("lane change end idx", st.full_other);
+      if (!guard_ok(
+            *lc_end_idx_opt, shifted_path.path.points[*lc_end_idx_opt].point.pose.position,
+            lane_change_info.lane_changing_end.position)) {
+        return full("lane-changing end near the tail", st.full_guard);
+      }
+
+      std::vector<int64_t> prev_ids;
+      std::vector<int64_t> prev_sorted_ids;
+      for (size_t i = 0; i < shifted_path.path.points.size(); ++i) {
+        auto & point = shifted_path.path.points.at(i);
+        if (i < *lc_end_idx_opt) {
+          const auto & current_ids = point.lane_ids;
+          point.lane_ids =
+            replace_with_sorted_ids(current_ids, sorted_lane_ids, prev_ids, prev_sorted_ids);
+          point.point.longitudinal_velocity_mps = std::min(
+            point.point.longitudinal_velocity_mps, static_cast<float>(terminal_lane_changing_velocity));
+          continue;
+        }
+        const int nero_gf = nero_geom_fast::mode();
+        std::optional<size_t> nearest_idx;
+        if (nero_gf == 0) {
+          nearest_idx = autoware::motion_utils::findNearestIndex(ref_pts, point.point.pose);
+        } else {
+          nearest_idx = autoware::motion_utils::findNearestIndex(ref_pts, point.point.pose.position);
+          if (nero_gf == 2) {
+            nearest_idx = autoware::motion_utils::findNearestIndex(ref_pts, point.point.pose);
+          }
+        }
+        if (!nearest_idx) return full("nearest reference point", st.full_other);
+        // a shifted point (before the shift line's end): the nearest reference point must not be in the tail; an
+        // unshifted one is its own reference point (distance 0: the first such index, the same on the whole reference)
+        if (
+          i < shift_line.end_idx &&
+          !guard_ok(*nearest_idx, ref_pts[*nearest_idx].point.pose.position, point.point.pose.position)) {
+          return full("lane ids near the tail", st.full_guard);
+        }
+        point.lane_ids = ref_pts.at(*nearest_idx).lane_ids;
+      }
+
+      // a reference point within the lane-changing length at the exact position of a later knot would give that knot its
+      // lane ids on the whole reference
+      for (size_t i = 0; i < n_le; ++i) {
+        const auto & p = ref_pts[i].point.pose.position;
+        const nero_tail_lazy::PosKey k{tl_bits(p.x), tl_bits(p.y), 0};
+        const auto it = std::lower_bound(c.pos.begin(), c.pos.end(), k, [](const auto & a, const auto & b) {
+          return a.x != b.x ? a.x < b.x : a.y < b.y;
+        });
+        if (it != c.pos.end() && it->x == k.x && it->y == k.y && it->idx >= jc0) {
+          return full("a reference point on a tail knot", st.full_guard);
+        }
+      }
+
+      NERO_TAIL_LAP(l_ids)
+      yaw_diff_opt = exceed_yaw_threshold(prep_segment, shifted_path.path, yaw_diff_th);
+      if (!yaw_diff_opt) {
+        // the last point is the cut's (its orientation copies its predecessor's): dropped
+        shifted_path.path.points.pop_back();
+        shifted_path.shift_length.pop_back();
+        auto path = utils::combinePath(prep_segment, shifted_path.path);
+
+        // the last kTailGuard points of both paths are the knots before j_build, as the canon holds them
+        auto & sp = shifted_path.path.points;
+        auto & pp = path.points;
+        if (sp.size() != n_ref - 1 || pp.size() < kTailGuard + 2) return full("cut", st.full_other);
+        for (size_t g = 1; g <= kTailGuard; ++g) {
+          const auto & knot = c.canon.points[j_build - g];
+          if (!tl_same_point(sp[sp.size() - g], knot) || !tl_same_point(pp[pp.size() - g], knot)) {
+            return full("the knots before the cut differ", st.full_guard);
+          }
+        }
+        // the knots up to the safety check's cut, from the canon (as the tail later)
+        if (j_cut > j_build) {
+          const auto first = c.canon.points.begin() + static_cast<std::ptrdiff_t>(j_build);
+          const auto last = c.canon.points.begin() + static_cast<std::ptrdiff_t>(j_cut);
+          sp.insert(sp.end(), first, last);
+          shifted_path.shift_length.resize(sp.size(), 0.0);
+          pp.insert(pp.end(), first, last);
+        }
+        candidate_path.emplace(LaneChangePath{
+          lane_change_info, std::move(path), std::move(shifted_path), TrajectoryGroup{}, PathType::ConstantJerk});
+        NERO_TAIL_LAP(l_combine)
+      }
+    }
+  } catch (const std::exception &) {
+    // whatever it was, the base builder raises it (or not) on the whole reference
+    return full("exception", st.full_other);
+  }
+
+  if (!thrown.empty()) {
+    throw std::logic_error(thrown);
+  }
+  if (yaw_diff_opt) {
+    std::stringstream err_msg;
+    err_msg << "Excessive yaw difference " << yaw_diff_opt.value() << " which exceeds the "
+            << yaw_diff_th << " radian threshold.";
+    throw std::logic_error(err_msg.str());
+  }
+  if (!candidate_path) return full("no candidate", st.full_other);
+
+  ++st.heads;
+  info.head = true;
+  info.canon = canon;
+  info.j_cut = j_cut;
+  info.guard = kTailGuard;
+  info.n_shifted_head = candidate_path->shifted_path.path.points.size();
+  info.n_path_head = candidate_path->path.points.size();
+  return std::move(*candidate_path);
+}
+
 namespace
 {
 // NERO_LC_FRENET_REF_MEMO (bppstall job 2026-11-03, QUEUE TRJ2: 11-02 13:27:50-59 the robot stood at the 153664 lane-change
@@ -785,6 +1635,44 @@ int nero_frenet_ref_memo_mode()
     return r;
   }();
   return m;
+}
+
+// NERO_LC_FRENET_DIST_MEMO (lcjitter 2026-11-28, LCWAITCOST2-1127): in generate_frenet_candidates every prepare metric computed the
+// distance from its lane-changing start to the target lanes' terminal (calc_dist_from_pose_to_terminal_end: closest lanelet + arc
+// coordinates + the lanes' length) and, with NERO_LC_FRENET_ROOM, the start's arc length on the target lanes again (getArcCoordinates)
+// and the goal's: 2.5 ms of the 5.5 ms generation per creeping cycle (research timers, no load). They depend only on that start pose
+// (the target lanes, the route and the goal are the same for the whole call), and the prepare segments end on path points, so many
+// metrics share a bit-identical start pose (as NERO_LC_FRENET_REF_MEMO uses). Shared within one call (nothing kept across cycles):
+// the same numbers by construction. 0 / unset = the base; 1 = share; 2 = check (recompute every reuse, compare bit for bit, count).
+int nero_frenet_dist_memo_mode()
+{
+  static const int m = [] {
+    const char * v = std::getenv("NERO_LC_FRENET_DIST_MEMO");
+    const int r = v ? std::atoi(v) : 0;
+    if (r > 0) {
+      std::fprintf(stderr, "[NERO_LC_FRENET_DIST_MEMO] %d (1: share the terminal distance / arc length per start pose, 2: check)\n", r);
+    }
+    return r;
+  }();
+  return m;
+}
+struct NeroDistMemoStats
+{
+  uint64_t calls{0}, metrics{0}, computed{0}, shared{0}, checked{0}, mismatch{0};
+  ~NeroDistMemoStats()
+  {
+    if (calls > 0) {
+      std::fprintf(
+        stderr, "[NERO_LC_FRENET_DIST_MEMO] total: %lu searches, %lu metrics, computed %lu, shared %lu, checked %lu, mismatches %lu\n",
+        static_cast<unsigned long>(calls), static_cast<unsigned long>(metrics), static_cast<unsigned long>(computed),
+        static_cast<unsigned long>(shared), static_cast<unsigned long>(checked), static_cast<unsigned long>(mismatch));
+    }
+  }
+};
+NeroDistMemoStats & nero_dist_memo_stats()
+{
+  static NeroDistMemoStats s;
+  return s;
 }
 
 struct NeroFrenetRef
@@ -845,6 +1733,25 @@ std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
   // NERO_LC_FRENET_REF_MEMO: the target references of this call, by (start pose, length cap)
   const int nero_ref_memo = nero_frenet_ref_memo_mode();
   std::vector<std::shared_ptr<NeroFrenetRef>> nero_refs;
+  // NERO_LC_FRENET_DIST_MEMO: per bit-identical start pose: the terminal distance and the start's arc length on the target lanes;
+  // the goal's arc length once per call
+  const int nero_dist_memo = nero_frenet_dist_memo_mode();
+  struct NeroDistEntry
+  {
+    std::array<uint64_t, 8> key{};
+    double term{0.0};
+    double s_start{0.0};
+    bool has_s{false};
+  };
+  std::vector<NeroDistEntry> nero_dists;
+  std::optional<double> nero_s_goal;
+  if (nero_dist_memo > 0 && ++nero_dist_memo_stats().calls % 300 == 0) {
+    const auto & st = nero_dist_memo_stats();
+    std::fprintf(
+      stderr, "[NERO_LC_FRENET_DIST_MEMO] %lu searches, %lu metrics, computed %lu, shared %lu, checked %lu, mismatches %lu\n",
+      static_cast<unsigned long>(st.calls), static_cast<unsigned long>(st.metrics), static_cast<unsigned long>(st.computed),
+      static_cast<unsigned long>(st.shared), static_cast<unsigned long>(st.checked), static_cast<unsigned long>(st.mismatch));
+  }
   size_t nero_ref_hits = 0;
   size_t nero_ref_mismatch = 0;
 
@@ -863,9 +1770,34 @@ std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
     }
     const auto lc_start_pose = prepare_segment.points.back().point.pose;
 
+    NeroDistEntry * nero_de = nullptr;
+    if (nero_dist_memo > 0) {
+      ++nero_dist_memo_stats().metrics;
+      const auto k = nero_frenet_ref_key(lc_start_pose, 0.0);
+      for (auto & d : nero_dists) {
+        if (d.key == k) {
+          nero_de = &d;
+          break;
+        }
+      }
+      if (nero_de == nullptr) {
+        nero_dists.push_back({k, calculation::calc_dist_from_pose_to_terminal_end(common_data_ptr, target_lanes, lc_start_pose),
+                              0.0, false});
+        nero_de = &nero_dists.back();
+        ++nero_dist_memo_stats().computed;
+      } else {
+        ++nero_dist_memo_stats().shared;
+        if (nero_dist_memo == 2) {
+          const double b = calculation::calc_dist_from_pose_to_terminal_end(common_data_ptr, target_lanes, lc_start_pose);
+          ++nero_dist_memo_stats().checked;
+          if (std::memcmp(&b, &nero_de->term, sizeof(double)) != 0) ++nero_dist_memo_stats().mismatch;
+        }
+      }
+    }
     const auto dist_to_end_from_lc_start =
-      calculation::calc_dist_from_pose_to_terminal_end(
-        common_data_ptr, target_lanes, lc_start_pose) -
+      (nero_de != nullptr ? nero_de->term
+                          : calculation::calc_dist_from_pose_to_terminal_end(
+                              common_data_ptr, target_lanes, lc_start_pose)) -
       common_data_ptr->lc_param_ptr->lane_change_finish_judge_buffer;
     const auto max_lc_len = transient_data.lane_changing_length.max;
     auto max_lane_changing_length = std::min(dist_to_end_from_lc_start, max_lc_len);
@@ -880,11 +1812,38 @@ std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
       return v != nullptr && std::atoi(v) > 0;
     }();
     if (nero_frenet_room) {
-      const double s_lc_start = lanelet::utils::getArcCoordinates(target_lanes, lc_start_pose).length;
+      double s_lc_start = 0.0;
+      if (nero_de != nullptr && nero_de->has_s) {
+        s_lc_start = nero_de->s_start;
+        if (nero_dist_memo == 2) {
+          const double b = lanelet::utils::getArcCoordinates(target_lanes, lc_start_pose).length;
+          ++nero_dist_memo_stats().checked;
+          if (std::memcmp(&b, &s_lc_start, sizeof(double)) != 0) ++nero_dist_memo_stats().mismatch;
+        }
+      } else {
+        s_lc_start = lanelet::utils::getArcCoordinates(target_lanes, lc_start_pose).length;
+        if (nero_de != nullptr) {
+          nero_de->s_start = s_lc_start;
+          nero_de->has_s = true;
+        }
+      }
+      double s_goal_arc = 0.0;
+      if (common_data_ptr->lanes_ptr->target_lane_in_goal_section) {
+        if (nero_dist_memo > 0 && nero_s_goal) {
+          s_goal_arc = *nero_s_goal;
+          if (nero_dist_memo == 2) {
+            const double b =
+              lanelet::utils::getArcCoordinates(target_lanes, common_data_ptr->route_handler_ptr->getGoalPose()).length;
+            ++nero_dist_memo_stats().checked;
+            if (std::memcmp(&b, &s_goal_arc, sizeof(double)) != 0) ++nero_dist_memo_stats().mismatch;
+          }
+        } else {
+          s_goal_arc = lanelet::utils::getArcCoordinates(target_lanes, common_data_ptr->route_handler_ptr->getGoalPose()).length;
+          if (nero_dist_memo > 0) nero_s_goal = s_goal_arc;
+        }
+      }
       const double s_limit =
-        (common_data_ptr->lanes_ptr->target_lane_in_goal_section
-           ? lanelet::utils::getArcCoordinates(target_lanes, common_data_ptr->route_handler_ptr->getGoalPose()).length
-           : transient_data.target_lane_length) -
+        (common_data_ptr->lanes_ptr->target_lane_in_goal_section ? s_goal_arc : transient_data.target_lane_length) -
         transient_data.next_dist_buffer.min;
       const double room = s_limit - s_lc_start;
       if (room < transient_data.lane_changing_length.min) {

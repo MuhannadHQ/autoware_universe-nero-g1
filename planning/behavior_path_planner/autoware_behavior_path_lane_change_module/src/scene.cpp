@@ -53,6 +53,8 @@
 #include <autoware_utils/system/stop_watch.hpp>
 #include <autoware_utils/system/time_keeper.hpp>
 #include "autoware/behavior_path_lane_change_module/utils/nero_wait_fast.hpp"  // NERO_LC_WAIT_FAST (lcwaitcost)
+#include "autoware/behavior_path_lane_change_module/utils/nero_tail_lazy.hpp"  // NERO_LC_TAIL_LAZY (lcjitter)
+#include "autoware/behavior_path_planner_common/marker_utils/colors.hpp"  // NERO_LC_TAIL_LAZY: the markers' candidate count
 #include <cstring>  // NERO_LC_WAIT_FAST: memcmp
 #include <type_traits>  // NERO_LC_WAIT_FAST
 #include <range/v3/action/insert.hpp>
@@ -495,6 +497,67 @@ using nero_mu::calcSignedArcLength;  // NERO_BPP_PROJ_FAST (nero_mu.hpp)
 using utils::lane_change::create_lanes_polygon;
 namespace calculation = utils::lane_change::calculation;
 using utils::path_safety_checker::filter::velocity_filter;
+
+// NERO_LC_TAIL_LAZY (utils/nero_tail_lazy.hpp; /work/ahmed/lcjitter/research/fable/TAIL.md): what the path-shifter search and
+// the candidate's safety check share
+namespace
+{
+namespace nero_tl = utils::lane_change::nero_tail_lazy;
+// the candidate the safety check runs on now, when it was built the lazy way (the target-bound check asks)
+struct NeroTailCtx
+{
+  const LaneChangePath * cand{nullptr};
+  const nero_tl::Info * info{nullptr};
+};
+NeroTailCtx & nero_tail_ctx()
+{
+  static thread_local NeroTailCtx c;
+  return c;
+}
+struct NeroTailCtxScope
+{
+  NeroTailCtx prev;
+  NeroTailCtxScope(const LaneChangePath * cand, const nero_tl::Info * info) : prev(nero_tail_ctx())
+  {
+    nero_tail_ctx() = NeroTailCtx{cand, info};
+  }
+  ~NeroTailCtxScope() { nero_tail_ctx() = prev; }
+};
+const nero_tl::Info * nero_tail_info_of(const LaneChangePath & cand)
+{
+  const auto & c = nero_tail_ctx();
+  return (c.cand == &cand && c.info != nullptr && c.info->canon) ? c.info : nullptr;
+}
+// check mode: ONE clock reading for the base run and the lazy run of a candidate (the rules that keep per-object histories
+// by clock time would otherwise read two: research/lcwaitcost2b/FINDINGS.md). Not frozen = the clock, as before.
+struct NeroTailClock
+{
+  bool frozen{false};
+  double now{0.0};
+};
+NeroTailClock & nero_tail_clock()
+{
+  static thread_local NeroTailClock c;
+  return c;
+}
+template <class Clock>
+double nero_tail_now(Clock & clock)
+{
+  const auto & f = nero_tail_clock();
+  return f.frozen ? f.now : clock.now().seconds();
+}
+// defined after the rules they read
+double nero_tail_queue_v();
+std::shared_ptr<void> nero_tail_queue_snapshot(const void * self);
+void nero_tail_queue_restore(const void * self, const std::shared_ptr<void> & snapshot);
+const char * nero_tail_cert(
+  const LaneChangePath & cand, const nero_tl::Info & ti, const lane_change::CommonDataPtr & cd, const bool stand_start);
+bool nero_tail_same_debug(const CollisionCheckDebugMap & a, const CollisionCheckDebugMap & b, std::string & why);
+void nero_tail_count_cert(const char * why);
+double nero_tail_pred_len(
+  const lane_change::CommonDataPtr & cd, const double prepare_acc, const double prepare_time, const double v_prepare,
+  const double lane_changing_acc, const double lane_changing_time);
+}  // namespace
 
 // NERO_LC_GIVEUP (izlanechange-2 2026-11-23): the planner node's publisher of the carry-on request (made once by the
 // lane change manager when the switch is set; read by the mission planner, visible to the bridge)
@@ -3909,6 +3972,205 @@ std::vector<int64_t> nero_frenet_key(
   }
   return k;
 }
+
+// NERO_LC_FRENET_STAND=<pos m>,<yaw rad>[,<check>] (lcjitter 2026-11-28, FCJITTER-1127): NERO_LC_FRENET_CACHE keys on the ego pose at
+// 1e-4 m / 1e-7 quaternion; the car's EKF output moves 0.5 mm (median) per 0.1 s while it stands (the key changed at 100 % of 0.1 s
+// steps on every recorded stand, 11-05 .. 11-24), so on the car a standing lane-end wait rebuilt every frenet candidate every cycle.
+// With this setting a cycle whose exact key misses reuses the candidates of the last build when ALL of these hold:
+//  - ego stands (|v| < 0.01 m/s) now and at that build, its speed key identical;
+//  - every input of the exact key that is not ego's position is identical (lanes, direction, goal-section flags, path segment index,
+//    terminal / stuck / turn / intersection flags, current path velocity, prepare duration, generation parameters, the route, the
+//    prepare metrics' duration / velocity / accelerations, the previous path's point count, lane ids and velocities);
+//  - ego's pose, the transient distances and lengths, the metrics' lengths and every previous-path point are within <pos> m (and the
+//    yaws within <yaw> rad) of their values AT THAT BUILD (not of last cycle: no drift accumulates; a larger move rebuilds);
+//  - the last cycle's search found no safe candidate: once a candidate is safe every cycle builds fresh, so the safe-cycle count that
+//    approves a change (NERO_LC_MIN_SAFE_CYCLES, 5 on the car) ends on candidates built from the current pose, and the approved path
+//    and its output are always fresh.
+// The safety check still runs on every candidate every cycle against the current objects and ego state. <check> = 1: check mode: the
+// module decides on a fresh build every cycle (= the base) and, in every cycle where the setting would have reused, runs the search
+// a second time on the reused candidates and compares the verdict (safe or not, which candidate: prepare metric, durations, lengths
+// within <pos>) and how far the paths are apart; counters every 10 s. Unset = NERO_LC_FRENET_CACHE as before.
+struct NeroStandParam
+{
+  double pos{-1.0};
+  double yaw{-1.0};
+  int check{0};
+};
+const NeroStandParam & nero_frenet_stand_param()
+{
+  static const NeroStandParam p = [] {
+    NeroStandParam r;
+    if (const char * e = std::getenv("NERO_LC_FRENET_STAND")) {
+      std::sscanf(e, "%lf,%lf,%d", &r.pos, &r.yaw, &r.check);
+    }
+    // the first safe cycle may be found on reused candidates; it must not approve by itself: only with NERO_LC_MIN_SAFE_CYCLES >= 2
+    // (the car: 5) do the cycles that approve run on fresh builds
+    const char * msc = std::getenv("NERO_LC_MIN_SAFE_CYCLES");
+    if (r.pos > 0.0 && (msc == nullptr || std::atoi(msc) < 2)) {
+      RCLCPP_WARN(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_FRENET_STAND] off: needs NERO_LC_MIN_SAFE_CYCLES >= 2 (the approving cycles must run on fresh candidates)");
+      r.pos = -1.0;
+    }
+    if (r.pos > 0.0 && r.yaw > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_FRENET_STAND] on: while ego stands, frenet candidates reused within %.3f m / %.4f rad of their build%s", r.pos,
+        r.yaw, r.check ? " (CHECK MODE: decided on a fresh build, reuse compared)" : "");
+    } else {
+      r.pos = -1.0;
+    }
+    return r;
+  }();
+  return p;
+}
+struct NeroFrenetLoose
+{
+  std::vector<int64_t> exact;
+  double v{0.0};
+  std::array<double, 4> ego{};               // x y z yaw
+  std::vector<double> dists;                 // transient distances / lengths, metric lengths
+  std::vector<std::array<double, 4>> pts;    // previous path x y z yaw
+};
+double nero_yaw_of(const geometry_msgs::msg::Quaternion & q)
+{
+  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+}
+NeroFrenetLoose nero_frenet_loose(
+  const lane_change::CommonDataPtr & cd, const PathWithLaneId & prev, const std::vector<LaneChangePhaseMetrics> & metrics)
+{
+  NeroFrenetLoose L;
+  auto & k = L.exact;
+  k.reserve(64 + prev.points.size() * 4 + metrics.size() * 5);
+  const auto q = [&k](const double v, const double res) {
+    k.push_back(
+      std::isfinite(v) ? static_cast<int64_t>(std::llround(v / res))
+                       : (v > 0 ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int64_t>::min()));
+  };
+  const auto ids = [&k](const lanelet::ConstLanelets & lls) {
+    k.push_back(-1);
+    for (const auto & ll : lls) k.push_back(ll.id());
+  };
+  const auto & ego = cd->get_ego_pose();
+  L.ego = {ego.position.x, ego.position.y, ego.position.z, nero_yaw_of(ego.orientation)};
+  L.v = cd->get_ego_speed();
+  q(L.v, 1e-4);
+  k.push_back(static_cast<int64_t>(cd->direction));
+  ids(cd->lanes_ptr->current); ids(cd->lanes_ptr->target); ids(cd->lanes_ptr->target_neighbor);
+  k.push_back(cd->lanes_ptr->current_lane_in_goal_section); k.push_back(cd->lanes_ptr->target_lane_in_goal_section);
+  const auto & t = cd->transient_data;
+  L.dists = {t.lane_changing_length.min, t.lane_changing_length.max, t.current_dist_buffer.min, t.current_dist_buffer.max,
+             t.next_dist_buffer.min, t.next_dist_buffer.max, t.dist_to_terminal_end, t.dist_to_terminal_start,
+             t.max_prepare_length, t.dist_from_prev_intersection, t.target_lane_length, t.dist_to_target_end};
+  q(t.current_path_velocity, 1e-6); q(t.lane_change_prepare_duration, 1e-6);
+  k.push_back(static_cast<int64_t>(t.current_path_seg_idx));
+  k.push_back(t.is_ego_near_current_terminal_start); k.push_back(t.is_ego_stuck);
+  k.push_back(t.in_turn_direction_lane); k.push_back(t.in_intersection);
+  const auto & lp = *cd->lc_param_ptr;
+  q(lp.lane_change_finish_judge_buffer, 1e-9); q(lp.trajectory.th_lane_changing_length_diff, 1e-9);
+  q(lp.trajectory.lateral_jerk, 1e-9); q(lp.trajectory.min_lane_changing_velocity, 1e-9);
+  k.push_back(lp.trajectory.lat_acc_sampling_num); k.push_back(lp.trajectory.lon_acc_sampling_num);
+  q(lp.frenet.th_yaw_diff_deg, 1e-9); q(lp.frenet.th_curvature_smoothing, 1e-9);
+  k.push_back(reinterpret_cast<int64_t>(cd->route_handler_ptr.get()));
+  k.push_back(-2);
+  for (const auto & m : metrics) {
+    q(m.duration, 1e-9); q(m.velocity, 1e-9); q(m.sampled_lon_accel, 1e-9); q(m.actual_lon_accel, 1e-9); q(m.lat_accel, 1e-9);
+    L.dists.push_back(m.length);
+  }
+  k.push_back(-3);
+  k.push_back(static_cast<int64_t>(prev.points.size()));
+  L.pts.reserve(prev.points.size());
+  for (const auto & pt : prev.points) {
+    const auto & ps = pt.point.pose;
+    L.pts.push_back({ps.position.x, ps.position.y, ps.position.z, nero_yaw_of(ps.orientation)});
+    q(pt.point.longitudinal_velocity_mps, 1e-4);
+    k.push_back(-4);
+    for (const auto id : pt.lane_ids) k.push_back(id);
+  }
+  return L;
+}
+// "" = within the setting's bounds of the build b; else why not
+const char * nero_frenet_loose_diff(const NeroFrenetLoose & b, const NeroFrenetLoose & c, const NeroStandParam & p)
+{
+  constexpr double v_stand = 0.01;
+  if (std::abs(b.v) >= v_stand || std::abs(c.v) >= v_stand) return "moving";
+  if (b.exact != c.exact) return "inputs";
+  const auto dyaw = [](const double a, const double b2) { return std::abs(autoware_utils::normalize_radian(a - b2)); };
+  if (std::hypot(b.ego[0] - c.ego[0], b.ego[1] - c.ego[1], b.ego[2] - c.ego[2]) > p.pos || dyaw(b.ego[3], c.ego[3]) > p.yaw) {
+    return "ego pose";
+  }
+  if (b.dists.size() != c.dists.size()) return "inputs";
+  for (size_t i = 0; i < b.dists.size(); ++i) {
+    const double x = b.dists[i], y = c.dists[i];
+    if (x == y) continue;
+    if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x - y) > p.pos) return "lengths";
+  }
+  if (b.pts.size() != c.pts.size()) return "inputs";
+  for (size_t i = 0; i < b.pts.size(); ++i) {
+    const auto & x = b.pts[i];
+    const auto & y = c.pts[i];
+    if (std::hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]) > p.pos || dyaw(x[3], y[3]) > p.yaw) return "previous path";
+  }
+  return "";
+}
+struct NeroStandStats
+{
+  uint64_t exact_hits{0}, stand_hits{0}, misses{0}, checks{0}, verdict_diff{0}, pick_diff{0}, front_diff{0}, side_time_limit{0};
+  uint64_t fresh_pairs{0}, fresh_churn{0};  // check mode: the base's own forced candidate vs its last cycle's
+  double max_pick_dist{0.0}, max_front_dist{0.0};
+  std::map<std::string, uint64_t> why;
+  std::chrono::steady_clock::time_point last{};
+  ~NeroStandStats()
+  {
+    if (exact_hits + stand_hits + misses > 0) {
+      std::fprintf(
+        stderr, "[NERO_LC_FRENET_STAND] total: exact hits %lu stand hits %lu misses %lu | checked %lu: verdict differences %lu, "
+        "other candidate picked %lu, other forced candidate %lu, max path distance %.4f / %.4f m\n",
+        static_cast<unsigned long>(exact_hits), static_cast<unsigned long>(stand_hits), static_cast<unsigned long>(misses),
+        static_cast<unsigned long>(checks), static_cast<unsigned long>(verdict_diff), static_cast<unsigned long>(pick_diff),
+        static_cast<unsigned long>(front_diff), max_pick_dist, max_front_dist);
+    }
+  }
+};
+NeroStandStats & nero_stand_stats()
+{
+  static NeroStandStats s;
+  return s;
+}
+// the largest distance from a point of a to the polyline b (both paths' points), for the check's "how far apart"
+double nero_path_gap(const PathWithLaneId & a, const PathWithLaneId & b)
+{
+  if (a.points.empty() || b.points.empty()) return a.points.size() == b.points.size() ? 0.0 : 1e9;
+  double worst = 0.0;
+  for (const auto & p : a.points) {
+    double best = 1e18;
+    for (size_t i = 0; i + 1 < b.points.size(); ++i) {
+      const auto & s0 = b.points[i].point.pose.position;
+      const auto & s1 = b.points[i + 1].point.pose.position;
+      const double dx = s1.x - s0.x, dy = s1.y - s0.y, l2 = dx * dx + dy * dy;
+      double u = l2 > 0 ? ((p.point.pose.position.x - s0.x) * dx + (p.point.pose.position.y - s0.y) * dy) / l2 : 0.0;
+      u = std::clamp(u, 0.0, 1.0);
+      best = std::min(best, std::hypot(p.point.pose.position.x - (s0.x + u * dx), p.point.pose.position.y - (s0.y + u * dy)));
+    }
+    if (b.points.size() == 1) {
+      best = std::hypot(p.point.pose.position.x - b.points[0].point.pose.position.x, p.point.pose.position.y - b.points[0].point.pose.position.y);
+    }
+    worst = std::max(worst, best);
+  }
+  return worst;
+}
+// the same candidate: the same prepare metric (duration, acceleration) and lane-changing sample; the frenet sampler's lane-changing
+// duration / length / acceleration move in the 6th digit with the start pose (4.729614 vs 4.729615 s): compared within 1 ms /
+// 1e-3 m/s2 / <pos> m
+bool nero_same_pick(const LaneChangePath & a, const LaneChangePath & b, const double pos)
+{
+  return a.info.duration.prepare == b.info.duration.prepare &&
+         a.info.longitudinal_acceleration.prepare == b.info.longitudinal_acceleration.prepare &&
+         std::abs(a.info.duration.lane_changing - b.info.duration.lane_changing) <= 1e-3 &&
+         std::abs(a.info.longitudinal_acceleration.lane_changing - b.info.longitudinal_acceleration.lane_changing) <= 1e-3 &&
+         std::abs(a.info.length.prepare - b.info.length.prepare) <= pos &&
+         std::abs(a.info.length.lane_changing - b.info.length.lane_changing) <= pos;
+}
 }  // namespace
 
 bool NormalLaneChange::get_path_using_frenet(
@@ -3922,36 +4184,86 @@ bool NormalLaneChange::get_path_using_frenet(
   // NERO_LC_WAIT_FAST: the cache's candidates shared (the base copies all of them every cycle, hit or miss)
   using NeroTGs = std::vector<lane_change::TrajectoryGroup>;
   std::shared_ptr<const NeroTGs> nero_fc;
+  // NERO_LC_FRENET_STAND (see nero_frenet_stand_param): the slot whose last verdict this search sets, and the reused candidates the
+  // check mode compares against the fresh build
+  struct SlotF
+  {
+    std::vector<int64_t> key;
+    std::shared_ptr<const NeroTGs> candidates;
+    size_t hits{0};
+    size_t misses{0};
+    size_t stand_hits{0};
+    NeroFrenetLoose anchor;                     // the inputs of the build the stand reuse is measured from
+    std::shared_ptr<const NeroTGs> st_cands;    // that build's candidates
+    bool last_safe{false};
+  };
+  SlotF * nero_slot = nullptr;
+  std::shared_ptr<const NeroTGs> nero_side;      // check mode: the candidates the setting would have reused this cycle
+  static std::mutex mtx_f;
   if (nero_wait_fast::mode() > 0) {
     nero_fc = std::invoke([&]() -> std::shared_ptr<const NeroTGs> {
       if (!nero_frenet_cache_on()) {
         return std::make_shared<const NeroTGs>(utils::lane_change::generate_frenet_candidates(
           common_data_ptr_, prev_module_output_.path, prepare_metrics));
       }
-      struct SlotF
-      {
-        std::vector<int64_t> key;
-        std::shared_ptr<const NeroTGs> candidates;
-        size_t hits{0};
-        size_t misses{0};
-      };
-      static std::mutex mtx_f;
       static std::unordered_map<std::string, SlotF> slots_f;
       auto key = nero_frenet_key(common_data_ptr_, prev_module_output_.path, prepare_metrics);
+      const auto & sp = nero_frenet_stand_param();
       const std::lock_guard<std::mutex> lock(mtx_f);
       auto & slot = slots_f[std::string(typeid(*this).name()) + (direction_ == Direction::LEFT ? "L" : "R")];
+      nero_slot = &slot;
+      auto & ss = nero_stand_stats();
+      const char * why = nullptr;
       if (slot.candidates && slot.key == key) {
         ++slot.hits;
+        ++ss.exact_hits;
       } else {
-        ++slot.misses;
-        slot.candidates = std::make_shared<const NeroTGs>(utils::lane_change::generate_frenet_candidates(
-          common_data_ptr_, prev_module_output_.path, prepare_metrics));
-        slot.key = std::move(key);
+        bool stand_ok = false;
+        NeroFrenetLoose loose;
+        if (sp.pos > 0.0) {
+          loose = nero_frenet_loose(common_data_ptr_, prev_module_output_.path, prepare_metrics);
+          why = !slot.st_cands ? "no build" : slot.last_safe ? "last cycle safe" : nero_frenet_loose_diff(slot.anchor, loose, sp);
+          stand_ok = why[0] == '\0';
+        }
+        if (stand_ok && sp.check == 0) {
+          ++slot.stand_hits;
+          ++ss.stand_hits;
+          slot.candidates = slot.st_cands;  // the key stays the build's: next cycle compares with the build again
+        } else {
+          if (stand_ok) nero_side = slot.st_cands;  // check mode: decide on a fresh build, compare the reuse after
+          ++slot.misses;
+          ++ss.misses;
+          if (why != nullptr && why[0] != '\0') ++ss.why[why];
+          slot.candidates = std::make_shared<const NeroTGs>(utils::lane_change::generate_frenet_candidates(
+            common_data_ptr_, prev_module_output_.path, prepare_metrics));
+          slot.key = std::move(key);
+          if (sp.pos > 0.0 && !stand_ok) {
+            // a new build for the setting to measure from (in check mode only when the setting itself would have rebuilt)
+            slot.anchor = std::move(loose);
+            slot.st_cands = slot.candidates;
+          }
+        }
       }
       if (nero_lc_debug_tick("frenet_cache")) {
         RCLCPP_INFO(
-          logger_, "[NERO_LC_FRENET_CACHE] %zu candidates, hits %zu misses %zu", slot.candidates->size(),
-          slot.hits, slot.misses);
+          logger_, "[NERO_LC_FRENET_CACHE] %zu candidates, hits %zu misses %zu%s", slot.candidates->size(), slot.hits,
+          slot.misses, sp.pos > 0.0 ? (" stand hits " + std::to_string(slot.stand_hits)).c_str() : "");
+      }
+      if (sp.pos > 0.0 && std::chrono::steady_clock::now() - ss.last > std::chrono::seconds(10)) {
+        ss.last = std::chrono::steady_clock::now();
+        std::string w;
+        for (const auto & [k2, n] : ss.why) w += " " + k2 + " " + std::to_string(n);
+        RCLCPP_INFO(
+          logger_,
+          "[NERO_LC_FRENET_STAND] exact hits %lu stand hits %lu misses %lu (rebuilt:%s) | checked %lu: verdict differences %lu, "
+          "other candidate picked %lu, other forced candidate %lu (the base's own forced candidate changed in %lu of %lu cycle pairs), "
+          "side pass at the time limit %lu, max path distance %.4f / %.4f m",
+          static_cast<unsigned long>(ss.exact_hits), static_cast<unsigned long>(ss.stand_hits),
+          static_cast<unsigned long>(ss.misses), w.empty() ? " -" : w.c_str(), static_cast<unsigned long>(ss.checks),
+          static_cast<unsigned long>(ss.verdict_diff), static_cast<unsigned long>(ss.pick_diff),
+          static_cast<unsigned long>(ss.front_diff), static_cast<unsigned long>(ss.fresh_churn),
+          static_cast<unsigned long>(ss.fresh_pairs), static_cast<unsigned long>(ss.side_time_limit), ss.max_pick_dist,
+          ss.max_front_dist);
       }
       return slot.candidates;
     });
@@ -4012,72 +4324,141 @@ bool NormalLaneChange::get_path_using_frenet(
       prepare_metrics.size(), nc.rej, nc.unsafe, nc.thrown, nc.rej_msg.c_str(), nc.unsafe_msg.c_str(),
       nc.thrown_msg.c_str());
   };
-  candidate_paths.reserve(frenet_candidates.size());
-  lane_change_debug_.frenet_states.clear();
-  lane_change_debug_.frenet_states.reserve(frenet_candidates.size());
-  for (const auto & frenet_candidate : frenet_candidates) {
-    if (stop_watch_.toc(__func__) >= lane_change_parameters_->time_limit) {
-      break;
-    }
+  const char * nero_fn = __func__;  // the stop watch key (inside the lambda __func__ is operator())
+  // the candidate loop (the base's, unchanged); side = NERO_LC_FRENET_STAND's check pass (no report, its own time budget from t0)
+  const auto nero_frenet_loop =
+    [&](const NeroTGs & cands, LaneChangePaths & out, const bool side, const double t0, bool & hit_limit) -> bool {
+    out.reserve(cands.size());
+    lane_change_debug_.frenet_states.clear();
+    lane_change_debug_.frenet_states.reserve(cands.size());
+    for (const auto & frenet_candidate : cands) {
+      if (stop_watch_.toc(nero_fn) - t0 >= lane_change_parameters_->time_limit) {
+        hit_limit = true;
+        break;
+      }
 
-    lane_change_debug_.frenet_states.emplace_back(
-      frenet_candidate.prepare_metric, frenet_candidate.lane_changing.sampling_parameter,
-      frenet_candidate.max_lane_changing_length);
+      lane_change_debug_.frenet_states.emplace_back(
+        frenet_candidate.prepare_metric, frenet_candidate.lane_changing.sampling_parameter,
+        frenet_candidate.max_lane_changing_length);
 
-    std::optional<LaneChangePath> candidate_path_opt;
-    try {
-      candidate_path_opt =
-        utils::lane_change::get_candidate_path(frenet_candidate, common_data_ptr_, sorted_lane_ids);
-    } catch (const std::exception & e) {
-      RCLCPP_DEBUG(logger_, "%s", e.what());
-      if (nero_lc_debug_tick("frenet_cand")) RCLCPP_INFO(logger_, "[NERO_LC] frenet candidate rejected: %s", e.what());
-      if (nc.rej++ == 0) nc.rej_msg = e.what();
-    }
+      std::optional<LaneChangePath> candidate_path_opt;
+      try {
+        candidate_path_opt =
+          utils::lane_change::get_candidate_path(frenet_candidate, common_data_ptr_, sorted_lane_ids);
+      } catch (const std::exception & e) {
+        RCLCPP_DEBUG(logger_, "%s", e.what());
+        if (!side && nero_lc_debug_tick("frenet_cand")) RCLCPP_INFO(logger_, "[NERO_LC] frenet candidate rejected: %s", e.what());
+        if (!side && nc.rej++ == 0) nc.rej_msg = e.what();
+      }
 
-    if (!candidate_path_opt) {
-      continue;
-    }
+      if (!candidate_path_opt) {
+        continue;
+      }
 
-    try {
-      if (check_candidate_path_safety(*candidate_path_opt, target_objects)) {
-        RCLCPP_DEBUG(
-          logger_, "Found safe path after %lu candidate(s). Total time: %2.2f[us]",
-          frenet_candidates.size(), stop_watch_.toc(__func__));
-        utils::lane_change::nero_fill_frenet_ref(*candidate_path_opt, frenet_candidate);  // NERO_LC_WAIT_FAST
-        utils::lane_change::append_target_ref_to_candidate(
-          *candidate_path_opt, common_data_ptr_->lc_param_ptr->frenet.th_curvature_smoothing);
-        if (nero_wait_fast::mode() > 0) {
-          candidate_paths.push_back(std::move(*candidate_path_opt));  // NERO_LC_WAIT_FAST: not used after
-        } else {
-          candidate_paths.push_back(*candidate_path_opt);
+      try {
+        if (check_candidate_path_safety(*candidate_path_opt, target_objects)) {
+          RCLCPP_DEBUG(
+            logger_, "Found safe path after %lu candidate(s). Total time: %2.2f[us]",
+            cands.size(), stop_watch_.toc(nero_fn));
+          utils::lane_change::nero_fill_frenet_ref(*candidate_path_opt, frenet_candidate);  // NERO_LC_WAIT_FAST
+          utils::lane_change::append_target_ref_to_candidate(
+            *candidate_path_opt, common_data_ptr_->lc_param_ptr->frenet.th_curvature_smoothing);
+          if (nero_wait_fast::mode() > 0) {
+            out.push_back(std::move(*candidate_path_opt));  // NERO_LC_WAIT_FAST: not used after
+          } else {
+            out.push_back(*candidate_path_opt);
+          }
+          if (!side) nero_report("ACCEPT");
+          return found_safe_path;
         }
-        nero_report("ACCEPT");
-        return found_safe_path;
+        if (!side && nero_lc_debug_tick("frenet_unsafe")) RCLCPP_INFO(logger_, "[NERO_LC] frenet candidate unsafe");
+        if (!side && nc.unsafe++ == 0) nc.unsafe_msg = nero_first_unsafe(lane_change_debug_.collision_check_objects);
+      } catch (const std::exception & e) {
+        RCLCPP_DEBUG(logger_, "%s", e.what());
+        if (!side && nero_lc_debug_tick("frenet_safety")) RCLCPP_INFO(logger_, "[NERO_LC] frenet safety check threw: %s", e.what());
+        if (!side && nc.thrown++ == 0) nc.thrown_msg = e.what();
       }
-      if (nero_lc_debug_tick("frenet_unsafe")) RCLCPP_INFO(logger_, "[NERO_LC] frenet candidate unsafe");
-      if (nc.unsafe++ == 0) nc.unsafe_msg = nero_first_unsafe(lane_change_debug_.collision_check_objects);
-    } catch (const std::exception & e) {
-      RCLCPP_DEBUG(logger_, "%s", e.what());
-      if (nero_lc_debug_tick("frenet_safety")) RCLCPP_INFO(logger_, "[NERO_LC] frenet safety check threw: %s", e.what());
-      if (nc.thrown++ == 0) nc.thrown_msg = e.what();
+
+      // appending all paths affect performance
+      if (out.empty()) {
+        if (nero_wait_fast::mode() > 0) {
+          utils::lane_change::nero_fill_frenet_ref(*candidate_path_opt, frenet_candidate);
+          out.push_back(std::move(*candidate_path_opt));  // NERO_LC_WAIT_FAST: not used after
+        } else {
+          out.push_back(*candidate_path_opt);
+        }
+      }
     }
 
-    // appending all paths affect performance
-    if (candidate_paths.empty()) {
-      if (nero_wait_fast::mode() > 0) {
-        utils::lane_change::nero_fill_frenet_ref(*candidate_path_opt, frenet_candidate);
-        candidate_paths.push_back(std::move(*candidate_path_opt));  // NERO_LC_WAIT_FAST: not used after
+    RCLCPP_DEBUG(
+      logger_, "No safe path after %lu candidate(s). Total time: %2.2f[us]", cands.size(),
+      stop_watch_.toc(nero_fn));
+    if (!side) nero_report("none");
+    return !found_safe_path;
+  };
+
+  bool nero_limit = false;
+  const bool nero_found = nero_frenet_loop(frenet_candidates, candidate_paths, false, 0.0, nero_limit);
+  if (nero_slot != nullptr) {
+    const std::lock_guard<std::mutex> lock(mtx_f);
+    nero_slot->last_safe = nero_found;
+  }
+  if (nero_frenet_stand_param().check && nero_slot != nullptr && !nero_found && !candidate_paths.empty()) {
+    // check mode: how often the BASE's own forced candidate (a fresh build every cycle) changes from one cycle to the next under the
+    // pose jitter (candidates of near-equal average curvature swap places in the sort)
+    static std::unordered_map<const void *, LaneChangePath> last_front;
+    const std::lock_guard<std::mutex> lock(mtx_f);
+    auto & ss = nero_stand_stats();
+    auto it = last_front.find(nero_slot);
+    if (it != last_front.end()) {
+      ++ss.fresh_pairs;
+      if (!nero_same_pick(it->second, candidate_paths.front(), nero_frenet_stand_param().pos)) ++ss.fresh_churn;
+    }
+    last_front[nero_slot] = candidate_paths.front();
+  }
+  if (nero_side) {
+    // NERO_LC_FRENET_STAND check mode: the same search on the candidates the setting would have reused, after the decision (its
+    // safety checks may advance per-cycle histories as any further candidate of this cycle would); the debug output restored
+    auto dbg_save = lane_change_debug_;
+    LaneChangePaths side_paths;
+    bool side_limit = false;
+    const bool side_found = nero_frenet_loop(*nero_side, side_paths, true, stop_watch_.toc(__func__), side_limit);
+    lane_change_debug_ = std::move(dbg_save);
+    auto & ss = nero_stand_stats();
+    const std::lock_guard<std::mutex> lock(mtx_f);
+    ++ss.checks;
+    if (side_limit || nero_limit) ++ss.side_time_limit;
+    const auto & sp = nero_frenet_stand_param();
+    if (side_found != nero_found) {
+      ++ss.verdict_diff;
+      RCLCPP_WARN(
+        logger_, "[NERO_LC_FRENET_STAND] check: VERDICT differs: fresh %s (%zu paths, limit %d), reused %s (%zu paths, limit %d)",
+        nero_found ? "safe" : "unsafe", candidate_paths.size(), nero_limit ? 1 : 0, side_found ? "safe" : "unsafe",
+        side_paths.size(), side_limit ? 1 : 0);
+    } else if (!candidate_paths.empty() && !side_paths.empty()) {
+      const auto & a = nero_found ? candidate_paths.back() : candidate_paths.front();
+      const auto & b = nero_found ? side_paths.back() : side_paths.front();
+      const double gap = std::max(nero_path_gap(a.path, b.path), nero_path_gap(b.path, a.path));
+      if (!nero_same_pick(a, b, sp.pos)) {
+        ++(nero_found ? ss.pick_diff : ss.front_diff);
+        RCLCPP_WARN(
+          logger_, "[NERO_LC_FRENET_STAND] check: %s candidate differs: fresh prep %.6f s %.6f m acc %.6f lc %.6f s %.6f m acc %.6f, "
+          "reused prep %.6f s %.6f m acc %.6f lc %.6f s %.6f m acc %.6f, apart %.4f m",
+          nero_found ? "SAFE" : "forced", a.info.duration.prepare, a.info.length.prepare, a.info.longitudinal_acceleration.prepare,
+          a.info.duration.lane_changing, a.info.length.lane_changing, a.info.longitudinal_acceleration.lane_changing,
+          b.info.duration.prepare, b.info.length.prepare, b.info.longitudinal_acceleration.prepare, b.info.duration.lane_changing,
+          b.info.length.lane_changing, b.info.longitudinal_acceleration.lane_changing, gap);
       } else {
-        candidate_paths.push_back(*candidate_path_opt);
+        double & mx = nero_found ? ss.max_pick_dist : ss.max_front_dist;
+        mx = std::max(mx, gap);
       }
+    } else if (candidate_paths.empty() != side_paths.empty()) {
+      ++ss.front_diff;
+      RCLCPP_WARN(
+        logger_, "[NERO_LC_FRENET_STAND] check: valid candidates: fresh %zu, reused %zu", candidate_paths.size(), side_paths.size());
     }
   }
-
-  RCLCPP_DEBUG(
-    logger_, "No safe path after %lu candidate(s). Total time: %2.2f[us]", frenet_candidates.size(),
-    stop_watch_.toc(__func__));
-  nero_report("none");
-  return !found_safe_path;
+  return nero_found;
 }
 
 bool NormalLaneChange::get_path_using_path_shifter(
@@ -4123,6 +4504,29 @@ bool NormalLaneChange::get_path_using_path_shifter(
       nc.prep_fail, nc.lc, nc.no_lc, nc.skip, nc.rej, nc.unsafe, nc.thrown, nc.rej_msg.c_str(),
       nc.unsafe_msg.c_str(), nc.thrown_msg.c_str());
   };
+
+  // NERO_LC_TAIL_LAZY (utils/nero_tail_lazy.hpp): 0 = the search below exactly as it was
+  int nero_tail_mode = nero_tl::mode();
+  if (nero_tail_mode > 0) {
+    // the lane-changing RSS sets must not read the candidate's path ("along_path" extends ego's polygon along it)
+    const auto & sf = lane_change_parameters_->safety;
+    if (
+      sf.rss_params.extended_polygon_policy != "rectangle" ||
+      sf.rss_params_for_parked.extended_polygon_policy != "rectangle" ||
+      sf.rss_params_for_stuck.extended_polygon_policy != "rectangle") {
+      nero_tail_mode = 0;
+    }
+  }
+  // the candidates the debug markers draw (showAllValidLaneChangePath: one per colour) and the forced one (the first)
+  static const size_t nero_tail_colors = marker_utils::colors::colors_list().size();
+  const size_t nero_tail_keep =
+    lane_change_parameters_->publish_debug_marker ? std::max<size_t>(1, nero_tail_colors) : 1;
+  // target-lane reference kept past the lane-changing end: the predictions end near it; NERO_LC_QUEUE's runs 2 s on
+  const double nero_tail_margin = std::max(10.0, 2.1 * std::max(0.0, nero_tail_queue_v()) + 6.0);
+  if (nero_tail_mode > 0) {
+    ++nero_tl::stats().searches;
+    nero_tl::maybe_print();
+  }
 
   for (const auto & prep_metric : prepare_metrics) {
     const auto debug_print = [&](const std::string & s) {
@@ -4193,8 +4597,204 @@ bool NormalLaneChange::get_path_using_path_shifter(
         continue;
       }
 
+      if (nero_tail_mode > 0) {
+        // NERO_LC_TAIL_LAZY: this candidate built without its target-lane tail (1), or both ways with the base deciding (2)
+        auto & nero_st = nero_tl::stats();
+        const auto nero_tail_run = [&](const LaneChangePath & c, std::string & msg) -> int {
+          try {
+            return check_candidate_path_safety(c, target_objects) ? 1 : 0;
+          } catch (const std::exception & e) {
+            msg = e.what();
+            return 2;
+          }
+        };
+        const auto nero_tail_warn = [&](const char * what, const std::string & detail) {
+          static uint64_t n = 0;
+          if (++n > 40 && n % 50 != 0) return;
+          RCLCPP_WARN(
+            logger_,
+            "[NERO_LC_TAIL_LAZY] MISMATCH %s (#%lu): search %lu candidate %zu (prepare %.3f s %.3f m, lane changing %.3f s "
+            "%.3f m, lat acc %.3f), ego v %.3f: %s",
+            what, static_cast<unsigned long>(n), static_cast<unsigned long>(nero_st.searches), candidate_paths.size(),
+            prep_metric.duration, prep_metric.length, lc_metric.duration, lc_metric.length, lc_metric.lat_accel,
+            common_data_ptr_->get_ego_speed(), detail.c_str());
+        };
+        nero_tl::Info nero_ti;
+        int nero_out = 0;
+        std::string nero_msg;
+        // the prediction's longest arc past the nominal lane-changing end (it does not cap its length where it caps its
+        // speed) is kept too
+        const double nero_pred_len = nero_tail_pred_len(
+          common_data_ptr_, prep_metric.actual_lon_accel, prep_metric.duration, prep_metric.velocity,
+          lc_metric.actual_lon_accel, lc_metric.duration);
+        const double nero_tail_margin_c =
+          std::max(nero_tail_margin, std::min(120.0, nero_pred_len - (prep_metric.length + lc_metric.length) + 8.0));
+        if (nero_tail_mode == 1) {
+          std::optional<LaneChangePath> nero_built_opt;  // (a default-constructed candidate draws a shift-line uuid)
+          try {
+            NERO_TAIL_PROF(lazy_build)
+            nero_built_opt = utils::lane_change::nero_lazy_candidate_path(
+              common_data_ptr_, prep_metric, lc_metric, prepare_segment, sorted_lane_ids, shift_length, nero_tail_margin_c,
+              nero_ti);
+          } catch (const std::exception & e) {
+            debug_print_lat(std::string("Reject: ") + e.what());
+            if (nc.rej++ == 0) nc.rej_msg = e.what();
+            continue;
+          }
+          auto & nero_built = *nero_built_opt;
+          if (nero_ti.head) {
+            NERO_TAIL_PROF(cert)
+            // may the safety check run on the cut path? if not, on the base candidate (the tail appended first)
+            if (const char * why = nero_tail_cert(nero_built, nero_ti, common_data_ptr_, nero_stand_start())) {
+              nero_tail_count_cert(why);
+              utils::lane_change::nero_lazy_append_tail(nero_built, nero_ti);
+            }
+          }
+          candidate_paths.push_back(std::move(nero_built));
+          const size_t nero_idx = candidate_paths.size() - 1;
+          debug_metrics.lc_metrics.back().second = static_cast<int>(nero_idx);
+          {
+            NERO_TAIL_PROF(lazy_check)
+            const NeroTailCtxScope nero_scope(&candidate_paths[nero_idx], &nero_ti);
+            nero_out = nero_tail_run(candidate_paths[nero_idx], nero_msg);
+          }
+          // the candidates that leave the search get their tail: the safe one, the forced one / the ones the markers draw
+          if (nero_ti.head && (nero_out == 1 || nero_idx < nero_tail_keep)) {
+            ++(nero_out == 1 ? nero_st.done_accept : nero_st.done_keep);
+            utils::lane_change::nero_lazy_append_tail(candidate_paths[nero_idx], nero_ti);
+          }
+        } else {
+          // check mode: the base candidate (it decides), the lazy one beside it
+          LaneChangePath nero_base;
+          bool nero_base_ok = true;
+          std::string nero_base_msg;
+          try {
+            nero_base = utils::lane_change::get_candidate_path(
+              common_data_ptr_, prep_metric, lc_metric, prepare_segment, sorted_lane_ids, shift_length);
+          } catch (const std::exception & e) {
+            nero_base_ok = false;
+            nero_base_msg = e.what();
+          }
+          LaneChangePath nero_lazy;
+          bool nero_lazy_ok = true;
+          std::string nero_lazy_msg;
+          try {
+            nero_lazy = utils::lane_change::nero_lazy_candidate_path(
+              common_data_ptr_, prep_metric, lc_metric, prepare_segment, sorted_lane_ids, shift_length, nero_tail_margin_c,
+              nero_ti);
+          } catch (const std::exception & e) {
+            nero_lazy_ok = false;
+            nero_lazy_msg = e.what();
+          }
+          ++nero_st.chk_cands;
+          if (nero_base_ok != nero_lazy_ok || nero_base_msg != nero_lazy_msg) {
+            ++nero_st.chk_exc;
+            nero_tail_warn(
+              "exception", "base '" + (nero_base_ok ? std::string("built") : nero_base_msg) + "' lazy '" +
+                             (nero_lazy_ok ? std::string("built") : nero_lazy_msg) + "'");
+          }
+          if (!nero_base_ok) {
+            debug_print_lat(std::string("Reject: ") + nero_base_msg);
+            if (nc.rej++ == 0) nc.rej_msg = nero_base_msg;
+            continue;
+          }
+          bool nero_on_head = nero_lazy_ok && nero_ti.head;
+          if (nero_lazy_ok) {
+            if (nero_ti.head) {
+              const auto d_head = utils::lane_change::nero_lazy_diff(nero_base, nero_lazy, true);
+              if (!d_head.empty()) {
+                ++nero_st.chk_head;
+                nero_tail_warn("points before the cut", d_head);
+                nero_on_head = false;
+              }
+              auto with_tail = nero_lazy;
+              auto ti2 = nero_ti;
+              utils::lane_change::nero_lazy_append_tail(with_tail, ti2);
+              const auto d_full = utils::lane_change::nero_lazy_diff(nero_base, with_tail, false);
+              if (!d_full.empty()) {
+                ++nero_st.chk_full;
+                nero_tail_warn("with the tail", d_full);
+              }
+            } else {
+              const auto d_full = utils::lane_change::nero_lazy_diff(nero_base, nero_lazy, false);
+              if (!d_full.empty()) {
+                ++nero_st.chk_full;
+                nero_tail_warn("built the base way", d_full);
+              }
+            }
+          }
+          if (nero_on_head) {
+            if (const char * why = nero_tail_cert(nero_lazy, nero_ti, common_data_ptr_, nero_stand_start())) {
+              nero_tail_count_cert(why);  // mode 1 would append the tail and check the base candidate: nothing to compare
+              nero_on_head = false;
+            }
+          }
+          candidate_paths.push_back(std::move(nero_base));
+          const size_t nero_idx = candidate_paths.size() - 1;
+          debug_metrics.lc_metrics.back().second = static_cast<int>(nero_idx);
+          if (!nero_on_head) {
+            nero_out = nero_tail_run(candidate_paths[nero_idx], nero_msg);
+          } else {
+            // the base run (real), then the lazy run on the debug entries as they were before it; one clock reading
+            auto & clk = nero_tail_clock();
+            clk.now = clock_.now().seconds();
+            clk.frozen = true;
+            const auto dbg_before = lane_change_debug_.collision_check_objects;
+            nero_out = nero_tail_run(candidate_paths[nero_idx], nero_msg);
+            auto dbg_base = lane_change_debug_.collision_check_objects;
+            const auto queue_base = nero_tail_queue_snapshot(this);
+            lane_change_debug_.collision_check_objects = dbg_before;
+            int lazy_out = 0;
+            std::string lazy_msg;
+            {
+              const NeroTailCtxScope nero_scope(&nero_lazy, &nero_ti);
+              lazy_out = nero_tail_run(nero_lazy, lazy_msg);
+            }
+            const auto dbg_lazy = std::move(lane_change_debug_.collision_check_objects);
+            lane_change_debug_.collision_check_objects = std::move(dbg_base);
+            nero_tail_queue_restore(this, queue_base);
+            clk.frozen = false;
+            ++nero_st.chk_verdicts;
+            std::string why;
+            if (lazy_out != nero_out || lazy_msg != nero_msg) {
+              ++nero_st.chk_verdict;
+              const char * names[3] = {"unsafe", "SAFE", "thrown"};
+              nero_tail_warn(
+                "verdict", std::string("base ") + names[nero_out] + " '" + nero_msg + "' lazy " + names[lazy_out] + " '" +
+                             lazy_msg + "'");
+            } else if (!nero_tail_same_debug(lane_change_debug_.collision_check_objects, dbg_lazy, why)) {
+              ++nero_st.chk_debug;
+              nero_tail_warn("debug entries", why);
+            }
+          }
+        }
+        const LaneChangePath & nero_cand = candidate_paths.back();
+        if (nero_out == 1) {
+          debug_print_lat("ACCEPT!!!: it is valid and safe!");
+          nero_report("ACCEPT");
+          return true;
+        }
+        if (nero_out == 2) {
+          debug_print_lat(std::string("Reject: ") + nero_msg);
+          ++nc.thrown;
+          nc.thrown_msg = nero_msg;
+          nero_report("thrown");
+          return false;
+        }
+        if (nc.unsafe++ == 0) {
+          char b[96];
+          std::snprintf(
+            b, sizeof(b), "T %.1f/%.1f v_prep %.2f: ", prep_metric.duration, lc_metric.duration,
+            nero_cand.info.velocity.prepare);
+          nc.unsafe_msg = b + nero_first_unsafe(lane_change_debug_.collision_check_objects);
+        }
+        debug_print_lat("Reject: sampled path is not safe.");
+        continue;
+      }
+
       LaneChangePath candidate_path;
       try {
+        NERO_TAIL_PROF(base_build)
         candidate_path = utils::lane_change::get_candidate_path(
           common_data_ptr_, prep_metric, lc_metric, prepare_segment, sorted_lane_ids, shift_length);
       } catch (const std::exception & e) {
@@ -4214,6 +4814,7 @@ bool NormalLaneChange::get_path_using_path_shifter(
       debug_metrics.lc_metrics.back().second = static_cast<int>(candidate_paths.size()) - 1;
 
       try {
+        NERO_TAIL_PROF(base_check)
         if (check_candidate_path_safety(nero_cand, target_objects)) {
           debug_print_lat("ACCEPT!!!: it is valid and safe!");
           nero_report("ACCEPT");
@@ -4289,8 +4890,14 @@ bool NormalLaneChange::check_candidate_path_safety(
   if (
     lane_change_parameters_->safety.enable_target_lane_bound_check &&
     lc_start_velocity > min_lc_velocity + margin &&
-    utils::lane_change::path_footprint_exceeds_target_lane_bound(
-      common_data_ptr_, candidate_path.shifted_path.path, planner_data_->parameters.vehicle_info)) {
+    // NERO_LC_TAIL_LAZY: a candidate built the lazy way: its own points up to the cut, the tail's verdict from its
+    // centerline's shared flags (the same test on the same poses); any other candidate as before
+    (nero_tail_info_of(candidate_path) != nullptr
+       ? utils::lane_change::nero_lazy_exceeds_bound(
+           common_data_ptr_, candidate_path, *nero_tail_info_of(candidate_path),
+           planner_data_->parameters.vehicle_info)
+       : utils::lane_change::path_footprint_exceeds_target_lane_bound(
+           common_data_ptr_, candidate_path.shifted_path.path, planner_data_->parameters.vehicle_info))) {
     throw std::logic_error("Path footprint exceeds target lane boundary. Skip lane change.");
   }
 
@@ -4841,6 +5448,218 @@ const char * nero_queue_cls_str(const int c)
       return "none";
   }
 }
+
+// ---- NERO_LC_TAIL_LAZY (utils/nero_tail_lazy.hpp): the queue rule's speed, its per-cycle state, and the certificate ----
+double nero_tail_queue_v()
+{
+  return nero_queue_cfg().v_q;
+}
+std::shared_ptr<void> nero_tail_queue_snapshot(const void * self)
+{
+  return std::make_shared<NeroQueueState>(nero_queue_states()[self]);
+}
+void nero_tail_queue_restore(const void * self, const std::shared_ptr<void> & snapshot)
+{
+  nero_queue_states()[self] = *std::static_pointer_cast<NeroQueueState>(snapshot);
+}
+void nero_tail_count_cert(const char * why)
+{
+  auto & st = nero_tl::stats();
+  ++st.cert_fail;
+  const std::string w(why);
+  if (w == "nearest") {
+    ++st.cert_nearest;
+  } else if (w == "ego") {
+    ++st.cert_ego;
+  } else if (w == "arc") {
+    ++st.cert_arc;
+  } else if (w == "passed") {
+    ++st.cert_passed;
+  } else if (w == "queue") {
+    ++st.cert_queue;
+  } else if (w == "delay") {
+    ++st.cert_delay;
+  } else if (w == "along") {
+    ++st.cert_along;
+  } else {
+    ++st.cert_short;
+  }
+}
+
+// The longest arc convert_to_predicted_path(s) asks of a candidate's path beyond ego (its own loops, the same
+// expressions): the travelled length at every prediction time of the prepare and the lane-changing phase. < 0: none.
+double nero_tail_pred_len(
+  const lane_change::CommonDataPtr & cd, const double prepare_acc, const double prepare_time, const double v_prepare,
+  const double lane_changing_acc, const double lane_changing_time)
+{
+  const auto & lc = *cd->lc_param_ptr;
+  const auto & bpp = *cd->bpp_param_ptr;
+  const double v0 = cd->get_ego_speed();
+  const double duration = prepare_time + lane_changing_time;  // info.duration.sum()
+  const double resolution = lc.safety.collision_check.prediction_time_resolution;
+  if (!(resolution > 1e-6) || !(duration < 1e4)) return -1.0;
+  constexpr size_t deceleration_sampling_num = 1;  // check_candidate_path_safety's
+  const double min_acc = std::min(lane_changing_acc, bpp.min_acc);
+  const size_t sampling_num = std::abs(min_acc - lane_changing_acc) > 1e-3 ? deceleration_sampling_num : 1;
+  const double acc_resolution = (min_acc - lane_changing_acc) / static_cast<double>(sampling_num);
+  double max_len = 0.0;
+  for (size_t k = 0; k < sampling_num; ++k) {
+    const double acc = lane_changing_acc + static_cast<double>(k) * acc_resolution;
+    for (double t = 0.0; t < prepare_time; t += resolution) {
+      max_len = std::max(max_len, v0 * t + 0.5 * prepare_acc * t * t);
+    }
+    const double lane_changing_velocity = std::clamp(v0 + prepare_acc * prepare_time, 0.0, v_prepare);
+    const double offset = v0 * prepare_time + 0.5 * prepare_acc * prepare_time * prepare_time;
+    for (double t = prepare_time; t < duration; t += resolution) {
+      const double delta_t = t - prepare_time;
+      max_len = std::max(max_len, lane_changing_velocity * delta_t + 0.5 * acc * delta_t * delta_t + offset);
+    }
+  }
+  return max_len;
+}
+
+// May check_candidate_path_safety run on the candidate as cut (ti.head)? nullptr = yes: every read it makes of the
+// candidate's path ends before the cut and no nearest-point search can end in the missing tail (TAIL.md, one item per
+// reader). Otherwise the reason; the caller then appends the tail first (the check runs on the base candidate).
+const char * nero_tail_cert(
+  const LaneChangePath & cand, const nero_tl::Info & ti, const lane_change::CommonDataPtr & cd, const bool stand_start)
+{
+  const auto & pts = cand.path.points;
+  const size_t n = pts.size();
+  if (!ti.head || !ti.canon || n < ti.guard + 4) return "short";
+  const size_t n_int = n - ti.guard;  // the points a nearest search may end on (their neighbours are the base's too)
+  const auto & lc = *cd->lc_param_ptr;
+  const auto & bpp = *cd->bpp_param_ptr;
+  const auto & info = cand.info;
+  const auto & ego = cd->get_ego_pose();
+
+  // (1) is_delay_lane_change -> isParkedObject searches the whole path for the point nearest each stopped object
+  if (lc.delay.enable && lc.delay.check_only_parked_vehicle) return "delay";
+  // (2) NERO_LC_MULTI_STAND_PREPARE: the prepare-phase RSS extends ego's polygon ALONG the path ("along_path")
+  static const bool stand_prepare = [] {
+    const char * v = std::getenv("NERO_LC_MULTI_STAND_PREPARE");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  if (stand_prepare && stand_start) return "along";
+
+  // (3) nearest-point searches for ego, the lane-changing start and end over the whole path (findNearestIndex /
+  // findNearestSegmentIndex / calcSignedArcLength / calcLateralOffset): the first minimum is among the first n_int points
+  // when every later point of the base candidate (the guard points, the tail) is farther than that minimum
+  double m_ego = std::numeric_limits<double>::max();
+  for (const auto * q : {&ego.position, &info.lane_changing_start.position, &info.lane_changing_end.position}) {
+    double m = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < n_int; ++i) {
+      m = std::min(m, autoware_utils::calc_squared_distance2d(pts[i], *q));
+    }
+    if (!utils::lane_change::nero_lazy_tail_farther(ti, *q, m)) return "nearest";
+    if (q == &ego.position) m_ego = m;
+  }
+
+  // (4) ego's first nearest index with soft constraints (convert_to_predicted_path): found within both thresholds (its
+  // first pass), and no later point of the base candidate is within the distance threshold (the pass ends before them)
+  const double thr = bpp.ego_nearest_dist_threshold;
+  const double ythr = bpp.ego_nearest_yaw_threshold;
+  const size_t idx = autoware::motion_utils::findFirstNearestIndexWithSoftConstraints(pts, ego, thr, ythr);
+  if (idx >= n_int) return "ego";
+  const double d2 = autoware_utils::calc_squared_distance2d(pts[idx], ego.position);
+  const double yaw = autoware_utils::calc_yaw_deviation(pts[idx].point.pose, ego);
+  if (!(d2 <= thr * thr * (1.0 - 1e-9)) || !(std::abs(yaw) <= ythr - 1e-9)) return "ego";
+  if (!utils::lane_change::nero_lazy_tail_farther(ti, ego.position, std::max(m_ego, thr * thr))) return "ego";
+
+  // (5) convert_to_predicted_path(s): calcInterpolatedPose(path, ego's arc + the travelled length) for every prediction
+  // time; past the path's last point it returns that point. The largest arc asked for must lie before the cut.
+  {
+    // ego's frenet length as convertToFrenetPoint has it (the segment of idx, the arc to it, the offset on it), with the
+    // copy-free helpers: the comparison below has 1 mm to spare
+    size_t seg_idx = idx;
+    if (idx > 0 && nero_mu::calcLongitudinalOffsetToSegment(pts, idx, ego.position) <= 0.0) seg_idx = idx - 1;
+    double s_ego = nero_mu::calcLongitudinalOffsetToSegment(pts, seg_idx, ego.position);
+    for (size_t i = 0; i < seg_idx; ++i) s_ego += autoware_utils::calc_distance2d(pts[i], pts[i + 1]);
+    const double max_len = nero_tail_pred_len(
+      cd, info.longitudinal_acceleration.prepare, info.duration.prepare, info.velocity.prepare,
+      info.longitudinal_acceleration.lane_changing, info.duration.lane_changing);
+    double len3d = 0.0;
+    for (size_t i = 0; i + 1 < n; ++i) {
+      len3d += autoware_utils::calc_distance3d(pts[i].point.pose, pts[i + 1].point.pose);
+    }
+    if (!(max_len >= 0.0) || !(s_ego + max_len <= len3d - 1e-3)) return "arc";
+  }
+
+  // (6) NERO_LC_PASSED_CLEAR: its sweep ends at the first point after ego's nearest within 1 m of the lane-changing end;
+  // without one it would run to the path's last point
+  static const double passed_clear = [] {
+    const char * v = std::getenv("NERO_LC_PASSED_CLEAR");
+    return v != nullptr ? std::atof(v) : -1.0;
+  }();
+  if (passed_clear > 0.0) {
+    const size_t i0 = autoware::motion_utils::findNearestIndex(pts, ego.position);
+    bool found = false;
+    for (size_t i = i0 + 1; i + 1 < n; ++i) {
+      if (autoware_utils::calc_distance2d(pts[i].point.pose.position, info.lane_changing_end.position) < 1.0) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return "passed";
+  }
+
+  // (7) NERO_LC_QUEUE: its prediction runs along the path until 2 s after the lane-changing end at no more than v_q
+  // (or 30 s before it), reading the path's total length as its limit
+  const double v_q = nero_tail_queue_v();
+  if (v_q > 0.0) {
+    double cum = 0.0;
+    for (size_t i = 1; i < n; ++i) cum += autoware_utils::calc_distance2d(pts[i - 1], pts[i]);
+    const double s_e = std::max(0.0, nero_mu::calcSignedArcLength(pts, size_t{0}, ego.position));
+    const double s_lce = nero_mu::calcSignedArcLength(pts, size_t{0}, info.lane_changing_end.position);
+    if (!(std::max(s_e, s_lce) + 2.1 * v_q + 0.1 <= cum - 0.02)) return "queue";
+  }
+  return nullptr;
+}
+
+// check mode: the collision-check debug entries of the lazy run against the base run's
+bool nero_tail_same_debug(const CollisionCheckDebugMap & a, const CollisionCheckDebugMap & b, std::string & why)
+{
+  if (a.size() != b.size()) {
+    why = "entries " + std::to_string(a.size()) + " vs " + std::to_string(b.size());
+    return false;
+  }
+  for (const auto & [k, x] : a) {
+    const auto it = b.find(k);
+    if (it == b.end()) {
+      why = "an entry of another object";
+      return false;
+    }
+    const auto & y = it->second;
+    const double u[9] = {x.rss_longitudinal,         x.inter_vehicle_distance,   x.expected_ego_pose.position.x,
+                         x.expected_ego_pose.position.y, x.expected_obj_pose.position.x, x.expected_obj_pose.position.y,
+                         x.forward_lon_offset,       x.backward_lon_offset,      x.lat_offset};
+    const double w[9] = {y.rss_longitudinal,         y.inter_vehicle_distance,   y.expected_ego_pose.position.x,
+                         y.expected_ego_pose.position.y, y.expected_obj_pose.position.x, y.expected_obj_pose.position.y,
+                         y.forward_lon_offset,       y.backward_lon_offset,      y.lat_offset};
+    if (
+      x.is_safe != y.is_safe || x.is_front != y.is_front || x.unsafe_reason != y.unsafe_reason ||
+      std::memcmp(u, w, sizeof(u)) != 0 || x.ego_predicted_path.size() != y.ego_predicted_path.size() ||
+      x.obj_predicted_path.size() != y.obj_predicted_path.size()) {
+      why = "entry " + boost::uuids::to_string(k).substr(0, 6) + " safe " + std::to_string(x.is_safe) + "/" +
+            std::to_string(y.is_safe) + " reason '" + x.unsafe_reason + "'/'" + y.unsafe_reason + "' ego path " +
+            std::to_string(x.ego_predicted_path.size()) + "/" + std::to_string(y.ego_predicted_path.size());
+      return false;
+    }
+    for (size_t i = 0; i < x.ego_predicted_path.size(); ++i) {
+      const auto & p = x.ego_predicted_path[i];
+      const auto & q = y.ego_predicted_path[i];
+      const double e[7] = {p.time, p.velocity, p.pose.position.x, p.pose.position.y, p.pose.position.z,
+                           p.pose.orientation.z, p.pose.orientation.w};
+      const double f[7] = {q.time, q.velocity, q.pose.position.x, q.pose.position.y, q.pose.position.z,
+                           q.pose.orientation.z, q.pose.orientation.w};
+      if (std::memcmp(e, f, sizeof(e)) != 0) {
+        why = "entry " + boost::uuids::to_string(k).substr(0, 6) + " ego predicted pose " + std::to_string(i);
+        return false;
+      }
+    }
+  }
+  return true;
+}
 }  // namespace
 
 bool NormalLaneChange::nero_queue_on()
@@ -4853,7 +5672,7 @@ bool NormalLaneChange::nero_queue_eval() const
   auto & st = nero_queue_states()[this];
   auto & ev = st.ev;
   const auto & cfg = nero_queue_cfg();
-  const double now = clock_.now().seconds();
+  const double now = nero_tail_now(clock_);  // NERO_LC_TAIL_LAZY check mode: one reading per candidate pair; else the clock
   const auto & ego = getEgoPose();
   const double obj_stamp = (planner_data_ && planner_data_->dynamic_object)
                              ? rclcpp::Time(planner_data_->dynamic_object->header.stamp).seconds()
@@ -6271,6 +7090,333 @@ struct NeroCollMemoScope
 };
 }  // namespace
 
+namespace
+{
+// NERO_LC_RSS_FAST=1 (lcjitter 2026-11-28): port of upstream #13059 (perf(behavior_path_planner): optimize lane-change collision
+// checks, open; approved by one maintainer) onto v0.44.2's get_collided_polygons, in this module only (behavior_path_planner_common
+// untouched): (1) the ego's interpolated pose + footprint at a query time is the same for every object checked against one ego
+// predicted path: cached per (prediction, time) for the life of one isLaneChangePathSafe call (its ego predictions are const
+// arguments alive for the whole call; a prediction not among them is not cached); (2) an axis-aligned-box broad phase before both
+// boost::geometry::intersects calls (disjoint boxes = disjoint polygons). The body is get_collided_polygons' own (same order, same
+// debug fields, same first-hit rule). Only the "rectangle" extended-polygon policy (the car's, every RSS set): any other policy runs
+// the common function. =2: check mode: every call also runs the common function; polygons + debug compared (counters). Unset = the car.
+int nero_rss_fast_mode()
+{
+  static const int m = [] {
+    const char * v = std::getenv("NERO_LC_RSS_FAST");
+    const int x = (v != nullptr) ? std::atoi(v) : 0;
+    if (x > 0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_RSS_FAST] %d: upstream #13059 (ego footprint per prediction and time shared across objects, box broad phase)%s", x,
+        x == 2 ? " + check mode (the common function too, compared)" : "");
+    }
+    return x;
+  }();
+  return m;
+}
+
+using NeroEgoInterp = std::optional<utils::path_safety_checker::PoseWithVelocityAndPolygonStamped>;
+struct NeroEgoInterpScope
+{
+  const std::vector<std::vector<PoseWithVelocityStamped>> * paths{nullptr};
+  const std::vector<std::vector<PoseWithVelocityStamped>> * paths2{nullptr};
+  std::vector<std::map<double, NeroEgoInterp>> cache;
+  NeroEgoInterpScope * prev{nullptr};
+  NeroEgoInterpScope(
+    const std::vector<std::vector<PoseWithVelocityStamped>> & p, const std::vector<std::vector<PoseWithVelocityStamped>> * p2,
+    const bool on);
+  ~NeroEgoInterpScope();
+  std::map<double, NeroEgoInterp> * find(const std::vector<PoseWithVelocityStamped> & ego)
+  {
+    if (paths != nullptr && !paths->empty() && &ego >= paths->data() && &ego < paths->data() + paths->size()) {
+      return &cache[static_cast<size_t>(&ego - paths->data())];
+    }
+    if (paths2 != nullptr && !paths2->empty() && &ego >= paths2->data() && &ego < paths2->data() + paths2->size()) {
+      return &cache[(paths ? paths->size() : 0) + static_cast<size_t>(&ego - paths2->data())];
+    }
+    return nullptr;
+  }
+};
+NeroEgoInterpScope *& nero_ei_scope()
+{
+  static thread_local NeroEgoInterpScope * s = nullptr;
+  return s;
+}
+NeroEgoInterpScope::NeroEgoInterpScope(
+  const std::vector<std::vector<PoseWithVelocityStamped>> & p, const std::vector<std::vector<PoseWithVelocityStamped>> * p2,
+  const bool on)
+: prev(nero_ei_scope())
+{
+  if (on) {
+    paths = &p;
+    paths2 = p2;
+    cache.resize(p.size() + (p2 ? p2->size() : 0));
+    nero_ei_scope() = this;
+  } else {
+    nero_ei_scope() = nullptr;
+  }
+}
+NeroEgoInterpScope::~NeroEgoInterpScope() { nero_ei_scope() = prev; }
+
+struct NeroRssFastStats
+{
+  uint64_t calls{0}, interp{0}, interp_cached{0}, bp_tests{0}, bp_skipped{0}, checked{0}, mismatch{0};
+  std::chrono::steady_clock::time_point last{};
+  ~NeroRssFastStats()
+  {
+    if (calls > 0) {
+      std::fprintf(
+        stderr,
+        "[NERO_LC_RSS_FAST] total: %lu calls, ego interpolations %lu (%lu from the cache), intersects %lu (%lu skipped by the box), "
+        "checked %lu mismatches %lu\n",
+        static_cast<unsigned long>(calls), static_cast<unsigned long>(interp), static_cast<unsigned long>(interp_cached),
+        static_cast<unsigned long>(bp_tests), static_cast<unsigned long>(bp_skipped), static_cast<unsigned long>(checked),
+        static_cast<unsigned long>(mismatch));
+    }
+  }
+};
+NeroRssFastStats & nero_rss_fast_stats()
+{
+  static NeroRssFastStats s;
+  return s;
+}
+void nero_rss_fast_maybe_print()
+{
+  auto & s = nero_rss_fast_stats();
+  const auto now = std::chrono::steady_clock::now();
+  if (now - s.last < std::chrono::seconds(10)) return;
+  s.last = now;
+  RCLCPP_INFO(
+    rclcpp::get_logger("lane_change"),
+    "[NERO_LC_RSS_FAST] %lu calls, ego interpolations %lu (%lu from the cache), intersects %lu (%lu skipped by the box), checked %lu "
+    "mismatches %lu",
+    static_cast<unsigned long>(s.calls), static_cast<unsigned long>(s.interp), static_cast<unsigned long>(s.interp_cached),
+    static_cast<unsigned long>(s.bp_tests), static_cast<unsigned long>(s.bp_skipped), static_cast<unsigned long>(s.checked),
+    static_cast<unsigned long>(s.mismatch));
+}
+
+bool nero_boxes_disjoint(const autoware_utils::Polygon2d & a, const autoware_utils::Polygon2d & b)
+{
+  double ax0 = std::numeric_limits<double>::max(), ay0 = ax0, ax1 = std::numeric_limits<double>::lowest(), ay1 = ax1;
+  for (const auto & p : a.outer()) {
+    ax0 = std::min(ax0, p.x()); ay0 = std::min(ay0, p.y()); ax1 = std::max(ax1, p.x()); ay1 = std::max(ay1, p.y());
+  }
+  double bx0 = std::numeric_limits<double>::max(), by0 = bx0, bx1 = std::numeric_limits<double>::lowest(), by1 = bx1;
+  for (const auto & p : b.outer()) {
+    bx0 = std::min(bx0, p.x()); by0 = std::min(by0, p.y()); bx1 = std::max(bx1, p.x()); by1 = std::max(by1, p.y());
+  }
+  return ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0;
+}
+bool nero_intersects_bp(const autoware_utils::Polygon2d & a, const autoware_utils::Polygon2d & b)
+{
+  auto & s = nero_rss_fast_stats();
+  ++s.bp_tests;
+  if (a.outer().empty() || b.outer().empty()) return boost::geometry::intersects(a, b);
+  if (nero_boxes_disjoint(a, b)) {
+    ++s.bp_skipped;
+    return false;
+  }
+  return boost::geometry::intersects(a, b);
+}
+
+// utils::path_safety_checker::get_collided_polygons (v0.44.2, safety_check.cpp) with #13059's two changes; "rectangle" policy only
+std::vector<autoware_utils::Polygon2d> nero_get_collided_polygons_fast(
+  const std::vector<PoseWithVelocityStamped> & predicted_ego_path, const ExtendedPredictedObject & target_object,
+  const utils::path_safety_checker::PredictedPathWithPolygon & target_object_path,
+  const autoware::vehicle_info_utils::VehicleInfo & vehicle_info, const utils::path_safety_checker::RSSparams & rss_parameters,
+  double hysteresis_factor, const double max_velocity_limit, const double yaw_difference_th,
+  utils::path_safety_checker::CollisionCheckDebug & debug,
+  utils::path_safety_checker::PredictedPathWithPolygon * owned = nullptr)
+{
+  using autoware_utils::Polygon2d;
+  namespace psc = utils::path_safety_checker;
+  {
+    debug.ego_predicted_path = predicted_ego_path;
+    if (owned == nullptr) debug.obj_predicted_path = target_object_path.path;  // else moved in after the loop (nothing reads it)
+    debug.current_obj_pose = target_object.initial_pose;
+  }
+  auto & st = nero_rss_fast_stats();
+  ++st.calls;
+  auto * cache = nero_ei_scope() ? nero_ei_scope()->find(predicted_ego_path) : nullptr;
+
+  std::vector<Polygon2d> collided_polygons{};
+  collided_polygons.reserve(target_object_path.path.size());
+  for (const auto & obj_pose_with_poly : target_object_path.path) {
+    const auto & current_time = obj_pose_with_poly.time;
+    const auto & obj_pose = obj_pose_with_poly.pose;
+    const auto & obj_polygon = obj_pose_with_poly.poly;
+    const auto object_velocity = obj_pose_with_poly.velocity;
+
+    const auto & ego_vehicle_info = vehicle_info;
+    ++st.interp;
+    NeroEgoInterp local;
+    const NeroEgoInterp * interp_ptr = nullptr;
+    if (cache != nullptr) {
+      auto it = cache->find(current_time);
+      if (it != cache->end()) {
+        ++st.interp_cached;
+      } else {
+        it = cache
+               ->emplace(
+                 current_time,
+                 psc::get_interpolated_pose_with_velocity_and_polygon_stamped(predicted_ego_path, current_time, ego_vehicle_info))
+               .first;
+      }
+      interp_ptr = &it->second;
+    } else {
+      local = psc::get_interpolated_pose_with_velocity_and_polygon_stamped(predicted_ego_path, current_time, ego_vehicle_info);
+      interp_ptr = &local;
+    }
+    const auto & interpolated_data = *interp_ptr;
+    if (!interpolated_data) {
+      continue;
+    }
+    const auto & ego_pose = interpolated_data->pose;
+    const auto & ego_polygon = interpolated_data->poly;
+    const auto ego_velocity = std::min(interpolated_data->velocity, max_velocity_limit);
+
+    const double ego_yaw = tf2::getYaw(ego_pose.orientation);
+    const double object_yaw = tf2::getYaw(obj_pose.orientation);
+    const double yaw_difference = autoware_utils::normalize_radian(ego_yaw - object_yaw);
+    if (std::abs(yaw_difference) > yaw_difference_th) continue;
+
+    if (nero_intersects_bp(ego_polygon, obj_polygon)) {
+      if (collided_polygons.empty()) {
+        debug.unsafe_reason = "overlap_polygon";
+        debug.expected_ego_pose = ego_pose;
+        debug.expected_obj_pose = obj_pose;
+        debug.extended_ego_polygon = ego_polygon;
+        debug.extended_obj_polygon = obj_polygon;
+      }
+      collided_polygons.push_back(obj_polygon);
+      continue;
+    }
+
+    const bool is_object_front =
+      psc::isTargetObjectFront(ego_pose, obj_polygon, ego_vehicle_info.max_longitudinal_offset_m);
+    const auto & [front_object_velocity, rear_object_velocity] =
+      is_object_front ? std::make_pair(object_velocity, ego_velocity) : std::make_pair(ego_velocity, object_velocity);
+    const auto rss_dist = psc::calcRssDistance(front_object_velocity, rear_object_velocity, rss_parameters);
+    const auto min_lon_length =
+      psc::calc_minimum_longitudinal_length(front_object_velocity, rear_object_velocity, rss_parameters);
+    const auto & lon_offset = std::max(rss_dist, min_lon_length) * hysteresis_factor;
+    const auto & lat_margin = rss_parameters.lateral_distance_max_threshold * hysteresis_factor;
+    const bool is_stopped_object = object_velocity < 0.3;
+    const auto extended_ego_polygon = is_object_front
+                                        ? psc::createExtendedPolygon(
+                                            ego_pose, ego_vehicle_info, lon_offset, lat_margin, is_stopped_object, debug)
+                                        : ego_polygon;
+    const auto & extended_obj_polygon =
+      is_object_front
+        ? obj_polygon
+        : psc::createExtendedPolygon(obj_pose_with_poly, lon_offset, lat_margin, is_stopped_object, debug);
+
+    if (nero_intersects_bp(extended_ego_polygon, extended_obj_polygon)) {
+      if (collided_polygons.empty()) {
+        debug.unsafe_reason = "overlap_extended_polygon";
+        debug.rss_longitudinal = rss_dist;
+        debug.inter_vehicle_distance = min_lon_length;
+        debug.expected_ego_pose = ego_pose;
+        debug.expected_obj_pose = obj_pose;
+        debug.extended_ego_polygon = extended_ego_polygon;
+        debug.extended_obj_polygon = extended_obj_polygon;
+        debug.is_front = is_object_front;
+      }
+      collided_polygons.push_back(obj_polygon);
+    }
+  }
+  if (owned != nullptr) debug.obj_predicted_path = std::move(owned->path);
+  return collided_polygons;
+}
+
+// updateCollisionCheckDebugMap (common) with the entry moved in: for the entry's last write in is_colliding
+void nero_update_debug_map_move(
+  utils::path_safety_checker::CollisionCheckDebugMap & debug_map, utils::path_safety_checker::CollisionCheckDebugPair & object_debug,
+  const bool is_safe)
+{
+  auto & [key, element] = object_debug;
+  element.is_safe = is_safe;
+  const auto it = debug_map.find(key);
+  if (it != debug_map.end()) {
+    it->second = std::move(element);
+    return;
+  }
+  debug_map.emplace(key, std::move(element));
+}
+
+bool nero_same_polys(const std::vector<autoware_utils::Polygon2d> & a, const std::vector<autoware_utils::Polygon2d> & b)
+{
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const auto & x = a[i].outer();
+    const auto & y = b[i].outer();
+    if (x.size() != y.size()) return false;
+    for (size_t j = 0; j < x.size(); ++j) {
+      const double u[2] = {x[j].x(), x[j].y()};
+      const double w[2] = {y[j].x(), y[j].y()};
+      if (std::memcmp(u, w, sizeof(u)) != 0) return false;
+    }
+  }
+  return true;
+}
+bool nero_same_debug(
+  const utils::path_safety_checker::CollisionCheckDebug & b, const utils::path_safety_checker::CollisionCheckDebug & f)
+{
+  const double u[9] = {b.rss_longitudinal, b.inter_vehicle_distance, b.expected_ego_pose.position.x, b.expected_ego_pose.position.y,
+                       b.expected_obj_pose.position.x, b.expected_obj_pose.position.y, b.forward_lon_offset,
+                       b.backward_lon_offset, b.lat_offset};
+  const double w[9] = {f.rss_longitudinal, f.inter_vehicle_distance, f.expected_ego_pose.position.x, f.expected_ego_pose.position.y,
+                       f.expected_obj_pose.position.x, f.expected_obj_pose.position.y, f.forward_lon_offset,
+                       f.backward_lon_offset, f.lat_offset};
+  return b.unsafe_reason == f.unsafe_reason && b.is_front == f.is_front && std::memcmp(u, w, sizeof(u)) == 0 &&
+         nero_same_polys({b.extended_ego_polygon}, {f.extended_ego_polygon}) &&
+         nero_same_polys({b.extended_obj_polygon}, {f.extended_obj_polygon}) &&
+         b.ego_predicted_path.size() == f.ego_predicted_path.size() && b.obj_predicted_path.size() == f.obj_predicted_path.size();
+}
+
+// the call is_colliding makes: the common function (unset / another policy / the base body of NERO_LC_WAIT_FAST's check) or the port
+std::vector<autoware_utils::Polygon2d> nero_collided_polygons(
+  const PathWithLaneId & planned_path, const std::vector<PoseWithVelocityStamped> & predicted_ego_path,
+  const ExtendedPredictedObject & target_object, const utils::path_safety_checker::PredictedPathWithPolygon & target_object_path,
+  const autoware::vehicle_info_utils::VehicleInfo & vehicle_info, const utils::path_safety_checker::RSSparams & rss_parameters,
+  double hysteresis_factor, const double max_velocity_limit, const double yaw_difference_th,
+  utils::path_safety_checker::CollisionCheckDebug & debug)
+{
+  const int m = nero_rss_fast_mode();
+  if (m <= 0 || rss_parameters.extended_polygon_policy != "rectangle" || nero_wait_fast::rss_force_base()) {
+    return utils::path_safety_checker::get_collided_polygons(
+      planned_path, predicted_ego_path, target_object, target_object_path, vehicle_info, rss_parameters, hysteresis_factor,
+      max_velocity_limit, yaw_difference_th, debug);
+  }
+  if (m == 2) {
+    auto dbg_base = debug;
+    const auto base = utils::path_safety_checker::get_collided_polygons(
+      planned_path, predicted_ego_path, target_object, target_object_path, vehicle_info, rss_parameters, hysteresis_factor,
+      max_velocity_limit, yaw_difference_th, dbg_base);
+    auto fast = nero_get_collided_polygons_fast(
+      predicted_ego_path, target_object, target_object_path, vehicle_info, rss_parameters, hysteresis_factor, max_velocity_limit,
+      yaw_difference_th, debug);
+    auto & st = nero_rss_fast_stats();
+    ++st.checked;
+    if (!nero_same_polys(base, fast) || !nero_same_debug(dbg_base, debug)) {
+      ++st.mismatch;
+      RCLCPP_WARN(
+        rclcpp::get_logger("lane_change"), "[NERO_LC_RSS_FAST] check mismatch: base %zu polygons (%s), fast %zu (%s)", base.size(),
+        dbg_base.unsafe_reason.c_str(), fast.size(), debug.unsafe_reason.c_str());
+    }
+    nero_rss_fast_maybe_print();
+    debug = std::move(dbg_base);
+    return base;
+  }
+  auto r = nero_get_collided_polygons_fast(
+    predicted_ego_path, target_object, target_object_path, vehicle_info, rss_parameters, hysteresis_factor, max_velocity_limit,
+    yaw_difference_th, debug);
+  nero_rss_fast_maybe_print();
+  return r;
+}
+}  // namespace
+
 PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   const LaneChangePath & lane_change_path,
   const std::vector<std::vector<PoseWithVelocityStamped>> & ego_predicted_paths,
@@ -6327,6 +7473,9 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   }
   const bool nero_fast = nero_wf > 0 && !nero_wait_fast::rss_force_base();
   NeroCollMemoScope nero_memo_scope(nero_fast);
+  // NERO_LC_RSS_FAST (#13059): the ego footprint per (prediction, time) shared by every object checked in this call
+  NeroEgoInterpScope nero_ei_scope_guard(
+    ego_predicted_paths, r79_ego_predicted_paths, nero_rss_fast_mode() > 0 && !nero_wait_fast::rss_force_base());
   const auto nero_deref = [](const auto & e) -> const ExtendedPredictedObject & {
     if constexpr (std::is_pointer_v<std::decay_t<decltype(e)>>) {
       return *e;
@@ -6407,6 +7556,83 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   // ones), also when the switch gives the RSS check the clipped prediction: r79_ego_predicted_paths. Unset = the same.
   const auto & r79_ego_paths =
     r79_ego_predicted_paths != nullptr ? *r79_ego_predicted_paths : ego_predicted_paths;
+  // NERO_LC_LEAVE_SHARE=1 (lcjitter 2026-11-28, LCWAITCOST2-1127): the R79 block and the gap-ahead each scan the ego predictions
+  // pose by pose for the first footprint not within the current lanes (utils::isEgoWithinOriginalLane: footprint corners vs the
+  // combined lane polygon), the same test on the same poses, the same lanes polygon and margin: answered once per bit-identical pose
+  // within one candidate search (the candidates of a prepare metric share their prepare poses) or one call. 2 = check (every shared answer recomputed and compared). Unset = the base.
+  static const int nero_leave_share = [] {
+    const char * e = std::getenv("NERO_LC_LEAVE_SHARE");
+    const int m = e != nullptr ? std::atoi(e) : 0;
+    if (m > 0) {
+      RCLCPP_INFO(rclcpp::get_logger("lane_change"), "[NERO_LC_LEAVE_SHARE] %d: the lane-leave test shared by R79 and the gap-ahead%s", m,
+        m == 2 ? " (check)" : "");
+    }
+    return m;
+  }();
+  struct NeroLeaveStats
+  {
+    uint64_t calls{0}, shared{0}, checked{0}, mismatch{0};
+    std::chrono::steady_clock::time_point last{};
+  };
+  static NeroLeaveStats nero_ls;
+  // the memo lives for one candidate search (NERO_LC_WAIT_FAST's search generation: the candidates of one prepare metric repeat the
+  // same prepare poses) or, outside a search (an approved path's check), for this call; it holds answers for one polygon
+  struct NeroKeyHash
+  {
+    size_t operator()(const std::array<uint64_t, 4> & k) const noexcept
+    {
+      uint64_t h = 1469598103934665603ULL;
+      for (const auto x : k) h = (h ^ x) * 1099511628211ULL;
+      return static_cast<size_t>(h ^ (h >> 29));
+    }
+  };
+  struct NeroWithinMemo
+  {
+    uint64_t gen{0};
+    const void * poly{nullptr};
+    std::unordered_map<std::array<uint64_t, 4>, bool, NeroKeyHash> m;  // no allocation per lookup
+  };
+  static thread_local NeroWithinMemo nero_wm_search;
+  NeroWithinMemo nero_wm_call;
+  const auto nero_within = [&](const lanelet::BasicPolygon2d & lp, const geometry_msgs::msg::Pose & ps) -> bool {
+    if (nero_leave_share <= 0 || nero_wait_fast::rss_force_base() || ps.orientation.x != 0.0 || ps.orientation.y != 0.0) {
+      return utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0);
+    }
+    NeroWithinMemo * wm = &nero_wm_call;
+    if (nero_wait_fast::mode() > 0 && nero_wait_fast::in_search()) {
+      wm = &nero_wm_search;
+      if (wm->gen != nero_wait_fast::generation()) {
+        wm->gen = nero_wait_fast::generation();
+        wm->poly = nullptr;
+        wm->m.clear();
+      }
+    }
+    if (wm->poly == nullptr) wm->poly = &lp;
+    if (wm->poly != &lp) return utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0);
+    const double kv[4] = {ps.position.x, ps.position.y, ps.orientation.z, ps.orientation.w};
+    std::array<uint64_t, 4> k{};
+    std::memcpy(k.data(), kv, sizeof(kv));
+    ++nero_ls.calls;
+    const auto it = wm->m.find(k);
+    if (it != wm->m.end()) {
+      ++nero_ls.shared;
+      if (nero_leave_share == 2) {
+        ++nero_ls.checked;
+        if (utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0) != it->second) ++nero_ls.mismatch;
+      }
+      return it->second;
+    }
+    const bool r = utils::isEgoWithinOriginalLane(lp, ps, planner_data_->parameters, 0.0);
+    wm->m.emplace(k, r);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - nero_ls.last > std::chrono::seconds(10)) {
+      nero_ls.last = now;
+      RCLCPP_INFO(logger_, "[NERO_LC_LEAVE_SHARE] lane-leave tests %lu, shared %lu, checked %lu, mismatches %lu",
+        static_cast<unsigned long>(nero_ls.calls), static_cast<unsigned long>(nero_ls.shared),
+        static_cast<unsigned long>(nero_ls.checked), static_cast<unsigned long>(nero_ls.mismatch));
+    }
+    return r;
+  };
   // NERO_LC_WAIT_FAST: the trailing objects in place; a copy only of the ones R79 keeps when it removes any (base: copied here)
   std::vector<ExtendedPredictedObject> nero_tr_own;
   const std::vector<ExtendedPredictedObject> * nero_tr = &collision_check_objects.trailing;
@@ -6437,7 +7663,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       double restart{-1e9};  // when it came (back) into the list at a crawl: it stood (standing cars are not in `trailing`)
     };
     static std::unordered_map<std::string, NeroHist> nero_hist;
-    const double now_s = clock_.now().seconds();
+    const double now_s = nero_tail_now(clock_);  // NERO_LC_TAIL_LAZY check mode: one reading per candidate pair; else the clock
     if (nero_hist.size() > 200) {  // forget cars not seen for 10 s
       for (auto it = nero_hist.begin(); it != nero_hist.end();) {
         it = (it->second.h.empty() || now_s - it->second.h.back()[0] > 10.0) ? nero_hist.erase(it) : std::next(it);
@@ -6466,7 +7692,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
           lon_max = std::max(lon_max, lon);
           if (prev != nullptr) s_e += autoware_utils::calc_distance2d(*prev, p.pose);
           prev = &p.pose;
-          if (lane_poly.empty() || !utils::isEgoWithinOriginalLane(lane_poly, p.pose, planner_data_->parameters, 0.0)) {
+          if (lane_poly.empty() || !nero_within(lane_poly, p.pose)) {
             lv = {true, std::max(0.0, static_cast<double>(p.time)), s_e, std::max(0.0, static_cast<double>(p.velocity))};
             break;
           }
@@ -6749,7 +7975,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   if (nero_ga[0] > 0.0 && !ego_predicted_paths.empty() && (!(*nero_tr).empty() || !leading_to_check.empty())) {
     const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
     const double stopped_th = lane_change_parameters_->safety.th_stopped_object_velocity;
-    const double now_s = clock_.now().seconds();
+    const double now_s = nero_tail_now(clock_);  // NERO_LC_TAIL_LAZY check mode: one reading per candidate pair; else the clock
     const bool approved_check = (&lane_change_path == &status_.lane_change_path);  // isApprovedPathSafe passes the approved path itself
     static std::unordered_map<std::string, std::deque<std::array<double, 2>>> ga_hist;  // time, measured speed
     if (ga_hist.size() > 200) {
@@ -6780,7 +8006,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
           lon_max = std::max(lon_max, lon);
           if (prev != nullptr) s_e += autoware_utils::calc_distance2d(*prev, q.pose);
           prev = &q.pose;
-          if (lane_poly.empty() || !utils::isEgoWithinOriginalLane(lane_poly, q.pose, planner_data_->parameters, 0.0)) {
+          if (lane_poly.empty() || !nero_within(lane_poly, q.pose)) {
             lv.found = true;
             lv.s = s_e;
             lv.t = (-v0 + std::sqrt(v0 * v0 + 2.0 * a_fast * s_e)) / a_fast;  // the earliest it can be there
@@ -7402,11 +8628,11 @@ bool NormalLaneChange::is_colliding(
           }
         }
       }
-      auto collided_polygons = utils::path_safety_checker::get_collided_polygons(
+      auto collided_polygons = nero_collided_polygons(
         lane_change_path.path, ego_predicted_path, obj, prepare_part, bpp_param.vehicle_info,
         nero_prepare_rss(), hysteresis_factor, safety_check_max_vel,
         common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff, current_debug_data.second);
-      const auto collided_changing = utils::path_safety_checker::get_collided_polygons(
+      const auto collided_changing = nero_collided_polygons(
         lane_change_path.path, ego_predicted_path, obj, changing_part, bpp_param.vehicle_info,
         selected_rss_param, hysteresis_factor, safety_check_max_vel,
         common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff, current_debug_data.second);
@@ -7417,7 +8643,7 @@ bool NormalLaneChange::is_colliding(
         utils::path_safety_checker::PredictedPathWithPolygon one;
         one.confidence = obj_path.confidence;
         one.path.push_back(entry);
-        const auto collided_front = utils::path_safety_checker::get_collided_polygons(
+        const auto collided_front = nero_collided_polygons(
           lane_change_path.path, ego_predicted_path, obj, one, bpp_param.vehicle_info, rss, hysteresis_factor,
           safety_check_max_vel, common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff,
           current_debug_data.second);
@@ -7446,15 +8672,30 @@ bool NormalLaneChange::is_colliding(
           (entry.time < prepare_duration && entry.velocity < velocity_threshold));
       });
 
-    const auto collided_polygons = utils::path_safety_checker::get_collided_polygons(
-      lane_change_path.path, ego_predicted_path, obj, predicted_obj_path, bpp_param.vehicle_info,
-      selected_rss_param, hysteresis_factor, safety_check_max_vel,
-      common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff,
-      current_debug_data.second);
+    // NERO_LC_RSS_FAST=1: fewer copies of the same values: the filtered object path moved into the debug entry (the base copies it
+    // there), a safe outcome on the LAST predicted path not written twice (the write after the loop writes the same entry), the
+    // entry's last write moved in. Not in the check modes (=2, NERO_LC_WAIT_FAST's base body): there every copy is made as the base.
+    const bool nero_rf_move =
+      nero_rss_fast_mode() == 1 && !nero_wait_fast::rss_force_base() && selected_rss_param.extended_polygon_policy == "rectangle";
+    const bool nero_last_path = nero_obj_path == obj_predicted_paths.back();
+    const auto collided_polygons =
+      nero_rf_move
+        ? nero_get_collided_polygons_fast(
+            ego_predicted_path, obj, predicted_obj_path, bpp_param.vehicle_info, selected_rss_param, hysteresis_factor,
+            safety_check_max_vel, common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff, current_debug_data.second,
+            &predicted_obj_path)
+        : nero_collided_polygons(
+            lane_change_path.path, ego_predicted_path, obj, predicted_obj_path, bpp_param.vehicle_info,
+            selected_rss_param, hysteresis_factor, safety_check_max_vel,
+            common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff,
+            current_debug_data.second);
+    if (nero_rf_move) nero_rss_fast_maybe_print();
 
     if (collided_polygons.empty()) {
-      utils::path_safety_checker::updateCollisionCheckDebugMap(
-        debug_data, current_debug_data, is_safe);
+      if (!(nero_rf_move && nero_last_path)) {
+        utils::path_safety_checker::updateCollisionCheckDebugMap(
+          debug_data, current_debug_data, is_safe);
+      }
       continue;
     }
 
@@ -7464,14 +8705,24 @@ bool NormalLaneChange::is_colliding(
       collided_polygons, expanded_target_polygon);
 
     if (!collision_in_current_lanes && !collision_in_target_lanes) {
-      utils::path_safety_checker::updateCollisionCheckDebugMap(
-        debug_data, current_debug_data, is_safe);
+      if (!(nero_rf_move && nero_last_path)) {
+        utils::path_safety_checker::updateCollisionCheckDebugMap(
+          debug_data, current_debug_data, is_safe);
+      }
       continue;
     }
 
+    if (nero_rf_move) {
+      nero_update_debug_map_move(debug_data, current_debug_data, !is_safe);
+      return is_colliding;
+    }
     utils::path_safety_checker::updateCollisionCheckDebugMap(
       debug_data, current_debug_data, !is_safe);
     return is_colliding;
+  }
+  if (nero_rss_fast_mode() == 1 && !nero_wait_fast::rss_force_base()) {
+    nero_update_debug_map_move(debug_data, current_debug_data, is_safe);
+    return !is_colliding;
   }
   utils::path_safety_checker::updateCollisionCheckDebugMap(debug_data, current_debug_data, is_safe);
   return !is_colliding;

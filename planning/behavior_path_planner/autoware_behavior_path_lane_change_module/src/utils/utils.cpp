@@ -210,6 +210,61 @@ bool path_footprint_exceeds_target_lane_bound(
   return false;
 }
 
+// NERO_LC_TAIL_LAZY (nero_tail_lazy.hpp): path_footprint_exceeds_target_lane_bound's own test (the same calls, the same
+// numbers) for the points [first, last) of the path. With `each` every point of the range is tested and its flag stored
+// (the canonical tail of a centerline, tested once and shared by the candidates on it); without it the scan returns at the
+// first point beyond the bound, as the function above does.
+bool nero_path_footprint_exceeds_bound_range(
+  const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
+  const size_t first, const size_t last, std::vector<char> * each, const double margin)
+{
+  if (each != nullptr) each->assign(path.points.size(), 0);
+  if (common_data_ptr->direction == Direction::NONE || path.points.empty()) {
+    return false;
+  }
+
+  const auto & target_lanes = common_data_ptr->lanes_ptr->target;
+  const bool is_left = common_data_ptr->direction == Direction::LEFT;
+
+  const int nero_gf = nero_geom_fast::mode();
+  const auto nero_bound = nero_gf > 0 ? nero_geom_fast::bound(target_lanes, is_left) : nullptr;
+  const auto combined_target_lane =
+    nero_gf == 1 ? lanelet::ConstLanelet{} : lanelet::utils::combineLaneletsShape(target_lanes);
+
+  bool any = false;
+  const size_t end = std::min(last, path.points.size());
+  for (size_t i = first; i < end; ++i) {
+    const auto & pose = path.points[i].point.pose;
+    const auto front_vertex = getEgoFrontVertex(pose, ego_info, is_left);
+
+    const auto sign = is_left ? -1.0 : 1.0;
+    double dist_to_boundary = 0.0;
+    if (nero_gf == 0) {
+      dist_to_boundary =
+        sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
+    } else {
+      const double fast = sign * nero_geom_fast::signed_distance(
+                                   *nero_bound, lanelet::BasicPoint2d(front_vertex.x, front_vertex.y));
+      dist_to_boundary = fast;
+      if (nero_gf == 2) {
+        dist_to_boundary =
+          sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
+        if (std::memcmp(&fast, &dist_to_boundary, sizeof(double)) != 0) {
+          nero_geom_fast::stats().bound_mismatch++;
+        }
+      }
+    }
+
+    if (dist_to_boundary < margin) {
+      any = true;
+      if (each == nullptr) return true;
+      (*each)[i] = 1;
+    }
+  }
+
+  return any;
+}
+
 std::vector<DrivableLanes> generateDrivableLanes(
   const RouteHandler & route_handler, const lanelet::ConstLanelets & current_lanes,
   const lanelet::ConstLanelets & lane_change_lanes)

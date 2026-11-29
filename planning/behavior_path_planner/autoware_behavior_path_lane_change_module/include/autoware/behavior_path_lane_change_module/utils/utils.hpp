@@ -106,6 +106,12 @@ bool path_footprint_exceeds_target_lane_bound(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
   const double margin = 0.1);
 
+// NERO_LC_TAIL_LAZY (nero_tail_lazy.hpp): the test above for the points [first, last) of the path; with `each` every point
+// of the range is tested and flagged (no early return)
+bool nero_path_footprint_exceeds_bound_range(
+  const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
+  const size_t first, const size_t last, std::vector<char> * each = nullptr, const double margin = 0.1);
+
 std::vector<DrivableLanes> generateDrivableLanes(
   const RouteHandler & route_handler, const lanelet::ConstLanelets & current_lanes,
   const lanelet::ConstLanelets & lane_change_lanes);
