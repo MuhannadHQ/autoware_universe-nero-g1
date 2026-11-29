@@ -572,6 +572,204 @@ size_t expand(
 }
 }  // namespace nero_te
 
+// turnentry (2026-11-26) NERO_SOA_TURN_ENTRY_ROOM=<width_m>[,<len_m>[,<taper_m>[,<min_cover>]]] (unset / 0 = the base): room at a
+// turn's ENTRY. A turn lanelet has no neighbour, so static avoidance's bound in it is the turn's own: a car parked at the inner
+// corner right after the stop line (26 Nov 16:04 #8: CAR 3f8b at the entry of right turn 1412239, its inner corner on the turn's
+// centre line, 1.25 m from the outer bound) reads "shoulder" 0.3-0.5 m and is INSUFFICIENT_DRIVABLE_SPACE every cycle -> the robot
+// stands at the stop line until taken over. The operator swung wide over the junction's own lanelets (the sibling left turn 1412432
+// and the oncoming lane 1017589's mouth). NERO_SOA_TURN_EXIT_ROOM (lateavoid) opens a turn's EXIT toward the exit lane's
+// neighbour; this is its mirror at the ENTRY: when the approach lane I has a neighbour on the turn's OUTER side (left of a right
+// turn, right of a left turn; e.g. the opposite lane used by use_lane_type) and the turn T has none there, T's outer bound is moved
+// outward by <width_m> over its first <len_m>, tapered back to T's own bound over the next <taper_m>, for the module's own bound
+// and its output drivable lanes. Used only when that band is >= <min_cover> covered by other lanelets of the map (road per the
+// map); worked out once per (turn, approach, neighbour, edge) and kept. A map intersection_area on T takes precedence (T skipped);
+// a TURN_EXIT room on the same side is kept and only its first part (T's own points) is moved. The safety check is the stock one:
+// the approach lane's neighbour and its previous / next lanelets (the traffic through that mouth) are its lanes already.
+// NERO_SOA_TURN_ENTRY_DEBUG=1 logs every room given (and every refusal once).
+namespace nero_tn
+{
+struct Cfg
+{
+  bool on{false};
+  double w{1.2};
+  double len{10.0};
+  double taper{4.0};
+  double min_cover{0.95};
+  bool debug{false};
+};
+const Cfg & cfg()
+{
+  static const Cfg c = [] {
+    Cfg k;
+    const char * v = std::getenv("NERO_SOA_TURN_ENTRY_ROOM");
+    if (v != nullptr && std::atof(v) > 0.0) {
+      k.on = true;
+      k.w = std::atof(v);
+      const char * p = std::strchr(v, ',');
+      if (p != nullptr && std::atof(p + 1) > 0.0) k.len = std::atof(p + 1);
+      if (p != nullptr) p = std::strchr(p + 1, ',');
+      if (p != nullptr && std::atof(p + 1) > 0.0) k.taper = std::atof(p + 1);
+      if (p != nullptr) p = std::strchr(p + 1, ',');
+      if (p != nullptr && std::atof(p + 1) > 0.0) k.min_cover = std::atof(p + 1);
+    }
+    k.debug = std::getenv("NERO_SOA_TURN_ENTRY_DEBUG") != nullptr;
+    return k;
+  }();
+  return c;
+}
+
+bool isExitRoom(const lanelet::Id id)
+{
+  return id >= 9100000000000LL && id < 9200000000000LL;  // a NERO_SOA_TURN_EXIT_ROOM lanelet
+}
+
+// lanes[i] is the drivable lanes of current[i]; call after nero_te::expand
+size_t expand(
+  std::vector<DrivableLanes> & lanes, const lanelet::ConstLanelets & current,
+  const std::shared_ptr<RouteHandler> & rh, const rclcpp::Logger & logger, rclcpp::Clock & clock)
+{
+  const auto & c = cfg();
+  if (!c.on || lanes.size() != current.size() || current.size() < 2) return 0;
+  const lanelet::LaneletMapConstPtr map = rh->getLaneletMapPtr();
+  constexpr lanelet::Id kSynth = 9300000000000LL;
+  size_t given = 0;
+  for (size_t i = 1; i < current.size(); ++i) {
+    const auto & T = current.at(i);
+    const auto & I = current.at(i - 1);
+    if (!T.hasAttribute("turn_direction") || T.hasAttribute("intersection_area")) continue;
+    const std::string dir = T.attributeOr("turn_direction", "");
+    if (dir != "right" && dir != "left") continue;
+    const bool left = dir == "right";  // the turn's outer side
+    auto & dT = lanes.at(i);
+    const auto & dI = lanes.at(i - 1);
+    const lanelet::ConstLanelet edgeT = left ? dT.left_lane : dT.right_lane;
+    if (edgeT.id() != T.id() && !isExitRoom(edgeT.id())) continue;  // T has a neighbour / other room on its outer side
+    const auto & edgeI = left ? dI.left_lane : dI.right_lane;
+    if (edgeI.id() == I.id()) continue;  // no neighbour beside the approach lane: no mouth to open into
+    static std::mutex memo_mtx;
+    static std::map<std::tuple<lanelet::Id, lanelet::Id, lanelet::Id, lanelet::Id>, std::optional<lanelet::Lanelet>> memo;
+    const auto key = std::make_tuple(T.id(), I.id(), edgeI.id(), edgeT.id());
+    std::optional<lanelet::Lanelet> made;
+    bool known = false;
+    {
+      std::lock_guard<std::mutex> lk(memo_mtx);
+      const auto it = memo.find(key);
+      if (it != memo.end()) {
+        known = true;
+        made = it->second;
+      }
+    }
+    if (!known) {
+      std::string why;
+      do {
+        const auto tb_own = left ? T.leftBound3d() : T.rightBound3d();
+        const auto ib = left ? I.leftBound3d() : I.rightBound3d();
+        if (tb_own.size() < 2 || ib.empty()) {
+          why = "short bound";
+          break;
+        }
+        if (
+          tb_own.front().id() != ib.back().id() &&
+          lanelet::geometry::distance2d(tb_own.front(), ib.back()) > 0.05) {
+          why = "T does not continue I's bound";
+          break;
+        }
+        const auto sb = left ? edgeT.leftBound3d() : edgeT.rightBound3d();  // T's own, or a TURN_EXIT room's (T's points, then Q)
+        if (sb.size() < 2 || sb.size() > 240) {
+          why = "bound size";
+          break;
+        }
+        std::unordered_set<lanelet::Id> own;
+        for (const auto & p : tb_own) own.insert(p.id());
+        std::vector<double> s(sb.size(), 0.0);
+        for (size_t k = 1; k < sb.size(); ++k) s.at(k) = s.at(k - 1) + lanelet::geometry::distance2d(sb[k - 1], sb[k]);
+        lanelet::Points3d pts;
+        std::vector<autoware_utils::Point2d> old_xy;
+        std::vector<autoware_utils::Point2d> new_xy;
+        for (size_t k = 0; k < sb.size(); ++k) {
+          const auto & p = sb[k];
+          double o = 0.0;
+          if (own.count(p.id()) > 0 && s.at(k) < c.len + c.taper) {
+            o = s.at(k) <= c.len ? c.w : c.w * (1.0 - (s.at(k) - c.len) / c.taper);
+          }
+          if (o <= 1e-3) {
+            pts.emplace_back(p.id(), p.x(), p.y(), p.z());
+            continue;
+          }
+          const auto & a = sb[k == 0 ? 0 : k - 1];
+          const auto & b = sb[k + 1 < sb.size() ? k + 1 : k];
+          double dx = b.x() - a.x();
+          double dy = b.y() - a.y();
+          const double n = std::hypot(dx, dy);
+          if (n < 1e-6) {
+            pts.emplace_back(p.id(), p.x(), p.y(), p.z());
+            continue;
+          }
+          dx /= n;
+          dy /= n;
+          const double nx = left ? -dy : dy;  // outward normal
+          const double ny = left ? dx : -dx;
+          pts.emplace_back(kSynth + 256 * T.id() + static_cast<lanelet::Id>(k), p.x() + o * nx, p.y() + o * ny, p.z());
+          old_xy.emplace_back(p.x(), p.y());
+          new_xy.emplace_back(p.x() + o * nx, p.y() + o * ny);
+        }
+        if (old_xy.size() < 2) {
+          why = "nothing to move";
+          break;
+        }
+        // the band between T's bound and the moved one (plus one unmoved point at each end where there is one)
+        autoware_utils::Polygon2d band;
+        for (const auto & q : old_xy) band.outer().push_back(q);
+        for (auto it = new_xy.rbegin(); it != new_xy.rend(); ++it) band.outer().push_back(*it);
+        boost::geometry::correct(band);
+        const double area = boost::geometry::area(band);
+        if (!boost::geometry::is_valid(band) || area < 0.5) {
+          why = "band not valid";
+          break;
+        }
+        const double cover = nero_te::coveredShare(band, map, T.id());
+        if (cover < c.min_cover) {
+          why = "band " + std::to_string(static_cast<int>(100.0 * cover)) + " % covered";
+          break;
+        }
+        const auto other = left ? edgeT.rightBound3d() : edgeT.leftBound3d();
+        const lanelet::LineString3d side_ls(kSynth + 256 * T.id() + 250, pts);
+        const auto other_ls = nero_te::copyLine(
+          kSynth + 256 * T.id() + 251, std::vector<lanelet::ConstPoint3d>(other.begin(), other.end()));
+        made = lanelet::Lanelet(kSynth + 256 * T.id() + 252, left ? side_ls : other_ls, left ? other_ls : side_ls);
+        if (c.debug) {
+          RCLCPP_INFO(
+            logger,
+            "[NERO_SOA_TURN_ENTRY] turn %ld (%s) after %ld: room on the %s beside %ld's mouth: %.2f m over %.1f m (+%.1f taper), "
+            "band %.1f m2, %.0f %% covered by other lanelets%s",
+            T.id(), dir.c_str(), I.id(), left ? "left" : "right", edgeI.id(), c.w, c.len, c.taper, area, 100.0 * cover,
+            isExitRoom(edgeT.id()) ? " (on the TURN_EXIT room)" : "");
+        }
+      } while (false);
+      if (!made && c.debug) {
+        RCLCPP_INFO(
+          logger, "[NERO_SOA_TURN_ENTRY] turn %ld after %ld: no room on the %s (%s)", T.id(), I.id(), left ? "left" : "right",
+          why.c_str());
+      }
+      std::lock_guard<std::mutex> lk(memo_mtx);
+      memo[key] = made;
+    }
+    if (!made) continue;
+    (left ? dT.left_lane : dT.right_lane) = *made;
+    const bool t_in_middle = std::any_of(
+      dT.middle_lanes.begin(), dT.middle_lanes.end(), [&](const auto & l) { return l.id() == T.id(); });
+    if (dT.left_lane.id() != T.id() && dT.right_lane.id() != T.id() && !t_in_middle) dT.middle_lanes.push_back(T);
+    ++given;
+    if (c.debug) {
+      RCLCPP_INFO_THROTTLE(
+        logger, clock, 1000, "[NERO_SOA_TURN_ENTRY] turn %ld after %ld: room on the %s (kept)", T.id(), I.id(),
+        left ? "left" : "right");
+    }
+  }
+  return given;
+}
+}  // namespace nero_tn
+
 // stock combineDrivableLanes with the lanelet match by id only, plus the previous module's elements before the first
 // shared one kept in front
 std::vector<DrivableLanes> neroCombineDrivableLanesById(
@@ -1682,6 +1880,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
       }
     });
   nero_te::expand(data.drivable_lanes, data.current_lanelets, planner_data_->route_handler, getLogger(), *clock_);
+  nero_tn::expand(data.drivable_lanes, data.current_lanelets, planner_data_->route_handler, getLogger(), *clock_);
 
   // calc drivable bound
   auto tmp_path = getPreviousModuleOutput().path;
@@ -3150,6 +3349,40 @@ void StaticObstacleAvoidanceModule::updateEgoBehavior(
       double stop_distance = std::max(
         std::min(o.to_stop_line, to_near),
         firm ? firm.value() : helper_->getFeasibleDecelDistance(0.0, true));
+      // turnentry (2026-11-26) NERO_SOA_FRAG_COMFORT=<decel>,<jerk> (unset = the base): the firm stop above lands at the robot
+      // whenever the module's own stop line is already behind it, i.e. every time a carried vehicle that was avoidable is
+      // re-rated while the robot moves (its need grew on a box move / envelope growth: 26 Nov 16:05:09 3abf, 8.4 -> 0.3 km/h in
+      // 2 s; 15:49:31 de6d, cmd -3.40). When the robot can stop before the vehicle's near end (less the stop buffer) within
+      // <decel> / <jerk>, the stop is put no nearer than that comfortable distance: the robot slows comfortably, the module
+      // re-plans the bigger line at the lower speed (or avoids from the stop, CLOSE_DISTANCE_AVOIDANCE) and the stop goes when a
+      // line keeps the margin. When it cannot, the firm stop stays. obstacle_stop / AEB are untouched.
+      {
+        static const std::pair<double, double> nero_fc = [] {
+          const char * v = std::getenv("NERO_SOA_FRAG_COMFORT");
+          double d = -1.0;
+          double j = 1.0;
+          if (v != nullptr && *v) {
+            d = std::atof(v);
+            const char * c = std::strchr(v, ',');
+            if (c != nullptr && std::atof(c + 1) > 0.0) j = std::atof(c + 1);
+          }
+          return std::make_pair(d, j);
+        }();
+        if (nero_fc.first > 0.0 && getEgoSpeed() > 0.3) {
+          const auto comf = autoware::motion_utils::calcDecelDistWithJerkAndAccConstraints(
+            getEgoSpeed(), 0.0, planner_data_->self_acceleration->accel.accel.linear.x, -nero_fc.first, nero_fc.second,
+            -nero_fc.second);
+          if (comf && comf.value() <= to_near && comf.value() > stop_distance) {
+            RCLCPP_INFO_THROTTLE(
+              getLogger(), *clock_, 500,
+              "[NERO_SOA_FRAG_COMFORT] %s: stop %.1f m ahead (comfortable at -%.1f / %.1f) instead of %.1f m, its near end %.1f m, "
+              "info %s, v %.2f",
+              to_hex_string(o.object.object_id).substr(0, 8).c_str(), comf.value(), nero_fc.first, nero_fc.second,
+              stop_distance, o.longitudinal, magic_enum::enum_name(o.info).data(), getEgoSpeed());
+            stop_distance = comf.value();
+          }
+        }
+      }
       if (nero_frag_stand::cfg().on && !nero_frag_creep_id.empty() &&
           nero_frag_creep_id == to_hex_string(o.object.object_id)) {
         // NERO_SOA_FRAG_STAND: creeping: the robot's front may reach the vehicle's near end (without the stop buffer: a
@@ -7846,6 +8079,8 @@ BehaviorModuleOutput StaticObstacleAvoidanceModule::plan()
             lanelet, planner_data_, parameters_));
       });
     nero_te::expand(
+      current_drivable_area_info.drivable_lanes, data.current_lanelets, planner_data_->route_handler, getLogger(), *clock_);
+    nero_tn::expand(
       current_drivable_area_info.drivable_lanes, data.current_lanelets, planner_data_->route_handler, getLogger(), *clock_);
     // expand hatched road markings
     current_drivable_area_info.enable_expanding_hatched_road_markings =
