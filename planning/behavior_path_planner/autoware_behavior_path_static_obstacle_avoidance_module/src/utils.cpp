@@ -339,6 +339,160 @@ bool isQueued(
 }
 }  // namespace nero_filter
 
+// ---- nero (2026-11-26, boxchange job, QUEUE BORNIN-1122 / BOXDRIFT-1124): a standing object's track changes while the robot is
+// already passing it (an UNKNOWN fragment becomes a CAR, a box slides, an id is re-born) and the module re-judged it from scratch.
+//  NERO_SOA_PARKED_HOLD=h[,c[,keep_s]]  hysteresis on the parked verdict (isParkedVehicle: shiftable ratio > th_shiftable_ratio
+//                                   0.8 and |offset from the centre line| >= th_offset_from_centerline 0.7; no hysteresis
+//                                   upstream). A vehicle that stands (below its class's moving speed) and was an avoidance target of
+//                                   this module within keep_s (default 1.0 s; as a vehicle or as the UNKNOWN fragment it was
+//                                   before a class change of the same id) stays parked while its ratio > th_shiftable_ratio - h
+//                                   (default 0.2) and its offset >= th_offset_from_centerline - c (default 0.2). 23 Nov 14:23 #8
+//                                   "scared": CAR 3a3c standing 1.3-1.8 m into a 3.1 m lane sat at the threshold (field ratio 1.10-
+//                                   1.27); its box change flipped it to "not parked" -> IS_NOT_PARKING_OBJECT (never avoid) mid-
+//                                   pass, the running line was dropped and the fragment rule stopped the robot when it came back
+//                                   (sim: ratio 0.85 -> 0.77 for 7 cycles, -2.17 m/s2, 1.7 s stand). Log [NERO_SOA_PARKED_HOLD].
+//  NERO_SOA_UNKNOWN_STABLE_FOOTPRINT=m  NERO_SOA_UNKNOWN_STABLE_S's "stable by place" also matches a remembered spot when the
+//                                   spot's centre lies within the UNKNOWN's footprint + m, or the UNKNOWN's centre within the
+//                                   spot's last footprint + m (stock: centres within 1 m only). 24 Nov 14:36 home exit: UNKNOWN
+//                                   ae26 (a standing target being passed) re-born as c031 0.98 m away whose centre then moved
+//                                   1.5 m as its box grew 2.7 -> 7.8 m: 3 s "UNSTABLE" while the robot came beside it on ae26's
+//                                   line, obstacle_stop -3.4 for the grown box. Log [NERO_SOA_STABLE_FP].
+namespace nero_hold
+{
+struct Env
+{
+  bool on{false};
+  double ratio_h{0.2};
+  double center_h{0.2};
+  double keep_s{1.0};
+  bool fp_on{false};
+  double fp_m{0.3};
+};
+
+const Env & env()
+{
+  static const Env e = [] {
+    Env r;
+    if (const char * v = std::getenv("NERO_SOA_PARKED_HOLD"); v && *v) {
+      r.on = std::sscanf(v, "%lf,%lf,%lf", &r.ratio_h, &r.center_h, &r.keep_s) >= 1;
+    }
+    if (const char * v = std::getenv("NERO_SOA_UNKNOWN_STABLE_FOOTPRINT"); v && *v) {
+      r.fp_on = std::sscanf(v, "%lf", &r.fp_m) == 1;
+    }
+    std::fprintf(
+      stderr, "[NERO_SOA] parked_hold=%d ratio_h=%.2f center_h=%.2f keep_s=%.1f unknown_stable_footprint=%d m=%.2f\n", r.on,
+      r.ratio_h, r.center_h, r.keep_s, r.fp_on, r.fp_m);
+    return r;
+  }();
+  return e;
+}
+
+using Key = std::array<uint8_t, 16>;
+Key key(const ObjectData & o)
+{
+  Key k;
+  std::copy(o.object.object_id.uuid.begin(), o.object.object_id.uuid.end(), k.begin());
+  return k;
+}
+
+std::string hexId(const ObjectData & o)
+{
+  char s[9];
+  const auto & u = o.object.object_id.uuid;
+  std::snprintf(s, sizeof(s), "%02x%02x%02x%02x", u[0], u[1], u[2], u[3]);
+  return s;
+}
+
+// track id -> last time it was pushed as a target while standing
+std::map<Key, double> & targets()
+{
+  static std::map<Key, double> m;
+  return m;
+}
+
+bool standing(const ObjectData & o, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  const auto & tw = o.object.kinematics.initial_twist_with_covariance.twist;
+  const auto & op = parameters->object_parameters.at(utils::getHighestProbLabel(o.object.classification));
+  return std::hypot(tw.linear.x, tw.linear.y) <= op.moving_speed_threshold;
+}
+
+void seeTarget(const ObjectData & o, const double now, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  auto & m = targets();
+  static double last_prune = 0.0;
+  if (now - last_prune > 1.0 || now < last_prune) {
+    last_prune = now;
+    for (auto it = m.begin(); it != m.end();) it = (now - it->second > 5.0 || now < it->second) ? m.erase(it) : std::next(it);
+  }
+  if (standing(o, parameters)) m[key(o)] = now;
+}
+
+// isParkedVehicle said "not parked": keep it parked for a standing recent target inside the hysteresis band
+void holdParked(
+  ObjectData & o, const AvoidancePlanningData & data, const std::shared_ptr<AvoidanceParameters> & parameters,
+  const double now)
+{
+  const auto & e = env();
+  if (!e.on || o.is_parked || o.is_within_intersection) return;
+  const auto it = targets().find(key(o));
+  if (it == targets().end() || now - it->second > e.keep_s || now < it->second) return;
+  if (!standing(o, parameters)) return;
+  if (o.shiftable_ratio <= parameters->object_check_shiftable_ratio - e.ratio_h) return;
+  const double to_c = lanelet::utils::getArcCoordinates(data.current_lanelets, o.getPose()).distance;
+  if (std::abs(to_c) < parameters->threshold_distance_object_is_on_center - e.center_h) return;
+  o.to_centerline = to_c;
+  o.is_parked = true;
+  static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+  RCLCPP_INFO_THROTTLE(
+    rclcpp::get_logger(logger_namespace), steady_clock, 500,
+    "[NERO_SOA_PARKED_HOLD] %s (label %u) kept parked: shiftable ratio %.2f (> %.2f - %.2f), centre offset %.2f (>= %.2f - "
+    "%.2f), a standing target %.1f s ago",
+    hexId(o).c_str(), utils::getHighestProbLabel(o.object.classification), o.shiftable_ratio,
+    parameters->object_check_shiftable_ratio, e.ratio_h, to_c, parameters->threshold_distance_object_is_on_center,
+    e.center_h, now - it->second);
+}
+
+// NERO_SOA_UNKNOWN_STABLE_S with footprint matching (nero_filter::isStableByPosition + the footprints)
+bool isStableByPlace(const ObjectData & o, const double now, const double stable_s)
+{
+  struct Spot
+  {
+    double x, y, first, last;
+    autoware_utils::Polygon2d poly;
+  };
+  static std::vector<Spot> spots;
+  const auto p = o.getPosition();
+  const auto poly = autoware_utils::to_polygon2d(o.object);
+  const double m = env().fp_m;
+  spots.erase(
+    std::remove_if(spots.begin(), spots.end(), [&](const Spot & s) { return now - s.last > 5.0 || now < s.last; }),
+    spots.end());
+  for (auto & s : spots) {
+    const bool by_centre = std::hypot(s.x - p.x, s.y - p.y) <= 1.0;
+    const bool by_fp = !by_centre && (boost::geometry::distance(autoware_utils::Point2d(s.x, s.y), poly) <= m ||
+                                      boost::geometry::distance(autoware_utils::Point2d(p.x, p.y), s.poly) <= m);
+    if (!by_centre && !by_fp) continue;
+    if (now - s.last > 1.0) s.first = now;
+    s.last = now;
+    s.x = 0.8 * s.x + 0.2 * p.x;
+    s.y = 0.8 * s.y + 0.2 * p.y;
+    s.poly = poly;
+    const bool stable = now - s.first >= stable_s;
+    if (by_fp && stable) {
+      static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+      RCLCPP_INFO_THROTTLE(
+        rclcpp::get_logger(logger_namespace), steady_clock, 500,
+        "[NERO_SOA_STABLE_FP] UNKNOWN %s on a spot standing %.1f s (centre %.2f m away, matched by footprint): stable",
+        hexId(o).c_str(), now - s.first, std::hypot(s.x - p.x, s.y - p.y));
+    }
+    return stable;
+  }
+  spots.push_back(Spot{p.x, p.y, now, now, poly});
+  return false;
+}
+}  // namespace nero_hold
+
 // ---- nero (2026-10-30, retaa job, QUEUE RETAA): a standing vehicle first reported as an UNKNOWN fragment (one end of
 // the car) and later as a vehicle went down the ambiguous-vehicle tests (avoidance_for_ambiguous_vehicle.condition
 // th_stopped_time / th_moving_distance) with the fragment's history broken: on the same track id the moved distance was
@@ -3026,8 +3180,9 @@ void filterTargetObjects(
   }
 
   const rclcpp::Time now = rclcpp::Clock(RCL_ROS_TIME).now();
-  const auto push_target_object = [&data, &now](auto & object) {
+  const auto push_target_object = [&data, &now, &parameters](auto & object) {
     object.last_seen = now;
+    if (nero_hold::env().on) nero_hold::seeTarget(object, now.seconds(), parameters);  // NERO_SOA_PARKED_HOLD
     data.target_objects.push_back(object);
   };
 
@@ -3060,7 +3215,9 @@ void filterTargetObjects(
       constexpr double STOP_TIME_THRESHOLD = 3.0;  // [s]
       const bool stable_by_place =
         nero_filter::env().unknown_stable_s > 0.0 &&
-        nero_filter::isStableByPosition(o.getPosition(), now.seconds(), nero_filter::env().unknown_stable_s);
+        (nero_hold::env().fp_on  // NERO_SOA_UNKNOWN_STABLE_FOOTPRINT
+           ? nero_hold::isStableByPlace(o, now.seconds(), nero_filter::env().unknown_stable_s)
+           : nero_filter::isStableByPosition(o.getPosition(), now.seconds(), nero_filter::env().unknown_stable_s));
       if (o.stop_time < STOP_TIME_THRESHOLD && !stable_by_place) {
         o.info = ObjectInfo::UNSTABLE_OBJECT;
         data.other_objects.push_back(o);
@@ -3087,6 +3244,7 @@ void filterTargetObjects(
         filtering_utils::isWithinIntersection(o, planner_data->route_handler);
       o.is_parked =
         filtering_utils::isParkedVehicle(o, data, planner_data->route_handler, parameters);
+      nero_hold::holdParked(o, data, parameters, now.seconds());  // NERO_SOA_PARKED_HOLD (no-op unset)
       o.avoid_margin = filtering_utils::getAvoidMargin(o, planner_data, parameters);
 
       // nero retaa: NERO_SOA_AMBIGUOUS_DEBUG=1 (logging only)
