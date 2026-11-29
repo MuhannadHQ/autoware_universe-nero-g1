@@ -19,6 +19,7 @@
 #include "autoware/path_smoother/type_alias.hpp"
 #include "autoware/path_smoother/utils/geometry_utils.hpp"
 #include "autoware/path_smoother/utils/trajectory_utils.hpp"
+#include "autoware_utils/geometry/geometry.hpp"
 #include "tf2/utils.h"
 
 #include <Eigen/Core>
@@ -241,6 +242,22 @@ std::vector<TrajectoryPoint> EBPathSmoother::smoothTrajectory(
   // 4. pad trajectory points
   const auto [padded_traj_points, pad_start_idx] = getPaddedTrajectoryPoints(resampled_traj_points);
 
+  // nero (joinrest, JOINSMOOTH-1128): NERO_EB_ROUTE_START_FIX - the band's points up to the route-start window's end stay on the input
+  // path (the node sets nero_fix_until_ only within the first metres after a new route). -1 = stock.
+  nero_fix_last_idx_ = -1;
+  if (nero_fix_until_ && resampled_traj_points.size() >= 2) {
+    const double s_end = autoware::motion_utils::calcSignedArcLength(
+      resampled_traj_points, 0, *nero_fix_until_);
+    double acc = 0.0;
+    for (size_t i = 0; i < resampled_traj_points.size() && i < static_cast<size_t>(pad_start_idx); ++i) {
+      if (i > 0) {
+        acc += autoware_utils::calc_distance2d(resampled_traj_points.at(i - 1), resampled_traj_points.at(i));
+      }
+      if (acc > s_end) break;
+      nero_fix_last_idx_ = static_cast<int>(i);
+    }
+  }
+
   // 5. update constraint for elastic band's QP
   updateConstraint(padded_traj_points, is_goal_contained, pad_start_idx);
 
@@ -328,6 +345,11 @@ void EBPathSmoother::updateConstraint(
         //       between the two points.
         //       The front point is previous optimized one, and the others are the input ones.
         return p.clearance_for_fix;
+      }
+      // nero (joinrest, NERO_EB_ROUTE_START_FIX): the route start's first metres on the input path, then joints
+      if (nero_fix_last_idx_ >= 0) {
+        if (static_cast<int>(i) <= nero_fix_last_idx_) return p.clearance_for_fix;
+        if (static_cast<int>(i) <= nero_fix_last_idx_ + p.num_joint_points) return p.clearance_for_joint;
       }
       if (is_goal_contained) {
         // NOTE: fix goal and its previous pose to keep goal orientation

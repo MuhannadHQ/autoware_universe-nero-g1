@@ -200,6 +200,11 @@ private:
   bool nero_offlane_{false};
   std::string nero_offlane_logged_{};
   void neroPlanOffLane(const Pose & refined_start_pose, const Pose & goal_pose);
+  // joinrest (JOINTRIM-1128): NERO_SP_OVERBOUND - the last planning started with the robot's body over its lane's bound (latched until
+  // the module ends): the drivable area is made around the join (path_optimizer would pull the trajectory into the lane, away from
+  // the robot: S14 reoff_p140_m33 1.09 m beside it -> 0.76 m overshoot)
+  bool nero_overbound_{false};
+  bool neroBodyOverLaneBound() const;
 
   /**
    * @brief init member variables.

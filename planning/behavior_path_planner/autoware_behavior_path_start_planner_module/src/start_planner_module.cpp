@@ -105,6 +105,30 @@ const SoftZoneCfg & softZoneCfg()
   }();
   return cfg;
 }
+// joinrest 2026-11-28 (JOINTRIM-1128): NERO_SP_OVERBOUND=1. A soft-zone start (NERO_SP_SOFT_ZONE) whose body crosses its lane's bound
+// (any footprint corner outside the closest current lanelet): start_planner owns it (joinoff h9 handed the LEFT-bound case back to the
+// base) and its drivable area is made around its join (drivable_margin, as NERO_BPP_OFFROUTE_START / a free-space pull-out), so
+// path_optimizer keeps the trajectory on the join from the robot instead of pulling it into the lane (S14 reoff_p140_m33: smoother
+// output 0.01 m from the robot -> path_optimizer output 1.09 m beside it). Unset = joinoff_1128.
+bool overboundOn()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_SP_OVERBOUND");
+    const bool r = e && *e && std::string(e) != "0";
+    std::fprintf(stderr, "[NERO_SP_OVERBOUND] %s\n", r ? "on" : "off");
+    return r;
+  }();
+  return on;
+}
+// joinrest: NERO_SP_HOLD_BESIDE needs NERO_SP_HEADING_JOIN (the join from the robot's own pose)
+bool neroHeadingJoinOn()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_SP_HEADING_JOIN");
+    return e && *e && std::string(e) != "0";
+  }();
+  return on;
+}
 struct SoftRefusal
 {
   bool set{false};
@@ -337,8 +361,62 @@ void StartPlannerModule::updateData()
     DEBUG_PRINT("StartPlannerModule::updateData() completed backward driving");
   }
 
-  status_.is_safe_dynamic_objects =
+  // joinrest: NERO_SP_HOLD_BESIDE - while the robot drives the hold of a "hold, then join" path:
+  // 1. the row's standing objects that have come into view since it was planned extend the hold (same line, the join later),
+  //    BEFORE this cycle's dynamic-object check (fb2 did it in plan(), after the check: a row car the tracker first published
+  //    with a speed was judged against the join toward it and stopped the robot, rr_shift 1128-120416 t 33.5 / 43.3);
+  // 2. when the check then fails on the path, the hold is extended for whatever the rest of the path turns toward, standing
+  //    or not, and the SAME check is run on that path: safe = the robot keeps its line past the object instead of braking
+  //    for a join it need not make yet; still unsafe = the path as it was and the stock stop.
+  // (fb5: neroExtendHold itself looks only when an object has come or gone, every 2 m and every 2 s; the second check runs
+  // only in a cycle that produced a longer hold)
+  std::string nero_ext_text;
+  const auto nero_extend_hold = [this, &nero_ext_text](const bool any_speed) -> std::optional<PullOutPath> {
+    if (!status_.driving_forward || !status_.found_pull_out_path || !status_.pull_out_path.nero_hold_plan) {
+      return std::nullopt;
+    }
+    for (const auto & planner : start_planners_) {
+      const auto shift = std::dynamic_pointer_cast<ShiftPullOut>(planner);
+      if (!shift) continue;
+      auto extended = shift->neroExtendHold(status_.pull_out_path, planner_data_, any_speed);
+      if (extended) nero_ext_text = shift->nero_ext_text_;
+      return extended;
+    }
+    return std::nullopt;
+  };
+  if (auto extended = nero_extend_hold(false)) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    status_.pull_out_path = std::move(*extended);
+  }
+
+  bool nero_safe =
     (!requiresDynamicObjectsCollisionDetection()) ? true : !hasCollisionWithDynamicObjects();
+  if (!nero_safe && status_.found_pull_out_path && status_.pull_out_path.nero_hold_plan) {
+    if (auto extended = nero_extend_hold(true)) {
+      PullOutPath before;
+      {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        before = std::move(status_.pull_out_path);
+        status_.pull_out_path = std::move(*extended);
+      }
+      static std::string last_verdict;
+      std::string verdict;
+      if (hasCollisionWithDynamicObjects()) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        status_.pull_out_path = std::move(before);
+        verdict = "the dynamic-object check fails on the join and on the longer hold: the path as it was, the stock stop";
+      } else {
+        nero_safe = true;
+        verdict = nero_ext_text + " (the dynamic-object check failed on the join and passes on the longer hold: no stop)";
+      }
+      if (verdict != last_verdict) {
+        last_verdict = verdict;
+        std::fprintf(
+          stderr, "%s%s\n", nero_safe ? "" : "[NERO_SP_HOLD_BESIDE] ", verdict.c_str());
+      }
+    }
+  }
+  status_.is_safe_dynamic_objects = nero_safe;
 }
 
 bool StartPlannerModule::hasFinishedBackwardDriving() const
@@ -436,7 +514,7 @@ bool StartPlannerModule::isExecutionRequested() const
   // joinoff h9: NERO_SP_SOFT_ZONE - a robot whose body already crosses its lane's LEFT bound (standing partly in the lane to the
   // left) keeps the base below <upper>: the join's start was trimmed off the robot downstream there (S14 reoff_p140_m33: path 0.88 m
   // beside the robot -> 0.76 m overshoot; base 0.22)
-  if (softZoneCfg().on) {
+  if (softZoneCfg().on && !overboundOn()) {  // joinrest: NERO_SP_OVERBOUND owns the over-the-bound start instead
     const double lat = nero_lateral_to_centerline();
     if (lat > 0.0 && std::abs(lat) < softZoneCfg().upper) {
       lanelet::ConstLanelet ll;
@@ -465,6 +543,26 @@ bool StartPlannerModule::isExecutionRequested() const
   }
 
   return true;
+}
+
+bool StartPlannerModule::neroBodyOverLaneBound() const
+{
+  // joinrest: NERO_SP_OVERBOUND - any corner of the robot's footprint outside the closest current lanelet
+  lanelet::ConstLanelet ll;
+  const Pose & ego = planner_data_->self_odometry->pose.pose;
+  if (!lanelet::utils::query::getClosestLanelet(utils::getCurrentLanes(planner_data_), ego, &ll)) return false;
+  const auto & q = ego.orientation;
+  const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  const double c = std::cos(yaw), s = std::sin(yaw);
+  const double fr = vehicle_info_.max_longitudinal_offset_m, re = vehicle_info_.min_longitudinal_offset_m;
+  const double hw = 0.5 * vehicle_info_.vehicle_width_m;
+  for (const double lon : {fr, re}) {
+    for (const double lat : {hw, -hw}) {
+      const lanelet::BasicPoint2d pt(ego.position.x + c * lon - s * lat, ego.position.y + s * lon + c * lat);
+      if (!lanelet::geometry::inside(ll, pt)) return true;
+    }
+  }
+  return false;
 }
 
 double StartPlannerModule::nero_lateral_to_centerline() const
@@ -1051,6 +1149,48 @@ void StartPlannerModule::planWithPriority(
 
   if (start_pose_candidates.empty()) return;
 
+  // joinrest: NERO_SP_HOLD_BESIDE - a NERO_SP_SOFT_ZONE start (below <upper> m from the lane centre) is planned with the
+  // heading join from the robot's own pose only: no GEOMETRIC arcs (two arcs with a stop between them, from the lane's heading,
+  // checked against standing objects only up to the arc's end: rr_shift06 turned 9 deg toward the parked row on them when
+  // every SHIFT join was "collision" at the first margin) and no backward start (the soft zone refuses a backward path anyway,
+  // but one found at a wide margin kept the forward joins at the next margin from being tried). No forward join = the soft
+  // zone's FAILURE = the base lane following.
+  if (
+    start_planner_utils::neroHoldBesideCfg().on && softZoneCfg().on && neroHeadingJoinOn() &&
+    std::abs(nero_lateral_to_centerline()) < softZoneCfg().upper) {
+    // The start pose at the robot (back distance 0) is dropped by the stock search when a standing object in the pull-out
+    // lanes is within collision_check_margin_from_front_object ahead of it (then only backward starts are left = the soft
+    // zone's FAILURE): kept so for the plain joins; a "hold, then join" candidate is still planned from the robot (it is
+    // checked against every standing object over its whole length).
+    const bool start_at_robot = std::any_of(
+      start_pose_candidates.begin(), start_pose_candidates.end(), [&](const Pose & c) {
+        return autoware_utils::calc_distance2d(c, refined_start_pose) < 0.01;
+      });
+    std::vector<PlannerDebugData> debug_data_vector;
+    for (const auto & collision_check_margin : parameters_->collision_check_margins) {
+      for (const auto & planner : start_planners_) {
+        if (planner->getPlannerType() != PlannerType::SHIFT) continue;
+        const auto shift = std::dynamic_pointer_cast<ShiftPullOut>(planner);
+        if (!shift) continue;
+        shift->nero_hold_only_ = !start_at_robot;
+        const bool found = findPullOutPath(
+          refined_start_pose, planner, refined_start_pose, goal_pose, collision_check_margin,
+          debug_data_vector);
+        shift->nero_hold_only_ = false;
+        if (found) {
+          debug_data_.selected_start_pose_candidate_index = 0;
+          debug_data_.margin_for_start_pose_candidate = collision_check_margin;
+          set_planner_evaluation_table(debug_data_vector);
+          return;
+        }
+      }
+      if (!start_at_robot) break;  // (the hold candidates do not depend on the margin)
+    }
+    set_planner_evaluation_table(debug_data_vector);
+    updateStatusIfNoSafePathFound();
+    return;
+  }
+
   const PriorityOrder order_priority =
     determinePriorityOrder(search_priority, start_pose_candidates.size());
 
@@ -1287,6 +1427,13 @@ void StartPlannerModule::updatePullOutStatus()
   });
 
   if (!status_.backward_driving_complete) {
+    // joinrest: NERO_SP_OVERBOUND (latched for the module's life once set)
+    if (overboundOn() && softZoneCfg().on && !nero_offlane_now && !nero_overbound_ && neroBodyOverLaneBound()) {
+      nero_overbound_ = true;
+      RCLCPP_INFO(
+        getLogger(), "[NERO_SP_OVERBOUND] start with the body over the lane bound (%.2f m off the centre): the drivable area is made "
+        "around the join", nero_lateral_to_centerline());
+    }
     nero_offlane_ = nero_offlane_now;
     if (nero_offlane_) {
       neroPlanOffLane(*refined_start_pose, goal_pose);
@@ -1572,8 +1719,11 @@ TurnSignalInfo StartPlannerModule::calcTurnSignalInfo()
   if (path.points.empty()) return getPreviousModuleOutput().turn_signal_info;
 
   const Pose & current_pose = planner_data_->self_odometry->pose.pose;
+  // joinrest: NERO_SP_HOLD_BESIDE - the indicator belongs to the join after the hold, not to the hold
   const auto shift_start_idx = autoware::motion_utils::findNearestIndex(
-    path.points, status_.pull_out_path.start_pose.position);
+    path.points, status_.pull_out_path.nero_join_start_pose
+                   ? status_.pull_out_path.nero_join_start_pose->position
+                   : status_.pull_out_path.start_pose.position);
   const auto shift_end_idx =
     autoware::motion_utils::findNearestIndex(path.points, status_.pull_out_path.end_pose.position);
   const lanelet::ConstLanelets current_lanes = utils::getExtendedCurrentLanes(planner_data_);
@@ -1824,6 +1974,11 @@ void StartPlannerModule::setDrivableAreaInfo(BehaviorModuleOutput & output) cons
       return;
     }
     default: {
+      if (nero_overbound_ && status_.driving_forward) {
+        // joinrest: NERO_SP_OVERBOUND - around the join (as below), not the lane the robot's body sticks out of
+        output.drivable_area_info.drivable_margin = 1.5 * planner_data_->parameters.vehicle_width;
+        return;
+      }
       if (nero_offlane_) {
         // NERO_BPP_OFFROUTE_START: the path starts off every lanelet, so the lanes cannot bound it (path_optimizer zeroes the
         // speed from the first point whose body is outside the drivable area): the area is made around the path, as stock does

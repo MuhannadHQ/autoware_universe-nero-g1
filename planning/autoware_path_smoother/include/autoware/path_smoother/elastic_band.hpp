@@ -43,7 +43,13 @@ public:
   void resetPreviousData();
   void onParam(const std::vector<rclcpp::Parameter> & parameters);
 
+  // nero (joinrest 2026-11-28, JOINSMOOTH-1128): NERO_EB_ROUTE_START_FIX - the points of this cycle's band up to this point (map
+  // position on the input path; nullopt = none) are fixed to the input path (clearance 0), the next num_joint_points are joints
+  void setNeroFixUntil(const std::optional<geometry_msgs::msg::Point> & p) { nero_fix_until_ = p; }
+
 private:
+  std::optional<geometry_msgs::msg::Point> nero_fix_until_;
+  int nero_fix_last_idx_{-1};  // index in the padded band of the last fixed point this cycle (-1 = none)
   struct EBParam
   {
     // qp

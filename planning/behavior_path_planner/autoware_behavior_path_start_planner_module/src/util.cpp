@@ -182,4 +182,62 @@ bool neroIsOffLaneStart(const std::shared_ptr<const PlannerData> & planner_data)
   return utils::isEgoOutOfRoute(pose, closest, planner_data->prev_modified_goal, route_handler);
 }
 
+
+const NeroHoldBesideCfg & neroHoldBesideCfg()
+{
+  static const NeroHoldBesideCfg cfg = [] {
+    NeroHoldBesideCfg c;
+    const char * e = std::getenv("NERO_SP_HOLD_BESIDE");
+    if (!e || !*e || std::string(e) == "0") return c;
+    c.on = true;
+    std::vector<double> v;
+    std::stringstream ss(e);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      try {
+        v.push_back(std::stod(tok));
+      } catch (...) {
+        v.push_back(std::nan(""));
+      }
+    }
+    if (v.size() >= 2) {  // a single value ("1") = the defaults
+      if (std::isfinite(v[0]) && v[0] > 0.2) c.clear_m = v[0];
+      if (std::isfinite(v[1]) && v[1] > 1.0) c.max_hold_m = v[1];
+      if (v.size() >= 3 && std::isfinite(v[2]) && v[2] >= 0.0) c.out_m = v[2];
+    }
+    std::fprintf(
+      stderr,
+      "[NERO_SP_HOLD_BESIDE] on: a soft-zone heading join that comes closer than %.2f m to a standing object (and 0.2 m closer "
+      "than holding the offset) is replaced by hold-then-join (hold <= %.0f m, moved out <= %.2f m inside the lane); soft-zone "
+      "starts use the heading join only (no GEOMETRIC, no backward start)\n",
+      c.clear_m, c.max_hold_m, c.out_m);
+    return c;
+  }();
+  return cfg;
+}
+
+double neroSoftZoneUpper()
+{
+  static const double upper = [] {
+    const char * e = std::getenv("NERO_SP_SOFT_ZONE");
+    if (!e || !*e || std::string(e) == "0") return 0.0;
+    double up = 2.0;
+    const std::string spec(e);
+    const auto comma = spec.find(',');
+    try {
+      if (comma == std::string::npos) {
+        const double v = std::stod(spec);
+        if (v > 1.0 + 1e-9) up = v;
+      } else {
+        const double lo = std::stod(spec.substr(0, comma));
+        const double u = std::stod(spec.substr(comma + 1));
+        if (lo > 0.05 && u > lo) up = u;
+      }
+    } catch (...) {
+    }
+    return up;
+  }();
+  return upper;
+}
+
 }  // namespace autoware::behavior_path_planner::start_planner_utils

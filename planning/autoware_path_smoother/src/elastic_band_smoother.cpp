@@ -14,6 +14,11 @@
 
 #include "autoware/path_smoother/elastic_band_smoother.hpp"
 
+#include <cmath>
+#include <cstdio>
+#include <tf2/utils.h>
+#include <cstdlib>
+
 #include "autoware/interpolation/spline_interpolation_points_2d.hpp"
 #include "autoware/motion_utils/trajectory/conversion.hpp"
 #include "autoware/path_smoother/utils/geometry_utils.hpp"
@@ -101,6 +106,44 @@ ElasticBandSmoother::ElasticBandSmoother(const rclcpp::NodeOptions & node_option
     this, enable_debug_info_, ego_nearest_param_, common_param_, time_keeper_ptr_);
   replan_checker_ptr_ = std::make_shared<ReplanChecker>(this, ego_nearest_param_);
 
+  // nero (joinrest, JOINSMOOTH-1128): NERO_EB_ROUTE_START_FIX=<m> (see the header)
+  if (const char * e = std::getenv("NERO_EB_ROUTE_START_FIX"); e && *e && std::string(e) != "0") {
+    double v = 0.0, d = 0.0;
+    const int n = std::sscanf(e, "%lf,%lf", &v, &d);
+    nero_fix_m_ = (v == 1.0 || v <= 0.0) ? 25.0 : v;
+    nero_fix_min_turn_deg_ = (n >= 2 && d > 0.0) ? d : 15.0;
+    nero_route_sub_ = create_subscription<autoware_planning_msgs::msg::LaneletRoute>(
+      "/planning/mission_planning/route", rclcpp::QoS{1}.transient_local(),
+      [this](const autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr msg) {
+        std::string uuid;
+        for (const auto b : msg->uuid.uuid) uuid += std::to_string(static_cast<int>(b)) + ".";
+        if (uuid == nero_route_uuid_) return;
+        nero_route_uuid_ = uuid;
+        nero_route_start_ = msg->start_pose;
+        nero_route_new_ = true;
+        RCLCPP_INFO(
+          get_logger(), "[NERO_EB_ROUTE_START_FIX] new route from (%.2f, %.2f): the band follows the input path for %.1f m",
+          msg->start_pose.position.x, msg->start_pose.position.y, nero_fix_m_);
+      });
+  }
+  if (nero_fix_m_ > 0.0) {
+    nero_sp_sub_ = create_subscription<autoware_internal_planning_msgs::msg::PlanningFactorArray>(
+      "/planning/planning_factors/start_planner", rclcpp::QoS{1},
+      [this](const autoware_internal_planning_msgs::msg::PlanningFactorArray::ConstSharedPtr msg) {
+        for (const auto & f : msg->factors) {
+          if (
+            f.behavior == autoware_internal_planning_msgs::msg::PlanningFactor::SHIFT_LEFT ||
+            f.behavior == autoware_internal_planning_msgs::msg::PlanningFactor::SHIFT_RIGHT) {
+            nero_sp_shift_stamp_ = now();
+            return;
+          }
+        }
+      });
+  }
+  std::fprintf(
+    stderr, "[NERO_EB_ROUTE_START_FIX] %s (%.1f m, only a join turning >= %.1f deg within its first 3 m)\n",
+    nero_fix_m_ > 0.0 ? "on" : "off", nero_fix_m_, nero_fix_min_turn_deg_);
+
   // reset planners
   initializePlanning();
 
@@ -181,6 +224,11 @@ void ElasticBandSmoother::onPath(const Path::ConstSharedPtr path_ptr)
 
   const auto input_traj_points = trajectory_utils::convertToTrajectoryPoints(path_ptr->points);
 
+  // nero (joinrest, NERO_EB_ROUTE_START_FIX): a new route drops the band's warm start once; the route start's first metres are fixed
+  const auto nero_fix_until =
+    nero_fix_m_ > 0.0 ? neroRouteStartFixUntil(input_traj_points, ego_state_ptr->pose.pose) : std::nullopt;
+  eb_path_smoother_ptr_->setNeroFixUntil(nero_fix_until);
+
   // 1. calculate trajectory with Elastic Band
   // 1.a check if replan (= optimization) is required
   PlannerData planner_data(
@@ -231,6 +279,43 @@ void ElasticBandSmoother::onPath(const Path::ConstSharedPtr path_ptr)
   const auto output_path_msg = trajectory_utils::create_path(*path_ptr, full_traj_points);
   path_pub_->publish(output_path_msg);
   published_time_publisher_->publish_if_subscribed(path_pub_, path_ptr->header.stamp);
+}
+
+std::optional<geometry_msgs::msg::Point> ElasticBandSmoother::neroRouteStartFixUntil(
+  const std::vector<TrajectoryPoint> & input_traj_points, const geometry_msgs::msg::Pose & ego_pose)
+{
+  if (!nero_route_start_ || input_traj_points.size() < 2) return std::nullopt;
+  // start_planner owns the start (its join from the robot is the input): else stock (a centred start's lane-following path)
+  if ((now() - nero_sp_shift_stamp_).seconds() > 1.0) return std::nullopt;
+  if (nero_route_new_) {
+    nero_route_new_ = false;
+    resetPreviousData();  // the front point must not be the old route's output
+  }
+  // the window: from the route start's projection on the input path, nero_fix_m_ metres along it
+  const auto & sp = nero_route_start_->position;
+  const size_t s_idx = autoware::motion_utils::findNearestSegmentIndex(input_traj_points, sp);
+  const double lat = autoware::motion_utils::calcLateralOffset(input_traj_points, sp, s_idx);
+  if (std::abs(lat) > 3.0) return std::nullopt;  // the path is not the one that starts there
+  const double s_start = autoware::motion_utils::calcSignedArcLength(input_traj_points, 0, sp);
+  const double s_ego = autoware::motion_utils::calcSignedArcLength(input_traj_points, 0, ego_pose.position);
+  const double s_end = s_start + nero_fix_m_;
+  if (s_ego > s_end) return std::nullopt;  // the robot is past the window: stock
+  // joinrest e3: only a steep join (start_planner's arc for a start aimed far at the lane): the input path turns >= min_turn within its
+  // first 3 m from the route start; a mild join is smoothed as stock (S14: the band's smoothing softens its overshoot)
+  {
+    const auto p0 = autoware::motion_utils::calcLongitudinalOffsetPose(input_traj_points, 0, std::max(0.0, s_start));
+    const auto p3 = autoware::motion_utils::calcLongitudinalOffsetPose(input_traj_points, 0, std::max(0.0, s_start) + 3.0);
+    if (!p0 || !p3) return std::nullopt;
+    const double turn = std::abs(autoware_utils::normalize_radian(tf2::getYaw(p3->orientation) - tf2::getYaw(p0->orientation)));
+    if (turn < nero_fix_min_turn_deg_ * M_PI / 180.0) return std::nullopt;
+  }
+  const auto p = autoware::motion_utils::calcLongitudinalOffsetPoint(input_traj_points, 0, s_end);
+  if (!p) return std::nullopt;
+  RCLCPP_INFO_THROTTLE(
+    get_logger(), *get_clock(), 2000,
+    "[NERO_EB_ROUTE_START_FIX] the band follows the input path to %.1f m ahead of the robot (route start %.1f m behind it)",
+    s_end - s_ego, s_ego - s_start);
+  return p;
 }
 
 bool ElasticBandSmoother::isDataReady(

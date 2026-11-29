@@ -70,6 +70,31 @@ struct NeroOffRouteStartCfg
 const NeroOffRouteStartCfg & neroOffRouteStartCfg();
 // the robot stands in no lanelet of the route (planner_manager's "ego is out of route", without its beyond-the-goal case)
 bool neroIsOffLaneStart(const std::shared_ptr<const PlannerData> & planner_data);
+
+// joinrest 2026-11-28: NERO_SP_HOLD_BESIDE=<clear_m>,<max_hold_m>[,<out_m>] (1 = 1.5,60,0.5). Only for a NERO_SP_SOFT_ZONE start
+// (below <upper> m from the lane centre) planned by NERO_SP_HEADING_JOIN from the robot's own pose:
+// - a join that, while it runs, comes closer than <clear_m> to a standing object AND at least 0.2 m closer than holding the
+//   robot's offset would, is "toward a parked object": the candidate "hold, then join" is tried before it. The hold keeps the
+//   robot's lateral offset (lane-parallel; the robot's heading is bled off in a short settle; moved outward by up to <out_m>,
+//   inside its own lane, when the hold is closer than <clear_m>) until its rear is past the far end of the last such object
+//   (objects closer than <gap> behind one another count as one row), then the same join to the centre;
+// - it is taken when it is clear of every standing object (lanes or not) by at least the smallest collision margin, clearer than
+//   the join by 0.2 m for the objects it is held past, no closer to any other object than the join / centre line would be (or
+//   still 0.2 m clearer than the join's worst), not longer than <max_hold_m>, and the body stays inside the robot's lanes and
+//   their same-direction neighbours; otherwise the join as without the switch;
+// - such a start is planned with the heading join only: no GEOMETRIC arcs and no backward start (both ignore the robot's heading
+//   and are checked up to the arc's end only; the soft zone refuses a backward path anyway).
+// Unset = joinoff_1128.
+struct NeroHoldBesideCfg
+{
+  bool on{false};
+  double clear_m{1.5};
+  double max_hold_m{60.0};
+  double out_m{0.5};
+};
+const NeroHoldBesideCfg & neroHoldBesideCfg();
+// NERO_SP_SOFT_ZONE's <upper> [m] (0 when the switch is off): the same reading as start_planner_module.cpp
+double neroSoftZoneUpper();
 }  // namespace autoware::behavior_path_planner::start_planner_utils
 
 #endif  // AUTOWARE__BEHAVIOR_PATH_START_PLANNER_MODULE__UTIL_HPP_

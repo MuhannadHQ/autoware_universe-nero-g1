@@ -24,6 +24,9 @@
 #include "autoware_utils/ros/polling_subscriber.hpp"
 #include "rclcpp/rclcpp.hpp"
 
+#include <autoware_internal_planning_msgs/msg/planning_factor_array.hpp>
+#include <autoware_planning_msgs/msg/lanelet_route.hpp>
+
 #include <autoware_utils/ros/published_time_publisher.hpp>
 
 #include <algorithm>
@@ -100,6 +103,24 @@ private:
   // reset functions
   void initializePlanning();
   void resetPreviousData();
+
+  // nero (joinrest 2026-11-28, JOINSMOOTH-1128): NERO_EB_ROUTE_START_FIX=<m> (1 = 25). After a new route (its uuid changes) the
+  // band's warm start is dropped once (its front point is the old route's output), and the band's points from the route's start
+  // pose (where the robot stood when the route was set: a trip start / the bridge's re-route at a hand-back) to <m> metres along the
+  // input path stay ON the input path (clearance 0, then joints), so behavior_path_planner's join (start_planner: from the robot with its
+  // own heading) reaches the trajectory unflattened. Only while start_planner's planning factor says SHIFT_LEFT / SHIFT_RIGHT (it owns
+  // the start: a lane-following start from the centre is untouched). Beyond the window, once the robot has passed it: stock. Unset = stock.
+  double nero_fix_m_{0.0};
+  double nero_fix_min_turn_deg_{15.0};  // joinrest e3: only a join turning at least this much within its first 3 m
+  rclcpp::Subscription<autoware_planning_msgs::msg::LaneletRoute>::SharedPtr nero_route_sub_;
+  std::optional<geometry_msgs::msg::Pose> nero_route_start_;
+  std::string nero_route_uuid_;
+  bool nero_route_new_{false};
+  // only while start_planner shifts (its planning factor SHIFT_LEFT / SHIFT_RIGHT, fresh): its join from the robot is the input path
+  rclcpp::Subscription<autoware_internal_planning_msgs::msg::PlanningFactorArray>::SharedPtr nero_sp_sub_;
+  rclcpp::Time nero_sp_shift_stamp_{0, 0, RCL_ROS_TIME};
+  std::optional<geometry_msgs::msg::Point> neroRouteStartFixUntil(
+    const std::vector<TrajectoryPoint> & input_traj_points, const geometry_msgs::msg::Pose & ego_pose);
 
   // main functions
   bool isDataReady(
