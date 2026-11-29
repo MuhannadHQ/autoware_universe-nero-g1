@@ -2662,6 +2662,8 @@ void StaticObstacleAvoidanceModule::fillShiftLine(
    * huge offset from ego.
    */
   data.valid = isValidShiftLine(data.new_shift_line, path_shifter);
+  // NERO_SOA_ANCHOR_BOUND (anchorfrag a8): the anchor's joined plan refused by this check (read by the next cycle's neroAnchorResolve)
+  nero_ab_prev_refused_ = nero_ra_.mode != 0 && !data.new_shift_line.empty() && !data.valid;
   const auto found_new_sl = data.new_shift_line.size() > 0;
   const auto registered = path_shifter.getShiftLines().size() > 0;
   data.found_avoidance_path = found_new_sl || registered;
@@ -3692,6 +3694,8 @@ void StaticObstacleAvoidanceModule::updateEgoBehavior(
       utils::static_obstacle_avoidance::insertDecelPoint(
         getEgoPosition(), stop_distance, 0.0, path.path, stop_pose_);
       if (stop_pose_) nero_frag_stop = NeroFragStop{o.object.object_id, stop_pose_->pose.position};
+      nero_ab_frag_t_ = clock_->now().seconds();  // NERO_SOA_ANCHOR_BOUND (anchorfrag a6): the fragment stop holds the robot
+      nero_ab_frag_id_ = o.object.object_id;       // ... for this target (a9: the cut must release it)
       RCLCPP_INFO_THROTTLE(
         getLogger(), *clock_, 1000,
         "[NERO_SOA_FRAG] stop %.1f m ahead before the vehicle (its near end %.1f m, info %s, v %.2f)",
@@ -9655,6 +9659,212 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
       if (made && !helper_->isComfortable(AvoidLineArray{lines.at(k)})) nero_ra_.comfortable = false;
     }
   }
+  // NERO_SOA_ANCHOR_BOUND=<on>[,<debug>] (anchorfrag 2026-11-27, ANCHORFRAG-1126; unset / 0 = the base exactly): the joined plan is judged by
+  // isValidShiftLine's drivable-bound check as a whole, so ONE line that leaves the drivable area refuses every line of it, cycle after
+  // cycle, and nothing is ever registered. sr_1549 (sim 1127-082507, 19.74 s on): 757a's 1.50 m plateau runs past its far end into the
+  // corner where lane 8344 + its oncoming lane (3.75 m of drivable area left of the path) end and junction lanelet 194202 (2.5 m, no
+  // neighbour) begins (`invalid: bound 1.67 m < 1.81 at shift 1.50`); the pause hold at 0.34 stayed registered, NERO_SOA_FRAG stopped
+  // the robot before 757a (approved 0.34 < its hard margin 1.23) and it stood for good. The stock module registers line by line, only
+  // the valid ones, and never judges a return: 8778's line to 1.34 alone at 21.0 s (sim 1127-082712), its return later.
+  // Here, when the joined plan fails the check: the plan up to a line, then that line's level held (judged by the bound like any line)
+  // up to where the plan's own return starts, but ended at its last point inside the drivable area if it leaves it there, then the
+  // plan's own return from that level (isValidShiftLine never judges a return; stock's return is not judged either). The drawn cut
+  // plan must keep the hard margin of every target it passes at the target's near end, centre and far end + rear overhang (a3 refused
+  // a hold that ENDED beside 757a's far end, sim 1127-085116, though the S-curve return after it keeps ~100 % of its level for its
+  // first metre: "1.30 ends at 32.2 m beside 757a (far end + rear 32.9)"). The LOWEST such plan that passes is registered (keep right: stock held 8778's 1.34 here, the soft 1.50 would enter the junction
+  // ~0.65 m over its line); the dropped lines' targets are the
+  // hold's parents (their needs stay in the memory). The proof below judges it as it judges any join; a cut plan that is the registered
+  // plan is not registered again. a1 held the level to the end of the dropped lines without ending it inside (failed by 0.01 m at the
+  // corner, fell back to 0.36: obstacle_stop stand at 8778, sim 1127-083633); a2 held it 3 m with no return (the anchor re-plans on a
+  // fresh plan further out or on registered line ends only: the robot drove on at 1.50 to the goal, sim 1127-084135).
+  // a5: NERO_SOA_ANCHOR_BOUND=<persist_s>[,<debug>]: it acts only once the bound has refused the joined plan for persist_s without a break
+  // (a refusal gap > 0.3 s restarts the count; a joined plan that passes ends it): a refusal of a cycle or two is left to the base (the next
+  // cycle's plan usually fits: route_b2 s2 87.83 s, mk_n23 5.90 s on a4); sr_1549's lasted 28 s.
+  static const std::pair<double, int> nero_ab_cfg = [] {
+    const char * v = std::getenv("NERO_SOA_ANCHOR_BOUND");
+    double persist = v != nullptr ? std::atof(v) : 0.0;
+    int dbg = 0;
+    if (persist > 0.0) {
+      const char * c = std::strchr(v, ',');
+      if (c != nullptr) dbg = std::atoi(c + 1);
+    }
+    return std::make_pair(persist, dbg);
+  }();
+  const std::pair<bool, int> nero_ab{nero_ab_cfg.first > 0.0, nero_ab_cfg.second};
+  size_t bound_cut = 0;
+  bool nero_ab_act = false;
+  if (nero_ab.first && lines.size() >= 2) {
+    // a6: only while NERO_SOA_FRAG holds the robot (its stop put in within the last 1 s): the lock this rule is for. a5 acted where
+    // no fragment stop held anything and the refusal was the only thing keeping the robot inside its lane: mk_n23_1425_rear (sim
+    // 1127-100638, 5.89 s) moved out at 1.4 m/s from 1.33 m ahead, 0.69 m over the line at 10.4-11.2 s with c3b7 4.6-5.7 m away;
+    // the base (1127-101329) waits inside until c3b7 has passed and moves out at 19.7 s (fb18's case).
+    // a8: the refusal time is read from fillShiftLine's own isValidShiftLine verdict of the previous cycles (nero_ab_prev_refused_);
+    // this code judges the plan itself only on the cycle it acts, so with the rule silent the switch on costs nothing (a4 / a7 judged
+    // joined plans themselves: c02 168.4 / 168.5 s with the rule never acting, base 166.2-166.6).
+    const double now = clock_->now().seconds();
+    const bool frag_holds = nero_ab_frag_t_ >= 0.0 && now - nero_ab_frag_t_ <= 1.0;
+    if (!frag_holds || !nero_ab_prev_refused_) {
+      nero_ab_since_ = -1.0;
+    } else {
+      if (nero_ab_since_ < 0.0 || now - nero_ab_last_ > 0.3) nero_ab_since_ = now;
+      nero_ab_last_ = now;
+      nero_ab_act = now - nero_ab_since_ >= nero_ab_cfg.first && !isValidShiftLine(lines, path_shifter_);
+      if (!nero_ab_act && nero_ab.second > 0) {
+        RCLCPP_INFO_THROTTLE(
+          getLogger(), *clock_, 1000,
+          "[NERO_SOA_ANCHOR_BOUND] the fragment stop holds the robot and the joined plan leaves the drivable area (refused for %.1f s, "
+          "needs %.1f s: the base goes on)",
+          now - nero_ab_since_, nero_ab_cfg.first);
+      }
+    }
+  }
+  if (nero_ab_act) {
+    const auto full = lines;
+    const auto full_made = nero_ra_.made;
+    const double small = parameters_->lateral_small_shift_threshold;
+    const auto is_return = [small](const AvoidLine & l) {
+      return std::abs(l.start_shift_length) > small && std::abs(l.end_shift_length) < small;
+    };
+    const double min_dist = 0.5 * planner_data_->parameters.vehicle_width + parameters_->hard_drivable_bound_margin -
+                            parameters_->max_deviation_from_lane;
+    const auto lb = lanelet::utils::to2D(toLineString3d(data.left_bound));
+    const auto rb = lanelet::utils::to2D(toLineString3d(data.right_bound));
+    // the first path point of [from, to] where the level leaves the drivable area (N if none)
+    const auto first_out = [&](const size_t from, const size_t to, const double level) {
+      for (size_t i = from; i <= to && i < N; ++i) {
+        const auto & q = ref.at(i).point.pose.position;
+        const lanelet::BasicPoint2d bp{q.x, q.y};
+        if (boost::geometry::distance(bp, level > 0.0 ? lb : rb) < min_dist + std::abs(level)) return i;
+      }
+      return N;
+    };
+    const double rear = planner_data_->parameters.base_link2rear;
+    PathShifter tf = path_shifter_;
+    ShiftedPath sp_full;
+    const bool full_drawn =
+      neroAnchorApply(tf, full) && tf.generate(&sp_full, true, SHIFT_TYPE::SPLINE) && sp_full.shift_length.size() == N;
+    bool found = false;
+    std::string tried;
+    for (size_t k = 1; k < full.size() && !found; ++k) {  // the lowest cut first: the least level that keeps the hard margins
+      AvoidLineArray cand(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(k));
+      std::vector<char> cmade(full_made.begin(), full_made.begin() + static_cast<std::ptrdiff_t>(k));
+      const double level = cand.back().end_shift_length;
+      size_t r = k;
+      while (r < full.size() && !is_return(full.at(r))) ++r;
+      if (std::abs(level) < small || r == k) continue;  // the prefix ends at the centre, or the cut would only drop returns
+      std::vector<UUID> parents;
+      for (size_t j = k; j < r; ++j) parents = utils::static_obstacle_avoidance::concatParentIds(parents, full.at(j).parent_ids);
+      const size_t h0 = cand.back().end_idx;
+      size_t h1 = r < full.size() ? full.at(r).start_idx : full.at(r - 1).end_idx;
+      const size_t out = first_out(std::max(h0, i0), std::min(h1, N - 1), level);
+      if (out < N) h1 = out > 0 ? out - 1 : 0;
+      char note[120];
+      bool ok = h1 >= h0 + 3 && h1 < N;
+      if (!ok) {
+        std::snprintf(note, sizeof(note), " k%zu: %.2f no room (%zu>%zu)", k, level, h0, h1);
+        tried += note;
+      }
+      if (ok) {
+        AvoidLine h;
+        set_start(h, h0);
+        set_end(h, h1);
+        h.start_shift_length = level;
+        h.end_shift_length = level;
+        h.parent_ids = parents;
+        cand.push_back(h);
+        cmade.push_back(1);
+        for (size_t j = r; j < full.size(); ++j) {
+          auto l = full.at(j);
+          // a5: the return starts where the hold ends (a4 kept its own later start: the path held the level across the gap, unjudged;
+          // route_b2 s2 sim 1127-092016 87.83 s held 1.40 from 45.5 to 78.8 m for a cycle)
+          if (j == r || l.start_idx < cand.back().end_idx) set_start(l, cand.back().end_idx);
+          l.start_shift_length = cand.back().end_shift_length;
+          if (l.end_idx < l.start_idx + 3) {
+            ok = false;
+            break;
+          }
+          cand.push_back(l);
+          cmade.push_back(1);
+        }
+      }
+      if (ok && full_drawn) {
+        // beside every target the plan passes (front at its near end, base at its centre, rear past its far end), the cut plan keeps
+        // the target's hard margin, or is no lower than the full plan there (never a pass closer than the plan it replaces would make
+        // where that plan itself keeps no hard margin)
+        PathShifter tc = path_shifter_;
+        ShiftedPath sc;
+        if (!(neroAnchorApply(tc, cand) && tc.generate(&sc, true, SHIFT_TYPE::SPLINE) && sc.shift_length.size() == N)) {
+          ok = false;
+          std::snprintf(note, sizeof(note), " k%zu: not drawn", k);
+          tried += note;
+        }
+        // a9: the cut must release the fragment stop: its target is passed by the hold and checked below (move97 sim 1127-103747: the
+        // stop was for cbe3 34-39 m ahead, beyond the 22 m hold; the cut released nothing and only lowered the plan in front of it)
+        bool frag_target_passed = false;
+        for (const auto & o : data.target_objects) {
+          if (!ok) break;
+          if (!o.avoid_required || o.longitudinal + o.length + rear < arc.at(std::max(i0, h0))) continue;
+          // (a target that starts after the hold ends is not passed by it: a later cycle plans it, NERO_SOA_FRAG guards it)
+          if (o.longitudinal - planner_data_->parameters.base_link2front > arc.at(h1)) continue;
+          if (o.object.object_id == nero_ab_frag_id_) frag_target_passed = true;
+          for (const double lon :
+               {o.longitudinal - planner_data_->parameters.base_link2front, o.longitudinal + 0.5 * o.length,
+                o.longitudinal + o.length + rear}) {
+            if (lon < arc.at(i0)) continue;
+            const size_t i = std::min(findPathIndexFromArclength(arc, lon), N - 1);
+            const double got = sc.shift_length.at(i);
+            if (
+              !utils::static_obstacle_avoidance::nero_frag::keepsHardMargin(o, got, planner_data_->parameters.vehicle_width, parameters_) &&
+              std::abs(got) < std::abs(sp_full.shift_length.at(i)) - 0.02) {
+              ok = false;
+              std::snprintf(
+                note, sizeof(note), " k%zu: %.2f gives %.2f at %.1f m beside %s (no hard margin, full plan %.2f)", k, level, got, lon,
+                to_hex_string(o.object.object_id).substr(0, 4).c_str(), sp_full.shift_length.at(i));
+              tried += note;
+              break;
+            }
+          }
+        }
+        if (ok && !frag_target_passed) {
+          ok = false;
+          std::snprintf(note, sizeof(note), " k%zu: %.2f does not pass the fragment stop's target", k, level);
+          tried += note;
+        }
+      }
+      if (ok) {
+        nero_ra_.made = cmade;
+        if (isValidShiftLine(cand, path_shifter_)) {
+          bound_cut = full.size() - k;
+          if (nero_ab.second > 0) {
+            RCLCPP_INFO(
+              getLogger(),
+              "[NERO_SOA_ANCHOR_BOUND] the joined plan leaves the drivable area:%s -> its first %zu line(s), %.2f held to %.1f m%s, "
+              "then its return:%s%s",
+              line_str(full, 6).c_str(), k, level, arc.at(h1), out < N ? " (its last point inside)" : "", line_str(cand, 6).c_str(),
+              tried.c_str());
+          }
+          lines = cand;
+          found = true;
+        } else {
+          std::snprintf(note, sizeof(note), " k%zu: %.2f still invalid", k, level);
+          tried += note;
+        }
+      }
+    }
+    if (!found) {
+      nero_ra_.made = full_made;
+      if (nero_ab.second > 0) {
+        RCLCPP_INFO_THROTTLE(
+          getLogger(), *clock_, 1000, "[NERO_SOA_ANCHOR_BOUND] the joined plan leaves the drivable area and no cut of it fits:%s |%s",
+          line_str(full, 6).c_str(), tried.c_str());
+      }
+    } else {
+      nero_ra_.comfortable = true;
+      for (size_t k = 0; k < lines.size(); ++k) {
+        if (nero_ra_.made.at(k) && !helper_->isComfortable(AvoidLineArray{lines.at(k)})) nero_ra_.comfortable = false;
+      }
+    }
+  }
   // the proof: the path shifter with the joined plan gives the registered path's shift at ego's path point and the next one
   {
     const auto keep = nero_ra_;
@@ -9690,6 +9900,21 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
         return;
       }
     }
+    if (bound_cut > 0) {
+      // NERO_SOA_ANCHOR_BOUND: a cut plan that is the registered plan (ahead of the robot) is not registered again (no new ids every cycle)
+      double dmax = 0.0;
+      for (size_t i = i0; i < N; ++i) dmax = std::max(dmax, std::abs(sp.shift_length.at(i) - cur.shift_length.at(i)));
+      if (dmax < 0.02) {
+        data.new_shift_line.clear();
+        nero_ra_ = NeroAnchor{};
+        if (nero_ab.second > 0) {
+          RCLCPP_INFO_THROTTLE(
+            getLogger(), *clock_, 1000,
+            "[NERO_SOA_ANCHOR_BOUND] the plan cut before the drivable bound is the registered plan (%.3f m): plan kept", dmax);
+        }
+        return;
+      }
+    }
     nero_ra_ = keep;
     nero_ra_.stamp_base = path_shifter_.getBaseOffset();
     for (const auto & sl : reg) nero_ra_.stamp_ids.push_back(sl.id);
@@ -9698,7 +9923,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
       "[NERO_SOA_ANCHOR] ego shift %.2f rate %.3f/m (%.2f m/s) lat %.2f | reg %zu line(s) base %.2f | re-plan (%s) mode %d %s: base "
       "%.2f, at ego %+.3f / %+.3f m, lines:%s | relaxed %zu cut %zu | fresh:%s",
       y0, rate, rate * getEgoSpeed(), ego_lat, reg.size(), path_shifter_.getBaseOffset(), why.c_str(), nero_ra_.mode, how.c_str(),
-      nero_ra_.mode == 1 ? path_shifter_.getBaseOffset() : nero_ra_.base, e0, e1, line_str(lines, 4).c_str(), relaxed, cut,
+      nero_ra_.mode == 1 ? path_shifter_.getBaseOffset() : nero_ra_.base, e0, e1, line_str(lines, 4).c_str(), relaxed, cut + bound_cut,
       line_str(plan, 3).c_str());
   }
   data.new_shift_line = lines;

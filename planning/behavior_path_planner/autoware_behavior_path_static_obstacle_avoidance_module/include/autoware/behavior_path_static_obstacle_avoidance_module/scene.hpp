@@ -797,6 +797,11 @@ private:
     bool comfortable{true};
   };
   mutable NeroAnchor nero_ra_;
+  mutable double nero_ab_since_{-1.0};  // NERO_SOA_ANCHOR_BOUND (anchorfrag a5): the bound has refused the joined plan since
+  mutable double nero_ab_last_{-1.0};   // ... and last at
+  mutable bool nero_ab_prev_refused_{false};  // ... fillShiftLine refused the anchor's joined plan by the drivable bound (a8)
+  mutable double nero_ab_frag_t_{-1.0};  // ... the last cycle NERO_SOA_FRAG put its stop in (a6: the rule acts only while it holds the robot)
+  mutable UUID nero_ab_frag_id_{};  // ... its target (a9: the cut must pass it and keep its hard margin)
   void neroAnchorResolve(AvoidancePlanningData & data) const;
   bool neroAnchorApply(PathShifter & path_shifter, const AvoidLineArray & lines) const;
   void neroAnchorConfigure(PathShifter & path_shifter) const;
