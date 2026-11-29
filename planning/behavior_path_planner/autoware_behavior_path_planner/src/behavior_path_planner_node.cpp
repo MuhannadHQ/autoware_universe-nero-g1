@@ -17,6 +17,21 @@
 #include "autoware/behavior_path_planner_common/utils/path_utils.hpp"
 #include "autoware/motion_utils/trajectory/conversion.hpp"
 
+// NERO_BPP_PARK_PAST (izpark 2026-11-29)
+#include <autoware_lanelet2_extension/utility/query.hpp>
+#include <autoware_lanelet2_extension/utility/utilities.hpp>
+#include <autoware_utils/geometry/geometry.hpp>
+#include <autoware_utils/math/normalization.hpp>
+#include <boost/geometry/algorithms/distance.hpp>
+#include <lanelet2_core/geometry/LineString.h>
+#include <lanelet2_core/geometry/Polygon.h>
+#include <tf2/utils.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <optional>
+
 #include <autoware_utils/ros/update_param.hpp>
 #include <autoware_vehicle_info_utils/vehicle_info_utils.hpp>
 
@@ -174,6 +189,139 @@ std::shared_ptr<NeroMapWarmUp> nero_map_warm_up(
 }
 
 // The warm-up's route handler for this map message if it is finished (handed out once), else nullptr (logged).
+// NERO_BPP_PARK_PAST=<R m> (nero, izpark 2026-11-29, Ahmed: "keep right coming up to the parking spot then just reverse
+// into it first try"): a route whose goal lies off the lanes inside a parking lot, in a spot that faces the street (nose
+// to it): lane driving ends PAST the spot instead of beside it, at R * tan(turn / 2) beyond where the spot's axis
+// crosses the centre line of the route's last lane (turn = the heading change into the spot), heading along the lane.
+// From that stop the freespace planner reverses in with ONE arc of radius ~R and a straight along the spot's axis
+// (NERO_FREESPACE_ONE_MOVE). Upstream ends lane driving at the goal's projection (beside the spot): the car then needed
+// a forward swing or a creep past the spot first (2025-10-25 at Alfalah: 3 gear changes, 41 s). Only this node's copy of
+// the route changes (the mission planner, the scenario selector and the freespace planner keep the spot as the goal).
+// Unset = upstream.
+// NERO_BPP_PARK_PAST=<R m>[,<straight m>,<side m>]: when the spot lies so close to the lane that the straight into it
+// would be shorter than <straight> (default 2.0 m: the controller smooths curvature over ~1.5 m and keeps turning on a
+// shorter one: 12 deg crooked in the sim), the stop is also moved up to <side> metres (default 0.8) across the own lane
+// AWAY from the spot, as a driver swings out before reversing in (still inside the lane; the goal planner's fixed goal
+// connects the path to it).
+// <lead m> (4th, default 0): a straight the reverse starts with before its arc (the stop moves that much further past):
+// the MPC takes curvature from points 1.5 m either side, cut short at a trajectory's start, so a reverse that starts ON
+// its arc over-rotates (9 deg in the sim); with a lead straight the smoothing is even on both ends of the arc.
+struct NeroParkPast
+{
+  double r = 0.0, straight = 2.0, side = 0.8, lead = 0.0;
+};
+const NeroParkPast & nero_park_past()
+{
+  static const NeroParkPast p = [] {
+    NeroParkPast q;
+    const char * v = std::getenv("NERO_BPP_PARK_PAST");
+    if (!v || !*v) return q;
+    double a[4] = {0.0, 2.0, 0.8, 0.0};
+    const int n = std::sscanf(v, "%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3]);
+    if (n < 1 || a[0] < 0.5 || a[0] > 10.0 || a[1] < 0.0 || a[1] > 5.0 || a[2] < 0.0 || a[2] > 2.0 || a[3] < 0.0 ||
+        a[3] > 5.0) {
+      return q;
+    }
+    q.lead = a[3];
+    q.r = a[0];
+    q.straight = a[1];
+    q.side = a[2];
+    return q;
+  }();
+  return p;
+}
+double nero_park_past_r() { return nero_park_past().r; }
+
+std::optional<LaneletRoute> nero_park_past_route(
+  const LaneletRoute & route, const route_handler::RouteHandler & rh, const rclcpp::Logger & logger)
+{
+  const double R = nero_park_past_r();
+  if (R <= 0.0 || route.segments.empty() || !rh.getLaneletMapPtr()) return std::nullopt;
+  const auto & goal = route.goal_pose;
+  if (!rh.getRoadLaneletsAtPose(goal).empty()) return std::nullopt;  // a lane goal
+  const auto map = rh.getLaneletMapPtr();
+  if (!map) return std::nullopt;
+  const lanelet::BasicPoint2d g(goal.position.x, goal.position.y);
+  bool in_lot = false;
+  for (const auto & lot : lanelet::utils::query::getAllParkingLots(map)) {
+    if (boost::geometry::distance(lanelet::utils::to2D(lot).basicPolygon(), g) < 1e-6) {
+      in_lot = true;
+      break;
+    }
+  }
+  if (!in_lot) return std::nullopt;
+  const auto last = map->laneletLayer.get(route.segments.back().preferred_primitive.id);
+  const auto cl = last.centerline2d();
+  const double yg = tf2::getYaw(goal.orientation);
+  // where the spot's axis crosses the last lane's centre line (ahead of the spot's nose = the spot faces the street)
+  double best_d = 1e9;
+  double best_u = 0.0;
+  for (double u = 0.0; u <= 20.0; u += 0.05) {
+    const lanelet::BasicPoint2d p(g.x() + u * std::cos(yg), g.y() + u * std::sin(yg));
+    const double d = lanelet::geometry::distance2d(cl, p);
+    if (d < best_d) {
+      best_d = d;
+      best_u = u;
+    }
+  }
+  if (best_d > 0.3) {
+    RCLCPP_INFO(
+      logger, "[NERO_BPP_PARK_PAST] the spot's axis does not cross lanelet %ld ahead of its nose (%.2f m): upstream",
+      last.id(), best_d);
+    return std::nullopt;
+  }
+  const lanelet::BasicPoint2d I(g.x() + best_u * std::cos(yg), g.y() + best_u * std::sin(yg));
+  const double s_i = lanelet::geometry::toArcCoordinates(cl, I).length;
+  geometry_msgs::msg::Point ip;
+  ip.x = I.x();
+  ip.y = I.y();
+  const double lane_yaw = lanelet::utils::getLaneletAngle(last, ip);
+  const double turn = std::abs(autoware_utils::normalize_radian(yg - lane_yaw));
+  if (turn < 0.35 || turn > 2.8) {
+    RCLCPP_INFO(
+      logger, "[NERO_BPP_PARK_PAST] the spot is %.0f deg to lanelet %ld: not a reverse into a spot beside it, upstream",
+      turn * 180.0 / M_PI, last.id());
+    return std::nullopt;
+  }
+  const double t = R * std::tan(turn / 2.0);
+  // the side swing: lane direction d, spot axis f (towards the lane), away = the lane's normal pointing away from the spot
+  const double dx = std::cos(lane_yaw), dy = std::sin(lane_yaw);
+  const double fx = std::cos(yg), fy = std::sin(yg);
+  const double nlx = -dy, nly = dx;  // left of the lane
+  const double spot_left = (g.x() - I.x()) * nlx + (g.y() - I.y()) * nly;  // > 0: the spot is left of the lane
+  const double ax = spot_left > 0.0 ? -nlx : nlx, ay = spot_left > 0.0 ? -nly : nly;
+  const double straight0 = best_u - t;
+  const double off = std::clamp(nero_park_past().straight - straight0, 0.0, nero_park_past().side);
+  const double cross_df = dx * fy - dy * fx;
+  const double lam = std::abs(cross_df) > 1e-3 ? off * (fx * ay - fy * ax) / cross_df : 0.0;
+  const double past = lam + t + nero_park_past().lead;  // along the lane from the axis crossing
+  const double len = lanelet::geometry::length(cl);
+  if (s_i + past > len - 0.3) {
+    RCLCPP_INFO(
+      logger, "[NERO_BPP_PARK_PAST] lanelet %ld ends %.1f m after the spot (needs %.1f m): upstream", last.id(),
+      len - s_i, past);
+    return std::nullopt;
+  }
+  const auto q0 = lanelet::geometry::interpolatedPointAtDistance(cl, s_i + past);
+  geometry_msgs::msg::Point qp;
+  qp.x = q0.x();
+  qp.y = q0.y();
+  const double qyaw = lanelet::utils::getLaneletAngle(last, qp);
+  const double qx = q0.x() + off * ax, qy = q0.y() + off * ay;
+  LaneletRoute out = route;
+  out.goal_pose.position.x = qx;
+  out.goal_pose.position.y = qy;
+  out.goal_pose.orientation = autoware_utils::create_quaternion_from_yaw(qyaw);
+  RCLCPP_INFO(
+    logger,
+    "[NERO_BPP_PARK_PAST] the goal (%.2f, %.2f) is a spot off the lanes in a parking lot: lane driving ends at "
+    "(%.2f, %.2f) on lanelet %ld, %.2f m past the spot's axis and %.2f m across the lane away from it (R %.2f m, "
+    "turn %.0f deg, straight into the spot %.2f m)",
+    goal.position.x, goal.position.y, qx, qy, last.id(), past, off, R, turn * 180.0 / M_PI,
+    straight0 + (std::abs(cross_df) > 1e-3 ? off * (dx * ay - dy * ax) / cross_df : off));
+  return out;
+}
+
 std::shared_ptr<route_handler::RouteHandler> nero_take_warm(
   const std::shared_ptr<NeroMapWarmUp> & st, const autoware_map_msgs::msg::LaneletMapBin & msg,
   const rclcpp::Logger & logger)
@@ -538,7 +686,10 @@ void BehaviorPathPlannerNode::run()
   // update route
   const bool is_first_time = !(planner_data_->route_handler->isHandlerReady());
   if (route_ptr) {
-    planner_data_->route_handler->setRoute(*route_ptr);
+    // NERO_BPP_PARK_PAST: a spot off the lanes -> this node's lane driving ends past it. ONE setRoute with that goal:
+    // the route handler keeps the first goal of a route uuid as its "original goal" (goal_planner plans to that one)
+    const auto past = nero_park_past_route(*route_ptr, *planner_data_->route_handler, get_logger());
+    planner_data_->route_handler->setRoute(past ? *past : *route_ptr);
     // uuid is not changed when rerouting with modified goal,
     // in this case do not need to reset modules.
     const bool has_same_route_id =

@@ -226,6 +226,15 @@ private:
   // NERO_FREESPACE_STALL_S / NERO_FREESPACE_START_ESCAPE: a straight move of `len` from `start` sweeps nothing new: the
   // real footprint's new area (cell centres) and the margin beyond it (grown half a cell) are free
   bool neroStraightFree(const geometry_msgs::msg::Pose & start, const bool back, const double len);
+  // NERO_FREESPACE_ONE_MOVE: the current trajectory is a one-move plan; its published copy runs on at both ends
+  bool nero_one_move_plan_ = false;
+  int neroViewBlockers(const geometry_msgs::msg::Pose & start, const double side) const;
+  size_t nero_one_move_straight_from_ = 0;  // index of the final straight's first point in the last one-move plan
+  Trajectory neroExtendForMpc(const Trajectory & in, const bool last_segment) const;
+  // NERO_FREESPACE_ONE_MOVE (izpark 2026-11-29): straight + arc + straight in one direction of travel
+  bool neroOneMove(
+    const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
+    autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why);
   // NERO_FREESPACE_STALL_S / NERO_FREESPACE_START_ESCAPE: a straight move from `start` the vehicle can start (forward
   // or reverse) whose swept area beyond the current footprint and end pose are free; false = none
   bool neroLeadIn(

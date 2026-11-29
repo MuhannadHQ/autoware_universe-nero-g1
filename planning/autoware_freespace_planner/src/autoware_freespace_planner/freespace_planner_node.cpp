@@ -36,6 +36,8 @@
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 #include <autoware_utils/geometry/pose_deviation.hpp>
+#include <autoware_utils/math/normalization.hpp>  // NERO_FREESPACE_ONE_MOVE
+#include <autoware_utils/math/unit_conversion.hpp>  // NERO_FREESPACE_ONE_MOVE
 #include <autoware_utils/system/stop_watch.hpp>
 
 #include <tf2/utils.h>
@@ -43,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>  // NERO_FREESPACE_ONE_MOVE
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -379,6 +382,78 @@ double nero_start_escape_hold_s()
   }();
   return s;
 }
+
+// NERO_FREESPACE_ONE_MOVE=<R min m>,<R max m>,<final straight m>[,<km/h>] (nero, izpark 2026-11-29, Ahmed: "it should
+// behave like a human meaning keep right coming up to the parking spot then just reverse into it first try"; "alfalah
+// parking was slow and dumb"): before A*, the move a driver makes: ONE move without a gear change = an optional straight
+// along the vehicle's heading, ONE circular arc (radius in [R min, R max], the largest that fits, so it starts turning
+// at once), then a straight of at least <final straight> along the goal's axis into the goal (reversing into a spot
+// from the stop past it, or forward out of it onto a lane). Each candidate radius is checked against the costmap with
+// the planner's own footprint + margin (hasObstacleOnTrajectory); none fits = A* as before. <km/h> = the speed of that
+// move (unset / 0 = waypoints_velocity). Car (A*, 2 km/h) 2025-10-25: forward swing first, 0.5 m stubs, 41 s, 3 gear
+// changes; the classic park-assist shape (arc + straight, Vorobieva 2015; Apollo's vertical-parking last straight).
+// Unset = upstream.
+// 5th value <lead m>: prefer a radius that leaves this much straight BEFORE the arc (the MPC's curvature window is cut
+// short at a trajectory's start: starting on the arc over-rotates); 0 / unset = turn at once (largest radius).
+struct NeroOneMove
+{
+  bool on = false;
+  double r_min = 1.7, r_max = 3.0, l_min = 1.2, kmh = 0.0, lead = 0.0;
+  double over = 0.0;  // 7th value: plan the move this far past the goal along its axis (the controller stops 0.2-0.36 m
+                      // short of a segment's end: sim 2026-11-29), only when that end is free too
+  bool split = false;  // 6th value 1: the final straight is its own segment (a pause at the arc's end, same gear): the
+                       // MPC weighs heading by v^2 and keeps the arc's curvature 1.5 m into a straight that follows it,
+                       // so a straight driven on from the arc ends 9-12 deg crooked; alone it ends ~1 deg (parking 10-24)
+};
+const NeroOneMove & nero_one_move()
+{
+  static const NeroOneMove p = [] {
+    NeroOneMove q;
+    const char * v = std::getenv("NERO_FREESPACE_ONE_MOVE");
+    if (!v || !*v) return q;
+    double a[7] = {0, 0, 0, 0, 0, 0, 0};
+    const int n = std::sscanf(v, "%lf,%lf,%lf,%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6]);
+    if (n < 3 || a[0] < 1.0 || a[1] < a[0] || a[2] < 0.3 || a[3] < 0.0 || a[3] > 10.0) return q;
+    q.on = true;
+    q.r_min = a[0];
+    q.r_max = a[1];
+    q.l_min = a[2];
+    q.kmh = n >= 4 ? a[3] : 0.0;
+    q.lead = n >= 5 ? std::max(0.0, a[4]) : 0.0;
+    q.split = n >= 6 && a[5] > 0.5;
+    q.over = n >= 7 ? std::clamp(a[6], 0.0, 0.5) : 0.0;
+    return q;
+  }();
+  return p;
+}
+
+// NERO_FREESPACE_ONE_MOVE_CREEP=<km/h>,<side m>,<len m> (nero, izpark 2026-11-29, Ahmed: "ONE forward move out, no 1 km/h
+// crawl unless something is actually there"): a FORWARD one move out of a spot creeps its first <len> metres at <km/h>
+// only when the costmap has an obstacle within <side> metres beside the vehicle where it stands (a car parked next to the
+// spot hides the street from its lidars until the nose is out); with nothing beside it, it drives out at the move's speed.
+// Replaces the bridge's unconditional NERO_PULLOUT_LEG1_ZONE creep (DECISIONS PULLOUT a). Unset = no creep here.
+struct NeroCreep
+{
+  bool on = false;
+  double kmh = 1.0, side = 1.2, len = 2.5;
+};
+const NeroCreep & nero_one_move_creep()
+{
+  static const NeroCreep p = [] {
+    NeroCreep q;
+    const char * v = std::getenv("NERO_FREESPACE_ONE_MOVE_CREEP");
+    if (!v || !*v) return q;
+    double a[3] = {1.0, 1.2, 2.5};
+    const int n = std::sscanf(v, "%lf,%lf,%lf", &a[0], &a[1], &a[2]);
+    if (n < 3 || a[0] < 0.3 || a[0] > 5.0 || a[1] < 0.2 || a[1] > 3.0 || a[2] < 0.5 || a[2] > 6.0) return q;
+    q.on = true;
+    q.kmh = a[0];
+    q.side = a[1];
+    q.len = a[2];
+    return q;
+  }();
+  return p;
+}
 }  // namespace
 
 FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_options)
@@ -561,6 +636,21 @@ bool FreespacePlannerNode::checkCurrentTrajectoryCollision()
 
 void FreespacePlannerNode::updateTargetIndex()
 {
+  // NERO_FREESPACE_ONE_MOVE split: the straight after the arc (the same gear) takes over while the vehicle still rolls
+  // slowly into the arc's end, as a driver unwinds the wheel on the move: no standstill (upstream waits th_stopped_time
+  // standing, then the steering turns back at standstill, then the chassis breaks away: 3.2 s in the sim)
+  if (
+    nero_one_move_plan_ && nero_one_move().split && target_index_ + 1 < trajectory_.points.size() && odom_ &&
+    (trajectory_.points.at(target_index_).longitudinal_velocity_mps < 0.0) ==
+      (trajectory_.points.back().longitudinal_velocity_mps < 0.0) &&
+    autoware_utils::calc_distance2d(trajectory_.points.at(target_index_).pose, current_pose_.pose) < 0.35 &&
+    std::abs(odom_->twist.twist.linear.x) < 0.45) {
+    prev_target_index_ = target_index_;
+    target_index_ = utils::get_next_target_index(trajectory_.points.size(), reversing_indices_, target_index_);
+    RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_ONE_MOVE] rolling on into the straight (%.2f m/s)",
+                odom_->twist.twist.linear.x);
+    return;
+  }
   if (!utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps)) {
     return;
   }
@@ -1138,7 +1228,21 @@ void FreespacePlannerNode::onTimer()
   }
 
   // Publish messages
-  trajectory_pub_->publish(partial_trajectory_);
+  // NERO_FREESPACE_ONE_MOVE: the controller takes curvature from points 1.5 m either side, cut short at a trajectory's
+  // ends, so a move that starts on its arc pre-steers and one that ends 1-2 m after it keeps turning to the end (sim:
+  // 9-12 deg crooked in the spot). The published copy of a one-move segment runs 1.5 m on before its start and (the
+  // last segment) 2 m on past the goal at 0 m/s, straight along the end poses (upstream's MPC
+  // extend_trajectory_for_end_yaw_control, but only here); the planner's own trajectory and its checks are unchanged.
+  static const bool nero_ext = [] {
+    const char * v = std::getenv("NERO_FREESPACE_ONE_MOVE_EXT");  // research only (planning_validator relative angle)
+    return v && std::atoi(v) == 1;
+  }();
+  if (nero_ext && nero_one_move_plan_ && partial_trajectory_.points.size() > 1) {
+    trajectory_pub_->publish(
+      neroExtendForMpc(partial_trajectory_, target_index_ + 1 >= trajectory_.points.size()));
+  } else {
+    trajectory_pub_->publish(partial_trajectory_);
+  }
   debug_pose_array_pub_->publish(utils::trajectory_to_pose_array(trajectory_));
   debug_partial_pose_array_pub_->publish(utils::trajectory_to_pose_array(partial_trajectory_));
 
@@ -1149,6 +1253,193 @@ void FreespacePlannerNode::onTimer()
   processing_time_msg.stamp = get_clock()->now();
   processing_time_msg.data = stop_watch.toc();
   processing_time_pub_->publish(processing_time_msg);
+}
+
+// NERO_FREESPACE_ONE_MOVE: straight + arc + straight from `start` to `goal` in one direction of travel (see the switch)
+bool FreespacePlannerNode::neroOneMove(
+  const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
+  autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why)
+{
+  nero_one_move_straight_from_ = 0;
+  const auto & prm = nero_one_move();  // l_min below = the final straight tried
+  const double ys = tf2::getYaw(start.orientation);
+  const double yg = tf2::getYaw(goal.orientation);
+  constexpr double step = 0.1;
+  // the final straight: <final straight> first; a shorter one (1.0 m) only when that does not fit; planned <over> past
+  // the goal first, exactly to it when that is blocked
+  for (const double over : {prm.over, 0.0}) {
+  for (const double l_min : {prm.l_min, std::min(prm.l_min, 1.0)}) {
+  for (const bool back : {true, false}) {
+    const double d = back ? -1.0 : 1.0;
+    geometry_msgs::msg::Pose goal_o = goal;
+    goal_o.position.x += d * over * std::cos(yg);
+    goal_o.position.y += d * over * std::sin(yg);
+    const double wx = goal_o.position.x - start.position.x;
+    const double wy = goal_o.position.y - start.position.y;
+    // directions of travel at the start and at the goal
+    const double msx = d * std::cos(ys), msy = d * std::sin(ys);
+    const double mgx = d * std::cos(yg), mgy = d * std::sin(yg);
+    const double phi = autoware_utils::normalize_radian(std::atan2(mgy, mgx) - std::atan2(msy, msx));
+    const std::string dir = back ? "reversing" : "forward";
+    std::vector<geometry_msgs::msg::Pose> poses;
+    double r_used = 0.0, s1_used = 0.0, s2_used = 0.0;
+    const auto pose_at = [&](double x, double y, double travel_yaw) {
+      geometry_msgs::msg::Pose p;
+      p.position.x = x;
+      p.position.y = y;
+      p.position.z = goal.position.z;
+      p.orientation = autoware_utils::create_quaternion_from_yaw(back ? travel_yaw + M_PI : travel_yaw);
+      return p;
+    };
+    if (std::abs(phi) < autoware_utils::deg2rad(3.0)) {
+      // (nearly) aligned: a straight move if the goal lies on the start's axis, ahead in this direction
+      const double along = wx * msx + wy * msy;
+      const double lat = -wx * msy + wy * msx;
+      if (along < l_min || std::abs(lat) > 0.1) {
+        why += dir + ": aligned but not on the axis ahead; ";
+        continue;
+      }
+      const int n = std::max(1, static_cast<int>(std::ceil(along / step)));
+      for (int i = 0; i <= n; ++i) {
+        const double f = along * i / n;
+        poses.push_back(pose_at(start.position.x + f * msx, start.position.y + f * msy, std::atan2(msy, msx)));
+      }
+      poses.back() = goal_o;
+      s2_used = along;
+    } else {
+      // where the start's line of travel meets the goal's: S + a m_s = G - b m_g
+      const double det = msx * mgy - msy * mgx;  // = sin(phi)
+      const double a = (wx * mgy - wy * mgx) / det;
+      const double b = (msx * wy - msy * wx) / det;
+      const double tan_half = std::tan(std::abs(phi) / 2.0);
+      if (a <= 0.0 || b <= l_min) {
+        why += dir + ": the lines meet behind (a " + std::to_string(a).substr(0, 5) + " b " +
+               std::to_string(b).substr(0, 5) + "); ";
+        continue;
+      }
+      // with a lead straight when it fits (R stays >= R min), else turning at once
+      double r_hi = std::min(a - prm.lead, b - l_min) / tan_half;
+      if (r_hi < prm.r_min) r_hi = std::min(a, b - l_min) / tan_half;
+      if (r_hi < prm.r_min) {
+        why += dir + ": needs R " + std::to_string(r_hi).substr(0, 4) + " m < " + std::to_string(prm.r_min).substr(0, 4) +
+               "; ";
+        continue;
+      }
+      const double r0 = std::min(r_hi, prm.r_max);
+      const int n_r = r0 - prm.r_min > 0.05 ? 5 : 1;
+      bool found = false;
+      for (int k = 0; k < n_r && !found; ++k) {
+        const double R = n_r == 1 ? r0 : r0 - (r0 - prm.r_min) * k / (n_r - 1);
+        const double t = R * tan_half;
+        const double s1 = a - t;
+        const double s2 = b - t;
+        // the over-travel only for a short final straight: on a long one the controller stops on the goal (sim: 5.5 m
+        // straight 0.28 m too deep with it, 1.7 m straight 0.2-0.36 m short without it)
+        if (over > 0.0 && s2 - over >= 3.0) {
+          why += dir + ": long straight, no over-travel; ";
+          break;
+        }
+        std::vector<geometry_msgs::msg::Pose> cand;
+        const double a0 = std::atan2(msy, msx);
+        const int n1 = static_cast<int>(std::floor(s1 / step));
+        for (int i = 0; i <= n1; ++i) {
+          cand.push_back(pose_at(start.position.x + i * step * msx, start.position.y + i * step * msy, a0));
+        }
+        const double t1x = start.position.x + s1 * msx, t1y = start.position.y + s1 * msy;
+        const double sg = phi > 0.0 ? 1.0 : -1.0;  // turn left (+) / right (-) in the direction of travel
+        const double cx = t1x - sg * R * std::sin(a0), cy = t1y + sg * R * std::cos(a0);
+        const int na = std::max(2, static_cast<int>(std::ceil(R * std::abs(phi) / step)));
+        // no zero-length step where the first straight ends on the arc's start (planning_validator: relative angle)
+        const bool skip0 =
+          !cand.empty() && std::hypot(cand.back().position.x - t1x, cand.back().position.y - t1y) < 0.05;
+        for (int i = skip0 ? 1 : 0; i <= na; ++i) {
+          const double al = a0 + phi * i / na;
+          cand.push_back(pose_at(cx + sg * R * std::sin(al), cy - sg * R * std::cos(al), al));
+        }
+        const double ag = std::atan2(mgy, mgx);
+        const double t2x = goal_o.position.x - s2 * mgx, t2y = goal_o.position.y - s2 * mgy;
+        const int n2 = std::max(1, static_cast<int>(std::ceil(s2 / step)));
+        for (int i = 1; i <= n2; ++i) {
+          const double f = s2 * i / n2;
+          cand.push_back(pose_at(t2x + f * mgx, t2y + f * mgy, ag));
+        }
+        cand.back() = goal_o;
+        geometry_msgs::msg::PoseArray pa;
+        pa.poses = cand;
+        if (algo_->hasObstacleOnTrajectory(pa)) {
+          why += dir + " R " + std::to_string(R).substr(0, 4) + ": blocked; ";
+          continue;
+        }
+        nero_one_move_straight_from_ = cand.size() - n2;  // the first point of the final straight
+        poses = cand;
+        r_used = R;
+        s1_used = s1;
+        s2_used = s2;
+        found = true;
+      }
+      if (!found) continue;
+    }
+    if (poses.size() < 2) continue;
+    if (std::abs(phi) < autoware_utils::deg2rad(3.0)) {
+      geometry_msgs::msg::PoseArray pa;
+      pa.poses = poses;
+      if (algo_->hasObstacleOnTrajectory(pa)) {
+        why += dir + " straight: blocked; ";
+        continue;
+      }
+    }
+    out.waypoints.clear();
+    out.header.frame_id = occupancy_grid_->header.frame_id;
+    out.header.stamp = get_clock()->now();
+    for (const auto & p : poses) {
+      autoware::freespace_planning_algorithms::PlannerWaypoint wp;
+      wp.pose.header = out.header;
+      wp.pose.pose = p;
+      wp.is_back = back;
+      out.waypoints.push_back(wp);
+    }
+    char buf[240];
+    std::snprintf(
+      buf, sizeof(buf),
+      "one %s move: %.2f m straight, arc R %.2f m over %.0f deg, %.2f m straight into the goal (planned %.2f m past it)",
+      dir.c_str(), s1_used, r_used, std::abs(autoware_utils::rad2deg(phi)), s2_used, over);
+    why = buf;
+    return true;
+  }
+  }
+  }
+  return false;
+}
+
+// NERO_FREESPACE_ONE_MOVE_CREEP: occupied cells (not unknown) beside the vehicle where it stands, from its rear to 0.5 m
+// ahead of its nose, from its side out to <side> metres: a parked neighbour that hides the street
+int FreespacePlannerNode::neroViewBlockers(const geometry_msgs::msg::Pose & start, const double side) const
+{
+  if (!occupancy_grid_) return 0;
+  const auto & g = *occupancy_grid_;
+  const double res = g.info.resolution;
+  const int threshold = static_cast<int>(get_parameter("obstacle_threshold").as_int());
+  const double front = vehicle_shape_.length - vehicle_shape_.base2back;
+  const double rear = vehicle_shape_.base2back;
+  const double half_w = vehicle_shape_.width / 2.0;
+  const double yaw = tf2::getYaw(start.orientation);
+  const double c = std::cos(yaw), s = std::sin(yaw);
+  const double gyaw = tf2::getYaw(g.info.origin.orientation);
+  const double gc = std::cos(gyaw), gs = std::sin(gyaw);
+  int n = 0;
+  for (unsigned j = 0; j < g.info.height; ++j) {
+    for (unsigned i = 0; i < g.info.width; ++i) {
+      const int8_t val = g.data[j * g.info.width + i];
+      if (val < threshold) continue;  // free or unknown
+      const double lx = (i + 0.5) * res, ly = (j + 0.5) * res;
+      const double x = g.info.origin.position.x + gc * lx - gs * ly - start.position.x;
+      const double y = g.info.origin.position.y + gs * lx + gc * ly - start.position.y;
+      const double u = c * x + s * y;
+      const double v = std::abs(-s * x + c * y);
+      if (u >= -rear && u <= front + 0.5 && v > half_w + 0.1 && v <= half_w + side) ++n;
+    }
+  }
+  return n;
 }
 
 void FreespacePlannerNode::planTrajectory()
@@ -1284,6 +1575,56 @@ void FreespacePlannerNode::planTrajectory()
     nero_lead_in_now_ = false;
   }
 
+  // NERO_FREESPACE_ONE_MOVE: the one move a driver makes, before A* (not after a straight escape / lead-in, not for the
+  // re-park's straight piece)
+  if (nero_one_move().on && nero_lead.empty() && !nero_repark_now_) {
+    autoware::freespace_planning_algorithms::PlannerWaypoints om;
+    std::string why;
+    if (neroOneMove(plan_start, goal_pose_in_costmap_frame, om, why)) {
+      RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_ONE_MOVE] %s", why.c_str());
+      nero_one_move_plan_ = true;
+      nero_straight_wait_since_ = -1.0;
+      nero_lead_end_ = -1;
+      const double kmh = nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity;
+      trajectory_ = utils::create_trajectory(current_pose_, om, kmh);
+      if (const auto & cr = nero_one_move_creep(); cr.on && !om.waypoints.empty() && !om.waypoints.front().is_back) {
+        const int nb = neroViewBlockers(plan_start, cr.side);
+        if (nb > 0) {
+          double d = 0.0;
+          for (size_t i = 0; i < trajectory_.points.size(); ++i) {
+            if (i > 0) d += autoware_utils::calc_distance2d(trajectory_.points.at(i - 1), trajectory_.points.at(i));
+            if (d > cr.len) break;
+            trajectory_.points.at(i).longitudinal_velocity_mps = cr.kmh / 3.6;
+          }
+          RCLCPP_INFO(
+            get_logger(),
+            "[NERO_FREESPACE_ONE_MOVE_CREEP] %d occupied cells within %.1f m beside the vehicle: the first %.1f m at %.1f "
+            "km/h",
+            nb, cr.side, cr.len, cr.kmh);
+        } else {
+          RCLCPP_INFO(
+            get_logger(), "[NERO_FREESPACE_ONE_MOVE_CREEP] nothing within %.1f m beside the vehicle: no creep", cr.side);
+        }
+      }
+      reversing_indices_ = utils::get_reversing_indices(trajectory_);
+      if (nero_one_move().split && nero_one_move_straight_from_ > 0) {
+        const size_t cut = nero_straight_cut(trajectory_, nero_one_move_straight_from_);
+        if (cut + 5 < trajectory_.points.size() && cut > 5) {
+          reversing_indices_.push_back(cut);
+          RCLCPP_INFO(
+            get_logger(), "[NERO_FREESPACE_ONE_MOVE] the straight into the goal as its own segment: %.2f m",
+            autoware_utils::calc_distance2d(trajectory_.points.at(cut), trajectory_.points.back()));
+        }
+      }
+      prev_target_index_ = 0;
+      target_index_ = utils::get_next_target_index(
+        trajectory_.points.size(), reversing_indices_, prev_target_index_);
+      return;
+    }
+    RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_ONE_MOVE] no one move fits (%s): A*", why.c_str());
+  }
+
+  nero_one_move_plan_ = false;
   // execute planning
   const rclcpp::Time start = get_clock()->now();
   std::string error_msg;
@@ -1483,8 +1824,47 @@ void FreespacePlannerNode::planTrajectory()
   }
 }
 
+// NERO_FREESPACE_ONE_MOVE: the published copy with straight run-on before the start and past the goal (see onTimer)
+Trajectory FreespacePlannerNode::neroExtendForMpc(const Trajectory & in, const bool last_segment) const
+{
+  Trajectory out = in;
+  static const bool pre_on = [] {
+    const char * v = std::getenv("NERO_FREESPACE_ONE_MOVE_PRE");  // research: the run-on before the start (default off)
+    return v && std::atoi(v) == 1;
+  }();
+  const auto & p0 = in.points.front();
+  const double v0 = p0.longitudinal_velocity_mps;
+  const double y0 = tf2::getYaw(p0.pose.orientation);
+  const double d0 = v0 < 0.0 ? -1.0 : 1.0;  // direction of travel along the heading
+  std::vector<autoware_planning_msgs::msg::TrajectoryPoint> pre;
+  for (int k = 15; k >= 1; --k) {
+    auto q = p0;
+    q.pose.position.x -= d0 * 0.1 * k * std::cos(y0);
+    q.pose.position.y -= d0 * 0.1 * k * std::sin(y0);
+    pre.push_back(q);
+  }
+  if (pre_on) out.points.insert(out.points.begin(), pre.begin(), pre.end());
+  if (last_segment) {
+    auto & pe = out.points.back();
+    const double ve = pe.longitudinal_velocity_mps;
+    const double de = ve < 0.0 ? -1.0 : 1.0;
+    const double ye = tf2::getYaw(pe.pose.orientation);
+    pe.longitudinal_velocity_mps = 0.0;
+    const auto end = pe;
+    for (int k = 1; k <= 20; ++k) {
+      auto q = end;
+      q.pose.position.x += de * 0.1 * k * std::cos(ye);
+      q.pose.position.y += de * 0.1 * k * std::sin(ye);
+      q.longitudinal_velocity_mps = 0.0;
+      out.points.push_back(q);
+    }
+  }
+  return out;
+}
+
 void FreespacePlannerNode::reset()
 {
+  nero_one_move_plan_ = false;
   nero_lead_end_ = -1;
   trajectory_ = Trajectory();
   partial_trajectory_ = Trajectory();

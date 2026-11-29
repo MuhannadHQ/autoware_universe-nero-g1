@@ -33,6 +33,8 @@
 #include <boost/geometry/algorithms/correct.hpp>
 #include <boost/geometry/algorithms/difference.hpp>
 #include <boost/geometry/algorithms/is_empty.hpp>
+#include <boost/geometry/algorithms/distance.hpp>    // NERO_MISSION_PARK_APPROACH
+#include <boost/geometry/algorithms/intersects.hpp>  // NERO_MISSION_PARK_APPROACH
 
 #include <lanelet2_core/Forward.h>
 #include <lanelet2_core/LaneletMap.h>
@@ -1304,6 +1306,85 @@ void nero_uturn_inner(
     if (!changed) break;
   }
 }
+
+// NERO_MISSION_PARK_APPROACH=<m> (nero, izpark 2026-11-29, Ahmed: "the robot should be able to park coming from the north
+// or the south"): a goal off the lanes inside a parking lot (a parking spot) is reached from whichever road lane next to
+// it (overlapping that lot, within <m> metres of the closest one) gives the SHORTER route, not always from the closest
+// lane: upstream attaches the goal to the closest lanelet, so a robot coming down the far lane (the spot on its left)
+// got a route that loops round the block or U-turns to come back up the near lane. The route keeps the spot as its goal
+// (the freespace planner parks to it); only the lane it ends on changes. Unset = upstream.
+std::optional<double> nero_park_approach_margin()
+{
+  const char * v = std::getenv("NERO_MISSION_PARK_APPROACH");
+  if (!v || !*v) return std::nullopt;
+  char * end = nullptr;
+  const double m = std::strtod(v, &end);
+  if (end == v || !std::isfinite(m) || m < 0.0) return std::nullopt;
+  return m;
+}
+
+// false = not a spot goal in a parking lot off the lanes, or no route to any lane next to it (the caller plans as upstream)
+bool nero_plan_to_parking_goal(
+  const route_handler::RouteHandler & route_handler, const geometry_msgs::msg::Pose & start,
+  const geometry_msgs::msg::Pose & goal, const bool consider_no_drivable_lanes, const rclcpp::Logger & logger,
+  lanelet::ConstLanelets * path)
+{
+  const auto margin = nero_park_approach_margin();
+  if (!margin || !route_handler.getRoadLaneletsAtPose(goal).empty()) return false;
+  const auto map = route_handler.getLaneletMapPtr();
+  const lanelet::BasicPoint2d p(goal.position.x, goal.position.y);
+  std::optional<lanelet::BasicPolygon2d> lot;
+  for (const auto & l : lanelet::utils::query::getAllParkingLots(map)) {
+    const auto poly = lanelet::utils::to2D(l).basicPolygon();
+    if (boost::geometry::distance(poly, p) < 1e-6) {
+      lot = poly;
+      break;
+    }
+  }
+  if (!lot) return false;
+  constexpr double search_m = 20.0;
+  const lanelet::BoundingBox2d box(
+    lanelet::BasicPoint2d(p.x() - search_m, p.y() - search_m),
+    lanelet::BasicPoint2d(p.x() + search_m, p.y() + search_m));
+  std::vector<std::pair<double, lanelet::ConstLanelet>> near;
+  for (const auto & llt : std::as_const(*map).laneletLayer.search(box)) {
+    if (!route_handler.isRoadLanelet(llt)) continue;
+    if (!boost::geometry::intersects(llt.polygon2d().basicPolygon(), *lot)) continue;
+    near.emplace_back(boost::geometry::distance(llt.polygon2d().basicPolygon(), p), llt);
+  }
+  if (near.size() < 2) return false;  // one lane: upstream picks it anyway
+  const double closest =
+    std::min_element(near.begin(), near.end(), [](const auto & a, const auto & b) { return a.first < b.first; })
+      ->first;
+  double best_m = std::numeric_limits<double>::max();
+  for (const auto & [dist, llt] : near) {
+    if (dist > closest + *margin) continue;
+    const auto on_lane = lanelet::utils::getClosestCenterPose(llt, goal.position);
+    lanelet::ConstLanelets candidate;
+    if (
+      !route_handler.planPathLaneletsBetweenCheckpoints(start, on_lane, &candidate, consider_no_drivable_lanes) ||
+      candidate.empty()) {
+      RCLCPP_INFO(logger, "[NERO_MISSION_PARK_APPROACH] lanelet %ld (%.1f m from the spot): no route", llt.id(), dist);
+      continue;
+    }
+    const double length_m = lanelet::utils::getLaneletLength2d(candidate) -
+                             lanelet::utils::getArcCoordinates({candidate.front()}, start).length -
+                             lanelet::utils::getLaneletLength2d(candidate.back()) +
+                             lanelet::utils::getArcCoordinates({candidate.back()}, on_lane).length;
+    RCLCPP_INFO(
+      logger, "[NERO_MISSION_PARK_APPROACH] approach on lanelet %ld (%.1f m from the spot): route %.1f m (%zu lanelets)",
+      llt.id(), dist, length_m, candidate.size());
+    if (length_m < 0.0) continue;  // the spot is behind the start on that lane (no loop route found)
+    if (length_m < best_m) {
+      best_m = length_m;
+      *path = candidate;
+    }
+  }
+  if (best_m == std::numeric_limits<double>::max()) return false;
+  RCLCPP_INFO(
+    logger, "[NERO_MISSION_PARK_APPROACH] the spot is reached from lanelet %ld (route %.1f m)", path->back().id(), best_m);
+  return true;
+}
 }  // namespace
 
 PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
@@ -1324,8 +1405,10 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
   // NERO_MISSION_PARKING_START_M: a start in a parking lot may leave onto any lane next to it
   // NERO_MISSION_DEADEND_START: from the route's first checkpoint only, after the stock plan failed: a lane beside the car
   const auto plan_stock = [&](const Pose & a, const Pose & b, lanelet::ConstLanelets * path, const bool from_start) {
+    // NERO_MISSION_PARK_APPROACH: a spot goal off the lanes is reached from the lane next to it with the shorter route
     if (
       nero_plan_from_parking_lot(route_handler_, a, b, param_.consider_no_drivable_lanes, logger, path) ||
+      nero_plan_to_parking_goal(route_handler_, a, b, param_.consider_no_drivable_lanes, logger, path) ||
       route_handler_.planPathLaneletsBetweenCheckpoints(a, b, path, param_.consider_no_drivable_lanes)) {
       return true;
     }
