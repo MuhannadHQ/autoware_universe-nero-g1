@@ -102,6 +102,49 @@ NeroMerge nero_merge_param()
   return m;
 }
 
+// NERO_IX_MERGE_ORDER=<react s>[,<decel m/s2>[,<max s>[,<turns 0|1>]]] (ixbehind, 2026-11-30, QUEUE IXBEHIND-1129; e.g. 1.0,2.0,6.0).
+// 11-29 17:34 at 2096573 (ego straight on the main road, the side road's right turn 2118563 -> 2118562 joins ego's exit): a car
+// turning in BEHIND the robot (15 m behind, 4 m to the side, 2.3 m/s) stopped it at -3.7 m/s2 inside the junction. Its path
+// first touches ego's lane polygon behind ego (the polygon reaches several metres behind ego: generatePathLanelets takes the
+// original path's closest index on the 0.1 m path) and last touches it at the lane's end, so its passage is "2.5-8.0 s", ego's
+// strip for that window is its whole remaining lane, and NERO_IX_MERGE (written for ego's turn INTO a stream) forces unsafe
+// for any entry less than its headway after ego's passing time. Neither test asks who is ahead where the paths join.
+// With this switch, on a lanelet where ego goes straight (<turns> 1: on turns too), a predicted (or pull-away model) path
+// whose every pose from its first to its last touch of ego's lane polygon heads along ego's lane (within
+// attention_area_angle_threshold: it joins ego's way and goes on in ego's direction, it does not cross it) is not a conflict
+// when at EVERY such pose ego is ahead: ego's rear is already past the object's front there, or passes that place at least
+// margin = min(<max>, <react> + max(0, v_object - v_ego) / (2 <decel>)) seconds before the object reaches it (ego's own
+// time profile, the one the collision test uses; v_object = its reported speed: a car that does not slow). A car that reaches
+// the join before ego, with ego, or less than the margin after it fails at that pose and keeps the car's verdict (the stock
+// window + NERO_IX_MERGE), every cycle. A crosser (heading across ego's lane), a wrong-way car and NO_EXIT's straight path are
+// never taken. Log `[NERO_IX_MERGE_ORDER]` per object (1 /s) when it leaves a path out. Unset = the car.
+struct NeroMergeOrder
+{
+  bool on{false};
+  double react{1.0};
+  double decel{2.0};
+  double max{6.0};
+  bool turns{false};
+};
+const NeroMergeOrder & nero_merge_order_param()
+{
+  static const NeroMergeOrder m = [] {
+    NeroMergeOrder r;
+    const char * v = std::getenv("NERO_IX_MERGE_ORDER");
+    if (v == nullptr) return r;
+    double a[4] = {r.react, r.decel, r.max, 0.0};
+    if (std::sscanf(v, "%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3]) >= 1 && a[0] > 0.0) {
+      r.on = true;
+      r.react = a[0];
+      r.decel = std::max(0.1, a[1]);
+      r.max = std::max(r.react, a[2]);
+      r.turns = a[3] > 0.5;
+    }
+    return r;
+  }();
+  return m;
+}
+
 double nero_cut_extra()
 {
   static const double extra = [] {
@@ -533,6 +576,41 @@ bool nero_priority_from_signs()
     return v != nullptr && std::string(v) == "1";
   }();
   return on;
+}
+
+// NERO_IX_PRIORITY_UNSIGNED=<scope>[,<log>] (ixbehind, 2026-11-30, QUEUE IXOPPLEFT-1129; needs NERO_IX_PRIORITY_FROM_SIGNS=1 and
+// NERO_IX_PRIORITY_EVIDENCE with <right_turn> = 1). The priority rule takes its classes from stop lines / stop signs, and the
+// Izdihar lanelets have none since e40 (Ahmed 11-28: "they will be removed"): at an unsigned junction every conflicting lane is
+// watched as upstream, so the robot's right turn stopped for an ONCOMING car 51 m away whose predicted LEFT turn merges into the
+// robot's exit (29 Nov 19:25:49 #1 "stop": the car turned right instead; the stop and its hold let a second car arrive: 9 s
+// stand). Under right-hand traffic an oncoming left-turner yields to the oncoming right-turner (and straight-goer) into the
+// same road, signs or not. With <scope> = 1: when ego's lane is a right turn (no traffic light) at a junction where NO lane
+// (ego's own, its entries, the attention lanes and their entries) carries a stop line / stop sign, a conflicting LEFT turn
+// (turn_direction=left) whose every entry heads against the direction ego comes from (> 150 deg) gets the class the signed case
+// gives the oncoming left turn off the priority road (its "stop line" = the turn's start, i.e. where its car enters the
+// junction). From there the existing rules judge each car every cycle from its own motion (Ahmed 10-23 / 11-03 / 11-04: no
+// left turn anticipated from a car that may go straight on; a car whose own positions turn toward its turn
+// (NERO_IX_PRIORITY_TURN / _TURN_EARLY / SWING), pulls away from a stand toward the junction (CAN_STOP's launch clause),
+// creeps or drives wrong-way is checked exactly as upstream, also after ego's pass judge line). Every other lane (crossers
+// from the left or right, the straight-goers into ego's exit) is watched as before. <scope> 2 = also ego's straight lane
+// (not used). <log> 1 = one [NERO_IX] priority_unsigned line per lane classified. Unset / 0 = the car.
+struct NeroUnsignedParam
+{
+  int scope{0};
+  bool log{true};
+};
+const NeroUnsignedParam & nero_priority_unsigned()
+{
+  static const NeroUnsignedParam p = [] {
+    NeroUnsignedParam q;
+    const char * v = std::getenv("NERO_IX_PRIORITY_UNSIGNED");
+    if (v == nullptr) return q;
+    int log = 1;
+    if (std::sscanf(v, "%d,%d", &q.scope, &log) < 1) q.scope = 0;
+    q.log = log != 0;
+    return q;
+  }();
+  return p;
 }
 
 // NERO_IX_PRIORITY_CAN_STOP=<horizon s> (2026-10-24, on top of the priority rule above). A car that has to yield to ego
@@ -1154,6 +1232,41 @@ void IntersectionModule::neroBuildPriorityLanes()
     const bool crosses_ego =
       bg::intersects(ll.centerline2d().basicLineString(), ego_centerline.basicLineString());
     add(ll, (dyaw > 150.0 / 180.0 * M_PI && !crosses_ego) ? Kind::PARALLEL : Kind::NORMAL, 0.0);
+  }
+  // NERO_IX_PRIORITY_UNSIGNED (see nero_priority_unsigned): at a junction without any stop line / stop sign, ego's right turn
+  // gets the oncoming left turn into the same road classed as the signed case would (yield to ego, judged by its motion)
+  if (
+    nero_priority_unsigned().scope >= 1 &&
+    (turn_direction_ == "right" || (nero_priority_unsigned().scope >= 2 && turn_direction_ == "straight"))) {
+    bool signed_junction = false;
+    auto has_sign = [&](const lanelet::ConstLanelet & l) { return !nero_stop_lines(l).empty(); };
+    for (const auto & l : ego_lanelets) signed_junction = signed_junction || has_sign(l);
+    for (const auto & l : detection_lanelets) {
+      signed_junction = signed_junction || has_sign(l);
+      for (const auto & e : routing_graph_ptr->previous(l)) signed_junction = signed_junction || has_sign(e);
+    }
+    std::string done;
+    if (!signed_junction) {
+      for (auto & lane : lanes) {
+        if (lane.kind != Kind::NORMAL && lane.kind != Kind::PARALLEL) continue;
+        if (!lanelet::utils::contains(conflicting_lanelets, lane.lanelet)) continue;
+        if (std::string(lane.lanelet.attributeOr("turn_direction", "else")) != "left") continue;
+        const auto entries = routing_graph_ptr->previous(lane.lanelet);
+        const bool oncoming = !entries.empty() && std::all_of(entries.begin(), entries.end(), [&](const auto & e) {
+          return std::fabs(autoware_utils::normalize_radian(nero_lanelet_yaw(e) - ego_yaw)) > 150.0 / 180.0 * M_PI;
+        });
+        if (!oncoming) continue;
+        lane.kind = Kind::YIELD_MINOR;  // promoted to YIELD_PRIORITY_ROAD below when its entries also go on
+        lane.stop_s = 0.0;              // its "line": the turn's start, where its car enters the junction
+        done += (done.empty() ? "" : ", ") + std::to_string(lane.lanelet.id());
+      }
+    }
+    if (nero_priority_unsigned().log) {
+      RCLCPP_INFO(
+        logger_, "[NERO_IX] priority_unsigned: lane %ld (%s) %s%s", lane_id_, turn_direction_.c_str(),
+        signed_junction ? "signed junction: rule not applied" : "unsigned junction: oncoming left turn(s) yield to ego: ",
+        signed_junction ? "" : (done.empty() ? "none" : done.c_str()));
+    }
   }
   // upstream lanes exactly as the module extends the attention area
   for (const auto & ll : detection_lanelets) {
@@ -2721,6 +2834,39 @@ void IntersectionModule::updateObjectInfoManagerCollision(
     nero_own_map_lls.push_back(planner_data_->route_handler_->getLaneletMapPtr()->laneletLayer.get(lane_id_));
   }
 
+  // NERO_IX_MERGE_ORDER: the map lanelets ego drives (before, the assigned one, after: the direction of ego's lane where an
+  // object is) and ego's own time to bring its rear a distance on (the collision test's time profile; past its end, i.e.
+  // past the assigned lanelet, at the profile's last speed)
+  const auto & nero_mo = nero_merge_order_param();
+  const bool nero_mo_scope = nero_mo.on && (nero_mo.turns || turn_direction_ == "straight");
+  lanelet::ConstLanelets nero_mo_lls{};
+  if (nero_mo_scope) {
+    nero_mo_lls = path_lanelets.prev;
+    const auto lanelet_map_ptr = planner_data_->route_handler_->getLaneletMapPtr();
+    const auto & assigned = lanelet_map_ptr->laneletLayer.get(lane_id_);
+    nero_mo_lls.push_back(assigned);
+    for (const auto & ll : planner_data_->route_handler_->getRoutingGraphPtr()->following(assigned)) {
+      nero_mo_lls.push_back(ll);
+    }
+  }
+  const auto nero_mo_ego_time = [&](const double d) {
+    const auto & tda = time_distance_array;
+    const auto it = std::lower_bound(
+      tda.begin(), tda.end(), d, [](const auto & a, const double b) { return a.second < b; });
+    if (it == tda.begin()) return it->first;
+    const auto & p = *(it - 1);
+    if (it == tda.end()) {
+      double v_end = std::max(0.0, planner_data_->current_velocity->twist.linear.x);
+      if (tda.size() >= 2) {
+        const auto & q = tda.at(tda.size() - 2);
+        if (p.first - q.first > 1e-3) v_end = (p.second - q.second) / (p.first - q.first);
+      }
+      return p.first + (d - p.second) / std::max(0.3, v_end);
+    }
+    const double span = it->second - p.second;
+    return span > 1e-6 ? p.first + (it->first - p.first) * (d - p.second) / span : it->first;
+  };
+
   for (auto & object_info : object_info_manager_.attentionObjects()) {
     const auto & predicted_object = object_info->predicted_object();
     // Nero c3 (wrong_way_watch)
@@ -2909,6 +3055,10 @@ void IntersectionModule::updateObjectInfoManagerCollision(
         nero_fp_behind = fx < -planner_data_->vehicle_info_.rear_overhang_m && std::fabs(cy) < 2.5;
       }
     }
+    int nero_mo_skipped = 0;  // NERO_IX_MERGE_ORDER
+    int nero_mo_past = 0;
+    double nero_mo_slack = 0.0, nero_mo_margin = 0.0;
+    std::pair<double, double> nero_mo_in{0.0, 0.0};
     int nero_adj_skipped = 0;
     double nero_adj_skip_conf = 0.0;
     std::pair<double, double> nero_adj_skip_in{0.0, 0.0};
@@ -3110,6 +3260,54 @@ void IntersectionModule::updateObjectInfoManagerCollision(
           nero_adj_skip_in = {object_enter_time, object_exit_time};
         }
         continue;
+      }
+      if (nero_mo_scope && !is_wrong_way_on_ego_lane && predicted_path_ptr != &nero_no_exit_path) {
+        // NERO_IX_MERGE_ORDER: the path joins ego's way and goes on in ego's direction, and ego is ahead at every pose of it
+        const auto & pp = object_passage_interval.path;
+        const auto [b0, e0] = object_passage_interval.interval_position;
+        const double dt = rclcpp::Duration(predicted_path.time_step).seconds();
+        const double v_obj = std::hypot(
+          predicted_object.kinematics.initial_twist_with_covariance.twist.linear.x,
+          predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y);
+        const double v_ego = std::max(0.0, planner_data_->current_velocity->twist.linear.x);
+        const double margin =
+          std::min(nero_mo.max, nero_mo.react + std::max(0.0, v_obj - v_ego) / (2.0 * nero_mo.decel));
+        const double ego_rear_s = closest_arc_coords.length - planner_data_->vehicle_info_.rear_overhang_m;
+        bool ordered = !pp.empty() && b0 <= e0 && e0 < pp.size();
+        bool all_past = true;
+        double slack = std::numeric_limits<double>::max();
+        for (size_t i = b0; ordered && i <= e0; ++i) {
+          const double oy = tf2::getYaw(pp.at(i).orientation);
+          lanelet::ConstLanelet own_ll = nero_mo_lls.front();
+          lanelet::utils::query::getClosestLanelet(nero_mo_lls, pp.at(i), &own_ll);
+          const double lane_yaw = lanelet::utils::getLaneletAngle(own_ll, pp.at(i).position);
+          if (
+            std::fabs(autoware_utils::normalize_radian(oy - lane_yaw)) >=
+            planner_param_.common.attention_area_angle_threshold) {
+            ordered = false;  // it crosses ego's lane there
+            break;
+          }
+          // the object's front along ego's way (+ half its width: a corner of a box that is still turning in)
+          geometry_msgs::msg::Pose front = pp.at(i);
+          front.position.x += 0.5 * predicted_object.shape.dimensions.x * std::cos(oy);
+          front.position.y += 0.5 * predicted_object.shape.dimensions.x * std::sin(oy);
+          const double d_need = lanelet::utils::getArcCoordinates(concat_lanelets, front).length +
+                                0.5 * predicted_object.shape.dimensions.y - ego_rear_s;
+          if (d_need <= 0.0) continue;  // ego's rear is already past that place
+          all_past = false;
+          const double s_i = static_cast<double>(i) * dt - (nero_mo_ego_time(d_need) + margin);
+          slack = std::min(slack, s_i);
+          if (s_i < 0.0) ordered = false;  // it is there before ego, with ego or less than the margin after it
+        }
+        if (ordered) {
+          if (nero_mo_skipped++ == 0) {
+            nero_mo_in = {object_enter_time, object_exit_time};
+            nero_mo_slack = all_past ? 0.0 : slack;
+            nero_mo_margin = margin;
+          }
+          if (all_past) ++nero_mo_past;
+          continue;
+        }
       }
       bool nero_force_unsafe = false;
       if (nero_merge.on && object_enter_time > passing_time) {
@@ -3411,6 +3609,40 @@ void IntersectionModule::updateObjectInfoManagerCollision(
           predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y),
         std::fabs(autoware_utils::normalize_radian(tf2::getYaw(op.orientation) - ey)) * 180.0 / M_PI, nero_fp_skipped,
         nero_fp_dyaw * 180.0 / M_PI, nero_fp_conf, nero_fp_in.first, nero_fp_in.second);
+    }
+    if (nero_mo_skipped > 0) {  // NERO_IX_MERGE_ORDER: one line per object and second (the node's logger: /rosout)
+      static std::unordered_map<std::string, double> nero_mo_last_log;
+      const double now = clock_->now().seconds();
+      const std::string id = nero_hex_id(predicted_object);
+      auto & last = nero_mo_last_log[id];
+      if (now - last >= 1.0 || now < last) {
+        if (nero_mo_last_log.size() > 256) nero_mo_last_log.clear();
+        nero_mo_last_log[id] = now;
+        std::string name = logger_.get_name();
+        const auto dot = name.rfind('.');
+        if (dot != std::string::npos) name = name.substr(0, dot);
+        const auto & op = predicted_object.kinematics.initial_pose_with_covariance.pose;
+        const auto & ego_p = planner_data_->current_odometry->pose;
+        const double ey = tf2::getYaw(ego_p.orientation);
+        const double dx = op.position.x - ego_p.position.x, dy = op.position.y - ego_p.position.y;
+        RCLCPP_INFO(
+          rclcpp::get_logger(name),
+          "[NERO_IX_MERGE_ORDER] lane %ld ego (%.1f, %.1f) v %.2f: %s %s at (%.1f, %.1f) = %.1f ahead %.1f left of ego, v %.2f, "
+          "heading %+.0f deg vs ego: %d path(s) join ego's way behind it, heading along it (in it %.1f-%.1f s; %s, margin %.1f s): "
+          "no conflict -> %s",
+          lane_id_, ego_p.position.x, ego_p.position.y, planner_data_->current_velocity->twist.linear.x, id.c_str(),
+          nero_interp_label(predicted_object), op.position.x, op.position.y, dx * std::cos(ey) + dy * std::sin(ey),
+          -dx * std::sin(ey) + dy * std::cos(ey),
+          std::hypot(
+            predicted_object.kinematics.initial_twist_with_covariance.twist.linear.x,
+            predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y),
+          autoware_utils::normalize_radian(tf2::getYaw(op.orientation) - ey) * 180.0 / M_PI, nero_mo_skipped,
+          nero_mo_in.first, nero_mo_in.second,
+          nero_mo_past == nero_mo_skipped
+            ? "ego's rear is already past every place of it"
+            : fmt::format("ego clears every place of it >= {:.1f} s more than the margin before it", nero_mo_slack).c_str(),
+          nero_mo_margin, unsafe_interval ? "another path UNSAFE" : "safe");
+      }
     }
     if (nero_adj_skipped > 0) {  // NERO_IX_ADJACENT_OWN: one line per object and cycle that had paths left out
       const auto & pos = predicted_object.kinematics.initial_pose_with_covariance.pose.position;

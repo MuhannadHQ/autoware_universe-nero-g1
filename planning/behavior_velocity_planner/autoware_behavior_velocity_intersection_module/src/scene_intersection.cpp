@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -322,8 +323,9 @@ DecisionResult IntersectionModule::modifyPathVelocityDetail(PathWithLaneId * pat
       object_info->predicted_object().shape, ColorName::RED);
   }
 
-  const auto [has_collision, collision_position, too_late_detect_objects, misjudge_objects] =
+  const auto [nero_has_collision_detected, collision_position, too_late_detect_objects, misjudge_objects] =
     detectCollision(is_over_1st_pass_judge_line, is_over_2nd_pass_judge_line);
+  bool has_collision = nero_has_collision_detected;  // NERO_IX_NO_REONSET may clear it below (unset = the car)
   const std::string safety_diag =
     generateDetectionBlameDiagnosis(too_late_detect_objects, misjudge_objects);
   std::string occlusion_diag = formatOcclusionType(occlusion_status);
@@ -422,6 +424,132 @@ DecisionResult IntersectionModule::modifyPathVelocityDetail(PathWithLaneId * pat
     }
   }
   const bool nero_was_stop = collision_state_machine_.getState() == StateMachine::State::STOP;
+  // NERO_IX_NO_REONSET=<v_min m/s>[,<tol m>[,<pad m>]] (ixbehind, 2026-11-30, QUEUE IXBEHIND-1129; e.g. 2.0,0.5,0.5; <pad>
+  // below). 11-29 17:34 at 2096573:
+  // a collision stop was born with ego 1.25 m before its default stop line at 3.43 m/s (its own pass-judge formula needs
+  // 4.9 m; ego was already 1.4 m past the 1st pass judge line), ego overran the line, the stop moved to ego's own position
+  // (collision_stopline_idx = closest_idx above) and the controller braked at -3.7 m/s2 to a stand inside the merging lane
+  // with a car 6 m behind. The commit had not latched because it needs "over the default stop line" and, on this lanelet,
+  // the 2nd pass judge line that NERO_IX_NO_CENTERLINE_KEEP_CHECK puts at the last attention lane's first touch.
+  // Port of upstream main's rule (#11247 dedb38cbd / #11445 e6a712930, can_smoothly_stop_at: "non-occluded collision
+  // detected, but give up stop to avoid overrun"), per lane: a collision stop is not STARTED (the collision state machine
+  // was GO: no stop is in progress or being held) while ego moves at >= <v_min> and, for EVERY unsafe object, can no longer
+  // stop before the place of that collision: braking distance = calcJudgeLineDistWithJerkLimit(v, a, common.max_accel,
+  // max_jerk, delay_response_time), the 1st pass judge line's formula, against the first footprint touch of the lane the
+  // collision is on (first attention lane -> the first attention stop line, second -> the second attention stop line; a
+  // collision on neither -> the object's own place where it enters ego's way, less ego's front and the object's half
+  // diagonal), + <tol> (default common.stopline_overshoot_margin, as upstream). The decision is then Safe for this cycle and
+  // judged again in the next (nothing is latched here: the commit latches by its own conditions; a robot that slows below
+  // <v_min> or can stop again gets the car's stop back; NERO_IX_STANDSTILL_REJUDGE, wrong_way_watch and the yield_revoke stop
+  // run as before). While ego can still stop before the lane of any unsafe object, below <v_min>, during a stop / its hold,
+  // for NERO_IX_SIGHT's blobs, NO_EXIT cars, wrong-way cars, traffic lights and occlusion: the car as before.
+  // Log `[NERO_IX_NO_REONSET]` (2 /s) when it acts. Unset = the car.
+  // 3rd field <pad m> (>= 0: on; Opus' b2, 2026-11-30): a collision stop that is kept but can no longer be made smoothly at
+  // the car's place (the default stop line ahead, or ego's own position once past it: braking distance >= distance +
+  // stopline_overshoot_margin; ix2 at 1078137: 0.6 m before the line at 1.64 m/s -> cmd -3.4 and a 1 m overrun anyway) is
+  // put at ego + braking distance instead (upstream main's collision stop line "closest + braking_dist", #11445), if that
+  // point is at least <pad> short of the place of EVERY unsafe object's collision (the lane lines / entry point above), and
+  // held there until the stop ends (#11247's held stop pose). Else the car's stop. Log `[NERO_IX_SMOOTH_STOP]` once per stop.
+  struct NeroNoReonset
+  {
+    double v_min{-1.0};
+    double tol{-1.0};
+    double pad{-1.0};
+  };
+  static const NeroNoReonset nero_nr = [] {
+    NeroNoReonset r;
+    if (const char * e = std::getenv("NERO_IX_NO_REONSET")) std::sscanf(e, "%lf,%lf,%lf", &r.v_min, &r.tol, &r.pad);
+    return r;
+  }();
+  // the distance from ego (base link) to where ego must have stopped for an unsafe object: the first footprint touch of
+  // the attention lane its collision is on, or its own entry into ego's way; nullopt = not this rule's case (the car's stop)
+  const auto nero_place_of = [&](
+                               const ObjectInfo & object_info, const CollisionInterval & unsafe,
+                               const char ** where) -> std::optional<double> {
+    const auto & o = object_info.predicted_object();
+    if (wrong_way_ego_lane_object_uuids_.count(uuidKey(o.object_id)) > 0 || unsafe.path.empty()) return std::nullopt;
+    const auto & ego_pos = planner_data_->current_odometry->pose.position;
+    if (unsafe.lane_position == CollisionInterval::LanePosition::FIRST) {
+      *where = "the first attention lane";
+      return autoware::motion_utils::calcSignedArcLength(path->points, ego_pos, first_attention_stopline_idx);
+    }
+    if (
+      unsafe.lane_position == CollisionInterval::LanePosition::SECOND &&
+      intersection_stoplines.second_attention_stopline) {
+      *where = "the second attention lane";
+      return autoware::motion_utils::calcSignedArcLength(
+        path->points, ego_pos, intersection_stoplines.second_attention_stopline.value());
+    }
+    *where = "where it enters ego's way";
+    const auto & q = unsafe.path.at(std::min(unsafe.interval_position.first, unsafe.path.size() - 1));
+    return autoware::motion_utils::calcSignedArcLength(path->points, ego_pos, q.position) -
+           planner_data_->vehicle_info_.max_longitudinal_offset_m -
+           0.5 * std::hypot(o.shape.dimensions.x, o.shape.dimensions.y);
+  };
+  const auto nero_braking_dist = [&]() {
+    return planning_utils::calcJudgeLineDistWithJerkLimit(
+      planner_data_->current_velocity->twist.linear.x, planner_data_->current_acceleration->accel.accel.linear.x,
+      planner_param_.common.max_accel, planner_param_.common.max_jerk, planner_param_.common.delay_response_time);
+  };
+  const auto nero_node_logger = [&]() {
+    std::string name = logger_.get_name();
+    const auto dot = name.rfind('.');
+    if (dot != std::string::npos) name = name.substr(0, dot);
+    return rclcpp::get_logger(name);
+  };
+  {
+    const double v = planner_data_->current_velocity->twist.linear.x;
+    if (
+      nero_nr.v_min > 0.0 && has_collision && !nero_was_stop && !nero_sight_.unsafe && !nero_nx_unsafe &&
+      !has_traffic_light_ && !is_occlusion_state && v >= nero_nr.v_min) {
+      const double tol = nero_nr.tol >= 0.0 ? nero_nr.tol : planner_param_.common.stopline_overshoot_margin;
+      const double braking = nero_braking_dist();
+      int n = 0;
+      bool can_stop_for_one = false;
+      double d_max = std::numeric_limits<double>::lowest();
+      std::string id_max = "-";
+      const char * where_max = "";
+      for (const auto & object_info : object_info_manager_.attentionObjects()) {
+        const auto unsafe = object_info->unsafe_info();  // (none for a car that is safe under traffic control)
+        if (!unsafe) continue;
+        ++n;
+        const char * where = "";
+        const auto d = nero_place_of(*object_info, unsafe.value(), &where);
+        if (!d) {
+          can_stop_for_one = true;
+          break;
+        }
+        if (d.value() > d_max) {
+          d_max = d.value();
+          where_max = where;
+          const auto & u = object_info->predicted_object().object_id.uuid;
+          char id[16];
+          std::snprintf(id, sizeof(id), "%02x%02x%02x%02x", u[0], u[1], u[2], u[3]);
+          id_max = id;
+        }
+        if (d.value() + tol > braking) can_stop_for_one = true;
+      }
+      if (n > 0 && !can_stop_for_one) {
+        has_collision = false;
+        static std::map<lanelet::Id, double> last_log;
+        const double now = clock_->now().seconds();
+        auto & last = last_log[lane_id_];
+        if (now - last >= 0.5 || now < last) {
+          last = now;
+          const auto & ego_pos = planner_data_->current_odometry->pose.position;
+          RCLCPP_INFO(
+            nero_node_logger(),
+            "[NERO_IX_NO_REONSET] lane %ld ego (%.1f, %.1f) v %.2f a %+.2f: a stop needs %.1f m, %d unsafe object(s), the "
+            "farthest place to stop before is %.1f m ahead (%s, %s; tol %.1f m): the collision stop is not started, ego goes on "
+            "(default stop line %.1f m ahead, first attention lane %.1f m)",
+            lane_id_, ego_pos.x, ego_pos.y, v, planner_data_->current_acceleration->accel.accel.linear.x, braking, n, d_max,
+            id_max.c_str(), where_max, tol,
+            autoware::motion_utils::calcSignedArcLength(path->points, ego_pos, default_stopline_idx),
+            autoware::motion_utils::calcSignedArcLength(path->points, ego_pos, first_attention_stopline_idx));
+        }
+      }
+    }
+  }
   collision_state_machine_.setStateWithMarginTime(
     (has_collision || nero_sight_.unsafe) ? StateMachine::State::STOP : StateMachine::State::GO,
     logger_.get_child("collision state_machine"), *clock_);
@@ -488,6 +616,7 @@ DecisionResult IntersectionModule::modifyPathVelocityDetail(PathWithLaneId * pat
   }
   const bool has_collision_with_margin =
     collision_state_machine_.getState() == StateMachine::State::STOP;
+  if (!has_collision_with_margin) nero_smooth_stop_pose_ = std::nullopt;  // NERO_IX_NO_REONSET 3rd field
 
   // NERO_IX_SIGHT: ego stood at its line clear of the first attention lane and is moving off. The stock collision stop
   // goes at ego's position, which the car's controller makes a docking stop (a_stop, then -3.4 m/s2 once 0.5 m past the
@@ -582,6 +711,86 @@ DecisionResult IntersectionModule::modifyPathVelocityDetail(PathWithLaneId * pat
       }
       if (nx_idx.value() > closest_idx && collision_stopline_idx >= nx_idx.value()) ++collision_stopline_idx;
       collision_stopline_idx = std::min(collision_stopline_idx, nx_idx.value());
+    } else if (nero_nr.pad >= 0.0 && !has_traffic_light_) {
+      // NERO_IX_NO_REONSET 3rd field: the stop at ego + braking distance when the car's place can no longer be made smoothly
+      const auto & ego_pose = planner_data_->current_odometry->pose;
+      if (!nero_smooth_stop_pose_ && has_collision) {
+        const double braking = nero_braking_dist();
+        // from ego's own position (closest_idx is a point of the 2 m path: up to ~1 m off ego)
+        const double d_car = std::max(
+          0.0, autoware::motion_utils::calcSignedArcLength(path->points, ego_pose.position, collision_stopline_idx));
+        if (d_car + planner_param_.common.stopline_overshoot_margin > braking && !nero_was_stop) {
+          static std::map<lanelet::Id, double> last_ok_log;
+          const double now = clock_->now().seconds();
+          if (now - last_ok_log[lane_id_] >= 1.0 || now < last_ok_log[lane_id_]) {
+            last_ok_log[lane_id_] = now;
+            RCLCPP_INFO(
+              nero_node_logger(), "[NERO_IX_SMOOTH_STOP] lane %ld v %.2f: the stop %.1f m ahead can be made (needs %.1f m): the car's stop",
+              lane_id_, planner_data_->current_velocity->twist.linear.x, d_car, braking);
+          }
+        }
+        if (d_car + planner_param_.common.stopline_overshoot_margin <= braking) {
+          int n = 0;
+          bool ok = true;
+          double d_min = std::numeric_limits<double>::max();
+          for (const auto & object_info : object_info_manager_.attentionObjects()) {
+            const auto unsafe = object_info->unsafe_info();
+            if (!unsafe) continue;
+            ++n;
+            const char * where = "";
+            const auto d = nero_place_of(*object_info, unsafe.value(), &where);
+            if (!d) {
+              ok = false;
+              break;
+            }
+            d_min = std::min(d_min, d.value());
+          }
+          const auto & path_ip = interpolated_path_info.path;
+          if (!(ok && n > 0 && braking <= d_min - nero_nr.pad)) {
+            RCLCPP_INFO(
+              nero_node_logger(),
+              "[NERO_IX_SMOOTH_STOP] lane %ld v %.2f: the stop %.1f m ahead cannot be made (needs %.1f m), but the nearest "
+              "place of a collision is %.1f m ahead (pad %.1f, %d unsafe, %s): the car's stop",
+              lane_id_, planner_data_->current_velocity->twist.linear.x, d_car, braking, d_min, nero_nr.pad, n,
+              ok ? "all placed" : "one not placeable");
+          }
+          if (ok && n > 0 && braking <= d_min - nero_nr.pad && !path_ip.points.empty()) {
+            const auto ego_ip = autoware::motion_utils::findFirstNearestIndexWithSoftConstraints(
+              path_ip.points, ego_pose, planner_data_->ego_nearest_dist_threshold,
+              planner_data_->ego_nearest_yaw_threshold);
+            const size_t stop_ip = std::min(
+              path_ip.points.size() - 1,
+              ego_ip + static_cast<size_t>(std::ceil(braking / std::max(1e-3, interpolated_path_info.ds))));
+            nero_smooth_stop_pose_ = path_ip.points.at(stop_ip).point.pose;
+            RCLCPP_INFO(
+              nero_node_logger(),
+              "[NERO_IX_SMOOTH_STOP] lane %ld ego (%.1f, %.1f) v %.2f a %+.2f: the collision stop %.1f m ahead (%s) needs "
+              "%.1f m: stop put %.1f m ahead at (%.1f, %.1f), the nearest place of a collision is %.1f m ahead (%d unsafe "
+              "object(s), pad %.1f m)",
+              lane_id_, ego_pose.position.x, ego_pose.position.y, planner_data_->current_velocity->twist.linear.x,
+              planner_data_->current_acceleration->accel.accel.linear.x, d_car,
+              is_over_default_stopline ? "ego's own position, past the default stop line" : "the default stop line",
+              braking, braking, nero_smooth_stop_pose_->position.x, nero_smooth_stop_pose_->position.y, d_min, n,
+              nero_nr.pad);
+          }
+        }
+      }
+      if (nero_smooth_stop_pose_) {
+        std::optional<size_t> sm_idx = closest_idx;  // ego is at / past the point: the car's stop at its own position
+        if (
+          autoware::motion_utils::calcSignedArcLength(
+            path->points, ego_pose.position, nero_smooth_stop_pose_->position) > 0.05) {
+          sm_idx = util::insertPointIndex(
+            nero_smooth_stop_pose_.value(), path, planner_data_->ego_nearest_dist_threshold,
+            planner_data_->ego_nearest_yaw_threshold);
+        }
+        if (sm_idx) {
+          if (sm_idx.value() > closest_idx && nero_occlusion_stopline_idx >= sm_idx.value()) {
+            ++nero_occlusion_stopline_idx;  // the inserted point shifts the indices after it
+          }
+          collision_stopline_idx = sm_idx.value();
+        }
+      }
     }
     return NonOccludedCollisionStop{
       closest_idx, collision_stopline_idx, nero_occlusion_stopline_idx, occlusion_diag};

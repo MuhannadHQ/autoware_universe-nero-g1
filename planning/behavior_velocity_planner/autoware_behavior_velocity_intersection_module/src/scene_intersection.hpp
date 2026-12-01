@@ -792,6 +792,9 @@ private:
   std::map<std::string, autoware_utils::Polygon2d> nero_no_exit_bands_;
   //! NERO_IX_PRIORITY_NO_EXIT: the stop pose that keeps ego the margin from such a band, and when it was last needed
   std::optional<geometry_msgs::msg::Pose> nero_no_exit_stop_pose_{std::nullopt};
+  //! NERO_IX_NO_REONSET 3rd field (smooth stop): the stop pose a collision stop was moved to (ego + its braking distance), held
+  //! until that stop ends
+  std::optional<geometry_msgs::msg::Pose> nero_smooth_stop_pose_{std::nullopt};
   double nero_no_exit_stop_time_{-1e9};
   //! NERO_IX_PRIORITY_TURN (predleft, 2026-11-05): steady time a car last showed its turn in its own positions,
   //! uuidKey() + turn index -> (consecutive objects messages that showed it, last steady time it held, last stamp counted)
