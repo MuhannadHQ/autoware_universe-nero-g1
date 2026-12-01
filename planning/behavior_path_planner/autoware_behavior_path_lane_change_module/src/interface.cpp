@@ -382,6 +382,10 @@ BehaviorModuleOutput LaneChangeInterface::planWaitingApproval()
     }
   }
   out.turn_signal_info = module_type_->get_current_turn_signal_info();
+  // NERO_LC_BUSY_CLEAR (lclate 2026-11-30): no lamp while a change asked early by the busy extension waits for static avoidance's shift ahead
+  if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get()); nlc != nullptr && nlc->nero_busy_lamp_off()) {
+    out.turn_signal_info = getPreviousModuleOutput().turn_signal_info;
+  }
 
   const auto & lane_change_debug = module_type_->getDebugData();
   for (const auto & [uuid, data] : lane_change_debug.collision_check_objects) {

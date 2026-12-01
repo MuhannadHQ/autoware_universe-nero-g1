@@ -120,6 +120,7 @@ public:
   // the give-up gate: 0 = the car, 1 = such a change still fits: no give-up, 2 = it no longer fits: the give-up at any speed.
   void nero_c1_update() const;
   bool nero_c1_slow_cap(double & v_w, double & d_slow, double & b, double & b_max) const;
+  bool nero_busy_lamp_off() const;  // NERO_LC_BUSY_CLEAR (lclate): no lamp while the early change waits for an avoidance shift ahead
   int nero_c1_giveup_gate() const;
   // NERO_LC_COMMIT_ROUTE=<walk>[,<recheck>] (lcearly 2026-11-24, scene.cpp): NERO_LC_COMMIT_ZONE decided from where ego's own
   // lane leaves the route (walked along the route from ego's lanelet), not from current_lanes.back(); recheck: a change still
@@ -132,6 +133,7 @@ public:
   };
   static const NeroCommitRouteParam & nero_commit_route_param();
   bool nero_commit_zone_holds(const char * where);
+  bool nero_busy_shift_ahead(double lookahead, double & shift, double & shift_at, double & over, double & over_at) const;
   bool nero_commit_zone_recheck();
   // NERO_LC_GAP_AHEAD (mainlane-7): a candidate check dropped a passer coming from behind within the last 0.5 s (a gap is planned). Non-virtual.
   bool nero_gap_picked() const;

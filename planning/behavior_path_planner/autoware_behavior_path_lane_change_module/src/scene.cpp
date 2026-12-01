@@ -87,6 +87,62 @@
 
 namespace
 {
+// NERO_LC_BUSY_CLEAR (lclate 2026-11-30): per lane change instance, where ego was against the commit zone without its busy extension
+// at the last nero_commit_zone_holds call (the request in the idle instance, the recheck in the waiting one)
+struct NeroBusyPart
+{
+  double to_end{0.0};
+  double base_zone{0.0};
+  std::chrono::steady_clock::time_point when{};
+};
+std::unordered_map<const void *, NeroBusyPart> & nero_busy_part()
+{
+  static std::unordered_map<const void *, NeroBusyPart> m;
+  return m;
+}
+// NERO_LC_BUSY_CLEAR first field <m>: the lookahead for an avoidance shift ahead (0 = off)
+double nero_busy_clear_m()
+{
+  static const double m = [] {
+    double a = 0.0, b = 0.0;
+    if (const char * e = std::getenv("NERO_LC_BUSY_CLEAR")) std::sscanf(e, "%lf,%lf", &a, &b);
+    return std::max(0.0, a);
+  }();
+  return m;
+}
+// NERO_LC_BUSY_CLEAR=<m>,<s>: the busy extension's early part (ego farther from the lane end than the zone without it). <s> > 0: there a
+// closing car behind is judged inside <s> s of its speed (NERO_LC_YIELD_SEEN's window, NERO_LC_WAIT_STEADY's lean start) instead of 3 s:
+// the request is released early BECAUSE a car came into the target lane, so that car must pass or show a yield first (lclate stress
+// "speed-up" 1130-062740: approved with f3fast 30 m behind at 6.0 m/s, it sped up to 11 m/s -> abort, peak 0.94 m). 0 / absent = off.
+double nero_busy_window_s(const void * self)
+{
+  static const double win = [] {
+    double m = 0.0, s = 0.0;
+    if (const char * e = std::getenv("NERO_LC_BUSY_CLEAR")) std::sscanf(e, "%lf,%lf", &m, &s);
+    return std::max(0.0, s);
+  }();
+  if (win <= 0.0) return 0.0;
+  const auto it = nero_busy_part().find(self);
+  if (it == nero_busy_part().end() || std::chrono::steady_clock::now() - it->second.when > std::chrono::milliseconds(500)) {
+    return 0.0;
+  }
+  // latched for the rest of an approach that was in the early part (stricter, never looser, inside the base zone): at the boundary the
+  // window would drop to 3 s and a closing car between the two windows would let the lean start, then take it back (lclate stress
+  // speed-up 1130-065702: lean 0.41 m at 133 m, given back 2 s later). A new approach (to_end grows by > 30 m) starts unlatched.
+  static std::unordered_map<const void *, double> latched;  // instance -> to_end when last seen latched
+  const double te = it->second.to_end;
+  const bool early = te > it->second.base_zone + 3.0;
+  auto lt = latched.find(self);
+  if (lt != latched.end() && te > lt->second + 30.0) {
+    latched.erase(lt);
+    lt = latched.end();
+  }
+  if (early || lt != latched.end()) {
+    latched[self] = te;
+    return win;
+  }
+  return 0.0;
+}
 // NERO_LC_DEBUG=1: once-per-second diagnostics of the candidate search (why no lane change path)
 bool nero_lc_debug_tick(const char * key)
 {
@@ -1263,7 +1319,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           if (v_rel < 0.3) continue;  // not closing: yielding or slower
           const double so = lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).length;
           const double gap = s_ego_t - vi.rear_overhang_m - (so + 0.5 * obj.shape.dimensions.x);
-          if (gap < v * 3.0 + 5.0) closing_id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
+          // NERO_LC_BUSY_CLEAR 2nd field: in the busy extension's early part the window is <s> s (nero_busy_window_s)
+          if (gap < v * std::max(3.0, nero_busy_window_s(this)) + 5.0) closing_id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
           if (gap < v_rel * 3.0 + 2.0) closing_near = true;
         }
         if (hl.taken && closing_near) {
@@ -1274,7 +1331,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             direction_ == Direction::LEFT ? "L" : "R", closing_id.c_str());
         }
         if (!hl.taken && now_h < hl.release_until) closing_id = closing_id.empty() ? "(just released)" : closing_id;
-        if (!hl.taken && !view_short && beside_id.empty() && closing_id.empty()) {
+        if (!hl.taken && !view_short && beside_id.empty() && closing_id.empty() && !nero_busy_lamp_off()) {
           hl.taken = true;
           RCLCPP_INFO(
             logger_, "[NERO_LC_WAIT_STEADY] %s lean taken to %.2f m (body %.2f m inside the line), held until the crossing",
@@ -1966,9 +2023,10 @@ void NormalLaneChange::updateLaneChangeStatus()
         if (old != nullptr) a = (old->v - v) / std::max(t_now - old->t, 1e-3);
         const bool speeding = ys.accel > 0.0 && old != nullptr && -a >= ys.accel;
         const double v_j = speeding ? v + std::min(-a, 3.0) * ys.window : v;  // the speed it is judged on
+        const double win = std::max(ys.window, nero_busy_window_s(this));  // NERO_LC_BUSY_CLEAR 2nd field (busy part)
         if (v_j < 1.0) continue;
         const double dv = v_j - v_ego;
-        if (gap < -1.0 || gap > v_j * ys.window + ys.margin || dv < 0.3) continue;  // beside / far / not closing
+        if (gap < -1.0 || gap > v_j * win + ys.margin || dv < 0.3) continue;  // beside / far / not closing
         // a yield = the car's own slowing. Not "its gap grew": a car closing now cannot have opened its gap by yielding, and on a curve
         // the gap grows by geometry alone (sim ls_uturn 1130-021622: b2d10a closing at 7.2 m/s on the U-turn exit read as yielding, the
         // right change was approved in front of it, it passed 0.31 m away).
@@ -2004,9 +2062,49 @@ void NormalLaneChange::updateLaneChangeStatus()
       }
     }
   }
-  c.n = (found_safe_path && !nero_hold_for_passing && !nero_sight_hold && !nero_abort_settle && !nero_yield_hold) ? c.n + 1 : 0;
+  // NERO_LC_BUSY_CLEAR=<m> (lclate 2026-11-30, QUEUE LCLATE-1129; Fable research/fable_s5brake/REPORT.md): a LEFT change requested early
+  // by the commit zone's busy-lane extension (NERO_LC_COMMIT_ZONE 3rd field: ego farther from the lane end than D0 + D1 x changes) is
+  // not approved while the previous module's path (static avoidance) puts the body over the target-side lane line anywhere within
+  // <m> ahead. An approved change that aborts there masks static avoidance with its frozen abort path; static avoidance's own "the
+  // plan leaves the lane" verdict (a car behind in the target lane) then puts it back to waiting approval, its stop lands on the robot
+  // and it is deleted with the failed change: obstacle_stop braked at -3.4 m/s2 half across the line (sim S5 1130-050914 35.4-37.4 s,
+  // static avoidance shifting 1.60 m round 5823). Inside the base zone the change is the car's. Unset / 0 = the car.
+  bool nero_busy_clear_hold = false;
+  {
+    static const double busy_clear_m = [] {
+      const char * e = std::getenv("NERO_LC_BUSY_CLEAR");
+      return e != nullptr ? std::max(0.0, std::atof(e)) : 0.0;
+    }();
+    const auto bp = nero_busy_part().find(this);
+    if (
+      busy_clear_m > 0.0 && found_safe_path && type_ == LaneChangeModuleType::NORMAL && direction_ == Direction::LEFT &&
+      bp != nero_busy_part().end() &&
+      std::chrono::steady_clock::now() - bp->second.when < std::chrono::milliseconds(500) &&
+      bp->second.to_end > bp->second.base_zone + 3.0 && common_data_ptr_ && common_data_ptr_->is_data_available() &&
+      common_data_ptr_->is_lanes_available() && !common_data_ptr_->lanes_ptr->current.empty()) {
+      double over = 0.0, at = 0.0, shift = 0.0, shift_at = 0.0;
+      nero_busy_shift_ahead(busy_clear_m, shift, shift_at, over, at);
+      if (over > 0.05 || std::abs(shift) > 0.3) {
+        nero_busy_clear_hold = true;
+        static double bl = 0.0;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now - bl > 1.0) {
+          bl = now;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_BUSY_CLEAR] safe path held: lane end in %.0f m > base zone %.0f m (busy extension) and the previous module's "
+            "path is shifted %+.2f m off the lane centre %.1f m ahead (body %.2f m over the left line at %.1f m): an avoidance shift",
+            bp->second.to_end, bp->second.base_zone, shift, shift_at, std::max(0.0, over), at);
+        }
+      }
+    }
+  }
+  c.n = (found_safe_path && !nero_hold_for_passing && !nero_sight_hold && !nero_abort_settle && !nero_yield_hold &&
+         !nero_busy_clear_hold)
+          ? c.n + 1
+          : 0;
   status_.is_safe = found_safe_path && !nero_hold_for_passing && !nero_commit_wait && !nero_sight_hold &&
-                    !nero_abort_settle && !nero_yield_hold && c.n >= min_safe_cycles;
+                    !nero_abort_settle && !nero_yield_hold && !nero_busy_clear_hold && c.n >= min_safe_cycles;
   status_.lane_change_path.path.header = getRouteHeader();
 }
 
@@ -2245,6 +2343,7 @@ bool NormalLaneChange::nero_lc_giveup()
         // NERO_LC_GIVEUP_NOFIT also arms the 20 s rest only when a change is really given up: a lane with no lane after it
         // (nothing given up, the change waits as before) must not hold the next give-up (stops e16 U-turn: the left change
         // into 2097020 at 14 s held the cannot-fit give-up until 34 s, after its waiting stop had slowed the robot to 0.4 m/s)
+        const auto giveup_before = last_giveup;  // NERO_LC_GIVEUP_DEADEND: a give-up not made does not take the 20 s rest
         if (!nofit_on) last_giveup = now_s;
         const auto nexts = rh->getNextLanelets(cur);
         if (nexts.empty()) {
@@ -2339,6 +2438,37 @@ bool NormalLaneChange::nero_lc_giveup()
           wp.z = ego.position.z;
           m.poses.push_back(lanelet::utils::getClosestCenterPose(wl, wp));
           const lanelet::Id gs_wp_lane = wl.id();
+          // NERO_LC_GIVEUP_DEADEND=1 (lclate 2026-11-30, QUEUE LCLATE-1129, 29 Nov 19:37:53 capture #8): the lane straight on can be a
+          // map dead end (2128069 -> 2124013 -> 2123443, no lanelet after it, 5.7 m past the lane end before the U-turn 2123447):
+          // the give-up re-route was refused ("Failed to plan route", "no route straight on from ego's lane to the goal") and for
+          // the 3.0 s wait the change had no request and no lamp (19:37:53.2-56.3, 64 -> 51 m before the lane end, in the queue's
+          // gaps). With the switch the give-up is not made when the routing graph has no way from the waypoint lane to the goal
+          // (lane changes included, as the mission planner routes): the change keeps waiting with its lamp, as after a refusal.
+          // Unset = the car.
+          static const bool giveup_deadend = [] {
+            const char * e = std::getenv("NERO_LC_GIVEUP_DEADEND");
+            return e != nullptr && std::atoi(e) > 0;
+          }();
+          bool dead_end = false;
+          if (giveup_deadend) {
+            lanelet::ConstLanelet goal_ll;
+            if (rh->getGoalLanelet(&goal_ll) && !rh->getRoutingGraphPtr()->getRoute(wl, goal_ll, 0)) {
+              dead_end = true;
+              last_giveup = giveup_before;
+              static double dl_log = 0.0;
+              const double now = std::chrono::duration<double>(now_s.time_since_epoch()).count();
+              if (now - dl_log > 2.0) {
+                dl_log = now;
+                RCLCPP_INFO(
+                  logger_,
+                  "[NERO_LC_GIVEUP_DEADEND] %s change into %ld not given up: lane %ld ends in %.0f m and the way straight on "
+                  "(%ld, waypoint in %ld) has no route to the goal (map dead end): the change waits with its lamp",
+                  direction_ == Direction::LEFT ? "left" : "right", target_lanes.front().id(), cur.id(), to_end, best.id(),
+                  gs_wp_lane);
+              }
+            }
+          }
+          if (!dead_end) {
           // the way on from the waypoint lane to the goal: where it comes back into the current route (a U-turn that is the only
           // way to the goal's side, 22 Nov 14:25 c07), the route cannot pass that road twice (route sections are built back from
           // the goal) -> a first leg that ends on the lanelet before the way rejoins the current route (poses[2]); the mission
@@ -2417,6 +2547,7 @@ bool NormalLaneChange::nero_lc_giveup()
             "from %.1f m/s; now %.1f m/s), %s; carry on into %ld (waypoint in %ld) and re-route to the goal",
             direction_ == Direction::LEFT ? "left" : "right", target_lanes.front().id(), cur.id(), to_end, to_ts, go_at, v_ref, v_e,
             why, best.id(), gs_wp_lane);
+          }  // !dead_end (NERO_LC_GIVEUP_DEADEND)
         }
       }
       if (gs.lane == cur.id() && gs.sec == stamp.sec && gs.nanosec == stamp.nanosec && !gs.refused) {
@@ -2595,6 +2726,105 @@ const NormalLaneChange::NeroCommitRouteParam & NormalLaneChange::nero_commit_rou
   return p;
 }
 
+// NERO_LC_BUSY_CLEAR (lclate 2026-11-30, QUEUE LCSOAQ-1130): while a change asked early by the busy extension waits (its approval held)
+// because static avoidance shifts the path ahead, the lamp stays off and no held lean is started: the robot passes the parked car as
+// without a change wanted, and signals again once past it (sim S5 C5 1130-071858: the lamp on from 279 m through the 0.7-1.56 m shift
+// round 5823 and back read as "it wanted to start switching lanes", Ahmed 29 Nov). Inside the base zone: the car + lcturn_1129.
+bool NormalLaneChange::nero_busy_lamp_off() const
+{
+  const double m = nero_busy_clear_m();
+  if (m <= 0.0 || type_ != LaneChangeModuleType::NORMAL || direction_ != Direction::LEFT) return false;
+  const auto bp = nero_busy_part().find(this);
+  if (
+    bp == nero_busy_part().end() || std::chrono::steady_clock::now() - bp->second.when > std::chrono::milliseconds(500) ||
+    bp->second.to_end <= bp->second.base_zone + 3.0) {
+    return false;
+  }
+  double sh = 0.0, sa = 0.0, ov = 0.0, oa = 0.0;
+  const bool off = nero_busy_shift_ahead(m, sh, sa, ov, oa);
+  if (off) {
+    static double bl = 0.0;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - bl > 1.0) {
+      bl = now;
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_BUSY_CLEAR] lamp off while the early change waits: the previous module's path is shifted %+.2f m %.1f m ahead",
+        sh, sa);
+    }
+  }
+  return off;
+}
+
+// NERO_LC_BUSY_CLEAR (lclate 2026-11-30): within <lookahead> m ahead of ego, the largest offset of the previous module's path from the
+// current lane's centre (static avoidance's shift; + = left) and how far the body would be over the left line; true = a shift (> 0.3 m)
+// or the body over the line (> 0.05 m)
+bool NormalLaneChange::nero_busy_shift_ahead(
+  const double lookahead, double & shift, double & shift_at, double & over, double & over_at) const
+{
+  shift = shift_at = over = over_at = 0.0;
+  if (
+    lookahead <= 0.0 || !common_data_ptr_ || !common_data_ptr_->is_data_available() || !common_data_ptr_->is_lanes_available() ||
+    common_data_ptr_->lanes_ptr->current.empty()) {
+    return false;
+  }
+  // computed once per planning cycle per instance (the approval hold, the waiting output's lamp and the held lean ask it in the same
+  // cycle: the cost gate on S5 counted the scan three times per waiting cycle)
+  struct Memo
+  {
+    std::chrono::steady_clock::time_point t{};
+    double shift{0.0}, shift_at{0.0}, over{0.0}, over_at{0.0};
+    bool res{false};
+  };
+  static std::unordered_map<const void *, Memo> memo;
+  const auto t_now = std::chrono::steady_clock::now();
+  if (auto mi = memo.find(this); mi != memo.end() && t_now - mi->second.t < std::chrono::milliseconds(40)) {
+    shift = mi->second.shift, shift_at = mi->second.shift_at, over = mi->second.over, over_at = mi->second.over_at;
+    return mi->second.res;
+  }
+  const auto & cur_lanes = common_data_ptr_->lanes_ptr->current;
+  const auto & pts = prev_module_output_.path.points;
+  const double half_w = 0.5 * common_data_ptr_->bpp_param_ptr->vehicle_info.vehicle_width_m;
+  const auto & ego = common_data_ptr_->get_ego_pose().position;
+  double along = 0.0, next_at = 0.0;
+  bool ahead = false;
+  for (size_t i = 0; i < pts.size(); ++i) {
+    const auto & p = pts[i].point.pose.position;
+    if (!ahead) {
+      // the first path point ahead of ego (the path starts a little behind it)
+      if (i + 1 < pts.size()) {
+        const auto & q = pts[i + 1].point.pose.position;
+        const double dx = q.x - p.x, dy = q.y - p.y;
+        if ((ego.x - p.x) * dx + (ego.y - p.y) * dy > dx * dx + dy * dy) continue;
+      }
+      ahead = true;
+    } else {
+      const auto & q = pts[i - 1].point.pose.position;
+      along += std::hypot(p.x - q.x, p.y - q.y);
+    }
+    if (along > lookahead) break;
+    if (along < next_at) continue;  // sample every 1.5 m of path
+    next_at = along + 1.5;
+    lanelet::ConstLanelet ll;
+    if (!lanelet::utils::query::getClosestLanelet(cur_lanes, pts[i].point.pose, &ll)) continue;
+    const lanelet::BasicPoint2d pt(p.x, p.y);
+    const bool inside = boost::geometry::covered_by(pt, ll.polygon2d().basicPolygon());
+    const double room = inside ? static_cast<double>(lanelet::geometry::distance2d(ll.leftBound2d(), pt)) : 0.0;
+    if (half_w - room > over) {
+      over = half_w - room;
+      over_at = along;
+    }
+    const double room_r = inside ? static_cast<double>(lanelet::geometry::distance2d(ll.rightBound2d(), pt)) : 0.0;
+    const double off = inside ? 0.5 * (room_r - room) : 0.0;
+    if (std::abs(off) > std::abs(shift)) {
+      shift = off;
+      shift_at = along;
+    }
+  }
+  const bool res = over > 0.05 || std::abs(shift) > 0.3;
+  memo[this] = Memo{t_now, shift, shift_at, over, over_at, res};
+  return res;
+}
+
 bool NormalLaneChange::nero_commit_zone_holds(const char * where)
 {
   static const std::array<double, 3> cz = [] {
@@ -2691,11 +2921,23 @@ bool NormalLaneChange::nero_commit_zone_holds(const char * where)
   bool busy = false;
   if (cz[2] > 0.0) {
     const auto spd = [](const auto & o) { return std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y); };
+    // NERO_LC_BUSY_CLEAR on (lclate 2026-11-30): only a car whose centre is inside the target lane makes it busy. The escort following
+    // in ego's own lane 1.4 m toward the line (sim c07 fol3 1130-082616: chase car 39.6 m behind) overlapped the target lane, read as
+    // busy and released the request at 280 m instead of 180 m in a free lane (the LCEARLY early lamp).
+    const auto & tl = common_data_ptr_->lanes_ptr->target;
+    const auto in_target = [&](const auto & o) {
+      if (nero_busy_clear_m() <= 0.0) return true;
+      const lanelet::BasicPoint2d c(o.initial_pose.position.x, o.initial_pose.position.y);
+      for (const auto & ll : tl) {
+        if (boost::geometry::covered_by(c, ll.polygon2d().basicPolygon())) return true;
+      }
+      return false;
+    };
     for (const auto & o : filtered_objects_.target_lane_trailing) {
-      if (spd(o) > 2.0 && std::abs(o.dist_from_ego) < 80.0) busy = true;
+      if (spd(o) > 2.0 && std::abs(o.dist_from_ego) < 80.0 && in_target(o)) busy = true;
     }
     for (const auto & o : filtered_objects_.target_lane_leading.moving) {
-      if (spd(o) > 2.0 && std::abs(o.dist_from_ego) < 40.0) busy = true;
+      if (spd(o) > 2.0 && std::abs(o.dist_from_ego) < 40.0 && in_target(o)) busy = true;
     }
     if (busy) zone += cz[2];
   }
@@ -2713,6 +2955,9 @@ bool NormalLaneChange::nero_commit_zone_holds(const char * where)
     }
     zone = base + zone_free_add;
   }
+  // NERO_LC_BUSY_CLEAR reads where ego is against the zone without the busy extension (refreshed by the request / recheck calls)
+  nero_busy_part()[this] = {
+    to_end, cz[0] + cz[1] * static_cast<double>(w.n_due) + zone_free_add, std::chrono::steady_clock::now()};
   if (to_end <= zone) {
     return false;
   }

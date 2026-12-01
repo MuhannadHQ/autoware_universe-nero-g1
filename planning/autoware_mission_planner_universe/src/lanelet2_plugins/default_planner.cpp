@@ -400,6 +400,21 @@ void DefaultPlanner::nero_keep_right_lanes(RouteSections & sections, double d0, 
       anchors.push_back({i, {cont.front(), static_cast<size_t>(k)}});
     }
   }
+  // NERO_KEEP_RIGHT_LANDING=1 (lclate 2026-11-30, QUEUE KRUTURN-1129, 29 Nov 19:28:53 captures #3-#5): the commit zone of an anchor
+  // that needs an inner lane is walked back along the required lane; when that walk reaches a junction section (a single turn
+  // piece of the route, where step A added a parallel piece) before the zone is covered, no piece of the junction feeds the
+  // required lane and the robot changes lanes right after it. Then a parallel piece that lands FARTHER right than the route's own
+  // piece only adds changes inside the zone: 29 Nov the right turn 1035798 -> 2123286 (the route's piece, into the middle lane
+  // 2096812) got the outer piece 1129753 (into the right lane 2096813) beside it, the behaviour path took the outer one (the first
+  // following lanelet), and U-turn 1114913 from the left lane 2096811 51.7 m on needed two left changes in 51.7 m: three stands
+  // in 34 s and a takeover. With the switch such parallel pieces are dropped from that junction section and the route's own
+  // piece stays preferred (one change, from the middle lane). Any turn (left landings: NERO_KEEP_RIGHT_GAP keeps the lane); an
+  // anchor farther than its zone, or a parallel piece that does not land farther right, keeps keep right as before. Unset = the car.
+  static const bool kr_landing = [] {
+    const char * e = std::getenv("NERO_KEEP_RIGHT_LANDING");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
+  std::vector<std::pair<size_t, std::pair<lanelet::Id, double>>> landing_drops;  // junction section, (anchor lane, metres to it)
   // commit zones: the required lane stays preferred back along its own lane for D0 + D1 x lane changes
   for (const auto & [a, req] : anchors) {
     const double zone = d0 + d1 * static_cast<double>(std::max<size_t>(req.second, 1));
@@ -418,7 +433,50 @@ void DefaultPlanner::nero_keep_right_lanes(RouteSections & sections, double d0, 
           break;
         }
       }
+      if (!prev && kr_landing && k >= 2 && req.second >= 1) {
+        const bool has_added = std::any_of(
+          added.begin(), added.end(), [&](const auto & pr) { return pr.first == orig.at(k - 1); });
+        if (has_added) {
+          landing_drops.push_back({k - 1, {req.first, dist}});
+        }
+      }
       cur = prev;
+    }
+  }
+  if (kr_landing) {
+    for (const auto & [j, info] : landing_drops) {
+      // the lane each piece of section j lands in (its following lanelet in section j + 1)
+      const auto landing_of = [&](const lanelet::Id p) -> std::optional<lanelet::Id> {
+        for (const auto f : following_ids(p)) {
+          if (has(prims.at(j + 1), f)) return f;
+        }
+        return std::nullopt;
+      };
+      const auto own = landing_of(orig.at(j));
+      if (!own) continue;
+      // lanes to the right of the route's own landing lane
+      std::vector<lanelet::Id> right_of_own;
+      for (auto r = right_id(*own); r && !has(right_of_own, *r); r = right_id(*r)) {
+        right_of_own.push_back(*r);
+      }
+      auto & sp = sections.at(j).primitives;
+      std::stringstream dl;
+      for (const auto & [piece, par] : added) {
+        if (piece != orig.at(j) || par == orig.at(j)) continue;
+        const auto land = landing_of(par);
+        if (!land || !has(right_of_own, *land)) continue;  // only a piece that lands farther right
+        const auto it = std::find_if(sp.begin(), sp.end(), [&](const auto & pr) { return pr.id == par; });
+        if (it == sp.end()) continue;
+        sp.erase(it);
+        dl << " " << par << "(->" << *land << ")";
+      }
+      if (dl.str().empty()) continue;
+      pref.at(j) = orig.at(j);
+      RCLCPP_INFO(
+        node_->get_logger(),
+        "[NERO_KEEP_RIGHT_LANDING] junction %ld (lands in %ld): parallel piece(s)%s dropped: %ld needs an inner lane %.0f m after "
+        "the landing, inside its commit zone (keep right's lane change could not start before it)",
+        orig.at(j), *own, dl.str().c_str(), info.first, info.second);
     }
   }
   // NERO_KEEP_RIGHT_GAP=<m> (lcturn 2026-11-29, QUEUE KRLANES-1129, capture 29 Nov 17:56 / #16 "big issie fix"): between two
