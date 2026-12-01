@@ -24,6 +24,8 @@
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
+#include <autoware_utils/math/normalization.hpp>  // NERO_IX_INSERT_PLACE
+#include <tf2/utils.h>  // NERO_IX_INSERT_PLACE
 
 #include <boost/geometry/algorithms/correct.hpp>
 #include <boost/geometry/algorithms/intersects.hpp>
@@ -35,6 +37,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>  // NERO_IX_INSERT_PLACE
 #include <limits>
 #include <map>
 #include <memory>
@@ -65,6 +68,100 @@ static std::optional<size_t> getDuplicatedPointIdx(
   return std::nullopt;
 }
 
+// NERO_IX_INSERT_PLACE=1 (soarow 2026-12-01, QUEUE UTVALID-1130): place a stop / judge-line pose on the segment it belongs to when
+// the stock insertion would misplace it. findFirstNearestIndexWithSoftConstraints stops at the first point that leaves its yaw window,
+// so on a U-turn bend with sparse path points it returns a point 2.6-2.9 m away (just inside ego_nearest_dist_threshold) and the pose
+// is inserted between two points ~0.1 m apart: the path makes a ~5 m detour there, behavior_velocity_planner's interpolatePath spline
+// loops through it and planning_validator rejects the trajectory (relative angle / curvature -> EMERGENCY_STOP MRM; sim 1201-051835
+// 129.4 s inside U-turn 2123447; placed scene scenarios/soarow/utfold.yaml swing8: 10 misplaced inserts at 21.4-21.8 s). Stock is kept
+// whenever its pose lies within 0.5 m of the segment it is inserted into (every ordinary insertion is unchanged); only a misplaced one
+// is moved to the nearest segment within 2 x ego_nearest_dist_threshold of arc around the stock point whose direction is within 90 deg
+// of the pose's (never the other leg of a U-turn), if that segment is at least 0.3 m nearer and under 1.0 m. Unset = as shipped.
+namespace
+{
+bool nero_insert_place_on()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_IX_INSERT_PLACE");
+    const bool v = e && *e && std::atoi(e) > 0;
+    if (v) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("intersection_module"),
+        "[NERO_IX_INSERT_PLACE] on: a misplaced stop / judge-line insertion goes onto its nearest same-direction segment");
+    }
+    return v;
+  }();
+  return on;
+}
+
+// distance of q to segment [a, b] and the projection parameter t (unclamped)
+std::pair<double, double> nero_seg_dist(
+  const geometry_msgs::msg::Point & a, const geometry_msgs::msg::Point & b, const geometry_msgs::msg::Point & q)
+{
+  const double dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+  const double t = l2 > 1e-9 ? ((q.x - a.x) * dx + (q.y - a.y) * dy) / l2 : 0.0;
+  const double tc = std::clamp(t, 0.0, 1.0);
+  return {std::hypot(a.x + tc * dx - q.x, a.y + tc * dy - q.y), t};
+}
+
+// the segment index k (pose goes between k and k+1) for a misplaced stock insertion, or nullopt to keep stock
+std::optional<size_t> nero_place_segment(
+  const geometry_msgs::msg::Pose & in_pose,
+  const autoware_internal_planning_msgs::msg::PathWithLaneId & path, const size_t closest_idx,
+  const size_t stock_insert_idx, const double window_m, double * stock_d, double * best_d)
+{
+  const auto & pts = path.points;
+  const size_t n = pts.size();
+  if (n < 2) return std::nullopt;
+  const auto & q = in_pose.position;
+  // the stock choice: between stock_insert_idx - 1 and stock_insert_idx
+  double d0 = 0.0;
+  double t0 = 0.5;
+  if (stock_insert_idx > 0 && stock_insert_idx < n) {
+    std::tie(d0, t0) = nero_seg_dist(
+      pts.at(stock_insert_idx - 1).point.pose.position, pts.at(stock_insert_idx).point.pose.position, q);
+  } else {
+    const size_t k = stock_insert_idx == 0 ? 0 : n - 1;
+    d0 = std::hypot(pts.at(k).point.pose.position.x - q.x, pts.at(k).point.pose.position.y - q.y);
+  }
+  *stock_d = d0;
+  if (d0 < 0.5 && t0 > -0.2 && t0 < 1.2) return std::nullopt;
+  const double yaw = tf2::getYaw(in_pose.orientation);
+  // arc window around the stock point
+  auto arc_ok = [&](size_t from, size_t to) {
+    double s = 0.0;
+    const size_t lo = std::min(from, to), hi = std::max(from, to);
+    for (size_t i = lo; i < hi; ++i) {
+      s += autoware_utils::calc_distance2d(pts.at(i).point.pose.position, pts.at(i + 1).point.pose.position);
+      if (s > window_m) return false;
+    }
+    return true;
+  };
+  std::optional<size_t> best;
+  double bd = std::numeric_limits<double>::max();
+  size_t lo = closest_idx;
+  while (lo > 0 && arc_ok(lo - 1, closest_idx)) --lo;
+  size_t hi = closest_idx;
+  while (hi + 1 < n && arc_ok(closest_idx, hi + 1)) ++hi;
+  for (size_t k = lo; k + 1 <= hi && k + 1 < n; ++k) {
+    const auto & a = pts.at(k).point.pose.position;
+    const auto & b = pts.at(k + 1).point.pose.position;
+    const double seg_yaw = std::atan2(b.y - a.y, b.x - a.x);
+    const double dyaw = std::abs(autoware_utils::normalize_radian(seg_yaw - yaw));
+    if (dyaw > M_PI_2) continue;
+    const auto [d, t] = nero_seg_dist(a, b, q);
+    if (d < bd) {
+      bd = d;
+      best = k;
+    }
+  }
+  *best_d = bd;
+  if (!best || bd > 1.0 || bd > d0 - 0.3) return std::nullopt;
+  return best;
+}
+}  // namespace
+
+
 std::optional<size_t> insertPointIndex(
   const geometry_msgs::msg::Pose & in_pose,
   autoware_internal_planning_msgs::msg::PathWithLaneId * inout_path,
@@ -89,6 +186,25 @@ std::optional<size_t> insertPointIndex(
     const size_t prior_ind = closest_idx > 0 ? closest_idx - 1 : 0;
     inserted_point.point.longitudinal_velocity_mps =
       inout_path->points.at(prior_ind).point.longitudinal_velocity_mps;
+  }
+  if (nero_insert_place_on()) {
+    double stock_d = 0.0;
+    double best_d = 0.0;
+    const auto seg = nero_place_segment(
+      in_pose, *inout_path, closest_idx, static_cast<size_t>(insert_idx), 2.0 * ego_nearest_dist_threshold, &stock_d,
+      &best_d);
+    if (seg) {
+      // as the stock "ahead of the closest point" case with the closest point = the segment's start
+      static rclcpp::Clock nero_place_clock{RCL_STEADY_TIME};
+      RCLCPP_INFO_THROTTLE(
+        rclcpp::get_logger("intersection_module"), nero_place_clock, 1000,
+        "[NERO_IX_INSERT_PLACE] re-placed (%.2f, %.2f): stock insert %d (%.2f m from its segment, closest %zu) -> insert %zu "
+        "(%.2f m) of %zu",
+        in_pose.position.x, in_pose.position.y, insert_idx, stock_d, closest_idx, seg.value() + 1, best_d,
+        inout_path->points.size());
+      inserted_point = inout_path->points.at(seg.value());
+      insert_idx = static_cast<int>(seg.value()) + 1;
+    }
   }
   inserted_point.point.pose = in_pose;
 
