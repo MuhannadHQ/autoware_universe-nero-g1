@@ -869,6 +869,39 @@ const Cfg & cfg()
   return c;
 }
 }  // namespace nero_hreach
+// ---- nero (lclate-2 2026-11-30, QUEUE LCABORTSOA-1130, Fable research/fable_abort/DESIGN.md): NERO_BPP_ABORT_KEEP_SOA bit 8 "locked
+// verdict" (bits 1 / 2 planner_manager.cpp, bit 4 lane_change scene.cpp). While another approved module drives on this module's
+// output (a lane change approved after it: isOutputPathLocked) fillEgoStatus returns before every rule that decides what an unsafe
+// verdict does once the shift is under way (the side pause, NERO_SOA_HOLD_IN_LANE + NERO_SOA_HOLD_REACH, the stock "unsafe. but
+// could not transit yield status" overwrite): the raw verdict stays and insertStopPoint puts its stop at the last in-lane point of
+// the path with no reach test. Masked by the lane change's frozen path on the car; once the module's speeds reach the trajectory
+// during the abort (bit 4) that stop was AT the robot: sim 1130-113102 33.7 s (v 5.1, 9 m before 5823, body still in its lane) ->
+// cmd -3.40, a stand 0.38 m over the line, the abort could not end, stuck 100 s.
+// With the bit, locked + unsafe gets the unlocked rule's ending (path untouched: it is locked):
+//   - hold (the verdict stays unsafe, insertStopPoint places the stop under NERO_SOA_HOLD_REACH's bar) only when the body is inside
+//     its lane and the last in-lane point of the registered path is reachable at <= 1 m/s2 with 1.0 m to spare, or the robot is
+//     (nearly) standing with the body inside its lane or <= 0.3 m over the line (it stays there until the car has gone);
+//   - otherwise the verdict is overwritten to safe, as the unlocked module does: the registered shift goes on, no stop at the robot.
+// Not weaker than the car: there the locked module's stop never reaches the trajectory. obstacle_stop / AEB / the lane change's
+// own checks are untouched. Unset / bit clear = the car. Log: [NERO_BPP_ABORT_KEEP_SOA] locked + unsafe ...
+namespace nero_lockv
+{
+bool on()
+{
+  static const bool b = [] {
+    const char * v = std::getenv("NERO_BPP_ABORT_KEEP_SOA");
+    if (v == nullptr || *v == '\0') return false;
+    const bool r = (std::atoi(v) & 8) != 0;
+    if (r) {
+      std::fprintf(
+        stderr, "[NERO_BPP_ABORT_KEEP_SOA] on (static_obstacle_avoidance): locked + unsafe -> hold only where reachable at 1 m/s2, "
+        "else the registered shift goes on\n");
+    }
+    return r;
+  }();
+  return b;
+}
+}  // namespace nero_lockv
 namespace nero_hcross
 {
 struct Cfg
@@ -2989,6 +3022,56 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
     data.candidate_path = helper_->getPreviousSplineShiftPath();
     RCLCPP_DEBUG_THROTTLE(
       getLogger(), *clock_, 500, "this module is locked now. keep current path.");
+    // NERO_BPP_ABORT_KEEP_SOA bit 8 (see nero_lockv): the unlocked rule's ending for an unsafe verdict, the path untouched (also
+    // when the shift has not started: a locked module can neither yield nor drop its lines, and its stop has no reach test)
+    if (nero_lockv::on() && !data.safe) {
+      const auto & pts = data.candidate_path.path.points;
+      const double v = getEgoSpeed();
+      double d_line = -1.0;  // to the last in-lane point of the registered path
+      if (!pts.empty()) {
+        const auto ego_idx = planner_data_->findEgoIndex(pts);
+        size_t stop_idx = pts.size() - 1;
+        for (size_t idx = ego_idx; idx < pts.size(); ++idx) {
+          if (!utils::isEgoWithinOriginalLane(
+                data.current_lanelets, pts.at(idx).point.pose, planner_data_->parameters)) {
+            stop_idx = idx > ego_idx ? idx - 1 : ego_idx;
+            break;
+          }
+        }
+        d_line = nero_mu::calcSignedArcLength(pts, getEgoPosition(), stop_idx);
+      }
+      nero_hold_cand_m_ = d_line;  // NERO_SOA_HOLD_REACH debug
+      const bool reachable = d_line - 1.0 > 0.0 && v * v <= 2.0 * 1.0 * (d_line - 1.0);
+      const bool slow = v < 0.6;
+      const bool in_lane =
+        utils::isEgoWithinOriginalLane(data.current_lanelets, getEgoPose(), planner_data_->parameters);
+      const auto overhang_ok = [&]() {
+        lanelet::ConstLanelet ll;
+        if (!nero_geom_fast::getClosestLanelet(data.current_lanelets, getEgoPose(), &ll)) {
+          return false;
+        }
+        const lanelet::BasicPoint2d p{getEgoPosition().x, getEgoPosition().y};
+        const auto l = lanelet::geometry::project(ll.leftBound2d(), p);
+        const auto r = lanelet::geometry::project(ll.rightBound2d(), p);
+        const double half = 0.5 * std::hypot(l.x() - r.x(), l.y() - r.y());
+        return std::abs(helper_->getEgoShift()) + 0.5 * planner_data_->parameters.vehicle_width < half + 0.3;
+      };
+      if ((in_lane && reachable) || (slow && (in_lane || overhang_ok()))) {
+        nero_hold_now_ = slow;
+        nero_hold_moving_ = !slow;  // NERO_SOA_HOLD_REACH: insertStopPoint places this hold's stop
+        RCLCPP_INFO_THROTTLE(
+          getLogger(), *clock_, 1000,
+          "[NERO_BPP_ABORT_KEEP_SOA] locked + unsafe (v %.2f, body in lane %d, the registered path leaves the lane in %.1f m): %s",
+          v, in_lane ? 1 : 0, d_line, slow ? "stays where it is until the car has gone" : "hold before the line (reachable at 1 m/s2)");
+      } else {
+        data.safe = true;  // as the unlocked module: "unsafe. but could not transit yield status"
+        RCLCPP_INFO_THROTTLE(
+          getLogger(), *clock_, 1000,
+          "[NERO_BPP_ABORT_KEEP_SOA] locked + unsafe (v %.2f, body in lane %d, the registered path leaves the lane in %.1f m): no "
+          "hold is reachable at 1 m/s2, the registered shift goes on (no stop at the robot)",
+          v, in_lane ? 1 : 0, d_line);
+      }
+    }
     return;
   }
 

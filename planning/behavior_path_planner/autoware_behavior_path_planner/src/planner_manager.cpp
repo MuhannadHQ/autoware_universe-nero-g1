@@ -15,11 +15,13 @@
 #include "autoware/behavior_path_planner/planner_manager.hpp"
 
 #include "autoware/behavior_path_planner_common/utils/drivable_area_expansion/static_drivable_area.hpp"
+#include "autoware/behavior_path_planner_common/utils/nero_mu.hpp"  // NERO_BPP_ABORT_KEEP_SOA (copy-free path offsets)
 #include "autoware/behavior_path_planner_common/utils/path_utils.hpp"
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
 #include "autoware_utils/ros/debug_publisher.hpp"
 #include "autoware_utils/system/stop_watch.hpp"
 
+#include <autoware/motion_utils/trajectory/trajectory.hpp>  // NERO_BPP_ABORT_KEEP_SOA
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <lanelet2_core/geometry/Lanelet.h>
 #include <lanelet2_core/geometry/Polygon.h>
@@ -29,6 +31,7 @@
 #include <boost/scope_exit.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1013,6 +1016,103 @@ BehaviorModuleOutput SubPlannerManager::run(
   return result;
 }
 
+// lclate-2 2026-11-30 (QUEUE LCABORTSOA-1130, Fable research/fable_abort/DESIGN.md): NERO_BPP_ABORT_KEEP_SOA=<mask>[,<tol m>]
+// (1 = keep, 2 = no demotion, 4 = the lane change's abort path re-based, in lane_change scene.cpp; 8 = the locked static
+// avoidance's unsafe verdict, in static_obstacle_avoidance scene.cpp; 15 = all; tol default 0.30).
+// A failing lane change must not take static avoidance's registered shift with it, and static avoidance must not be moved behind
+// an approved lane change that was built on its output.
+//   bit 1 "keep" (stack [.., lane_change, static_obstacle_avoidance]): stock deletes the FAILED module and every approved module
+//     after it, and every candidate. A lane change that fails at the end of its abort (or a cancel) so deletes a static avoidance
+//     whose shift the robot is driving; the fresh instance has no line, plans from the lane centre with the robot beside the
+//     object -> INSUFFICIENT_LONGITUDINAL_DISTANCE -> obstacle_stop -3.4 / -3.8 m/s2 (sims 1130-050914, 1130-070734). With the bit:
+//     when the failed module is lane_change_left / _right and its output path lies within <tol> of the output of the module
+//     before it everywhere ahead of the robot (the end of an abort: the return is over; NOT a prepare-phase cancel, whose path
+//     leaves for the target lane: static avoidance's lines were then laid on another path and it is deleted as stock), a
+//     static_obstacle_avoidance after it stays approved (a waiting candidate one stays candidate) and is run again in the same
+//     cycle on the output before the lane change: its registered lines carry on. Every other module after the failed one is
+//     deleted as stock. If it fails in that run it is deleted as stock.
+//   bit 2 "no demotion" (stack [.., static_obstacle_avoidance, .., lane_change]): stock moves a RUNNING module whose new RTC
+//     request is not approved (an unsafe re-plan: NERO_SOA_REPLAN_ANCHOR fb16 gives it a direction) "Back To Waiting Approval":
+//     out of the approved stack, run again as the candidate BEHIND the lane change, whose frozen path already contains its shift
+//     -> the shift laid twice (path at +3.34 m, 1130-050914 35.45), and the lane change's failure then deletes it. With the bit a
+//     waiting static_obstacle_avoidance that has an approved lane_change_left / _right after it keeps its place: it runs
+//     planWaitingApproval() there (= plan(): its registered path, its own stop; the not-approved lines are added by nobody until
+//     their request is approved, as stock) and the modules after it keep their results. Once no lane change is behind it, stock.
+// Nothing here touches a stop: no speed is raised, no module's safety check is skipped, obstacle_stop / AEB / MRM are downstream.
+// Unset / 0 = the car. Log: [NERO_BPP_ABORT_KEEP_SOA] at each act (the demotion line at most 1 / s).
+namespace
+{
+struct NeroAbortKeepSoa
+{
+  int mask{0};
+  double tol{0.30};
+};
+const NeroAbortKeepSoa & neroAbortKeepSoa()
+{
+  static const NeroAbortKeepSoa cfg = [] {
+    NeroAbortKeepSoa c;
+    const char * e = std::getenv("NERO_BPP_ABORT_KEEP_SOA");
+    if (!e || !*e) return c;
+    double tol = c.tol;
+    int mask = 0;
+    const int n = std::sscanf(e, "%d,%lf", &mask, &tol);
+    if (n < 1 || mask <= 0) return c;
+    c.mask = mask;
+    if (n >= 2 && tol > 0.0 && tol <= 1.0) c.tol = tol;
+    RCLCPP_INFO(
+      rclcpp::get_logger("behavior_path_planner.planner_manager"),
+      "[NERO_BPP_ABORT_KEEP_SOA] on (planner_manager): mask %d (keep %d, no demotion %d, abort re-base %d [lane_change], locked "
+      "verdict %d [static_obstacle_avoidance]), tol %.2f m",
+      c.mask, (c.mask & 1) ? 1 : 0, (c.mask & 2) ? 1 : 0, (c.mask & 4) ? 1 : 0, (c.mask & 8) ? 1 : 0, c.tol);
+    return c;
+  }();
+  return cfg;
+}
+bool neroIsRouteLaneChange(const std::string & name)
+{
+  return name == "lane_change_left" || name == "lane_change_right";
+}
+bool neroIsStaticAvoidance(const std::string & name)
+{
+  return name == "static_obstacle_avoidance";
+}
+// one point of path a against path b: 0 = |lateral distance| in lat, -1 = the point is behind b's start, +1 = past b's end.
+// The nero_mu calls are the motion_utils ones without their per-call copy of the whole path under NERO_BPP_PROJ_FAST=1 (the
+// set), the motion_utils calls themselves otherwise: the same numbers either way (nero_mu.hpp). Called once per point of a
+// by neroPathGapAhead, which runs only in the cycle a lane change fails with a static avoidance behind it (nero_lint).
+int neroPointOffPath(const PathWithLaneId & b, const geometry_msgs::msg::Point & p, double & lat)
+{
+  const size_t last_seg = b.points.size() - 2;
+  const size_t seg = nero_mu::findNearestSegmentIndex(b.points, p);
+  const double lon = nero_mu::calcLongitudinalOffsetToSegment(b.points, seg, p);
+  if (seg == 0 && lon < -0.5) return -1;
+  if (seg == last_seg && lon > autoware_utils::calc_distance2d(b.points.at(seg), b.points.at(seg + 1)) + 0.5) return 1;
+  lat = std::abs(nero_mu::calcLateralOffset(b.points, p, seg));
+  return 0;
+}
+// the largest lateral distance of path a's points from path b, from the robot on, over the length both cover (-1: nothing to compare)
+double neroPathGapAhead(
+  const PathWithLaneId & a, const PathWithLaneId & b, const geometry_msgs::msg::Point & ego, double & at_m)
+{
+  at_m = 0.0;
+  if (a.points.size() < 2 || b.points.size() < 2) return -1.0;
+  const size_t ego_idx = autoware::motion_utils::findNearestIndex(a.points, ego);
+  double worst = -1.0, s = 0.0;
+  for (size_t i = ego_idx; i < a.points.size(); ++i) {
+    if (i > ego_idx) s += autoware_utils::calc_distance2d(a.points.at(i - 1), a.points.at(i));
+    double lat = 0.0;
+    const int where = neroPointOffPath(b, a.points.at(i).point.pose.position, lat);
+    if (where < 0) continue;  // behind b's start
+    if (where > 0) break;     // past b's end
+    if (lat > worst) {
+      worst = lat;
+      at_m = s;
+    }
+  }
+  return worst;
+}
+}  // namespace
+
 SlotOutput SubPlannerManager::runApprovedModules(
   const std::shared_ptr<PlannerData> & data, const BehaviorModuleOutput & upstream_slot_output)
 {
@@ -1042,9 +1142,34 @@ SlotOutput SubPlannerManager::runApprovedModules(
     results.emplace(m->name(), output);
   });
 
+  // NERO_BPP_ABORT_KEEP_SOA bit 2: a waiting static avoidance with an approved lane change after it keeps its place
+  const auto nero_not_demoted = [this](const SceneModulePtr & m) {
+    if ((neroAbortKeepSoa().mask & 2) == 0 || !neroIsStaticAvoidance(m->name())) return false;
+    const auto it = std::find(approved_module_ptrs_.begin(), approved_module_ptrs_.end(), m);
+    if (it == approved_module_ptrs_.end()) return false;
+    // whatever the lane change's status: in the cycle it fails (the end of its abort) or succeeds, the module before it stays where
+    // it is, and stock's deletion of the failed module and the ones after it does not reach it
+    return std::any_of(std::next(it), approved_module_ptrs_.end(), [](const auto & o) {
+      return neroIsRouteLaneChange(o->name());
+    });
+  };
+  for (const auto & m : approved_module_ptrs_) {
+    if (m->isWaitingApproval() && nero_not_demoted(m)) {
+      static double last_log = -1.0e9;
+      const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (now - last_log > 1.0) {
+        last_log = now;
+        RCLCPP_INFO(
+          rclcpp::get_logger("behavior_path_planner.planner_manager"),
+          "[NERO_BPP_ABORT_KEEP_SOA] not demoted: %s waits for approval with an approved lane change after it; it keeps its place "
+          "in the approved stack (%zu modules), no 'Back To Waiting Approval'",
+          m->name().c_str(), approved_module_ptrs_.size());
+      }
+    }
+  }
   const auto waiting_approval_modules_itr = std::find_if(
     approved_module_ptrs_.begin(), approved_module_ptrs_.end(),
-    [](const auto & m) { return m->isWaitingApproval(); });
+    [&nero_not_demoted](const auto & m) { return m->isWaitingApproval() && !nero_not_demoted(m); });
 
   if (waiting_approval_modules_itr != approved_module_ptrs_.end()) {
     is_this_waiting_approval = true;
@@ -1075,6 +1200,40 @@ SlotOutput SubPlannerManager::runApprovedModules(
   if (failed_itr != approved_module_ptrs_.end()) {
     is_this_failed = true;
 
+    // NERO_BPP_ABORT_KEEP_SOA bit 1: a lane change that failed on a path that is the path before it (the end of an abort) does
+    // not take static avoidance with it
+    bool nero_keep = false;
+    std::string nero_before = "root";
+    if ((neroAbortKeepSoa().mask & 1) != 0 && neroIsRouteLaneChange((*failed_itr)->name())) {
+      const auto is_soa = [](const auto & m) {
+        return neroIsStaticAvoidance(m->name()) && m->getCurrentStatus() != ModuleStatus::FAILURE &&
+               m->getCurrentStatus() != ModuleStatus::SUCCESS;
+      };
+      const bool soa_after = std::any_of(std::next(failed_itr), approved_module_ptrs_.end(), is_soa);
+      const bool soa_candidate = std::any_of(candidate_module_ptrs_.begin(), candidate_module_ptrs_.end(), is_soa);
+      if (soa_after || soa_candidate) {
+        if (failed_itr != approved_module_ptrs_.begin()) nero_before = (*std::prev(failed_itr))->name();
+        const auto failed_res = results.find((*failed_itr)->name());
+        const auto before_res = results.find(nero_before);
+        double gap = -1.0, at_m = 0.0;
+        if (failed_res != results.end() && before_res != results.end() && data->self_odometry) {
+          gap = neroPathGapAhead(
+            failed_res->second.path, before_res->second.path, data->self_odometry->pose.pose.position, at_m);
+        }
+        nero_keep = gap >= 0.0 && gap <= neroAbortKeepSoa().tol;
+        RCLCPP_INFO(
+          rclcpp::get_logger("behavior_path_planner.planner_manager"),
+          "[NERO_BPP_ABORT_KEEP_SOA] %s failed with static_obstacle_avoidance %s: its path is %.2f m from the path before it (%s) at "
+          "most, %.1f m ahead (tol %.2f) -> %s",
+          (*failed_itr)->name().c_str(), soa_after ? "approved after it" : "the waiting candidate", gap, nero_before.c_str(), at_m,
+          neroAbortKeepSoa().tol,
+          nero_keep ? "kept: it runs again on the path before the lane change, its registered lines carry on"
+                    : (gap < 0.0 ? "not kept (no result to compare): deleted as stock"
+                                 : "not kept (its lines were laid on another path): deleted as stock"));
+      }
+    }
+
+    if (!nero_keep) {
     // clear all candidates
     clearCandidateModules();
 
@@ -1089,6 +1248,62 @@ SlotOutput SubPlannerManager::runApprovedModules(
 
     std::for_each(
       manager_ptrs_.begin(), manager_ptrs_.end(), [](const auto & m) { m->updateObserver(); });
+    } else {
+      const auto keep_this = [](const auto & m) {
+        return neroIsStaticAvoidance(m->name()) && m->getCurrentStatus() != ModuleStatus::FAILURE &&
+               m->getCurrentStatus() != ModuleStatus::SUCCESS;
+      };
+      // candidates: all cleared as stock, but a static avoidance (it carries on as the candidate, run on the new approved output)
+      for (auto & m : candidate_module_ptrs_) {
+        if (!keep_this(m)) deleteExpiredModules(m);
+      }
+      candidate_module_ptrs_.erase(
+        std::remove_if(
+          candidate_module_ptrs_.begin(), candidate_module_ptrs_.end(), [](const auto & m) { return m == nullptr; }),
+        candidate_module_ptrs_.end());
+
+      // the failed module and every module after it: result and module deleted as stock, but a static avoidance (its result
+      // of this cycle was built on the failed path: dropped, it is run again below)
+      SceneModulePtr kept{};
+      for (auto it = failed_itr; it != approved_module_ptrs_.end(); ++it) {
+        results.erase((*it)->name());
+        if (it != failed_itr && !kept && keep_this(*it)) {
+          kept = *it;
+          debug_info_.scene_status.emplace_back(*it, SceneModuleUpdateInfo::Action::MOVE, "NERO kept after failed lane change");
+          continue;
+        }
+        debug_info_.scene_status.emplace_back(*it, SceneModuleUpdateInfo::Action::DELETE, "From Approved");
+        deleteExpiredModules(*it);
+      }
+      approved_module_ptrs_.erase(failed_itr, approved_module_ptrs_.end());
+
+      std::for_each(
+        manager_ptrs_.begin(), manager_ptrs_.end(), [](const auto & m) { m->updateObserver(); });
+
+      if (kept) {
+        approved_module_ptrs_.push_back(kept);
+        kept->unlockOutputPath();
+        const auto kept_out = run(kept, data, results.at(nero_before));
+        const auto st = kept->getCurrentStatus();
+        if (st == ModuleStatus::FAILURE) {
+          RCLCPP_INFO(
+            rclcpp::get_logger("behavior_path_planner.planner_manager"),
+            "[NERO_BPP_ABORT_KEEP_SOA] %s failed in its run on the path before the lane change: deleted as stock",
+            kept->name().c_str());
+          debug_info_.scene_status.emplace_back(kept, SceneModuleUpdateInfo::Action::DELETE, "From Approved");
+          approved_module_ptrs_.pop_back();
+          deleteExpiredModules(kept);
+        } else {
+          results.emplace(kept->name(), kept_out);
+          RCLCPP_INFO(
+            rclcpp::get_logger("behavior_path_planner.planner_manager"),
+            "[NERO_BPP_ABORT_KEEP_SOA] %s ran again on %s: status %s%s", kept->name().c_str(), nero_before.c_str(),
+            magic_enum::enum_name(st).data(), kept->isWaitingApproval() ? " (waiting approval)" : "");
+        }
+        std::for_each(
+          manager_ptrs_.begin(), manager_ptrs_.end(), [](const auto & m) { m->updateObserver(); });
+      }
+    }
   }
 
   if (approved_module_ptrs_.empty()) {

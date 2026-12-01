@@ -171,6 +171,10 @@ double calc_actual_prepare_duration(
 // NERO_LC_GAP_AHEAD_PREP v8: set by the module each cycle while a faster target-lane car comes from behind (long prepares sampled too)
 bool & nero_prep_long();
 
+// NERO_LC_LEAD_FOLLOW (lcuturnl 2026-11-30): set by the module each cycle: the speed cap from the slowest target-lane vehicle ahead within
+// the prediction's reach (< 0 = none); calc_lon_acceleration_samples then offers the slowing acceleration that reaches it
+double & nero_lead_cap();
+
 std::vector<PhaseMetrics> calc_prepare_phase_metrics(
   const CommonDataPtr & common_data_ptr, const double current_velocity,
   const double max_path_velocity, const double min_length_threshold = 0.0,

@@ -560,6 +560,15 @@ std::vector<double> calc_lon_acceleration_samples(
     return calc_acceleration_values(min_accel, max_accel, sampling_num);
   }
 
+  // NERO_LC_LEAD_FOLLOW (lcuturnl 2026-11-30, QUEUE LCUTURNL-1130): the module capped max_path_velocity at the slowest target-lane vehicle
+  // ahead within reach; when ego is faster than that cap the one sampled acceleration is the slowing one that reaches it by the end of
+  // the prepare phase (not below min_longitudinal_acc) instead of 0: one candidate set as before, planned behind the leader.
+  const double nero_cap = nero_lead_cap();
+  const double nero_v = common_data_ptr->get_ego_speed();
+  if (nero_cap >= 0.0 && nero_v > nero_cap + 1e-3 && prepare_duration > 1e-3) {
+    return {std::max((nero_cap - nero_v) / prepare_duration, min_accel)};
+  }
+
   return {max_accel};
 }
 
@@ -609,6 +618,12 @@ bool & nero_prep_long()
 {
   static bool f = false;
   return f;
+}
+
+double & nero_lead_cap()
+{
+  static double cap = -1.0;  // < 0 = off (the car)
+  return cap;
 }
 
 std::vector<double> calc_prepare_durations(const CommonDataPtr & common_data_ptr)

@@ -226,6 +226,7 @@ protected:
   void filterOncomingObjects(PredictedObjects & objects) const;
 
   std::vector<LaneChangePhaseMetrics> get_prepare_metrics() const;
+  double nero_lead_follow_cap(double path_velocity, double current_velocity) const;  // NERO_LC_LEAD_FOLLOW
   std::vector<LaneChangePhaseMetrics> get_lane_changing_metrics(
     const PathWithLaneId & prep_segment, const LaneChangePhaseMetrics & prep_metrics,
     const double shift_length, const double dist_to_reg_element,
