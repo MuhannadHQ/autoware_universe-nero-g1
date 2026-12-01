@@ -86,6 +86,28 @@ double nero_stop_margin()
   }();
   return margin;
 }
+
+/// NERO rule (mvslow 2026-12-01, not upstream): NERO_MVRO_PASS_AHEAD=<s>. A collision where ego leaves the
+/// object's path at least this long before the object enters it (ego passes first) gets no slow-down: slowing
+/// only moves ego's interval toward the object's. 29 Nov #1: a 1.5 m/s slow-down for a crosser 1.9 s behind
+/// ego (collision.time_margin 2.0) slowed the robot into the crosser's window and became a 12 s stand.
+/// Stops are unchanged: such a collision still counts for the stop's on-time buffer, a tight conflict
+/// (NERO_MVRO_STOP_MARGIN) still stops, and a stop that holds keeps holding. Unset = as shipped.
+double nero_pass_ahead()
+{
+  static const double gap = [] {
+    const char * e = std::getenv("NERO_MVRO_PASS_AHEAD");
+    return (e != nullptr && e[0] != '\0') ? std::atof(e) : -1.0;
+  }();
+  return gap;
+}
+
+bool nero_passes_ahead(const Collision & c)
+{
+  const auto gap = nero_pass_ahead();
+  return gap >= 0.0 && c.type == collision &&
+         c.ego_time_interval.to + gap <= c.object_time_interval.from;
+}
 }  // namespace
 
 bool condition_to_stop(
@@ -230,6 +252,12 @@ DecisionType calculate_decision_type(
     condition_to_keep_stop(
       history, collision, keep_stop_distance_range, explanation, now, params)) {
     return stop;
+  }
+  if (collision && nero_passes_ahead(*collision)) {
+    explanation << " NERO: ego passes first, off the object's path "
+                << collision->object_time_interval.from - collision->ego_time_interval.to
+                << "s before it enters (>= " << nero_pass_ahead() << "s): no slowdown";
+    return nothing;
   }
   if (
     condition_to_slowdown(history, collision, now, explanation, params) ||

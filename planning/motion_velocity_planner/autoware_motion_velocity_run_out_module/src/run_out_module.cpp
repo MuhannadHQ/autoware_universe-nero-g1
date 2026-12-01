@@ -38,6 +38,7 @@
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -94,6 +95,13 @@ void RunOutModule::init(rclcpp::Node & node, const std::string & module_name)
     RCLCPP_INFO(
       logger_, "[NERO_MVRO] brake-stop rule on (NERO_MVRO_BRAKE_STOP): decel >= %.2f m/s2, margin %.2f m",
       nero_brake_params_.min_decel, nero_brake_params_.margin_m);
+  }
+  if (const char * e = std::getenv("NERO_MVRO_PASS_AHEAD"); e != nullptr && e[0] != '\0') {
+    RCLCPP_INFO(
+      logger_,
+      "[NERO_MVRO] pass-ahead rule on (NERO_MVRO_PASS_AHEAD): no slowdown when ego leaves the object's path "
+      ">= %.2f s before it enters",
+      std::atof(e));
   }
   if (nero_motion_params_.enabled) {
     RCLCPP_INFO(
