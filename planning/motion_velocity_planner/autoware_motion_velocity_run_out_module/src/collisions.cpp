@@ -489,7 +489,9 @@ void calculate_object_collisions(
   const FilteringDataPerLabel & filtering_data, const double min_arc_length,
   const Parameters & params)
 {
+  int nero_path_idx = -1;
   for (const auto & predicted_path_footprint : object.predicted_path_footprints) {
+    ++nero_path_idx;
     // combining overlap intervals over all predicted paths gives bad results
     // the current way to calculate collisions independently for each predicted path is best
     const auto time_overlap_intervals =
@@ -499,7 +501,10 @@ void calculate_object_collisions(
     const auto filtered_time_overlap_intervals = filter_time_overlap_intervals(
       combined_time_overlap_intervals, filtering_data[object.label], min_arc_length,
       params.object_parameters_per_label[object.label]);
-    const auto collisions = calculate_interval_collisions(filtered_time_overlap_intervals, params);
+    auto collisions = calculate_interval_collisions(filtered_time_overlap_intervals, params);
+    for (auto & c : collisions) {
+      c.nero_path_idx = nero_path_idx;  // NERO (mvropp): which predicted path (NERO_MVRO_PRIORITY_UNSIGNED)
+    }
     for (const auto & c : collisions) {
       const auto is_after_overlap = c.ego_collision_time > c.ego_time_interval.to;
       // objects can have multiple predicted paths that overlap and cause the same collisions

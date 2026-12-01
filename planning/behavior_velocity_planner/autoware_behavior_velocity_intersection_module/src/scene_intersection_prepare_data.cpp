@@ -34,6 +34,8 @@
 #include <lanelet2_core/primitives/Point.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <list>
 #include <set>
 #include <string>
@@ -76,6 +78,34 @@ namespace bg = boost::geometry;
 //   "occlusion stop line is null" would follow), the peeking line falls back to the default stop line and collision /
 //   stuck stops go to the first touch if that is earlier (as the minor-road switch of 10-24 does for its lanes).
 // Stops only move earlier and the commit only later. Unset / 0 = upstream.
+// NERO_IX_POLY_IDX=<mode>[,<log>] (mvropp, 2026-12-01, QUEUE IXPOLYIDX-1130; = upstream c13dd3a31 #10843, not in our base).
+// generatePathLanelets() cuts ego's lane polygon (path_lanelets.ego_or_entry2exit, the "ego lane" every object's passage
+// interval is measured on) out of the 0.1 m interpolated path at intersection_stoplines.closest_idx, but that index was
+// converted to the ORIGINAL path (insertPointIndex onto original_path, 1-2 m spacing): on the interpolated path it lands
+// near its start, so once ego is inside its lane the polygon starts at the lane's start, metres BEHIND ego (29 Nov #5
+// 17:34: a car joining 6-8 m behind the robot got "in ego's way 2.5-8.0 s"; ixbehind_1130's NERO_IX_MERGE_ORDER works
+// around it). <mode> 1 = the polygon starts at ego's footprint (ego's nearest index on the interpolated path, moved back by
+// the rear overhang; never before the lane's start: generatePathLanelets keeps max(idx, lane start)). <log> 1 = one
+// [NERO_IX] poly_idx line per cycle (where the polygon starts against ego, both indices). Unset / 0 = the car.
+struct NeroPolyIdxParam
+{
+  int mode{0};
+  bool log{false};
+};
+const NeroPolyIdxParam & nero_poly_idx()
+{
+  static const NeroPolyIdxParam p = [] {
+    NeroPolyIdxParam q;
+    const char * v = std::getenv("NERO_IX_POLY_IDX");
+    if (v == nullptr || v[0] == '\0') return q;
+    int log = 0;
+    if (std::sscanf(v, "%d,%d", &q.mode, &log) < 1) q.mode = 0;
+    q.log = log != 0;
+    return q;
+  }();
+  return p;
+}
+
 bool nero_no_centerline_keep_check()
 {
   static const bool on = [] {
@@ -316,9 +346,33 @@ Result<IntersectionModule::BasicData, InternalError> IntersectionModule::prepare
   const auto lanelets_on_path =
     planning_utils::getLaneletsOnPath(*path, lanelet_map_ptr, current_pose);
   // see the doc for struct PathLanelets
+  // NERO_IX_POLY_IDX (see nero_poly_idx): ego's index on the INTERPOLATED path for the ego lane polygon
+  size_t path_lanelets_closest_idx = closest_idx;
+  if (nero_poly_idx().mode >= 1 || nero_poly_idx().log) {
+    const auto & ip_points = interpolated_path_info.path.points;
+    size_t ip_ego = autoware::motion_utils::findFirstNearestIndexWithSoftConstraints(
+      ip_points, current_pose, planner_data_->ego_nearest_dist_threshold,
+      planner_data_->ego_nearest_yaw_threshold);
+    size_t ip_rear = ip_ego;  // moved back by the rear overhang: the polygon covers ego's whole footprint
+    const double rear = planner_data_->vehicle_info_.rear_overhang_m;
+    while (ip_rear > 0 && autoware::motion_utils::calcSignedArcLength(ip_points, ip_rear, ip_ego) < rear) --ip_rear;
+    if (nero_poly_idx().log && interpolated_path_info.lane_id_interval && !ip_points.empty()) {
+      const size_t lane_start = interpolated_path_info.lane_id_interval->first;
+      const size_t old_start = std::min(std::max(closest_idx, lane_start), ip_points.size() - 1);
+      const size_t new_start = std::min(std::max(ip_rear, lane_start), ip_points.size() - 1);
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_IX] poly_idx lane %ld: ego lane polygon starts %.2f m behind ego (closest_idx %zu of the original path used "
+        "on the 0.1 m path)%s %.2f m behind ego (interpolated index %zu, rear overhang %.2f m)",
+        lane_id_, autoware::motion_utils::calcSignedArcLength(ip_points, old_start, ip_ego), closest_idx,
+        nero_poly_idx().mode >= 1 ? "; now" : "; with the fix it would start",
+        autoware::motion_utils::calcSignedArcLength(ip_points, new_start, ip_ego), ip_rear, rear);
+    }
+    if (nero_poly_idx().mode >= 1) path_lanelets_closest_idx = ip_rear;
+  }
   const auto path_lanelets_opt = generatePathLanelets(
     lanelets_on_path, interpolated_path_info, first_conflicting_area, conflicting_area,
-    first_attention_area_opt, intersection_lanelets.attention_area(), closest_idx);
+    first_attention_area_opt, intersection_lanelets.attention_area(), path_lanelets_closest_idx);
   if (!path_lanelets_opt.has_value()) {
     return make_err<IntersectionModule::BasicData, InternalError>(
       "failed to generate PathLanelets");

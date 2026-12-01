@@ -231,6 +231,9 @@ struct Collision
   double ego_collision_time{};  // [s] predicted time of the collision for ego (only used when type
                                 // is 'collision')
   std::string explanation;
+  int nero_path_idx = -1;   // NERO (mvropp): index of the object's predicted path footprint it comes from
+  std::string nero_note;    // NERO debug: what a NERO rule did with this collision
+  bool nero_yield = false;  // NERO_MVRO_PRIORITY_UNSIGNED: a collision the vehicle yields (no slowdown / stop, still counted)
 
   Collision(TimeOverlapInterval ego, TimeOverlapInterval object)
   : ego_time_interval(std::move(ego)), object_time_interval(std::move(object))

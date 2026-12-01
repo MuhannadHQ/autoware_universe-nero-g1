@@ -16,6 +16,7 @@
 #define RUN_OUT_MODULE_HPP_
 
 #include "nero_motion.hpp"
+#include "nero_priority.hpp"
 #include "parameters.hpp"
 #include "types.hpp"
 
@@ -86,6 +87,9 @@ private:
   run_out::nero_motion::Params nero_motion_params_{};
   run_out::nero_motion::History nero_motion_history_;
   run_out::nero_motion::BrakeParams nero_brake_params_{};
+  // NERO rule NERO_MVRO_PRIORITY_UNSIGNED (nero_priority.hpp, mvropp 2026-12-01): the oncoming left turn yields at an
+  // unsigned junction until the car shows its turn (the intersection module's NERO_IX_PRIORITY_UNSIGNED)
+  run_out::nero_priority::Rule nero_priority_;
 
   run_out::ObjectDecisionsTracker decisions_tracker_;
   run_out::Parameters params_{};

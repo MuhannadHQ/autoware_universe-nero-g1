@@ -247,6 +247,13 @@ DecisionType calculate_decision_type(
   const rclcpp::Time & now, std::stringstream & explanation, const double keep_stop_distance_range,
   const Parameters & params)
 {
+  if (collision && collision->nero_yield) {
+    // NERO_MVRO_PRIORITY_UNSIGNED (nero_priority.hpp): the vehicle yields to ego (an oncoming left turn that has not started
+    // at an unsigned junction): no slowdown, no stop. The collision is still recorded as one, so the stop's on-time buffer
+    // is already full the cycle the car shows its turn: the stop starts at once, as the intersection module's does
+    explanation << "NERO: " << collision->nero_note << ": no slowdown / stop (still counted for the on-time buffer)";
+    return nothing;
+  }
   if (
     condition_to_stop(history, collision, now, explanation, params) ||
     condition_to_keep_stop(

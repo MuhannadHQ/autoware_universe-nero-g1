@@ -204,6 +204,12 @@ inline void log_cycle(
       if (c.type == collision) {
         s += " t_coll=" + fmt("%.2f", c.ego_collision_time);
       }
+      if (c.nero_path_idx >= 0) {
+        s += " p=" + std::to_string(c.nero_path_idx);
+      }
+      if (!c.nero_note.empty()) {
+        s += " nero=\"" + c.nero_note + "\"";
+      }
       s += " s=" + fmt("%.2f", c.ego_time_interval.first_intersection.arc_length);
       s += " yaw_diff_deg=" +
            fmt("%.1f", c.ego_time_interval.first_intersection.yaw_diff * 180.0 / M_PI);

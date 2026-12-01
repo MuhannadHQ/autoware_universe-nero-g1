@@ -38,6 +38,7 @@
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -102,6 +103,22 @@ void RunOutModule::init(rclcpp::Node & node, const std::string & module_name)
       "[NERO_MVRO] pass-ahead rule on (NERO_MVRO_PASS_AHEAD): no slowdown when ego leaves the object's path "
       ">= %.2f s before it enters",
       std::atof(e));
+  }
+  if (std::getenv("NERO_MVRO_PRIORITY_UNSIGNED") != nullptr) {
+    nero_priority_.params = run_out::nero_priority::read_from_env();
+    if (nero_priority_.params.on) {
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_MVRO] priority_unsigned rule on (NERO_MVRO_PRIORITY_UNSIGNED): an oncoming left turn into ego's right-turn "
+        "exit at an unsigned junction is no collision until the car shows its turn (TURN %.1f s %.0f deg x%d hold %.1f s, "
+        "EARLY %s, SWING %.0f deg, launch, committed)",
+        nero_priority_.params.win_s, nero_priority_.params.dev_deg, nero_priority_.params.n_cycles,
+        nero_priority_.params.hold_s, nero_priority_.params.early ? "on" : "off", nero_priority_.params.swing_deg);
+    } else if (!nero_priority_.params.why_off.empty()) {
+      RCLCPP_WARN(
+        logger_, "[NERO_MVRO] priority_unsigned rule OFF although NERO_MVRO_PRIORITY_UNSIGNED is set: %s",
+        nero_priority_.params.why_off.c_str());
+    }
   }
   if (nero_motion_params_.enabled) {
     RCLCPP_INFO(
@@ -266,6 +283,76 @@ VelocityPlanningResult RunOutModule::plan(
           c.explanation += " NERO: braking at " + std::to_string(*decel) + " m/s2, stops in " +
                            std::to_string(stop_dist) + " m before the overlap at " +
                            std::to_string(dist_to_overlap) + " m";
+        }
+      }
+    }
+  }
+  if (nero_priority_.params.on) {
+    // NERO rule NERO_MVRO_PRIORITY_UNSIGNED (nero_priority.hpp): at an unsigned junction, a vehicle's collision on its
+    // predicted LEFT turn into ego's right-turn exit is no collision while the car has not started that turn
+    nero_priority_.update(*planner_data);
+    const auto junctions = nero_priority_.junctions_ahead(*planner_data, smoothed_trajectory_points, logger_);
+    if (junctions.empty() && nero_debug_level_ > 0) {
+      for (auto & o : filtered_objects) {
+        for (auto & c : o.collisions) {
+          if (c.type == run_out::collision) c.nero_note = "priority_unsigned: no junction ahead";
+        }
+      }
+    }
+    if (!junctions.empty()) {
+      using autoware_perception_msgs::msg::ObjectClassification;
+      for (auto & o : filtered_objects) {
+        if (
+          o.label != ObjectClassification::CAR && o.label != ObjectClassification::TRUCK &&
+          o.label != ObjectClassification::BUS && o.label != ObjectClassification::TRAILER &&
+          o.label != ObjectClassification::MOTORCYCLE) {
+          continue;  // vehicles only (UNKNOWN, bicycles, pedestrians untouched)
+        }
+        // judge the car every cycle for every left turn one of its predicted paths runs through (collision or not): its
+        // evidence and the hold after it must not depend on whether this cycle's own collision test found an overlap
+        std::vector<const run_out::nero_priority::LeftTurn *> path_turn(o.predicted_path_footprints.size(), nullptr);
+        std::vector<std::pair<const run_out::nero_priority::LeftTurn *, run_out::nero_priority::Verdict>> verdicts;
+        for (size_t i = 0; i < o.predicted_path_footprints.size(); ++i) {
+          path_turn[i] = nero_priority_.left_turn_of_path(junctions, o.predicted_path_footprints[i]);
+          if (path_turn[i] == nullptr) continue;
+          const bool judged = std::any_of(
+            verdicts.begin(), verdicts.end(), [&](const auto & v) { return v.first == path_turn[i]; });
+          if (judged) continue;
+          auto v = nero_priority_.judge(o.object->predicted_object, *path_turn[i]);
+          nero_priority_.apply_hold(o.uuid, *path_turn[i], v);
+          nero_priority_.log_change(logger_, o.uuid, *path_turn[i], v);
+          verdicts.emplace_back(path_turn[i], v);
+        }
+        for (auto & c : o.collisions) {
+          if (c.type != run_out::collision || c.nero_path_idx < 0) {
+            continue;
+          }
+          const auto idx = static_cast<size_t>(c.nero_path_idx);
+          if (idx >= path_turn.size()) {
+            continue;
+          }
+          const auto * turn = path_turn[idx];
+          if (turn == nullptr) {
+            if (nero_debug_level_ > 0) {
+              c.nero_note = "priority_unsigned: path " + std::to_string(idx) + " not through a yielding left turn (" +
+                            nero_priority_.path_miss_str(junctions, o.predicted_path_footprints[idx]) + ")";
+            }
+            continue;
+          }
+          const auto & verdict =
+            std::find_if(verdicts.begin(), verdicts.end(), [&](const auto & v) { return v.first == turn; })->second;
+          c.nero_note = "priority_unsigned turn " + std::to_string(turn->ll.id()) + ": " + verdict.why;
+          if (verdict.yielding) {
+            // no slowdown / stop, but the collision keeps counting for the stop's on-time buffer (decision.cpp); a stop
+            // already decided for this car keeps its own keep-stop rules (no collision, as NERO_MVRO_BRAKE_STOP does)
+            const auto prev = decisions_tracker_.get(o.uuid);
+            const bool stopping = prev && !prev->decisions.empty() && prev->decisions.back().type == run_out::stop;
+            if (stopping) {
+              c.type = run_out::no_collision;
+            } else {
+              c.nero_yield = true;
+            }
+          }
         }
       }
     }
