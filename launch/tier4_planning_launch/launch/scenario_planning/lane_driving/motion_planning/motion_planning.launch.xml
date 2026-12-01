@@ -8,6 +8,14 @@
   <arg name="launch_dynamic_obstacle_stop_module" default="true"/>
   <arg name="launch_out_of_lane_module" default="true"/>
   <arg name="launch_obstacle_velocity_limiter_module" default="true"/>
+  <!-- [nero 2026-11-29 XHEAD] NERO_MV_RUN_OUT=true (or 1, on, yes): the motion_velocity_planner run_out module for vehicles
+       (autoware_motion_velocity_run_out_module, named mv_run_out; parameters mv_run_out.*) is added to the node's modules.
+       Unset, empty or any other value: not loaded and its parameter file is not read (never a launch error). -->
+  <arg name="launch_mv_run_out_module" default="$(eval &quot;'$(env NERO_MV_RUN_OUT false)'.strip().lower() in ('1', 'true', 'on', 'yes')&quot;)"/>
+  <arg
+    name="motion_velocity_planner_mv_run_out_module_param_path"
+    default="$(find-pkg-share autoware_launch)/config/planning/scenario_planning/lane_driving/motion_planning/motion_velocity_planner/mv_run_out.param.yaml"
+  />
   <arg name="launch_module_list_end" default="&quot;&quot;]"/>
 
   <!-- assemble launch config for motion velocity planner -->
@@ -42,7 +50,15 @@
     value="$(eval &quot;'$(var motion_velocity_planner_launch_modules)' + 'autoware::motion_velocity_planner::DynamicObstacleStopModule, '&quot;)"
     if="$(var launch_dynamic_obstacle_stop_module)"
   />
+  <let
+    name="motion_velocity_planner_launch_modules"
+    value="$(eval &quot;'$(var motion_velocity_planner_launch_modules)' + 'autoware::motion_velocity_planner::RunOutModule, '&quot;)"
+    if="$(var launch_mv_run_out_module)"
+  />
   <let name="motion_velocity_planner_launch_modules" value="$(eval &quot;'$(var motion_velocity_planner_launch_modules)' + '$(var launch_module_list_end)'&quot;)"/>
+  <!-- NERO: the mv_run_out parameter file is only read when the module is on; when off the node gets its own parameter file a second time (no effect), so a missing mv_run_out.param.yaml cannot break the launch -->
+  <let name="motion_velocity_planner_mv_run_out_module_param_file" value="$(var motion_velocity_planner_mv_run_out_module_param_path)" if="$(var launch_mv_run_out_module)"/>
+  <let name="motion_velocity_planner_mv_run_out_module_param_file" value="$(var motion_velocity_planner_param_path)" unless="$(var launch_mv_run_out_module)"/>
 
   <node_container pkg="rclcpp_components" exec="$(var container_type)" name="motion_planning_container" namespace="" args="" output="screen">
     <composable_node pkg="autoware_glog_component" plugin="autoware::glog_component::GlogComponent" name="glog_component" namespace=""/>
@@ -167,6 +183,7 @@
         <param from="$(var motion_velocity_planner_dynamic_obstacle_stop_module_param_path)"/>
         <param from="$(var motion_velocity_planner_out_of_lane_module_param_path)"/>
         <param from="$(var motion_velocity_planner_obstacle_velocity_limiter_param_path)"/>
+        <param from="$(var motion_velocity_planner_mv_run_out_module_param_file)"/>
         <!-- <param from="$(var motion_velocity_planner_template_param_path)"/> -->
         <!-- composable node config -->
         <extra_arg name="use_intra_process_comms" value="false"/>
