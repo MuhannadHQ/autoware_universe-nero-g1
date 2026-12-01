@@ -361,6 +361,26 @@ BehaviorModuleOutput LaneChangeInterface::planWaitingApproval()
       }
     }
   }
+  // NERO_LC_SLOW_CHANGE (lcturn C1, src/nero_c1.cpp): slow toward the change behind the standing vehicles of the target lane:
+  // v_w from d_slow ahead on, before it sqrt(v_w^2 + 2 b (d_slow - s)); never more than b_max from ego's speed. Not while a gap
+  // behind a passing car is being planned (NERO_LC_GAP_AHEAD_KEEP). Unset = the car.
+  if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get());
+      nlc != nullptr && out.path.points.size() >= 2) {
+    double v_w = 0.0, d_slow = 0.0, b = 0.0, b_max = 1.0;
+    if (nlc->nero_c1_slow_cap(v_w, d_slow, b, b_max) && !nlc->nero_gap_picked()) {
+      const double v0 = std::max(0.0, module_type_->getEgoVelocity());
+      const size_t ego_idx = autoware::motion_utils::findNearestIndex(
+        out.path.points, module_type_->getEgoPose().position);
+      double s_acc = 0.0;
+      for (size_t i = ego_idx; i < out.path.points.size(); ++i) {
+        if (i > ego_idx) s_acc += autoware_utils::calc_distance2d(out.path.points.at(i - 1), out.path.points.at(i));
+        const double plan = s_acc >= d_slow ? v_w : std::sqrt(v_w * v_w + 2.0 * b * (d_slow - s_acc));
+        const double lim = std::max(plan, std::sqrt(std::max(0.0, v0 * v0 - 2.0 * b_max * s_acc)));
+        auto & pv = out.path.points.at(i).point.longitudinal_velocity_mps;
+        pv = std::min(pv, static_cast<float>(lim));
+      }
+    }
+  }
   out.turn_signal_info = module_type_->get_current_turn_signal_info();
 
   const auto & lane_change_debug = module_type_->getDebugData();

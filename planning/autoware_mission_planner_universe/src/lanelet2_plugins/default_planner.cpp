@@ -151,12 +151,23 @@ std::string nero_turn(const lanelet::ConstLanelet & ll)
 }  // namespace
 
 lanelet::ConstLanelets DefaultPlanner::nero_early_right_changes(
-  const lanelet::ConstLanelets & path, std::vector<std::pair<lanelet::Id, lanelet::Id>> * fallback) const
+  const lanelet::ConstLanelets & path, std::vector<std::pair<lanelet::Id, lanelet::Id>> * fallback,
+  const lanelet::Id barrier) const
 {
   const auto rg = route_handler_.getRoutingGraphPtr();
   const auto tr = route_handler_.getTrafficRulesPtr();
   auto out = path;
   for (size_t i = 0; i + 1 < out.size(); ++i) {
+    // NERO_KEEP_RIGHT_EARLY_WP (see plan()): no change is moved back past the barrier lanelet (the last checkpoint's lane)
+    size_t m_max = i;
+    if (barrier != lanelet::InvalId) {
+      for (size_t q = 0; q <= i; ++q) {
+        if (out.at(q).id() == barrier) {
+          m_max = i - q;
+          break;
+        }
+      }
+    }
     const auto r = rg->right(out.at(i));
     if (!r || r->id() != out.at(i + 1).id()) {
       continue;  // not a lane change to the right
@@ -164,7 +175,7 @@ lanelet::ConstLanelets DefaultPlanner::nero_early_right_changes(
     // par[m]: the right-lane lanelet beside out[i - m]; par[0] = out[i + 1] (the one the change goes to)
     lanelet::ConstLanelets par{out.at(i + 1)};
     size_t best_m = 0;
-    for (size_t m = 1; m <= i; ++m) {
+    for (size_t m = 1; m <= m_max; ++m) {
       std::optional<lanelet::ConstLanelet> pred;
       for (const auto & p : rg->previous(par.back())) {
         if (tr->canPass(p) && nero_parallel(out.at(i - m), p)) {
@@ -408,6 +419,74 @@ void DefaultPlanner::nero_keep_right_lanes(RouteSections & sections, double d0, 
         }
       }
       cur = prev;
+    }
+  }
+  // NERO_KEEP_RIGHT_GAP=<m> (lcturn 2026-11-29, QUEUE KRLANES-1129, capture 29 Nov 17:56 / #16 "big issie fix"): between two
+  // manoeuvres that both need the inner lane, closer than <m> metres of route, keep right does not move the preferred lane off
+  // the route's own inner lane. 29 Nov: U-turn 1166468 lands in the left lane 2097433 and U-turn 2124583 leaves from the left
+  // lane 2097451 407 m later along the same lane (2097433 -> 36 -> 39 -> 42 -> 45 -> 48 -> 51, no lane change in the route);
+  // keep right made the right lane 2097435 preferred after the landing and only the last 140 m (the commit zone, 60 + 40 x 2)
+  // the left lane again: up to two changes right and two back left in 407 m of a road with a 21 m junction piece every 45-106 m;
+  // the robot got only to the middle lane and its left change back (2097452 -> 2097451) was held 14 s, braked to 6 km/h and
+  // ended in a takeover 10 m before the U-turn. With the switch: for every anchor needing an inner lane, the route's original
+  // lanes are walked back from it while each continues the next without a lane change; if that walk reaches a left turn /
+  // U-turn piece (turn_direction left: the robot landed in this inner lane) within <m> metres, every section between them keeps
+  // the route's own lane. Farther apart, or when the robot entered the road any other way (straight, a right turn, the route
+  // start), keep right works as before. Unset / 0 = the car.
+  static const double kr_gap = [] {
+    const char * e = std::getenv("NERO_KEEP_RIGHT_GAP");
+    return (e != nullptr && *e != '\0') ? std::max(0.0, std::atof(e)) : 0.0;
+  }();
+  if (kr_gap > 0.0) {
+    for (const auto & [a, req] : anchors) {
+      if (req.second < 1 || a == 0) {
+        continue;
+      }
+      double dist = 0.0;
+      std::optional<size_t> landing;
+      for (size_t k = a; k > 0; --k) {
+        const auto prev = orig.at(k - 1);
+        if (!has(following_ids(prev), orig.at(k))) {
+          break;  // the route itself changes lanes here: not one lane from a landing
+        }
+        dist += lanelet::geometry::length2d(get(orig.at(k)));
+        if (dist >= kr_gap) {
+          break;
+        }
+        if (nero_turn(get(prev)) == "left") {
+          landing = k - 1;
+          break;
+        }
+      }
+      if (!landing) {
+        continue;
+      }
+      size_t kept = 0;
+      // from the landing section itself: its parallel outer piece (keep right's step A, e.g. 2123215 beside U-turn 1166468) would
+      // land the robot in the next lane and the change back would be needed again
+      for (size_t k = *landing; k <= a; ++k) {
+        if (pref.at(k) != orig.at(k)) {
+          pref.at(k) = orig.at(k);
+          ++kept;
+        }
+      }
+      // the parallel pieces step A added beside the landing piece (the outer U-turn 2123215 beside 1166468) leave the route: with
+      // both in its section the behaviour path took the outer one (sim 1129-203135) and landed in the next lane
+      size_t dropped = 0;
+      auto & lp = sections.at(*landing).primitives;
+      for (const auto & [piece, par] : added) {
+        if (piece != orig.at(*landing) || par == orig.at(*landing)) continue;  // a pair of another section
+        const auto it = std::find_if(lp.begin(), lp.end(), [&](const auto & pr) { return pr.id == par; });
+        if (it != lp.end()) {
+          lp.erase(it);
+          ++dropped;
+        }
+      }
+      RCLCPP_INFO(
+        node_->get_logger(),
+        "[NERO_KEEP_RIGHT_GAP] %ld (lands in an inner lane) to %ld (needs lane %zu from the right): %.0f m < %.0f m along one lane: "
+        "the route's own lane stays preferred (%zu sections kept, %zu parallel landing pieces dropped)",
+        orig.at(*landing), req.first, req.second, dist, kr_gap, kept, dropped);
     }
   }
   pref.back() = orig.back();  // the goal lane (NERO_KEEP_RIGHT already moved the goal right)
@@ -850,6 +929,20 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
   }
 
   lanelet::ConstLanelets all_route_lanelets;
+  // NERO_KEEP_RIGHT_EARLY_WP=1 (lcturn 2026-11-29, QUEUE LCSTAND-1129, capture 29 Nov 17:44 #11): the lanelet where the last leg
+  // starts (the lane holding the last intermediate checkpoint) is a barrier for NERO_KEEP_RIGHT_EARLY. The lane change module's
+  // give-up (NERO_LC_GIVEUP) re-routes through a waypoint straight on past the lane end it gave up at; NERO_KEEP_RIGHT_EARLY then
+  // moved the new route's right changes (2097466 -> 67 -> 68, due 172 m on) back to 2097460 -> 61 -> 62, i.e. onto the very
+  // piece the change was just given up on ("[NERO_KEEP_RIGHT_EARLY] the lane change right 2097466 -> 2097467 moved back to
+  // 2097460 -> 2097461"): lamp right again at once and, with the fallback one level deep, a waiting stop at 2097460's end ->
+  // the robot stood in the left lane with traffic passing on its right (takeover 17:44:56). With the switch a change is not
+  // moved back before the last checkpoint's lane. A route with no intermediate checkpoint (the bridge's goal) is unchanged.
+  // Unset = the car.
+  static const bool early_wp = [] {
+    const char * e = std::getenv("NERO_KEEP_RIGHT_EARLY_WP");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
+  lanelet::Id nero_barrier = lanelet::InvalId;
   for (std::size_t i = 1; i < checkpoints.size(); i++) {
     const auto start_check_point = checkpoints.at(i - 1);
     const auto goal_check_point = checkpoints.at(i);
@@ -857,6 +950,9 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
     if (!plan_between(start_check_point, goal_check_point, &path_lanelets)) {
       RCLCPP_WARN(logger, "Failed to plan route.");
       return route_msg;
+    }
+    if (early_wp && i >= 2 && i + 1 == checkpoints.size() && !path_lanelets.empty()) {
+      nero_barrier = path_lanelets.front().id();
     }
 
     for (const auto & lane : path_lanelets) {
@@ -866,10 +962,54 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
   }
   std::vector<std::pair<lanelet::Id, lanelet::Id>> nero_fallback;
   if (nero_keep_right_early_enabled()) {
-    all_route_lanelets = nero_early_right_changes(all_route_lanelets, &nero_fallback);
+    all_route_lanelets = nero_early_right_changes(all_route_lanelets, &nero_fallback, nero_barrier);
+    if (nero_barrier != lanelet::InvalId) {
+      RCLCPP_INFO(
+        logger, "[NERO_KEEP_RIGHT_EARLY_WP] no right change moved back before lane %ld (the last checkpoint's lane)",
+        nero_barrier);
+    }
   }
   route_handler_.setRouteLanelets(all_route_lanelets);
   route_sections = route_handler_.createMapSegments(all_route_lanelets);
+  // NERO_KEEP_RIGHT_EARLY_FB=1 (lcturn 2026-11-29, QUEUE LCSTAND-1129): the fallback below adds an inner lanelet only to the
+  // segment whose PREFERRED lane is its right-lane partner, i.e. one level deep. Two changes moved back (2097466 -> 67 -> 68 to
+  // 2097460 -> 61 -> 62) leave the junction section as [2097465] + 2097464 (the middle lane's piece, partner of the preferred
+  // 2097465) but never 2097463 (the left lane's piece, partner of 2097464, which is not preferred anywhere): the left lane
+  // 2097460 then leaves the route at its end, both changes become due in its 52 m and the change the design only "attempts
+  // early" is forced there (29 Nov 17:44 #11: waiting stop, stand in the left lane). With the switch every pair is applied to
+  // the segment that HOLDS its right-lane partner (preferred or not), repeated until nothing is added, so every inner lane of
+  // a moved chain stays in the route (non-preferred) up to the original change point. Unset = the car.
+  static const bool early_fb = [] {
+    const char * e = std::getenv("NERO_KEEP_RIGHT_EARLY_FB");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
+  if (early_fb) {
+    size_t added_fb = 0;
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (auto & seg : route_sections) {
+        for (const auto & [right_id, inner_id] : nero_fallback) {
+          const auto in_seg = [&](const lanelet::Id id) {
+            return std::any_of(
+              seg.primitives.begin(), seg.primitives.end(), [&](const auto & p) { return p.id == id; });
+          };
+          if (in_seg(right_id) && !in_seg(inner_id)) {
+            autoware_planning_msgs::msg::LaneletPrimitive p;
+            p.id = inner_id;
+            p.primitive_type = "lane";
+            seg.primitives.push_back(p);
+            grew = true;
+            ++added_fb;
+          }
+        }
+      }
+    }
+    if (added_fb > 0) {
+      RCLCPP_INFO(
+        logger, "[NERO_KEEP_RIGHT_EARLY_FB] %zu inner lanelets kept in the route as the way to the original change points",
+        added_fb);
+    }
+  }
   // the change is attempted right where it became possible: the segment where it starts prefers the right lane, and
   // the inner lanelets it was moved past stay in the route (non-preferred) as the way to the original change point
   for (auto & seg : route_sections) {

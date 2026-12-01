@@ -78,9 +78,11 @@ protected:
   // fallback: (right-lane lanelet, inner lanelet beside it) for every lanelet the change was moved past — the inner
   // ones are put back into the route as non-preferred lanes, so ego that cannot change early stays in the inner lane
   // and changes at the original place (the change is attempted early, not forced early)
+  // barrier (NERO_KEEP_RIGHT_EARLY_WP): no change is moved back before this lanelet (InvalId = no barrier)
   lanelet::ConstLanelets nero_early_right_changes(
     const lanelet::ConstLanelets & path,
-    std::vector<std::pair<lanelet::Id, lanelet::Id>> * fallback) const;
+    std::vector<std::pair<lanelet::Id, lanelet::Id>> * fallback,
+    const lanelet::Id barrier = lanelet::InvalId) const;
   // NERO_KEEP_RIGHT_LANES=<D0>,<D1>: every route section prefers its rightmost lane that continues the route; only within
   // D0 + D1 x (lane changes) metres before a place that needs an inner lane (a left turn / fork / the goal lane) the
   // route's own lane stays preferred. At a junction the right lane's parallel piece (same turn) is added to the route

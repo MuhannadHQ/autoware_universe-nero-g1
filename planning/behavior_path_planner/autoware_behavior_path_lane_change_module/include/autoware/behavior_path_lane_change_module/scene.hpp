@@ -112,6 +112,15 @@ public:
   bool nero_return_fits(double extra_lag, bool log) const;  // NERO_LC_ABORT_SMOOTH: the firm return after lag + extra_lag fits
   // NERO_LC_GIVEUP (scene.cpp): true while a held route change near the lane end is given up (ego carries on, re-route asked)
   bool nero_lc_giveup();
+  // lcturn 2026-11-29 C1 (src/nero_c1.cpp). Non-virtual: no layout change.
+  // NERO_LC_SIGHT_BESIDE=1: NERO_LC_SIGHT's lanes cut to the target lanelets that begin at or behind ego (+ the lanes leading in).
+  void nero_c1_sight_lanes(lanelet::ConstLanelets & tl) const;
+  // NERO_LC_SLOW_CHANGE: the plan of a route change behind the standing vehicles of the target lane (evaluated once a cycle);
+  // the waiting path's speed cap (false: none; v_w reached d_slow ahead braking at b, never more than b_max from ego's speed);
+  // the give-up gate: 0 = the car, 1 = such a change still fits: no give-up, 2 = it no longer fits: the give-up at any speed.
+  void nero_c1_update() const;
+  bool nero_c1_slow_cap(double & v_w, double & d_slow, double & b, double & b_max) const;
+  int nero_c1_giveup_gate() const;
   // NERO_LC_COMMIT_ROUTE=<walk>[,<recheck>] (lcearly 2026-11-24, scene.cpp): NERO_LC_COMMIT_ZONE decided from where ego's own
   // lane leaves the route (walked along the route from ego's lanelet), not from current_lanes.back(); recheck: a change still
   // waiting for approval is cancelled while the zone holds it. Non-virtual: no layout change.
