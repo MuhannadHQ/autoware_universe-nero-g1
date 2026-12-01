@@ -1542,7 +1542,10 @@ LaneChangePath nero_lazy_candidate_path(
   NERO_TAIL_LAP_BEGIN
   const double s_start = nero_arc_on(target_lanes, lc_start_pose).length;
   const double s_end = std::invoke([&]() {
-    const auto dist_from_lc_start = s_start + lane_changing_length + forward_path_length;
+    // NERO_LC_BUSY_SEARCH 2nd field (seg_lc_len > 0): the prepare segment's longest lane-changing length (>= this candidate's)
+    const double nero_seg_len = nero_tail_lazy::seg_lc_len();
+    const auto dist_from_lc_start =
+      s_start + (nero_seg_len > 0.0 ? std::max(nero_seg_len, lane_changing_length) : lane_changing_length) + forward_path_length;
     if (is_goal_in_route) {
       // the goal's arc coordinates on the target lanes: the same value for every candidate of the search (nero_arc_on:
       // getArcCoordinates once per position and lanes)

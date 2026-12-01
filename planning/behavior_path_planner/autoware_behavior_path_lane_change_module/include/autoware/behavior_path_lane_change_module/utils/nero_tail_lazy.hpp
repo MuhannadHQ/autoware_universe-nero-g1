@@ -46,6 +46,15 @@
 
 namespace autoware::behavior_path_planner::utils::lane_change::nero_tail_lazy
 {
+// NERO_LC_BUSY_SEARCH 2nd field (lclate-2 2026-11-30, scene.cpp): > 0 = the longest lane-changing length of the prepare segment being
+// searched: a lazy candidate's target-lane reference then ends at s_start + this + forward_path_length (the segment's longest) instead
+// of its own length, so the candidates of one segment share one centerline and one canon (as they do near the lane end, where the
+// lane end clamps every s_end alike). Set by the search for that segment only; -1 = the base.
+inline double & seg_lc_len()
+{
+  static thread_local double v = -1.0;
+  return v;
+}
 inline int mode()
 {
   static const int m = [] {

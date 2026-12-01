@@ -39,6 +39,7 @@
 #include <lanelet2_core/geometry/BoundingBox.h>
 #include <lanelet2_core/geometry/Lanelet.h>
 #include <lanelet2_core/geometry/Polygon.h>
+#include <lanelet2_routing/RoutingGraph.h>  // NERO_MISSION_UTURN_INNER
 #include <tf2/utils.h>
 
 #include <algorithm>
@@ -949,6 +950,103 @@ bool nero_plan_from_parking_lot(
 }
 }  // namespace
 
+namespace
+{
+// NERO_MISSION_UTURN_INNER=1 (lclate-2 2026-11-30; Ahmed in the lclate-2 terminal ~12:1x, watching S5 (29 Nov 19:37, the last U-turn
+// home, e40): "it should do the uturn form the left lane not use the middle lanelt to do that"). The map lets U-turn 2123447 be entered
+// from the middle lane's piece 2124014 (2096665 -> 2123439 -> 2128070 -> 2124014) and from the left lane's 2124012 (2096664 -> 2123438 ->
+// 2128071 -> 2124012); the shortest route takes the middle one (one lane change fewer), so the robot turned across the left lane. With
+// the switch a leg whose path enters a U-turn lanelet (turn_direction left, >= 150 deg heading change along it) from a piece whose
+// approach lane has a lane on its left, where another entry piece of the same U-turn comes from a lane with none on its left, is planned
+// again through that leftmost entry (the routing graph's shortest path via it, lane changes as the map allows them). No map change; the
+// lane changes it adds are the route's (commit zones, keep right, lane change module as for any change due). Unset / 0 = the car.
+bool nero_uturn_inner_enabled()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_MISSION_UTURN_INNER");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  return on;
+}
+double nero_heading_change_deg(const lanelet::ConstLanelet & ll)
+{
+  const auto c = ll.centerline2d();
+  if (c.size() < 2) return 0.0;
+  const double a0 = std::atan2(c[1].y() - c[0].y(), c[1].x() - c[0].x());
+  const double a1 = std::atan2(c[c.size() - 1].y() - c[c.size() - 2].y(), c[c.size() - 1].x() - c[c.size() - 2].x());
+  return std::abs(autoware_utils::normalize_radian(a1 - a0)) * 180.0 / M_PI;
+}
+bool nero_is_uturn(const lanelet::ConstLanelet & ll)
+{
+  return nero_turn(ll) == "left" && nero_heading_change_deg(ll) >= 150.0;
+}
+// an entry piece is "leftmost" when every lanelet leading into it has no lanelet on its left (lane change or adjacent)
+bool nero_leftmost_entry(const lanelet::routing::RoutingGraphConstPtr & rg, const lanelet::ConstLanelet & piece)
+{
+  const auto prev = rg->previous(piece);
+  if (prev.empty()) return !rg->left(piece) && !rg->adjacentLeft(piece);
+  return std::all_of(prev.begin(), prev.end(), [&](const auto & q) { return !rg->left(q) && !rg->adjacentLeft(q); }) &&
+         !rg->left(piece) && !rg->adjacentLeft(piece);
+}
+void nero_uturn_inner(
+  const lanelet::routing::RoutingGraphConstPtr & rg, lanelet::ConstLanelets & path, const rclcpp::Logger & logger)
+{
+  for (int pass = 0; pass < 4 && path.size() >= 3; ++pass) {
+    bool changed = false;
+    for (size_t k = 1; k < path.size(); ++k) {
+      const auto & u = path.at(k);
+      if (!nero_is_uturn(u)) continue;
+      const auto & p = path.at(k - 1);
+      if (nero_leftmost_entry(rg, p)) continue;
+      std::optional<lanelet::ConstLanelet> alt_entry;
+      for (const auto & q : rg->previous(u)) {
+        if (q.id() != p.id() && nero_leftmost_entry(rg, q)) {
+          alt_entry = q;
+          break;
+        }
+      }
+      if (!alt_entry) {
+        RCLCPP_INFO(
+          logger, "[NERO_MISSION_UTURN_INNER] U-turn %ld entered from %ld: no entry from a leftmost lane in the map, route kept", u.id(),
+          p.id());
+        continue;
+      }
+      const auto alt = rg->shortestPathVia(path.front(), {*alt_entry}, path.back(), 0, true);
+      if (!alt || alt->size() < 2) {
+        RCLCPP_WARN(
+          logger, "[NERO_MISSION_UTURN_INNER] U-turn %ld: no route via the leftmost entry %ld, route kept (entered from %ld)", u.id(),
+          alt_entry->id(), p.id());
+        continue;
+      }
+      lanelet::ConstLanelets np(alt->begin(), alt->end());
+      const bool through = [&] {
+        for (size_t i = 1; i < np.size(); ++i) {
+          if (np.at(i).id() == u.id() && np.at(i - 1).id() == alt_entry->id()) return true;
+        }
+        return false;
+      }();
+      if (!through) {
+        RCLCPP_WARN(
+          logger, "[NERO_MISSION_UTURN_INNER] U-turn %ld: the path via %ld does not take the U-turn from it, route kept", u.id(),
+          alt_entry->id());
+        continue;
+      }
+      std::stringstream ss;
+      for (const auto & l : np) ss << " " << l.id();
+      RCLCPP_INFO(
+        logger,
+        "[NERO_MISSION_UTURN_INNER] U-turn %ld (%.0f deg) entered from %ld (a lane on its left): planned again via the leftmost entry "
+        "%ld: %zu -> %zu lanelets:%s",
+        u.id(), nero_heading_change_deg(u), p.id(), alt_entry->id(), path.size(), np.size(), ss.str().c_str());
+      path = np;
+      changed = true;
+      break;
+    }
+    if (!changed) break;
+  }
+}
+}  // namespace
+
 PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
 {
   const auto logger = node_->get_logger();
@@ -1008,6 +1106,9 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
     if (!plan_between(start_check_point, goal_check_point, &path_lanelets)) {
       RCLCPP_WARN(logger, "Failed to plan route.");
       return route_msg;
+    }
+    if (nero_uturn_inner_enabled()) {
+      nero_uturn_inner(route_handler_.getRoutingGraphPtr(), path_lanelets, logger);  // NERO_MISSION_UTURN_INNER
     }
     if (early_wp && i >= 2 && i + 1 == checkpoints.size() && !path_lanelets.empty()) {
       nero_barrier = path_lanelets.front().id();

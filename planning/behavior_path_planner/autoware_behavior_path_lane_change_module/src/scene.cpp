@@ -100,6 +100,73 @@ std::unordered_map<const void *, NeroBusyPart> & nero_busy_part()
   static std::unordered_map<const void *, NeroBusyPart> m;
   return m;
 }
+// NERO_LC_BUSY_SEARCH=<rotate>,<share> (lclate-2 2026-11-30, QUEUE LCLATE-1129: the planner cost of the busy extension's early change).
+// Only in the busy extension's early part (ego farther from the lane end than the commit zone without the extension: the change was asked
+// early because the target lane is busy, and the robot has room). Measured (S5 long no831e, research timers): there every cycle ran the
+// same 20-candidate path-shifter search as near the lane end, at twice the cost per candidate, for ~5x as many cycles.
+//   <rotate> = 1: after a search that found no safe candidate, each cycle searches ONE prepare duration in turn (the others keep their
+//     UNSAFE verdict for that cycle); a safe find there -> the full search every cycle again (the approval still needs its
+//     NERO_LC_MIN_SAFE_CYCLES of safe cycles). It can only hold "unsafe" longer (by at most the number of prepare durations - 1 cycles),
+//     never hold "safe": every safe verdict comes from a search on this cycle's objects.
+//   <share> = 1: the lazy candidates of one prepare segment take one target-lane reference end (s_start + the segment's longest
+//     lane-changing length + forward_path_length) instead of one each, so they share one centerline and one tail canon (near the lane end
+//     the lane end already clamps them alike). Each candidate's points up to its cut are the same (the same map points, Akima reads 3 knots
+//     around); its target-lane tail ~300 m out runs on by at most the lane-changing length difference: the footprint-vs-target-bound test
+//     sees those extra knots too (only ever stricter).
+//   <every> = N >= 2 (with <rotate>): while rotating (the last search found no safe candidate), the search runs only every N-th cycle;
+//     the cycles between keep the last search's result as it was (UNSAFE, its forced candidate, its debug data). Every prepare duration
+//     is then tried within N x (number of durations) cycles; a safe find still switches back to the full search every cycle.
+//   <hold> = 1: while a hold that restarts the safe-cycle count applies (NERO_LC_BUSY_CLEAR's shift ahead; or, after a search that found
+//     a safe path, any of NERO_LC_YIELD_SEEN / NERO_LC_SIGHT / NERO_LC_MULTI_ROLL / the abort settle that set the count to 0: see
+//     updateLaneChangeStatus), the search runs only every 4th cycle; the cycles between keep the last result and report it as UNSAFE to the
+//     approval (count 0, never a held SAFE), while the holds' own state (NERO_LC_YIELD_SEEN's history, NERO_LC_SIGHT) is updated as after
+//     the last search. An approval can come at most 3 cycles later after such a hold releases; nothing else changes.
+// 0 / unset = the base.
+struct NeroBusySearch
+{
+  bool rotate{false};
+  bool share{false};
+  int every{1};
+  bool hold{false};
+};
+const NeroBusySearch & nero_busy_search()
+{
+  static const NeroBusySearch p = [] {
+    NeroBusySearch r;
+    int a = 0, b = 0, c = 1, d = 0;
+    if (const char * e = std::getenv("NERO_LC_BUSY_SEARCH")) std::sscanf(e, "%d,%d,%d,%d", &a, &b, &c, &d);
+    r.rotate = a > 0;
+    r.share = b > 0;
+    r.every = r.rotate ? std::clamp(c, 1, 5) : 1;
+    r.hold = d > 0;
+    if (r.rotate || r.share || r.hold) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_BUSY_SEARCH] rotate %d share %d every %d hold %d: in the busy extension's early part only", r.rotate ? 1 : 0,
+        r.share ? 1 : 0, r.every, r.hold ? 1 : 0);
+    }
+    return r;
+  }();
+  return p;
+}
+struct NeroBusyRot
+{
+  bool last_safe{true};  // the last search of this instance found a safe candidate (a new approach starts with a full search)
+  std::chrono::steady_clock::time_point when{};
+  size_t next{0};
+  uint64_t rot{0}, full{0}, held{0};
+  bool last_valid{false};  // <every>: the last search's "valid path" result, kept on the cycles between searches
+  int since{0};            // <every>: cycles since the last search
+  int hold_skip{0};        // <hold>: cycles skipped since the last search under a hold
+  uint64_t hold_skipped{0};
+  bool held_reset{false};  // <hold>: the last searched cycle found a safe path and a hold restarted the safe count (c.n == 0)
+  bool skipped_now{false};  // <hold>: this cycle's search was skipped (read by updateLaneChangeStatus)
+};
+std::unordered_map<const void *, NeroBusyRot> & nero_busy_rot()
+{
+  static std::unordered_map<const void *, NeroBusyRot> m;
+  return m;
+}
 // NERO_LC_BUSY_CLEAR first field <m>: the lookahead for an avoidance shift ahead (0 = off)
 double nero_busy_clear_m()
 {
@@ -114,6 +181,14 @@ double nero_busy_clear_m()
 // closing car behind is judged inside <s> s of its speed (NERO_LC_YIELD_SEEN's window, NERO_LC_WAIT_STEADY's lean start) instead of 3 s:
 // the request is released early BECAUSE a car came into the target lane, so that car must pass or show a yield first (lclate stress
 // "speed-up" 1130-062740: approved with f3fast 30 m behind at 6.0 m/s, it sped up to 11 m/s -> abort, peak 0.94 m). 0 / absent = off.
+// NERO_LC_BUSY_SEARCH: ego in the busy extension's early part (refreshed by the request / recheck calls within 0.5 s)
+bool nero_busy_early(const void * self)
+{
+  const auto it = nero_busy_part().find(self);
+  return it != nero_busy_part().end() &&
+         std::chrono::steady_clock::now() - it->second.when <= std::chrono::milliseconds(500) &&
+         it->second.to_end > it->second.base_zone;
+}
 double nero_busy_window_s(const void * self)
 {
   static const double win = [] {
@@ -1676,6 +1751,17 @@ void NormalLaneChange::updateLaneChangeStatus()
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   const auto [found_valid_path, found_safe_path] = getSafePath(status_.lane_change_path);
+  // NERO_LC_BUSY_SEARCH <hold>: on a cycle whose search was skipped after a safe-but-held search, the holds below keep their own state
+  // as after that search (nero_safe_or_held); the approval count still sees found_safe_path (false)
+  bool nero_bs_skipped = false;
+  bool nero_safe_or_held = found_safe_path;
+  if (nero_busy_search().hold) {
+    const auto it = nero_busy_rot().find(this);
+    if (it != nero_busy_rot().end() && it->second.skipped_now) {
+      nero_bs_skipped = true;
+      nero_safe_or_held = found_safe_path || it->second.last_safe;
+    }
+  }
   if (nero_queue_on()) {
     nero_queue_flush_candidates();  // NERO_LC_QUEUE: one candidate line per cycle
   }
@@ -1906,7 +1992,7 @@ void NormalLaneChange::updateLaneChangeStatus()
         }
       }
       // <stand release s>: standing with only the sight hold in the way for that long -> the module's own check decides
-      if (ss.lacking && found_safe_path && v_e < 0.3) {
+      if (ss.lacking && nero_safe_or_held && v_e < 0.3) {
         if (!ss.stand_since) ss.stand_since = now_s;
       } else {
         ss.stand_since.reset();
@@ -1921,12 +2007,12 @@ void NormalLaneChange::updateLaneChangeStatus()
             need, blocker.empty() ? "" : ", hidden by ", blocker.c_str());
         }
       }
-      if (nero_lc_debug_every("sight", 500) || (ss.lacking && found_safe_path && nero_lc_debug_every("sight_h", 250))) {
+      if (nero_lc_debug_every("sight", 500) || (ss.lacking && nero_safe_or_held && nero_lc_debug_every("sight_h", 250))) {
         RCLCPP_INFO(
           logger_, "[NERO_LC_SIGHT] %s view behind %.1f m %s need %.1f m (v_e %.1f, hidden car %.1f m/s)%s%s%s",
           direction_ == Direction::LEFT ? "L" : "R", view, ss.lacking ? "<" : ">=", need, v_e, v_h,
           blocker.empty() ? "" : ", hidden by ", blocker.c_str(),
-          ss.lacking && found_safe_path ? ": safe path held" : "");
+          ss.lacking && nero_safe_or_held ? ": safe path held" : "");
       }
     }
   }
@@ -1975,7 +2061,7 @@ void NormalLaneChange::updateLaneChangeStatus()
       return q;
     }();
     if (
-      ys.window > 0.0 && found_safe_path && common_data_ptr_ && common_data_ptr_->is_data_available() &&
+      ys.window > 0.0 && nero_safe_or_held && common_data_ptr_ && common_data_ptr_->is_data_available() &&
       common_data_ptr_->is_lanes_available() && !get_target_lanes().empty()) {
       struct Sample
       {
@@ -2103,6 +2189,10 @@ void NormalLaneChange::updateLaneChangeStatus()
          !nero_busy_clear_hold)
           ? c.n + 1
           : 0;
+  if (nero_busy_search().hold && !nero_bs_skipped) {
+    // NERO_LC_BUSY_SEARCH <hold>: a searched cycle that found a safe path but whose count a hold restarted
+    nero_busy_rot()[this].held_reset = found_safe_path && c.n == 0;
+  }
   status_.is_safe = found_safe_path && !nero_hold_for_passing && !nero_commit_wait && !nero_sight_hold &&
                     !nero_abort_settle && !nero_yield_hold && !nero_busy_clear_hold && c.n >= min_safe_cycles;
   status_.lane_change_path.path.header = getRouteHeader();
@@ -2117,6 +2207,42 @@ std::pair<bool, bool> NormalLaneChange::getSafePath(LaneChangePath & safe_path) 
     return {false, false};
   }
 
+  // NERO_LC_BUSY_SEARCH 4th field (see nero_busy_search): while NERO_LC_BUSY_CLEAR's hold applies (its own conditions: a LEFT change of
+  // the normal module asked by the busy extension, ego > 3 m beyond the base zone, the previous module's path shifted ahead), only every
+  // 4th cycle searches; the others report UNSAFE with the last search's forced candidate kept (the hold restarts the safe count anyway)
+  if (const auto & bs = nero_busy_search(); bs.hold && !isAbortState() && type_ == LaneChangeModuleType::NORMAL &&
+                                            direction_ == Direction::LEFT && nero_busy_clear_m() > 0.0) {
+    const auto bp = nero_busy_part().find(this);
+    if (
+      bp != nero_busy_part().end() &&
+      std::chrono::steady_clock::now() - bp->second.when < std::chrono::milliseconds(500) &&
+      bp->second.to_end > bp->second.base_zone + 3.0) {
+      double sh = 0.0, sa = 0.0, ov = 0.0, oa = 0.0;
+      auto & r = nero_busy_rot()[this];
+      r.skipped_now = false;
+      const bool fresh = std::chrono::steady_clock::now() - r.when <= std::chrono::milliseconds(500);
+      const bool held = nero_busy_shift_ahead(nero_busy_clear_m(), sh, sa, ov, oa) || (r.last_safe && r.held_reset);
+      if (held && fresh && r.hold_skip < 3) {
+        ++r.hold_skip;
+        ++r.hold_skipped;
+        r.skipped_now = true;
+        return {r.last_valid, false};
+      }
+      r.hold_skip = 0;
+    }
+  }
+  // NERO_LC_BUSY_SEARCH 3rd field (see nero_busy_search): in the busy extension's early part, while the waiting change rotates on an
+  // UNSAFE result, the cycles between every N-th keep that result as it is (safe_path = status_.lane_change_path untouched)
+  if (const auto & bs = nero_busy_search(); bs.rotate && bs.every > 1 && !isAbortState() && nero_busy_early(this)) {
+    auto & r = nero_busy_rot()[this];
+    const bool fresh = std::chrono::steady_clock::now() - r.when <= std::chrono::milliseconds(500);
+    if (!r.last_safe && fresh && r.since + 1 < bs.every) {
+      ++r.since;
+      ++r.held;
+      return {r.last_valid, false};
+    }
+    r.since = 0;
+  }
   LaneChangePaths valid_paths{};
   bool found_safe_path = get_lane_change_paths(valid_paths);
   // if no safe path is found and ego is stuck, try to find a path with a small margin
@@ -2129,6 +2255,7 @@ std::pair<bool, bool> NormalLaneChange::getSafePath(LaneChangePath & safe_path) 
     // NERO_LC_WAIT_FAST: the candidates moved into the debug list (the base copies every one of them), picked from there
     lane_change_debug_.valid_paths = std::move(valid_paths);
     const auto & vp = lane_change_debug_.valid_paths;
+    if (nero_busy_search().every > 1 || nero_busy_search().hold) nero_busy_rot()[this].last_valid = !vp.empty();  // NERO_LC_BUSY_SEARCH
     if (vp.empty()) {
       return {false, false};
     }
@@ -2136,6 +2263,7 @@ std::pair<bool, bool> NormalLaneChange::getSafePath(LaneChangePath & safe_path) 
     return {true, found_safe_path};
   }
   lane_change_debug_.valid_paths = valid_paths;
+  if (nero_busy_search().every > 1 || nero_busy_search().hold) nero_busy_rot()[this].last_valid = !valid_paths.empty();  // NERO_LC_BUSY_SEARCH
 
   if (valid_paths.empty()) {
     return {false, false};
@@ -2938,6 +3066,49 @@ bool NormalLaneChange::nero_commit_zone_holds(const char * where)
     }
     for (const auto & o : filtered_objects_.target_lane_leading.moving) {
       if (spd(o) > 2.0 && std::abs(o.dist_from_ego) < 40.0 && in_target(o)) busy = true;
+    }
+    // NERO_LC_BUSY_HOLD=<s> (lclate-2 2026-11-30, QUEUE LCLATE-1129): once the busy extension has had ego inside its longer zone on this
+    // approach (the early change could be asked), the target lane seen free (no moving car within 80 m behind / 40 m ahead) keeps the
+    // longer zone for <s> s after the last busy sighting: a gap opening in the busy lane no longer withdraws the waiting change (the zone
+    // falling back to the base one cancels it through NERO_LC_COMMIT_ROUTE's recheck) and leaves the robot to ask again at the base zone
+    // in the queue (S5 long no831e 1130-103259: safe from 203 m, held for static avoidance's return until 74.5 s, the lane read free at
+    // 75.4 s as 5472 went 40 m ahead -> withdrawn, asked again at 129 m, stand beside the queue). A lane never seen busy on the approach
+    // keeps the base zone (free lanes as before). Keyed by the lane where ego's lane leaves the route (the idle instance asks, the
+    // waiting one rechecks); a new approach (to_end grows by > 30 m) starts unlatched. 0 / unset = the base.
+    static const double busy_hold_s = [] {
+      double v = 0.0;
+      if (const char * e = std::getenv("NERO_LC_BUSY_HOLD")) v = std::atof(e);
+      return std::max(0.0, v);
+    }();
+    if (busy_hold_s > 0.0) {
+      struct BusyLatch
+      {
+        double to_end{-1.0};
+        bool armed{false};
+        std::chrono::steady_clock::time_point last_busy{};
+      };
+      static std::unordered_map<lanelet::Id, BusyLatch> latch;
+      auto & bl = latch[w.leave_id];
+      const auto now_bl = std::chrono::steady_clock::now();
+      if (bl.to_end >= 0.0 && to_end > bl.to_end + 30.0) bl = BusyLatch{};
+      bl.to_end = to_end;
+      if (busy) {
+        bl.last_busy = now_bl;
+        if (to_end <= zone + cz[2]) bl.armed = true;
+      } else if (
+        bl.armed && to_end > zone &&
+        std::chrono::duration<double>(now_bl - bl.last_busy).count() < busy_hold_s) {
+        busy = true;
+        static std::unordered_map<std::string, double> last_hold_log;
+        const double now_s = std::chrono::duration<double>(now_bl.time_since_epoch()).count();
+        double & lh = last_hold_log[where];
+        if (now_s - lh > 1.0) {
+          lh = now_s;
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_BUSY_HOLD] (%s) target lane free for %.1f s (< %.0f s) on a busy approach: zone kept at %.0f m (lane end in %.0f m)",
+            where, std::chrono::duration<double>(now_bl - bl.last_busy).count(), busy_hold_s, zone + cz[2], to_end);
+        }
+      }
     }
     if (busy) zone += cz[2];
   }
@@ -4431,8 +4602,15 @@ bool NormalLaneChange::get_lane_change_paths(LaneChangePaths & candidate_paths) 
       prepare_phase_metrics, target_objects, sorted_lane_ids, candidate_paths);
   }
 
-  return get_path_using_path_shifter(
+  const bool nero_found = get_path_using_path_shifter(
     prepare_phase_metrics, target_objects, sorted_lane_ids, candidate_paths);
+  if (nero_busy_search().rotate || nero_busy_search().hold) {
+    // NERO_LC_BUSY_SEARCH: what this search found decides whether the next early-part cycle rotates
+    auto & r = nero_busy_rot()[this];
+    r.last_safe = nero_found;
+    r.when = std::chrono::steady_clock::now();
+  }
+  return nero_found;
 }
 
 namespace
@@ -5069,7 +5247,33 @@ bool NormalLaneChange::get_path_using_path_shifter(
     nero_tl::maybe_print();
   }
 
-  for (const auto & prep_metric : prepare_metrics) {
+  // NERO_LC_BUSY_SEARCH (see nero_busy_search): in the busy extension's early part, after a search with no safe candidate, one prepare
+  // duration per cycle in turn
+  const auto & nero_bs = nero_busy_search();
+  const bool nero_bs_early = (nero_bs.rotate || nero_bs.share) && nero_busy_early(this);
+  std::vector<LaneChangePhaseMetrics> nero_bs_one;
+  if (nero_bs_early && nero_bs.rotate && prepare_metrics.size() > 1) {
+    auto & r = nero_busy_rot()[this];
+    const bool fresh = std::chrono::steady_clock::now() - r.when <= std::chrono::milliseconds(500);
+    if (!r.last_safe && fresh) {
+      const size_t k = r.next % prepare_metrics.size();
+      nero_bs_one.push_back(prepare_metrics[k]);
+      ++r.next;
+      ++r.rot;
+    } else {
+      ++r.full;
+    }
+    if (std::getenv("NERO_LC_DEBUG") != nullptr && nero_lc_debug_every(std::string("busy_search_") + (direction_ == Direction::LEFT ? "L" : "R"), 1000)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_BUSY_SEARCH] early part: %s (prepare %.1f s of %zu) | searches: rotating %lu full %lu | cycles held %lu, in the shift hold %lu",
+        nero_bs_one.empty() ? "full search" : "one prepare duration",
+        nero_bs_one.empty() ? -1.0 : nero_bs_one.front().duration, prepare_metrics.size(), static_cast<unsigned long>(r.rot),
+        static_cast<unsigned long>(r.full), static_cast<unsigned long>(r.held), static_cast<unsigned long>(r.hold_skipped));
+    }
+  }
+  const auto & nero_bs_metrics = nero_bs_one.empty() ? prepare_metrics : nero_bs_one;
+
+  for (const auto & prep_metric : nero_bs_metrics) {
     const auto debug_print = [&](const std::string & s) {
       RCLCPP_DEBUG(
         logger_, "%s | prep_time: %.5f | lon_acc: %.5f | prep_len: %.5f", s.c_str(),
@@ -5115,6 +5319,16 @@ bool NormalLaneChange::get_path_using_path_shifter(
     utils::lane_change::set_prepare_velocity(
       prepare_segment, common_data_ptr_->get_ego_speed(), prep_metric.velocity);
     if (lane_changing_metrics.empty()) ++nc.no_lc;
+    // NERO_LC_BUSY_SEARCH 2nd field: this segment's candidates share one target-lane reference end (reset at the end of the iteration)
+    struct NeroSegLenGuard
+    {
+      ~NeroSegLenGuard() { nero_tl::seg_lc_len() = -1.0; }
+    } nero_seg_len_guard;
+    if (nero_bs_early && nero_bs.share && nero_tail_mode == 1) {
+      double mx = -1.0;
+      for (const auto & m : lane_changing_metrics) mx = std::max(mx, m.length);
+      nero_tl::seg_lc_len() = mx;
+    }
 
     for (const auto & lc_metric : lane_changing_metrics) {
       if (stop_watch_.toc(__func__) >= lane_change_parameters_->time_limit) {
