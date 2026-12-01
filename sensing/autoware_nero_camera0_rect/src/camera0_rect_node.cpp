@@ -10,6 +10,9 @@
 // Differences from the Python node (by design): frames that are not wanted are decoded but never converted / rectified / copied; the
 // subscription callback only queues packets (the decoder runs on its own thread), so a slow frame never blocks the queue; a stats line
 // every 10 s gives the decode and rectify times and how late the published frames are (wall clock, receive -> publish).
+// [nero cpu1130] rect_gpu (default: env NERO_CAMERA0_RECT_GPU=1, else off): a UYVY ("yuv422") raw frame is converted and rectified by one
+// fused CUDA kernel (camera0_rect_gpu.cu), bit-identical to the cvtColor + remap CPU path (proven byte for byte on 120 real frames and
+// all 2^24 YUV values); ~1.2 ms CPU per frame instead of ~42 ms. Off, without CUDA at build time, or on any CUDA error: the CPU path.
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -19,6 +22,10 @@
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+
+#ifdef NERO_CAMERA0_RECT_HAVE_CUDA
+#include "camera0_rect_gpu.hpp"
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -31,6 +38,7 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -99,6 +107,8 @@ public:
     decoder_name_ = declare_parameter<std::string>("decoder", "hevc");
     decoder_threads_ = declare_parameter<int>("decoder_threads", 2);
     queue_max_ = declare_parameter<int>("queue_max", 60);
+    const char * gpu_env = std::getenv("NERO_CAMERA0_RECT_GPU");
+    const bool rect_gpu = declare_parameter<bool>("rect_gpu", gpu_env != nullptr && std::string(gpu_env) == "1");
 
     // the rectification maps: identical to the Python node (double rays -> float32 maps -> CV_16SC2)
     const double f_rect = (ow / 2.0) / std::tan(hfov * M_PI / 180.0 / 2.0);
@@ -123,6 +133,16 @@ public:
     ci_.k = {f_rect, 0.0, cxr, 0.0, f_rect, cyr, 0.0, 0.0, 1.0};
     ci_.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     ci_.p = {f_rect, 0.0, cxr, 0.0, 0.0, f_rect, cyr, 0.0, 0.0, 0.0, 1.0, 0.0};
+    if (rect_gpu) {
+#ifdef NERO_CAMERA0_RECT_HAVE_CUDA
+      std::string err;
+      gpu_ = Camera0RectGpu::create(
+        map1_.ptr<int16_t>(), map2_.ptr<uint16_t>(), ow, oh, in_w_, in_h_, err);   // convertMaps output is continuous
+      if (!gpu_) RCLCPP_WARN(get_logger(), "[NERO_CAMERA0] rect_gpu: no GPU rectification (%s), CPU path", err.c_str());
+#else
+      RCLCPP_WARN(get_logger(), "[NERO_CAMERA0] rect_gpu: built without CUDA, CPU path");
+#endif
+    }
 
     const auto qos = rclcpp::QoS(rclcpp::KeepLast(5)).best_effort();
     auto qos_in = rclcpp::QoS(rclcpp::KeepLast(30));
@@ -147,9 +167,9 @@ public:
     RCLCPP_INFO(
       get_logger(),
       "[NERO_CAMERA0] C++ node, mode %s (decoder %s, %d threads), fisheye f %.1f/%.1f c (%.1f, %.1f) k [%g, %g, %g, %g]; rectified %dx%d "
-      "hfov %.1f f %.1f; cycle %.3f s phase %s",
+      "hfov %.1f f %.1f; cycle %.3f s phase %s; rectify on %s",
       mode_.c_str(), decoder_name_.c_str(), decoder_threads_, fx, fy, cx, cy, k[0], k[1], k[2], k[3], ow, oh, hfov, f_rect, period_,
-      phase_ >= 0 ? std::to_string(phase_).c_str() : phase_topic.c_str());
+      phase_ >= 0 ? std::to_string(phase_).c_str() : phase_topic.c_str(), gpu_on() ? "GPU (UYVY)" : "CPU");
   }
 
   ~Camera0RectNode() override
@@ -222,9 +242,8 @@ private:
     return d <= half_;
   }
 
-  void publish(const cv::Mat & bgr, const builtin_interfaces::msg::Time & st, Clock::time_point recv)
+  std::unique_ptr<Image> new_out_msg(const builtin_interfaces::msg::Time & st)
   {
-    const auto t0 = Clock::now();
     auto msg = std::make_unique<Image>();
     msg->header.stamp = st;
     msg->header.frame_id = frame_id_;
@@ -234,8 +253,12 @@ private:
     msg->is_bigendian = 0;
     msg->step = ow_ * 3;
     msg->data.resize(static_cast<size_t>(oh_) * ow_ * 3);
-    cv::Mat out(oh_, ow_, CV_8UC3, msg->data.data(), msg->step);   // remap straight into the message buffer (no extra copy)
-    cv::remap(bgr, out, map1_, map2_, cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+    return msg;
+  }
+
+  void send_out(
+    std::unique_ptr<Image> msg, const builtin_interfaces::msg::Time & st, Clock::time_point recv, Clock::time_point t0, float gpu_ms = -1.f)
+  {
     auto ci = std::make_unique<CameraInfo>(ci_);
     ci->header.stamp = st;
     pub_img_->publish(std::move(msg));
@@ -245,8 +268,51 @@ private:
     stat_n_++;
     stat_rect_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
     lag_ms_.push_back(std::chrono::duration<double, std::milli>(t1 - recv).count());
+    if (gpu_ms >= 0.f) {
+      stat_gpu_n_++;
+      stat_gpu_ms_ += gpu_ms;
+    }
     maybe_log_stats_locked();
   }
+
+  void publish(const cv::Mat & bgr, const builtin_interfaces::msg::Time & st, Clock::time_point recv)
+  {
+    const auto t0 = Clock::now();
+    auto msg = new_out_msg(st);
+    cv::Mat out(oh_, ow_, CV_8UC3, msg->data.data(), msg->step);   // remap straight into the message buffer (no extra copy)
+    cv::remap(bgr, out, map1_, map2_, cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+    send_out(std::move(msg), st, recv, t0);
+  }
+
+  bool gpu_on() const
+  {
+#ifdef NERO_CAMERA0_RECT_HAVE_CUDA
+    return static_cast<bool>(gpu_);
+#else
+    return false;
+#endif
+  }
+
+#ifdef NERO_CAMERA0_RECT_HAVE_CUDA
+  // [nero cpu1130] UYVY raw frame -> rectified bgr8 on the GPU, straight into the message buffer. false: the caller takes the CPU path
+  // (and after a CUDA error the GPU is dropped for good, logged once)
+  bool publish_gpu_uyvy(const Image & m, Clock::time_point recv)
+  {
+    const size_t step = m.step ? m.step : static_cast<size_t>(m.width) * 2;
+    if (step < static_cast<size_t>(m.width) * 2 || m.data.size() < step * m.height) return false;
+    const auto t0 = Clock::now();
+    auto msg = new_out_msg(m.header.stamp);
+    float gpu_ms = 0.f;
+    std::string err;
+    if (!gpu_->rect_uyvy(m.data.data(), step, m.width, m.height, msg->data.data(), msg->step, &gpu_ms, err)) {
+      RCLCPP_ERROR(get_logger(), "[NERO_CAMERA0] GPU rectification failed (%s): CPU path from now on", err.c_str());
+      gpu_.reset();
+      return false;
+    }
+    send_out(std::move(msg), m.header.stamp, recv, t0, gpu_ms);
+    return true;
+  }
+#endif
 
   void maybe_log_stats_locked()
   {
@@ -256,18 +322,23 @@ private:
     const double p50 = lag_ms_.empty() ? 0.0 : lag_ms_[lag_ms_.size() / 2];
     const double mx = lag_ms_.empty() ? 0.0 : lag_ms_.back();
     const double ph = cur_phase();
+    const std::string gpu_txt =
+      stat_gpu_n_ > 0 ? ", GPU " + std::to_string(stat_gpu_n_) + " frames kernel " + std::to_string(stat_gpu_ms_ / stat_gpu_n_).substr(0, 5) + " ms"
+                      : std::string();
     RCLCPP_INFO(
       get_logger(),
       "[NERO_CAMERA0] %d frames in 10 s, rectify+publish %.1f ms, decode %.1f ms/frame (%d decoded), receive->publish p50 %.1f max %.1f ms, "
-      "queue max %zu, input period %.1f ms, lidar phase %s",
+      "queue max %zu, input period %.1f ms, lidar phase %s%s",
       stat_n_, stat_rect_ms_ / std::max(stat_n_, 1), stat_dec_ms_ / std::max(stat_dec_n_, 1), stat_dec_n_, p50, mx, stat_qmax_, in_period_ * 1e3,
-      ph < 0 ? "-" : (std::to_string(ph * 1e3).substr(0, 5) + " ms").c_str());
+      ph < 0 ? "-" : (std::to_string(ph * 1e3).substr(0, 5) + " ms").c_str(), gpu_txt.c_str());
     stat_t_ = now;
     stat_n_ = 0;
     stat_rect_ms_ = 0;
     stat_dec_ms_ = 0;
     stat_dec_n_ = 0;
     stat_qmax_ = 0;
+    stat_gpu_n_ = 0;
+    stat_gpu_ms_ = 0;
     lag_ms_.clear();
   }
 
@@ -277,6 +348,9 @@ private:
     if (!wanted(m->header.stamp)) return;
     const auto recv = Clock::now();
     const std::string enc = [&] { std::string e = m->encoding; std::transform(e.begin(), e.end(), e.begin(), ::tolower); return e; }();
+#ifdef NERO_CAMERA0_RECT_HAVE_CUDA
+    if (gpu_ && (enc == "yuv422" || enc == "uyvy") && publish_gpu_uyvy(*m, recv)) return;
+#endif
     auto * d = const_cast<uint8_t *>(m->data.data());
     cv::Mat bgr;
     if (enc == "bgr8") {
@@ -426,10 +500,13 @@ private:
   // stats
   std::mutex stat_mtx_;
   Clock::time_point stat_t_;
-  int stat_n_{0}, stat_dec_n_{0};
-  double stat_rect_ms_{0}, stat_dec_ms_{0};
+  int stat_n_{0}, stat_dec_n_{0}, stat_gpu_n_{0};
+  double stat_rect_ms_{0}, stat_dec_ms_{0}, stat_gpu_ms_{0};
   size_t stat_qmax_{0};
   std::vector<double> lag_ms_;
+#ifdef NERO_CAMERA0_RECT_HAVE_CUDA
+  std::unique_ptr<Camera0RectGpu> gpu_;
+#endif
 };
 
 }  // namespace autoware::nero_camera0_rect
