@@ -134,6 +134,7 @@ public:
   static const NeroCommitRouteParam & nero_commit_route_param();
   bool nero_commit_zone_holds(const char * where);
   bool nero_busy_shift_ahead(double lookahead, double & shift, double & shift_at, double & over, double & over_at) const;
+  bool nero_busy_shift_toward() const;  // NERO_LC_BUSY_TOWARD (lcfinish-3)
   bool nero_commit_zone_recheck();
   // NERO_LC_GAP_AHEAD (mainlane-7): a candidate check dropped a passer coming from behind within the last 0.5 s (a gap is planned). Non-virtual.
   bool nero_gap_picked() const;

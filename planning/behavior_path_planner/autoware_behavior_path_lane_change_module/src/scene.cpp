@@ -94,6 +94,7 @@ struct NeroBusyPart
   double to_end{0.0};
   double base_zone{0.0};
   std::chrono::steady_clock::time_point when{};
+  int n_due{0};  // NERO_LC_BUSY_TOWARD: lane changes still due from ego's lane (the commit zone's route walk)
 };
 std::unordered_map<const void *, NeroBusyPart> & nero_busy_part()
 {
@@ -1647,9 +1648,13 @@ std::unordered_map<std::string, NeroLeadBrakeHist> & nero_lead_brake_hist()
   return m;
 }
 // NERO_LC_LEAD_FOLLOW's view: the predicted stand of a braking target-lane leader (-1 = not braking / switch unset)
+}  // namespace
+bool nero_lead_queue_on();  // NERO_LC_LEAD_QUEUE (defined below)
+namespace
+{
 double nero_lead_brake_stop_from_ego(const std::string & uid)
 {
-  if (!nero_lead_brake_cfg().on) return -1.0;
+  if (!nero_lead_brake_cfg().on && !nero_lead_queue_on()) return -1.0;
   const auto & m = nero_lead_brake_hist();
   const auto it = m.find(uid);
   return (it != m.end() && it->second.braking) ? it->second.stop_from_ego : -1.0;
@@ -1727,12 +1732,339 @@ void nero_lead_brake_apply(ExtendedPredictedObjects & objs, const rclcpp::Logger
     }
   }
 }
+
+// NERO_LC_LEAD_QUEUE=<gap m>[,<t_h s>[,<lat m>[,<a_max m/s2>]]] (lcfinish-3 2026-12-01, QUEUE LCLEADBRAKE-1130; sim left r_a4k 1201-000803:
+// the change was approved behind k1 (8d7231, 8 m/s) BEFORE k1 began braking for the standing U-turn queue's tail d9b8a7 and aborted
+// 0.78 m out-and-back once it did; NERO_LC_LEAD_BRAKE needs >= 0.8 s of measured braking). The tail is visible before the onset is: with
+// the switch a moving target-lane vehicle AHEAD of the robot with a standing target-lane four-wheeler ahead of it on its own line (centres
+// within <lat> m (default 1.0) across both headings) whose rear is within its speed x <t_h> s (default 5.0) + 10 m of its front is
+// predicted braking (v^2 / 2d, at most <a_max>, default 3.0) to stand <gap> m (default 2.0) behind that car, and standing there after; its
+// predicted paths are re-placed as NERO_LC_LEAD_BRAKE does (only ever closer to the robot), and NERO_LC_LEAD_FOLLOW plans behind it as
+// standing at that place. A car NERO_LC_LEAD_BRAKE already measures braking keeps that prediction. Log `[NERO_LC_LEAD_QUEUE]`
+// (NERO_LC_DEBUG, once a second per car). Unset = the car.
+struct NeroLeadQueueCfg
+{
+  bool on{false};
+  double gap{2.0};
+  double t_h{5.0};
+  double lat{1.0};
+  double a_max{3.0};
+};
+const NeroLeadQueueCfg & nero_lead_queue_cfg()
+{
+  static const NeroLeadQueueCfg c = [] {
+    NeroLeadQueueCfg r;
+    if (const char * e = std::getenv("NERO_LC_LEAD_QUEUE")) {
+      double f[4] = {r.gap, r.t_h, r.lat, r.a_max};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3]);
+      if (n >= 1 && f[0] > 0.0) {
+        r.on = true;
+        r.gap = f[0];
+        if (n >= 2 && f[1] > 0.0) r.t_h = f[1];
+        if (n >= 3 && f[2] > 0.0) r.lat = f[2];
+        if (n >= 4 && f[3] > 0.0) r.a_max = f[3];
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_LEAD_QUEUE] on: a target-lane car ahead with a standing car on its line within its speed x %.1f s + 10 m is predicted "
+          "to stand %.1f m behind it (<= %.1f m/s2)",
+          r.t_h, r.gap, r.a_max);
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+}  // namespace
+bool nero_lead_queue_on() { return nero_lead_queue_cfg().on; }
+namespace
+{
+void nero_lead_queue_apply(
+  ExtendedPredictedObjects & moving, const ExtendedPredictedObjects & stopped, const rclcpp::Logger & logger)
+{
+  const auto & c = nero_lead_queue_cfg();
+  if (!c.on || stopped.empty()) return;
+  using L = autoware_perception_msgs::msg::ObjectClassification;
+  const auto four = [](const ExtendedPredictedObject & o) {
+    const auto lb = o.classification.label;
+    return lb == L::CAR || lb == L::TRUCK || lb == L::BUS || lb == L::TRAILER;
+  };
+  auto & hist = nero_lead_brake_hist();
+  if (hist.size() > 400) hist.clear();  // (NERO_LC_LEAD_BRAKE unset: nothing else forgets cars)
+  const bool measured_on = nero_lead_brake_cfg().on;
+  for (auto & o : moving) {
+    const std::string uid = autoware_utils::to_hex_string(o.uuid);
+    const double v = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
+    auto & h0 = hist[uid];
+    if (!measured_on) {  // this cycle's verdict only (NERO_LC_LEAD_BRAKE resets its own each cycle)
+      h0.braking = false;
+      h0.stop_from_ego = -1.0;
+    }
+    if (o.dist_from_ego <= 0.0 || v < 0.5 || !four(o)) continue;
+    if (measured_on && h0.braking) continue;  // NERO_LC_LEAD_BRAKE measured it braking this cycle
+    const double yaw = tf2::getYaw(o.initial_pose.orientation);
+    const double cy = std::cos(yaw), sy = std::sin(yaw);
+    const double front = 0.5 * o.shape.dimensions.x;
+    const double reach = v * c.t_h + 10.0;
+    const ExtendedPredictedObject * tail = nullptr;
+    double free_d = 1e9;
+    for (const auto & q : stopped) {
+      if (!four(q)) continue;
+      const double dx = q.initial_pose.position.x - o.initial_pose.position.x;
+      const double dy = q.initial_pose.position.y - o.initial_pose.position.y;
+      const double lon = dx * cy + dy * sy;
+      const double yaw_q = tf2::getYaw(q.initial_pose.orientation);
+      if (std::abs(-dx * sy + dy * cy) > c.lat || std::abs(-dx * std::sin(yaw_q) + dy * std::cos(yaw_q)) > c.lat) continue;
+      const double d = lon - front - 0.5 * q.shape.dimensions.x;  // its front to the standing car's rear
+      if (d < 0.0 || d > reach || d >= free_d) continue;
+      free_d = d;
+      tail = &q;
+    }
+    if (tail == nullptr) continue;
+    const double s_stop = std::max(0.0, free_d - c.gap);
+    const double a_use = s_stop > 0.05 ? std::min(c.a_max, std::max(0.3, v * v / (2.0 * s_stop))) : c.a_max;
+    const double t_stop = v / a_use;
+    const double s_end = std::min(s_stop, 0.5 * v * v / a_use);
+    for (auto & pp : o.predicted_paths) {
+      auto & path = pp.path;
+      if (path.size() < 2) continue;
+      std::vector<double> S(path.size(), 0.0);
+      for (size_t i = 1; i < path.size(); ++i) {
+        S[i] = S[i - 1] + std::hypot(
+                            path[i].pose.position.x - path[i - 1].pose.position.x,
+                            path[i].pose.position.y - path[i - 1].pose.position.y);
+      }
+      const auto orig = path;
+      size_t k = 0;
+      for (size_t i = 0; i < path.size(); ++i) {
+        const double t = std::min(std::max(0.0, static_cast<double>(orig[i].time)), t_stop);
+        const double s_t = std::min(std::min(v * t - 0.5 * a_use * t * t, s_end), S[i]);  // never further than its own prediction
+        while (k + 1 < S.size() && S[k + 1] < s_t) ++k;
+        Pose p = orig[k].pose;
+        if (k + 1 < S.size()) {
+          const double len = S[k + 1] - S[k];
+          const double r = len > 1e-6 ? std::clamp((s_t - S[k]) / len, 0.0, 1.0) : 0.0;
+          p.position.x += r * (orig[k + 1].pose.position.x - orig[k].pose.position.x);
+          p.position.y += r * (orig[k + 1].pose.position.y - orig[k].pose.position.y);
+          p.position.z += r * (orig[k + 1].pose.position.z - orig[k].pose.position.z);
+          if (r > 0.5) p.orientation = orig[k + 1].pose.orientation;
+        }
+        path[i].pose = p;
+        path[i].velocity = std::max(0.0, v - a_use * std::max(0.0, static_cast<double>(orig[i].time)));
+        path[i].poly = autoware_utils::to_polygon2d(p, o.shape);
+      }
+    }
+    auto & h = hist[uid];
+    h.braking = true;
+    h.a = a_use;
+    h.stop_from_ego = o.dist_from_ego + s_end;
+    if (nero_lc_debug_every("lead_queue_" + uid, 1000)) {
+      RCLCPP_INFO(
+        logger,
+        "[NERO_LC_LEAD_QUEUE] %s %.1f m ahead in the target lane at %.2f m/s: %s stands %.1f m ahead of its front on its line -> predicted "
+        "to stand %.1f m on (%.1f m from ego) braking %.2f m/s2",
+        uid.substr(0, 6).c_str(), o.dist_from_ego, v, autoware_utils::to_hex_string(tail->uuid).substr(0, 6).c_str(), free_d, s_end,
+        h.stop_from_ego, a_use);
+    }
+  }
+}
+
+// NERO_LC_REAR_ACCEL=<a_th m/s2>[,<dv_min m/s>[,<a_max m/s2>[,<t_acc s>[,<v_max m/s>]]]] (lcfinish-3 2026-12-01, QUEUE LCLATE-1129 #8; sim S5
+// 1130-234659 / 1201-002156 / 1201-002221, the three misses of lcfinish2_1201). The safety check, NERO_LC_R79's S_crit test and
+// NERO_LC_YIELD_SEEN judged a target-lane car BEHIND the robot at its current speed until it had >= 1 s of history: d31706, first
+// published 30 m behind at 2.7 m/s and speeding up at 2.2 m/s2 (to 9 m/s), was slower than the robot when the busy-lane early change was
+// approved 0.3-0.5 s after it appeared (R79: "pass S_crit ... RSS skipped"; in 002156 R79_YIELD even read its first sample's 5.6 m/s ->
+// 4.4 as "holds for the robot"); the change aborted 2 s later (an out-and-back). With the switch a target-lane vehicle behind the robot
+// (not in the robot's own lanes) whose measured speed rises at >= a_th m/s2 (least squares over its last 1.0 s, >= 0.3 s and 3 samples,
+// its first 0.2 s skipped: a new track's speed is still converging; the field row of d31706 itself reads 4.77 then 9.12 m/s) by >= dv_min
+// (default 0.5 m/s) is (1) predicted speeding up at its measured rate (at most a_max, default 2.5) for t_acc s (default 3.0) up to v_max
+// (default 13.9 m/s = 50 km/h) along its own predicted path (extended straight past its end), so the RSS judges where it will be;
+// (2) never let out of the RSS by NERO_LC_R79's S_crit test; (3) never a NERO_LC_R79_YIELD holder; (4) judged by NERO_LC_YIELD_SEEN on
+// the speed it reaches. The flag holds 1.0 s after the last rising reading. Only cars behind, only ever predicted closer to the robot.
+// Log `[NERO_LC_REAR_ACCEL]` (NERO_LC_DEBUG, once a second per car). Unset = the car.
+struct NeroRearAccelCfg
+{
+  bool on{false};
+  double a_th{0.8};
+  double dv_min{0.5};
+  double a_max{2.5};
+  double t_acc{3.0};
+  double v_max{13.9};
+  double young_s{0.5};  // 6th field: a car behind seen for less than this holds the approval (0 = off)
+};
+const NeroRearAccelCfg & nero_rear_accel_cfg()
+{
+  static const NeroRearAccelCfg c = [] {
+    NeroRearAccelCfg r;
+    if (const char * e = std::getenv("NERO_LC_REAR_ACCEL")) {
+      double f[6] = {r.a_th, r.dv_min, r.a_max, r.t_acc, r.v_max, r.young_s};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3], &f[4], &f[5]);
+      if (n >= 1 && f[0] > 0.0) {
+        r.on = true;
+        r.a_th = f[0];
+        if (n >= 2 && f[1] >= 0.0) r.dv_min = f[1];
+        if (n >= 3 && f[2] >= r.a_th) r.a_max = f[2];
+        if (n >= 4 && f[3] > 0.0) r.t_acc = f[3];
+        if (n >= 5 && f[4] > 0.0) r.v_max = f[4];
+        if (n >= 6 && f[5] >= 0.0) r.young_s = f[5];
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_REAR_ACCEL] on: a target-lane car behind speeding up >= %.2f m/s2 (+%.2f m/s) is predicted speeding up (<= %.1f m/s2, "
+          "%.1f s, <= %.1f m/s); R79 and the yield tests do not let it out",
+          r.a_th, r.dv_min, r.a_max, r.t_acc, r.v_max);
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+struct NeroRearAccelHist
+{
+  std::deque<std::array<double, 2>> h;  // steady clock time, measured speed
+  double first{0.0};                    // when this history (re)started
+  double a{0.0};                        // the measured rise while flagged
+  double flagged_until{-1.0};
+};
+std::unordered_map<std::string, NeroRearAccelHist> & nero_rear_accel_hist()
+{
+  static std::unordered_map<std::string, NeroRearAccelHist> m;
+  return m;
+}
+double nero_rear_accel_now_s()
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+// NERO_LC_REAR_ACCEL 6th field: how long this car's speed history has run (s); -1 = unknown / switch unset
+double nero_rear_accel_age(const std::string & uid)
+{
+  if (!nero_rear_accel_cfg().on) return -1.0;
+  const auto & m = nero_rear_accel_hist();
+  const auto it = m.find(uid);
+  if (it == m.end() || it->second.h.empty()) return -1.0;
+  return nero_rear_accel_now_s() - it->second.first;
+}
+// the measured rise (m/s2) of a target-lane car behind that NERO_LC_REAR_ACCEL flags as speeding up; 0 = not flagged / switch unset
+double nero_rear_accel_of(const std::string & uid)
+{
+  if (!nero_rear_accel_cfg().on) return 0.0;
+  const auto & m = nero_rear_accel_hist();
+  const auto it = m.find(uid);
+  if (it == m.end()) return 0.0;
+  return nero_rear_accel_now_s() <= it->second.flagged_until ? std::max(it->second.a, 1e-3) : 0.0;
+}
+
+namespace
+{
+void nero_rear_accel_apply(
+  ExtendedPredictedObjects & objs, const lanelet::ConstLanelets & current_lanes, const rclcpp::Logger & logger)
+{
+  const auto & c = nero_rear_accel_cfg();
+  if (!c.on) return;
+  const double now = nero_rear_accel_now_s();
+  auto & hist = nero_rear_accel_hist();
+  if (hist.size() > 200) {  // forget cars not seen for 5 s
+    for (auto it = hist.begin(); it != hist.end();) {
+      it = (it->second.h.empty() || now - it->second.h.back()[0] > 5.0) ? hist.erase(it) : std::next(it);
+    }
+  }
+  constexpr double win = 1.0, t_min = 0.3, skip = 0.2, latch = 1.0;
+  for (auto & o : objs) {
+    const std::string uid = autoware_utils::to_hex_string(o.uuid);
+    const double v = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
+    auto & h = hist[uid];
+    if (!h.h.empty() && (now - h.h.back()[0] > 0.5 || now < h.h.back()[0])) h.h.clear();  // a hole: start again
+    if (h.h.empty()) h.first = now;
+    if (h.h.empty() || now - h.h.back()[0] >= 0.09) h.h.push_back({now, v});
+    while (h.h.size() > 1 && now - h.h.front()[0] > win + 0.2) h.h.pop_front();
+    if (o.dist_from_ego >= 0.0) continue;  // behind the robot only
+    if (std::any_of(current_lanes.begin(), current_lanes.end(), [&](const auto & ll) {
+          return lanelet::utils::isInLanelet(o.initial_pose, ll);
+        })) {
+      continue;  // the robot's own follower
+    }
+    // least squares over the samples of the last <win> s, the history's first <skip> s left out
+    double n = 0.0, st = 0.0, sv = 0.0, stt = 0.0, stv = 0.0, t0 = 1e18, t1 = -1e18;
+    for (const auto & s : h.h) {
+      if (now - s[0] > win + 1e-6 || s[0] - h.first < skip - 1e-6) continue;
+      const double t = s[0] - now;
+      n += 1.0;
+      st += t;
+      sv += s[1];
+      stt += t * t;
+      stv += t * s[1];
+      t0 = std::min(t0, s[0]);
+      t1 = std::max(t1, s[0]);
+    }
+    bool rising = false;
+    double a = 0.0;
+    if (n >= 3.0 && t1 - t0 >= t_min) {
+      const double den = n * stt - st * st;
+      if (den > 1e-9) {
+        a = (n * stv - st * sv) / den;
+        rising = a >= c.a_th && a * (t1 - t0) >= c.dv_min;
+      }
+    }
+    if (rising) {
+      h.a = a;
+      h.flagged_until = now + latch;
+    }
+    if (now > h.flagged_until) continue;
+    const double a_use = std::min(std::max(h.a, c.a_th), c.a_max);
+    const double v_cap = std::max(v, std::min(v + a_use * c.t_acc, c.v_max));
+    const double t_cap = (v_cap - v) / a_use;
+    const auto s_of = [&](const double t) {
+      const double ta = std::min(t, t_cap);
+      return v * ta + 0.5 * a_use * ta * ta + v_cap * std::max(0.0, t - t_cap);
+    };
+    for (auto & pp : o.predicted_paths) {
+      auto & path = pp.path;
+      if (path.size() < 2) continue;
+      std::vector<double> S(path.size(), 0.0);
+      for (size_t i = 1; i < path.size(); ++i) {
+        S[i] = S[i - 1] + std::hypot(
+                            path[i].pose.position.x - path[i - 1].pose.position.x,
+                            path[i].pose.position.y - path[i - 1].pose.position.y);
+      }
+      const auto orig = path;
+      size_t k = 0;
+      for (size_t i = 0; i < path.size(); ++i) {
+        const double t = std::max(0.0, static_cast<double>(orig[i].time));
+        const double s = std::max(s_of(t), S[i]);  // never behind the path's own (constant-speed) place
+        while (k + 2 < S.size() && S[k + 1] < s) ++k;
+        Pose p = orig[k].pose;
+        const double len = S[k + 1] - S[k];
+        const double r = len > 1e-6 ? std::max(0.0, (s - S[k]) / len) : 0.0;  // past the path's end: straight on
+        p.position.x += r * (orig[k + 1].pose.position.x - orig[k].pose.position.x);
+        p.position.y += r * (orig[k + 1].pose.position.y - orig[k].pose.position.y);
+        p.position.z += std::min(r, 1.0) * (orig[k + 1].pose.position.z - orig[k].pose.position.z);
+        if (r > 0.5) p.orientation = orig[k + 1].pose.orientation;
+        path[i].pose = p;
+        path[i].velocity = std::min(v_cap, v + a_use * t);
+        path[i].poly = autoware_utils::to_polygon2d(p, o.shape);
+      }
+    }
+    if (nero_lc_debug_every("rear_accel_" + uid, 1000)) {
+      RCLCPP_INFO(
+        logger,
+        "[NERO_LC_REAR_ACCEL] %s %.1f m behind in the target lane at %.2f m/s speeding up %.2f m/s2 (%s): predicted to reach %.1f m/s in "
+        "%.1f s",
+        uid.substr(0, 6).c_str(), -o.dist_from_ego, v, h.a, rising ? "measured now" : "held", v_cap, t_cap);
+    }
+  }
+}
 }  // namespace
 
 void NormalLaneChange::update_filtered_objects()
 {
   filtered_objects_ = filter_objects();
   nero_lead_brake_apply(filtered_objects_.target_lane_leading.moving, logger_);  // NERO_LC_LEAD_BRAKE (unset: nothing)
+  nero_lead_queue_apply(  // NERO_LC_LEAD_QUEUE (unset: nothing)
+    filtered_objects_.target_lane_leading.moving, filtered_objects_.target_lane_leading.stopped, logger_);
+  // NERO_LC_REAR_ACCEL (unset: nothing)
+  if (nero_rear_accel_cfg().on && common_data_ptr_ && common_data_ptr_->is_lanes_available()) {
+    nero_rear_accel_apply(filtered_objects_.target_lane_trailing, get_current_lanes(), logger_);
+  }
 }
 
 // NERO_LC_ABORT_SMOOTH=<a_lat max m/s2>,<j_lat max m/s3>,<t min s>,<t max s>,<settle s> (izlanechange-3, 2026-11-23; Ahmed
@@ -2467,7 +2799,11 @@ void NormalLaneChange::updateLaneChangeStatus()
         }
         double a = 0.0;  // slowing (> 0) / speeding up (< 0) over <hist> s
         if (old != nullptr) a = (old->v - v) / std::max(t_now - old->t, 1e-3);
-        const bool speeding = ys.accel > 0.0 && old != nullptr && -a >= ys.accel;
+        bool speeding = ys.accel > 0.0 && old != nullptr && -a >= ys.accel;
+        if (const double ra = nero_rear_accel_of(autoware_utils::to_hex_string(obj.uuid)); ra > 0.0 && !speeding) {
+          speeding = true;  // NERO_LC_REAR_ACCEL: measured speeding up on a shorter history; judged on the speed it reaches
+          a = -ra;
+        }
         const double v_j = speeding ? v + std::min(-a, 3.0) * ys.window : v;  // the speed it is judged on
         const double win = std::max(ys.window, nero_busy_window_s(this));  // NERO_LC_BUSY_CLEAR 2nd field (busy part)
         if (v_j < 1.0) continue;
@@ -2515,6 +2851,33 @@ void NormalLaneChange::updateLaneChangeStatus()
   // plan leaves the lane" verdict (a car behind in the target lane) then puts it back to waiting approval, its stop lands on the robot
   // and it is deleted with the failed change: obstacle_stop braked at -3.4 m/s2 half across the line (sim S5 1130-050914 35.4-37.4 s,
   // static avoidance shifting 1.60 m round 5823). Inside the base zone the change is the car's. Unset / 0 = the car.
+  // NERO_LC_REAR_ACCEL 6th field <young_s> (lcfinish-3 2026-12-01; sim S5 l2 1201-103359 / 104234: approved 0.3-0.5 s after d31706 was
+  // first published 30 m behind, before its speeding up could be measured -> abort at 21.3 s, 0.14 -> 0.82 m): a moving target-lane car
+  // behind the robot (not in its lanes, <= 60 m) whose speed history is younger than <young_s> holds the approval (the safe count
+  // restarts); its motion is judged once measured. Only holds, never approves.
+  bool nero_young_hold = false;
+  if (const auto & rc = nero_rear_accel_cfg(); rc.on && rc.young_s > 0.0 && found_safe_path && common_data_ptr_ &&
+                                                common_data_ptr_->is_lanes_available()) {
+    const auto & cl = get_current_lanes();
+    for (const auto & obj : filtered_objects_.target_lane_trailing) {
+      const double v = std::hypot(obj.initial_twist.linear.x, obj.initial_twist.linear.y);
+      if (v < 1.0 || obj.dist_from_ego >= 0.0 || obj.dist_from_ego < -60.0) continue;
+      if (std::any_of(cl.begin(), cl.end(), [&](const auto & ll) { return lanelet::utils::isInLanelet(obj.initial_pose, ll); })) {
+        continue;
+      }
+      const std::string uid = autoware_utils::to_hex_string(obj.uuid);
+      const double age = nero_rear_accel_age(uid);
+      if (age >= 0.0 && age < rc.young_s) {
+        nero_young_hold = true;
+        if (nero_lc_debug_every("rear_young", 500)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_REAR_ACCEL] safe path held: %s first seen %.2f s ago %.1f m behind at %.1f m/s (motion not measured yet)",
+            uid.substr(0, 6).c_str(), age, -obj.dist_from_ego, v);
+        }
+        break;
+      }
+    }
+  }
   bool nero_busy_clear_hold = false;
   {
     static const double busy_clear_m = [] {
@@ -2530,7 +2893,20 @@ void NormalLaneChange::updateLaneChangeStatus()
       common_data_ptr_->is_lanes_available() && !common_data_ptr_->lanes_ptr->current.empty()) {
       double over = 0.0, at = 0.0, shift = 0.0, shift_at = 0.0;
       nero_busy_shift_ahead(busy_clear_m, shift, shift_at, over, at);
-      if (over > 0.05 || std::abs(shift) > 0.3) {
+      const bool toward = (over > 0.05 || std::abs(shift) > 0.3) && nero_busy_shift_toward();  // NERO_LC_BUSY_TOWARD
+      if (toward) {
+        static double tl = 0.0;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now - tl > 1.0) {
+          tl = now;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_BUSY_TOWARD] safe path not held: the previous module's path is shifted %+.2f m %.1f m ahead toward the target "
+            "lane (body %.2f m over the left line at %.1f m), none away: the change's own checks decide (found safe %d)",
+            shift, shift_at, std::max(0.0, over), at, found_safe_path ? 1 : 0);
+        }
+      }
+      if ((over > 0.05 || std::abs(shift) > 0.3) && !toward) {
         nero_busy_clear_hold = true;
         static double bl = 0.0;
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2545,7 +2921,7 @@ void NormalLaneChange::updateLaneChangeStatus()
       }
     }
   }
-  c.n = (found_safe_path && !nero_hold_for_passing && !nero_sight_hold && !nero_abort_settle && !nero_yield_hold &&
+  c.n = (found_safe_path && !nero_hold_for_passing && !nero_sight_hold && !nero_abort_settle && !nero_yield_hold && !nero_young_hold &&
          !nero_busy_clear_hold)
           ? c.n + 1
           : 0;
@@ -2553,7 +2929,7 @@ void NormalLaneChange::updateLaneChangeStatus()
     // NERO_LC_BUSY_SEARCH <hold>: a searched cycle that found a safe path but whose count a hold restarted
     nero_busy_rot()[this].held_reset = found_safe_path && c.n == 0;
   }
-  status_.is_safe = found_safe_path && !nero_hold_for_passing && !nero_commit_wait && !nero_sight_hold &&
+  status_.is_safe = found_safe_path && !nero_hold_for_passing && !nero_commit_wait && !nero_sight_hold && !nero_young_hold &&
                     !nero_abort_settle && !nero_yield_hold && !nero_busy_clear_hold && c.n >= min_safe_cycles;
   status_.lane_change_path.path.header = getRouteHeader();
 }
@@ -2581,7 +2957,8 @@ std::pair<bool, bool> NormalLaneChange::getSafePath(LaneChangePath & safe_path) 
       auto & r = nero_busy_rot()[this];
       r.skipped_now = false;
       const bool fresh = std::chrono::steady_clock::now() - r.when <= std::chrono::milliseconds(500);
-      const bool held = nero_busy_shift_ahead(nero_busy_clear_m(), sh, sa, ov, oa) || (r.last_safe && r.held_reset);
+      const bool held = (nero_busy_shift_ahead(nero_busy_clear_m(), sh, sa, ov, oa) && !nero_busy_shift_toward()) ||
+                        (r.last_safe && r.held_reset);  // NERO_LC_BUSY_TOWARD: a toward shift searches every cycle
       if (held && fresh && r.hold_skip < 3) {
         ++r.hold_skip;
         ++r.hold_skipped;
@@ -3243,6 +3620,15 @@ bool NormalLaneChange::nero_busy_lamp_off() const
   return off;
 }
 
+namespace
+{
+std::unordered_map<const void *, std::array<double, 2>> & nero_busy_offs()
+{
+  static std::unordered_map<const void *, std::array<double, 2>> m;
+  return m;
+}
+}  // namespace
+
 // NERO_LC_BUSY_CLEAR (lclate 2026-11-30): within <lookahead> m ahead of ego, the largest offset of the previous module's path from the
 // current lane's centre (static avoidance's shift; + = left) and how far the body would be over the left line; true = a shift (> 0.3 m)
 // or the body over the line (> 0.05 m)
@@ -3275,6 +3661,7 @@ bool NormalLaneChange::nero_busy_shift_ahead(
   const auto & ego = common_data_ptr_->get_ego_pose().position;
   double along = 0.0, next_at = 0.0;
   bool ahead = false;
+  double off_lo = 0.0, off_hi = 0.0;  // NERO_LC_BUSY_TOWARD: the most right / left offset ahead
   for (size_t i = 0; i < pts.size(); ++i) {
     const auto & p = pts[i].point.pose.position;
     if (!ahead) {
@@ -3303,6 +3690,8 @@ bool NormalLaneChange::nero_busy_shift_ahead(
     }
     const double room_r = inside ? static_cast<double>(lanelet::geometry::distance2d(ll.rightBound2d(), pt)) : 0.0;
     const double off = inside ? 0.5 * (room_r - room) : 0.0;
+    off_lo = std::min(off_lo, off);
+    off_hi = std::max(off_hi, off);
     if (std::abs(off) > std::abs(shift)) {
       shift = off;
       shift_at = along;
@@ -3310,7 +3699,47 @@ bool NormalLaneChange::nero_busy_shift_ahead(
   }
   const bool res = over > 0.05 || std::abs(shift) > 0.3;
   memo[this] = Memo{t_now, shift, shift_at, over, over_at, res};
+  nero_busy_offs()[this] = {off_lo, off_hi};  // NERO_LC_BUSY_TOWARD
   return res;
+}
+
+// NERO_LC_BUSY_TOWARD=<min_toward m>[,<max_away m>] (lcfinish-3 2026-12-01, QUEUE LCLATE-1129 #8; sim S5 1201-102013 25.5-41.3 s and
+// lcfinish-2's three misses 26-41 s): NERO_LC_BUSY_CLEAR held the early (busy-lane) LEFT change for ~15 s while static avoidance shifted the
+// path up to +1.37 m TOWARD the target lane round the angle-parked row, with the target lane's gap clear by the module's own safety check
+// (`ACCEPT` every searched cycle 30.8-41.3 s); the gap closed meanwhile. With the switch that hold (and NERO_LC_BUSY_SEARCH's search skip
+// under it) does not apply while, within BUSY_CLEAR's look-ahead, the previous module's path is shifted >= <min_toward> m toward the target
+// lane and nowhere more than <max_away> m away from it: the change is approved only by the module's own checks (safety, sight, yield,
+// commit zone) as anywhere else, its prepare segment starts on static avoidance's shifted path. A shift AWAY from the target lane, or the
+// body over the line without a toward shift, holds as before. The lamp stays off during the shift until a change is approved (lclate's
+// rule unchanged). Log `[NERO_LC_BUSY_TOWARD]` once a second. Unset / 0 = the base (BUSY_CLEAR's hold for every shift).
+bool NormalLaneChange::nero_busy_shift_toward() const
+{
+  // 3rd field <min_due> (default 2; lcfinish-3 sim S5 copy map 1201-103834 / 104222 / 104318: released for the SECOND change too, the robot
+  // crossed into the far-left lane 172-197 m before the end (lcfinish-2: 89-99 m), met a parked outline there (?72919,41514) and
+  // obstacle_stop braked -3.4 to a stand): only a change with >= <min_due> changes still due from ego's lane is released (the first of
+  // two toward the U-turn); the last change keeps BUSY_CLEAR's hold.
+  static const std::array<double, 3> cfg = [] {
+    std::array<double, 3> p{-1.0, 0.2, 2.0};
+    if (const char * e = std::getenv("NERO_LC_BUSY_TOWARD")) std::sscanf(e, "%lf,%lf,%lf", &p[0], &p[1], &p[2]);
+    if (p[0] > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_BUSY_TOWARD] on: no busy-clear hold while the path ahead is shifted >= %.2f m toward the target lane (away <= %.2f m), "
+        "with >= %.0f changes due",
+        p[0], p[1], p[2]);
+    }
+    return p;
+  }();
+  if (cfg[0] <= 0.0 || type_ != LaneChangeModuleType::NORMAL || direction_ != Direction::LEFT) return false;
+  if (const auto bp = nero_busy_part().find(this); bp == nero_busy_part().end() || bp->second.n_due < static_cast<int>(cfg[2] + 0.5)) {
+    return false;
+  }
+  double sh = 0.0, sa = 0.0, ov = 0.0, oa = 0.0;
+  nero_busy_shift_ahead(nero_busy_clear_m(), sh, sa, ov, oa);
+  const auto it = nero_busy_offs().find(this);
+  if (it == nero_busy_offs().end()) return false;
+  const double lo = it->second[0], hi = it->second[1];
+  return hi >= cfg[0] && lo >= -cfg[1];
 }
 
 bool NormalLaneChange::nero_commit_zone_holds(const char * where)
@@ -3488,7 +3917,8 @@ bool NormalLaneChange::nero_commit_zone_holds(const char * where)
   }
   // NERO_LC_BUSY_CLEAR reads where ego is against the zone without the busy extension (refreshed by the request / recheck calls)
   nero_busy_part()[this] = {
-    to_end, cz[0] + cz[1] * static_cast<double>(w.n_due) + zone_free_add, std::chrono::steady_clock::now()};
+    to_end, cz[0] + cz[1] * static_cast<double>(w.n_due) + zone_free_add, std::chrono::steady_clock::now(),
+    static_cast<int>(w.n_due)};
   if (to_end <= zone) {
     return false;
   }
@@ -4759,7 +5189,8 @@ double NormalLaneChange::nero_lead_follow_cap(const double path_velocity, const 
       double v_o = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
       // NERO_LC_LEAD_BRAKE: a braking leader is planned behind as standing at its predicted stand (when that is within reach)
       const double stop_d =
-        nero_lead_brake_cfg().on ? nero_lead_brake_stop_from_ego(autoware_utils::to_hex_string(o.uuid)) : -1.0;
+        (nero_lead_brake_cfg().on || nero_lead_queue_on()) ? nero_lead_brake_stop_from_ego(autoware_utils::to_hex_string(o.uuid))
+                                                            : -1.0;
       if (stop_d >= 0.0 && stop_d <= reach) v_o = 0.0;
       if (v_o < v_min) {
         v_min = v_o;
@@ -9717,6 +10148,15 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       const bool holding_now = closing <= nero_yield[0] && gap_now >= nero_yield[4] && gap_now >= s_now;
       const bool new_hold = holding_now && v_max - v_r >= nero_yield[2];
       const bool kept = holding_now && st.held;
+      if ((new_hold || kept) && nero_rear_accel_of(uid) > 0.0) {  // NERO_LC_REAR_ACCEL: a car speeding up is not holding
+        if (nero_lc_debug_every("r79_ra_hold_" + uid.substr(0, 6), 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_REAR_ACCEL] %s is no holder: speeding up %.2f m/s2 (closing %.2f m/s over %.1f s, slowed %.1f m/s, gap %.1f m)",
+            uid.substr(0, 6).c_str(), nero_rear_accel_of(uid), closing, dt, v_max - v_r, gap_now);
+        }
+        st.held = false;
+        return false;
+      }
       if (new_hold || kept) {
         if (nero_lc_debug_every("r79_hold_" + uid.substr(0, 6), 1000)) {
           RCLCPP_INFO(
@@ -9784,6 +10224,14 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       if (v_r <= stopped_th || !utils::path_safety_checker::filter::is_vehicle(o.classification)) return false;
       const double obj_front = obj_front_of(o);
       if (obj_front > -vi.rear_overhang_m) return false;  // not fully behind the robot
+      if (nero_rear_accel_of(nero_cf_hex(o.uuid)) > 0.0) {  // NERO_LC_REAR_ACCEL: speeding up: left to the RSS (its prediction too)
+        if (nero_lc_debug_every("r79_rear_accel", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_REAR_ACCEL] %s speeds up behind (%.2f m/s2): not let out by R79, left to the RSS",
+            nero_cf_hex(o.uuid).substr(0, 6).c_str(), nero_rear_accel_of(nero_cf_hex(o.uuid)));
+        }
+        return false;
+      }
       if (held_now[&o]) return true;                      // measured hold, judged on the gap now (above)
       if (const auto * b = shielded(o)) {
         if (nero_lc_debug_every("r79_shield", 1000)) {
