@@ -365,6 +365,9 @@ private:
   std::vector<SceneModulePtr> candidate_module_ptrs_;
 
   ModuleUpdateInfo & debug_info_;
+  // NERO_BPP_ROOT_RESET_HOLD (ixfinish, QUEUE BSPASS-1130): set by runApprovedModules when a succeeded lane change reset the root
+  // lanelet in this propagateFull call (the slot's upstream reference path is still the old lane's)
+  bool nero_root_reset_{false};
 };
 
 class PlannerManager

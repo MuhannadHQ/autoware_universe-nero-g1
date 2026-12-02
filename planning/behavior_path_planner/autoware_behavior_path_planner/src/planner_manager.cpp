@@ -1327,8 +1327,10 @@ SlotOutput SubPlannerManager::runApprovedModules(
   if (std::any_of(approved_module_ptrs_.begin(), approved_module_ptrs_.end(), [](const auto & m) {
         return m->getCurrentStatus() == ModuleStatus::SUCCESS &&
                m->isCurrentRouteLaneletToBeReset();
-      }))
+      })) {
     resetCurrentRouteLanelet(data);
+    nero_root_reset_ = true;  // NERO_BPP_ROOT_RESET_HOLD
+  }
 
   // remove success module immediately.
   for (auto success_itr = std::find_if(
@@ -1364,6 +1366,18 @@ SlotOutput SubPlannerManager::propagateFull(
   auto output_path = previous_slot_output.valid_output;
 
   std::vector<SceneModulePtr> deleted_modules;
+  // NERO_BPP_ROOT_RESET_HOLD=1 (ixfinish 2026-12-01, QUEUE BSPASS-1130; sim kr_trip 1130-033009 / 042754): in the cycle where a lane
+  // change succeeds the root lanelet is reset to the new lane, but this slot's upstream path (previous_slot_output) is still the
+  // reference path built from the OLD lane at the top of the cycle. A candidate promoted in that same cycle (static avoidance, turned
+  // safe) is re-run by the next iteration on that stale path: the behaviour path and the trajectory sit 3.4 m in the lane just left for
+  // one cycle -> lane_departure_checker trajectory_deviation -> EMERGENCY_STOP 0.1 s, and obstacle_stop takes a car in the old lane as
+  // a stop (held 1 s). With the switch the candidate is not promoted in that cycle: its candidate output (planned on the lane change's
+  // last path) is returned, as for a module waiting approval, and it is promoted next cycle on the new root. Unset = upstream.
+  static const bool nero_root_reset_hold = [] {
+    const char * e = std::getenv("NERO_BPP_ROOT_RESET_HOLD");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
+  nero_root_reset_ = false;
   for (size_t itr_num = 0; itr_num < max_iteration_num; ++itr_num) {
     const auto approved_module_result = runApprovedModules(data, previous_slot_output.valid_output);
     const auto & approved_module_output = approved_module_result.valid_output;
@@ -1395,6 +1409,17 @@ SlotOutput SubPlannerManager::propagateFull(
 
     if (highest_priority_module->isWaitingApproval()) {
       // there is no need to launch new module
+      return SlotOutput{
+        candidate_module_output, isAnyCandidateExclusive(), is_failed_approved_slot,
+        is_waiting_approved_slot};
+    }
+
+    if (nero_root_reset_hold && nero_root_reset_) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("behavior_path_planner").get_child("planner_manager"),
+        "[NERO_BPP_ROOT_RESET_HOLD] %s stays a candidate this cycle: a lane change succeeded and reset the root lanelet, the "
+        "slot's reference path is still the old lane's",
+        highest_priority_module->name().c_str());
       return SlotOutput{
         candidate_module_output, isAnyCandidateExclusive(), is_failed_approved_slot,
         is_waiting_approved_slot};

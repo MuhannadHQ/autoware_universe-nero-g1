@@ -70,6 +70,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -135,6 +136,26 @@ const NeroBsVehParam & nero_veh_param()
     return p;
   }();
   return param;
+}
+
+// NERO_BS_AHEAD_SKIP=<margin_m> (ixfinish, QUEUE BSLEAD-1129; unset = the car): a vehicle whose rearmost corner is
+// more than margin_m ahead of the robot's front (along the approach lane) is not a blind-spot target of the vehicle
+// check: it is not in the robot's blind spot, the robot turns behind it (29 Nov C#5 19:29:27.87: a6b003 3.9 m ahead
+// 3.8 m left, making the same U-turn, taken UNSAFE); the obstacle modules keep it. Cars behind / beside: unchanged.
+std::optional<double> nero_bs_ahead_skip()
+{
+  static const std::optional<double> m = []() -> std::optional<double> {
+    const char * env = std::getenv("NERO_BS_AHEAD_SKIP");
+    if (!env || !*env) {
+      return std::nullopt;
+    }
+    try {
+      return std::stod(env);
+    } catch (...) {
+      return std::nullopt;
+    }
+  }();
+  return m;
 }
 
 bool nero_bs_debug()
@@ -824,6 +845,13 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
   // swings its nose left, which made a passer squeezing past it a 'follower': planning sim lp56366
   // v5_mid_dp2 contact); a follower is behind its rear
   double band_left = std::numeric_limits<double>::lowest();
+  // NERO_BS_AHEAD_SKIP: the robot's front along the approach (its frontmost footprint corner)
+  double band_front = std::numeric_limits<double>::lowest();
+  for (const size_t ci :
+       {vehicle_info_utils::VehicleInfo::FrontLeftIndex,
+        vehicle_info_utils::VehicleInfo::FrontRightIndex}) {
+    band_front = std::max(band_front, to_band(ego_fp[ci].x(), ego_fp[ci].y()).first);
+  }
   double band_rear = std::numeric_limits<double>::max();
   for (const size_t ci :
        {vehicle_info_utils::VehicleInfo::RearLeftIndex,
@@ -906,11 +934,13 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
       }
     }
     bool follower = false;
+    double obj_rear_past_front = std::numeric_limits<double>::lowest();  // NERO_BS_AHEAD_SKIP
     double band_clear = 0.0;     // its right side's clearance to the robot's straight band
     double squeeze_clear = 0.0;  // the same across the lane (squeezer test)
     {
       double min_y = std::numeric_limits<double>::max();
       double max_x = std::numeric_limits<double>::lowest();
+      double min_x = std::numeric_limits<double>::max();
       double min_lat = std::numeric_limits<double>::max();
       // the polygon is named: a range-for over to_polygon2d(...).outer() iterated a destroyed
       // temporary (garbage corners in some runs: a passer read as a squeezer / follower)
@@ -919,8 +949,10 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
         const auto [ox, oy] = to_band(c.x(), c.y());
         min_y = std::min(min_y, oy);
         max_x = std::max(max_x, ox);
+        min_x = std::min(min_x, ox);
         min_lat = std::min(min_lat, lane_lateral_at(geo.road_centerline, c.x(), c.y()));
       }
+      obj_rear_past_front = min_x - band_front;
       band_clear = min_y - band_left;
       squeeze_clear = min_lat - band_left_lane;
       // a car queued behind creeps (IXFOLLOW: 0.5-0.9 m/s); one coming fast into the robot's band
@@ -938,6 +970,16 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
     double o_in_best = 0.0;
     double o_out_best = 0.0;
     bool candidate = heading_ok && speed_ok && gap_ok && !follower && !yielded;
+    // NERO_BS_AHEAD_SKIP (BSLEAD-1129): wholly ahead of the robot's front = not in its blind spot
+    if (candidate && nero_bs_ahead_skip() && obj_rear_past_front > nero_bs_ahead_skip().value()) {
+      candidate = false;
+      RCLCPP_INFO_THROTTLE(
+        logger_, *clock_, 1000,
+        "[NERO_BS_AHEAD_SKIP] lane %ld obj %s %s v %.2f: its rear is %.1f m ahead of the robot's front "
+        "(> %.1f): not a blind-spot target",
+        lane_id_, oid.c_str(), label_name(label), v, obj_rear_past_front,
+        nero_bs_ahead_skip().value());
+    }
     if (candidate) {
       const auto ei = ego_interval_lazy();
       if (!ei) {
