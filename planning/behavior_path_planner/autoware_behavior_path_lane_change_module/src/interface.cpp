@@ -161,6 +161,18 @@ BehaviorModuleOutput LaneChangeInterface::plan()
   // due to planner manager implementation, it can be called in the IDLE state.
   // TODO(Azu, Quda): consider a proper fix.
   if (getCurrentStatus() == ModuleStatus::IDLE) {
+    // NERO_LC_LEAN_CARRY=<s>,1 (see scene.cpp): a re-created instance that carried the held lean outputs it from its first cycle
+    if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get());
+        nlc != nullptr && nlc->nero_lean_first_out()) {
+      static double last_log = -1.0e9;
+      const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (now - last_log > 0.5) {
+        last_log = now;
+        RCLCPP_INFO(getLogger(), "[NERO_LC_LEAN_CARRY] first (IDLE) cycle of the re-created %s: its waiting output with the carried lean",
+          name().c_str());
+      }
+      return planWaitingApproval();
+    }
     auto output = getPreviousModuleOutput();
     path_reference_ = std::make_shared<PathWithLaneId>(output.reference_path);
     return output;

@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -861,6 +862,30 @@ void SubPlannerManager::updateCandidateModules(
   sortByPriority(candidate_module_ptrs_);
 }
 
+namespace
+{
+bool neroIsRouteLaneChange(const std::string & name);
+bool neroIsStaticAvoidance(const std::string & name);
+// NERO_BPP_LEAN_CHAIN=1 (lc2check 2026-12-01, QUEUE LCLEANCONT-1201; sim S5 1201-222652 58.59 s, research log NERO_BPP_DEBUG_PM): a
+// lane change waiting with its held lean (NERO_LC_WAIT_STEADY=2) is a candidate; static avoidance requests a 0.10 m shift 48 m ahead
+// (its anchor re-plan) and, being of higher priority and not simultaneously executable as a candidate, is the only module run that
+// cycle: the waiting lane change is dropped and the cycle returns static avoidance's waiting output = the lane centre, 0.81 m from the
+// leaning robot (one cycle; the next cycle static avoidance is approved and the lane change re-created) -> the trajectory jumps 0.9 m and
+// back -> the velocity smoother brakes on its curvature without a factor (5.56 -> 2.78 m/s, -2.83). With the switch, in that cycle the
+// waiting lane change (an existing candidate) runs on static avoidance's waiting output, as it will once static avoidance is approved,
+// and its output is returned: static avoidance's path, its stop points and speeds, with the lane change's lean (kept inside its lane
+// line) and its own stop point on top. The lane change stays a candidate only while it keeps waiting; anything else (approved, failed,
+// succeeded, an exception) = stock (its output discarded, the candidate dropped). Unset = upstream.
+bool neroLeanChain()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_BPP_LEAN_CHAIN");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
+  return on;
+}
+}  // namespace
+
 std::pair<SceneModulePtr, BehaviorModuleOutput> SubPlannerManager::runRequestModules(
   const std::vector<SceneModulePtr> & request_modules, const std::shared_ptr<PlannerData> & data,
   const BehaviorModuleOutput & previous_module_output)
@@ -982,6 +1007,51 @@ std::pair<SceneModulePtr, BehaviorModuleOutput> SubPlannerManager::runRequestMod
   }();
   if (module_ptr == nullptr) {
     return std::make_pair(nullptr, BehaviorModuleOutput{});
+  }
+
+  // NERO_BPP_LEAN_CHAIN (see neroLeanChain): the waiting lane change displaced by static avoidance's waiting request runs on top of it
+  if (neroLeanChain() && module_ptr->isWaitingApproval() && neroIsStaticAvoidance(module_ptr->name())) {
+    SceneModulePtr lc_wait;
+    for (const auto & m : sorted_request_modules) {
+      if (
+        neroIsRouteLaneChange(m->name()) && m->isWaitingApproval() &&
+        std::find(executable_modules.begin(), executable_modules.end(), m) == executable_modules.end() &&
+        std::find(candidate_module_ptrs_.begin(), candidate_module_ptrs_.end(), m) != candidate_module_ptrs_.end() &&
+        getManager(m)->exist(m)) {
+        lc_wait = m;
+        break;
+      }
+    }
+    if (lc_wait) {
+      std::optional<BehaviorModuleOutput> chained;
+      try {
+        auto out = run(lc_wait, data, results.at(module_ptr->name()));
+        const auto st = lc_wait->getCurrentStatus();
+        if (lc_wait->isWaitingApproval() && st != ModuleStatus::FAILURE && st != ModuleStatus::SUCCESS && !out.path.points.empty()) {
+          chained = std::move(out);
+        }
+      } catch (const std::exception & e) {
+        RCLCPP_WARN(
+          rclcpp::get_logger("behavior_path_planner").get_child("planner_manager"),
+          "[NERO_BPP_LEAN_CHAIN] %s on %s threw (%s): stock", lc_wait->name().c_str(), module_ptr->name().c_str(), e.what());
+      }
+      static double last_log = -1.0e9;
+      const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (now - last_log > 0.5) {
+        last_log = now;
+        RCLCPP_INFO(
+          rclcpp::get_logger("behavior_path_planner").get_child("planner_manager"),
+          "[NERO_BPP_LEAN_CHAIN] %s waits for approval and displaces the waiting %s: %s",
+          module_ptr->name().c_str(), lc_wait->name().c_str(),
+          chained ? "the lane change ran on its output (kept as a candidate, its lean carried)"
+                  : "the lane change no longer waits after its run: stock (dropped)");
+      }
+      if (chained) {
+        executable_modules.push_back(lc_wait);  // kept as a candidate by updateCandidateModules
+        updateCandidateModules(executable_modules, module_ptr);
+        return std::make_pair(module_ptr, *chained);
+      }
+    }
   }
 
   /**

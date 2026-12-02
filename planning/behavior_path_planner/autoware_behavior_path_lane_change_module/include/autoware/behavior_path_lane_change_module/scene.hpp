@@ -138,6 +138,16 @@ public:
   bool nero_commit_zone_recheck();
   // NERO_LC_GAP_AHEAD (mainlane-7): a candidate check dropped a passer coming from behind within the last 0.5 s (a gap is planned). Non-virtual.
   bool nero_gap_picked() const;
+  // NERO_LC_LEAN_CARRY 2nd field = 1 (lc2check, LCLEANCONT-1201): this instance carried a held lean into its first cycles and holds it in
+  // this cycle's path (set by update_transient_data every cycle)
+  bool nero_lean_first_out() const;
+  // NERO_LC_APPROVE_CHECK (lc2check, LC2CHECK-1201): isApprovedPathSafe() run on the path about to be approved (status_.lane_change_path
+  // = the chosen candidate), its queue bookkeeping restored; true = unsafe, why = the first unsafe object (no data members: the
+  // avoidance_by_lane_change module derives from this class)
+  bool nero_approve_check_unsafe(std::string & why) const;
+  // NERO_LC_APPROVE_CHECK preview (Fable research/fable_lc2check): true = a moving car behind in the target lane fails both the approved
+  // form of R79's S_crit at the speed it can read within the next second and the abort RSS at the end of the change
+  bool nero_approve_preview_refuses(const LaneChangePath & path, std::string & why) const;
   double nero_pace_cap(double & s_leave, double & s_lc, double & v_lat) const;  // NERO_LC_GAP_AHEAD_PACE: speed cap up to the leave (-1 none)
   // streamjoin job: the car's rolling wait acts for this direction; this change starts from the robot standing at its
   // waiting stop with two or more changes due (NERO_LC_MULTI_STAND_*). Non-virtual.
