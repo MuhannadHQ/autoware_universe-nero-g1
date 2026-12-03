@@ -105,6 +105,33 @@ private:
   bool callback_sensor_points_main(
     sensor_msgs::msg::PointCloud2::ConstSharedPtr sensor_points_msg_in_sensor_frame);
 
+  // [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED: a second match seeded at a good RTK fix when
+  // the EKF-seeded match fails or disagrees with it (see ndt_scan_matcher_core.cpp)
+  struct NeroGnssFix
+  {
+    double x{0.0};
+    double y{0.0};
+    double z{0.0};
+    bool z_ok{false};
+    double track_yaw{
+      0.0};  // direction of travel from the fixes of the last 0.8-2 s (>= 1.5 m apart)
+    bool track_ok{false};
+  };
+  struct NeroReseedResult
+  {
+    pclomp::NdtResult ndt_result;
+    Eigen::Matrix4f seed;
+    double score{0.0};
+  };
+  void callback_nero_gnss_pose(
+    geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr gnss_pose_msg_ptr);
+  std::optional<NeroGnssFix> nero_gnss_at(const rclcpp::Time & target_time);
+  std::optional<NeroGnssFix> nero_gnss_position_at(const rclcpp::Time & target_time);
+  std::optional<NeroReseedResult> nero_try_gnss_reseed(
+    const rclcpp::Time & sensor_ros_time, const geometry_msgs::msg::Pose & guess_pose,
+    const pclomp::NdtResult & ekf_seeded_result, double ekf_seeded_score, bool ekf_seeded_converged,
+    double score_threshold);
+
   void service_trigger_node(
     const std_srvs::srv::SetBool::Request::SharedPtr req,
     std_srvs::srv::SetBool::Response::SharedPtr res);
@@ -211,6 +238,29 @@ private:
   std::optional<geometry_msgs::msg::Point> latest_ekf_position_ = std::nullopt;
 
   std::unique_ptr<autoware::localization_util::SmartPoseBuffer> regularization_pose_buffer_;
+
+  // [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED state
+  struct NeroReseedParam
+  {
+    bool enabled{false};
+    double horizontal_m{
+      2.0};                // EKF-seeded result this far from the fix horizontally -> x, y from RTK
+    double height_m{1.0};  // ... or this far in height -> z from RTK
+    double max_sigma_m{0.10};     // RTK horizontal sigma at most this (height: at most 2x)
+    double accept_margin_m{0.5};  // the RTK-seeded result must end within trigger + this of the fix
+    double reset_m{
+      1.0};  // an accepted result this far (horizontal) from the EKF guess resets the EKF
+  };
+  NeroReseedParam nero_reseed_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr nero_gnss_sub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr nero_ekf_reset_pub_;
+  std::mutex nero_gnss_mtx_;
+  std::deque<geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr> nero_gnss_buf_;
+  geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr
+    nero_latest_ekf_pose_;  // guarded by latest_ekf_position_mtx_
+  int nero_disagree_scans_{0};
+  std::optional<rclcpp::Time> nero_backoff_until_;
+  std::optional<rclcpp::Time> nero_last_reset_;
 
   std::atomic<bool> is_activated_;
   std::unique_ptr<DiagnosticsInterface> diagnostics_scan_points_;

@@ -128,6 +128,43 @@ NDTScanMatcher::NDTScanMatcher(const rclcpp::NodeOptions & options)
     std::bind(&NDTScanMatcher::callback_sensor_points, this, std::placeholders::_1),
     sensor_sub_opt);
 
+  // [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED=<horizontal_m>[,<height_m>[,<max_sigma_m>]]
+  // (unset = upstream; "2.0,1.0" = the tested values). On 29 Nov 18:07:48 the EKF-seeded match
+  // stayed on the lower of two map ground layers 2.2 m apart while the RTK fix (1 cm) was good; the
+  // pose was lost 14.6 m. With the switch, when the EKF-seeded result is more than horizontal_m
+  // (horizontally) or height_m (in height) from a good RTK fix, and either that match failed
+  // (iteration limit or score) or this held for 2 scans, the scan is matched once more from the EKF
+  // guess with the disagreeing part (x, y and/or z) taken from the fix. That result replaces the
+  // EKF-seeded one only if it converged, scores above the threshold, ends within the trigger + 0.5
+  // m of the fix, and - when the EKF-seeded match had converged - scores no lower and ends at least
+  // 0.3 m nearer the fix (a different optimum). If it moves the pose more than 1 m horizontally,
+  // the EKF is also reset to it (/initialpose3d, carried to the EKF's latest stamp by the EKF's own
+  // motion since the scan). A rejected try after a converged EKF-seeded match backs off 1 s. Input:
+  // the GNSS pose the regularization uses (/sensing/gnss/pose_with_covariance from gnss_poser).
+  if (const char * env = std::getenv("NERO_NDT_GNSS_RESEED")) {
+    double horizontal_m = 0.0;
+    double height_m = nero_reseed_.height_m;
+    double max_sigma_m = nero_reseed_.max_sigma_m;
+    const int n = std::sscanf(env, "%lf,%lf,%lf", &horizontal_m, &height_m, &max_sigma_m);
+    if (n >= 1 && horizontal_m > 0.0 && height_m > 0.0 && max_sigma_m > 0.0) {
+      nero_reseed_.enabled = true;
+      nero_reseed_.horizontal_m = horizontal_m;
+      nero_reseed_.height_m = height_m;
+      nero_reseed_.max_sigma_m = max_sigma_m;
+      nero_gnss_sub_ = this->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "regularization_pose_with_covariance", 10,
+        std::bind(&NDTScanMatcher::callback_nero_gnss_pose, this, std::placeholders::_1),
+        initial_pose_sub_opt);
+      nero_ekf_reset_pub_ =
+        this->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("/initialpose3d", 10);
+      RCLCPP_INFO(
+        get_logger(),
+        "[NERO_NDT_GNSS_RESEED] on: horizontal %.2f m, height %.2f m, RTK sigma <= %.2f m, EKF "
+        "reset above %.2f m",
+        horizontal_m, height_m, max_sigma_m, nero_reseed_.reset_m);
+    }
+  }
+
   // Only if regularization is enabled, subscribe to the regularization base pose
   if (param_.ndt_regularization_enable) {
     // NOTE: The reason that the regularization subscriber does not belong to the
@@ -287,7 +324,267 @@ void NDTScanMatcher::callback_initial_pose_main(
     // latest_ekf_position_ is also used by callback_timer, so it is necessary to acquire the lock
     std::lock_guard<std::mutex> lock(latest_ekf_position_mtx_);
     latest_ekf_position_ = initial_pose_msg_ptr->pose.pose.position;
+    nero_latest_ekf_pose_ = initial_pose_msg_ptr;  // [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED
   }
+}
+
+// [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED: keep the last 3 s of GNSS poses
+void NDTScanMatcher::callback_nero_gnss_pose(
+  geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr gnss_pose_msg_ptr)
+{
+  if (gnss_pose_msg_ptr->header.frame_id != param_.frame.map_frame) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(nero_gnss_mtx_);
+  const rclcpp::Time t = gnss_pose_msg_ptr->header.stamp;
+  if (!nero_gnss_buf_.empty() && t < rclcpp::Time(nero_gnss_buf_.back()->header.stamp)) {
+    nero_gnss_buf_.clear();  // time went back (replay restart)
+  }
+  nero_gnss_buf_.push_back(gnss_pose_msg_ptr);
+  while (!nero_gnss_buf_.empty() &&
+         (t - rclcpp::Time(nero_gnss_buf_.front()->header.stamp)).seconds() > 3.0) {
+    nero_gnss_buf_.pop_front();
+  }
+}
+
+// [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED: the RTK position at a scan stamp (interpolated
+// between fixes <= 0.5 s apart, extrapolated <= 0.3 s past the newest), only from fixes with
+// horizontal sigma <= max_sigma_m; height only if its sigma
+// <= 2 x max_sigma_m.
+std::optional<NDTScanMatcher::NeroGnssFix> NDTScanMatcher::nero_gnss_at(
+  const rclcpp::Time & target_time)
+{
+  auto fix = nero_gnss_position_at(target_time);
+  if (!fix) {
+    return fix;
+  }
+  // direction of travel: the newest good fix at or before the target vs one 0.8-2.0 s older, >= 1.5
+  // m apart
+  std::lock_guard<std::mutex> lock(nero_gnss_mtx_);
+  const double s2 = nero_reseed_.max_sigma_m * nero_reseed_.max_sigma_m;
+  geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr newest;
+  for (auto it = nero_gnss_buf_.rbegin(); it != nero_gnss_buf_.rend(); ++it) {
+    if (rclcpp::Time((*it)->header.stamp) <= target_time && (*it)->pose.covariance[0] <= s2) {
+      newest = *it;
+      break;
+    }
+  }
+  if (newest) {
+    for (const auto & m : nero_gnss_buf_) {
+      const double dt =
+        (rclcpp::Time(newest->header.stamp) - rclcpp::Time(m->header.stamp)).seconds();
+      if (dt > 2.0 || m->pose.covariance[0] > s2) {
+        continue;
+      }
+      if (dt < 0.8) {
+        break;
+      }
+      const double dx = newest->pose.pose.position.x - m->pose.pose.position.x;
+      const double dy = newest->pose.pose.position.y - m->pose.pose.position.y;
+      if (std::hypot(dx, dy) >= 1.5) {
+        fix->track_yaw = std::atan2(dy, dx);
+        fix->track_ok = true;
+      }
+      break;
+    }
+  }
+  return fix;
+}
+
+std::optional<NDTScanMatcher::NeroGnssFix> NDTScanMatcher::nero_gnss_position_at(
+  const rclcpp::Time & target_time)
+{
+  std::lock_guard<std::mutex> lock(nero_gnss_mtx_);
+  const double s2 = nero_reseed_.max_sigma_m * nero_reseed_.max_sigma_m;
+  const auto good = [&](const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr & m) {
+    return m->pose.covariance[0] <= s2 && m->pose.covariance[7] <= s2;
+  };
+  const auto z_good = [&](const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr & m) {
+    return m->pose.covariance[14] <= 4.0 * s2;
+  };
+  geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr
+    a;  // newest at or before the target
+  geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr a0;  // the one before a
+  geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr b;   // oldest after the target
+  for (const auto & m : nero_gnss_buf_) {
+    if (rclcpp::Time(m->header.stamp) <= target_time) {
+      a0 = a;
+      a = m;
+    } else {
+      b = m;
+      break;
+    }
+  }
+  const auto lerp = [](
+                      const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr & p,
+                      const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr & q,
+                      const double r, const bool z_ok) {
+    NeroGnssFix f;
+    f.x = p->pose.pose.position.x + r * (q->pose.pose.position.x - p->pose.pose.position.x);
+    f.y = p->pose.pose.position.y + r * (q->pose.pose.position.y - p->pose.pose.position.y);
+    f.z = p->pose.pose.position.z + r * (q->pose.pose.position.z - p->pose.pose.position.z);
+    f.z_ok = z_ok;
+    return f;
+  };
+  if (a && b && good(a) && good(b)) {
+    const double span = (rclcpp::Time(b->header.stamp) - rclcpp::Time(a->header.stamp)).seconds();
+    if (span > 0.0 && span <= 0.5) {
+      return lerp(
+        a, b, (target_time - rclcpp::Time(a->header.stamp)).seconds() / span,
+        z_good(a) && z_good(b));
+    }
+  }
+  if (a && a0 && good(a) && good(a0)) {
+    const double span = (rclcpp::Time(a->header.stamp) - rclcpp::Time(a0->header.stamp)).seconds();
+    const double ahead = (target_time - rclcpp::Time(a->header.stamp)).seconds();
+    if (span > 0.0 && span <= 0.5 && ahead <= 0.3) {
+      return lerp(a0, a, 1.0 + ahead / span, z_good(a) && z_good(a0));
+    }
+  }
+  return std::nullopt;
+}
+
+// [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED: decide, match from the RTK fix, accept or not,
+// reset the EKF if needed. Called with ndt_ptr_mtx_ held, after the EKF-seeded match of the scan
+// already in ndt_ptr_.
+std::optional<NDTScanMatcher::NeroReseedResult> NDTScanMatcher::nero_try_gnss_reseed(
+  const rclcpp::Time & sensor_ros_time, const geometry_msgs::msg::Pose & guess_pose,
+  const pclomp::NdtResult & ekf_seeded_result, const double ekf_seeded_score,
+  const bool ekf_seeded_converged, const double score_threshold)
+{
+  const auto fix = nero_gnss_at(sensor_ros_time);
+  if (!fix) {
+    nero_disagree_scans_ = 0;
+    diagnostics_scan_points_->add_key_value("nero_rtk_available", false);
+    return std::nullopt;
+  }
+  const geometry_msgs::msg::Pose ekf_pose = matrix4f_to_pose(ekf_seeded_result.pose);
+  const double dh = std::hypot(ekf_pose.position.x - fix->x, ekf_pose.position.y - fix->y);
+  const double dv = fix->z_ok ? std::abs(ekf_pose.position.z - fix->z) : 0.0;
+  diagnostics_scan_points_->add_key_value("nero_rtk_available", true);
+  diagnostics_scan_points_->add_key_value("nero_rtk_horizontal_m", dh);
+  diagnostics_scan_points_->add_key_value("nero_rtk_height_m", fix->z_ok ? dv : -1.0);
+  const bool far_h = dh > nero_reseed_.horizontal_m;
+  const bool far_v = dv > nero_reseed_.height_m;
+  nero_disagree_scans_ = (far_h || far_v) ? nero_disagree_scans_ + 1 : 0;
+  const bool fire = (far_h || far_v) && (!ekf_seeded_converged || nero_disagree_scans_ >= 2);
+  if (!fire || (nero_backoff_until_ && sensor_ros_time < *nero_backoff_until_)) {
+    return std::nullopt;
+  }
+
+  // match once more from the EKF guess, with the part that disagrees taken from the fix (the
+  // healthy horizontal offset to RTK is ~1 m at speed: map<->RTK offset + scan time lag; seeding x,
+  // y from RTK when only the height is wrong costs iterations)
+  Eigen::Matrix4f seed = pose_to_matrix4f(guess_pose);
+  if (far_h) {
+    seed(0, 3) = static_cast<float>(fix->x);
+    seed(1, 3) = static_cast<float>(fix->y);
+    // lost horizontally = dead reckoning, whose heading drifts too: head along the RTK track
+    // (reversed when the EKF heading points the other way: backing up)
+    if (fix->track_ok) {
+      const double guess_yaw = std::atan2(seed(1, 0), seed(0, 0));
+      double yaw = fix->track_yaw;
+      if (std::abs(std::remainder(yaw - guess_yaw, 2.0 * M_PI)) > M_PI / 2.0) {
+        yaw += M_PI;
+      }
+      const float d_yaw = static_cast<float>(std::remainder(yaw - guess_yaw, 2.0 * M_PI));
+      seed.block<3, 3>(0, 0) =
+        Eigen::AngleAxisf(d_yaw, Eigen::Vector3f::UnitZ()).toRotationMatrix() *
+        seed.block<3, 3>(0, 0);
+    }
+  }
+  if (far_v) {
+    seed(2, 3) = static_cast<float>(fix->z);
+  }
+  auto reseed_cloud = std::make_shared<pcl::PointCloud<PointSource>>();
+  ndt_ptr_->align(*reseed_cloud, seed);
+  NeroReseedResult out;
+  out.ndt_result = ndt_ptr_->getResult();
+  out.seed = seed;
+  out.score =
+    (param_.score_estimation.converged_param_type == ConvergedParamType::TRANSFORM_PROBABILITY)
+      ? out.ndt_result.transform_probability
+      : out.ndt_result.nearest_voxel_transformation_likelihood;
+  std::vector<geometry_msgs::msg::Pose> transformation_msg_array;
+  for (const auto & pose_matrix : out.ndt_result.transformation_array) {
+    transformation_msg_array.push_back(matrix4f_to_pose(pose_matrix));
+  }
+  const bool converged = (out.ndt_result.iteration_num < ndt_ptr_->getMaximumIterations() ||
+                          count_oscillation(transformation_msg_array) > 10) &&
+                         out.score > score_threshold;
+  const geometry_msgs::msg::Pose pose = matrix4f_to_pose(out.ndt_result.pose);
+  const double dh2 = std::hypot(pose.position.x - fix->x, pose.position.y - fix->y);
+  const double dv2 = fix->z_ok ? std::abs(pose.position.z - fix->z) : 0.0;
+  const bool near_fix = dh2 <= nero_reseed_.horizontal_m + nero_reseed_.accept_margin_m &&
+                        dv2 <= nero_reseed_.height_m + nero_reseed_.accept_margin_m;
+  // a converged EKF-seeded match is replaced only by a different optimum: at least 0.3 m nearer the
+  // fix and not lower scored
+  const bool better = !ekf_seeded_converged || (out.score >= ekf_seeded_score &&
+                                                std::hypot(dh2, dv2) <= std::hypot(dh, dv) - 0.3);
+  const double jump =
+    std::hypot(pose.position.x - guess_pose.position.x, pose.position.y - guess_pose.position.y);
+  const char * why = !converged  ? "not converged"
+                     : !near_fix ? "far from the fix"
+                     : !better   ? "not better"
+                                 : "";
+  RCLCPP_WARN(
+    get_logger(),
+    "[NERO_NDT_GNSS_RESEED] scan %.3f: EKF-seeded %s (score %.3f, it %d, %.2f m / height %.2f m "
+    "off RTK) -> RTK-seeded "
+    "score %.3f it %d, %.2f m / height %.2f m off RTK, %.2f m from the EKF guess: %s%s",
+    sensor_ros_time.seconds(), ekf_seeded_converged ? "converged" : "failed", ekf_seeded_score,
+    ekf_seeded_result.iteration_num, dh, dv, out.score, out.ndt_result.iteration_num, dh2, dv2,
+    jump, (converged && near_fix && better) ? "ACCEPTED" : "rejected, ", why);
+  diagnostics_scan_points_->add_key_value(
+    "nero_gnss_reseed", (converged && near_fix && better) ? 1 : -1);
+  if (!(converged && near_fix && better)) {
+    if (ekf_seeded_converged) {  // a healthy match the fix disagrees with: try again in 1 s, not
+                                 // every scan
+      nero_backoff_until_ = sensor_ros_time + rclcpp::Duration::from_seconds(1.0);
+    }
+    return std::nullopt;
+  }
+  nero_backoff_until_.reset();
+  nero_disagree_scans_ = 0;
+
+  // a horizontal jump the EKF would gate out: reset the EKF to the accepted pose, carried to the
+  // EKF's latest stamp by the EKF's own motion since the scan (the EKF is wrong in place, not in
+  // its short-term motion)
+  if (
+    jump > nero_reseed_.reset_m &&
+    (!nero_last_reset_ || (sensor_ros_time - *nero_last_reset_).seconds() > 3.0)) {
+    geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr latest;
+    {
+      std::lock_guard<std::mutex> lock(latest_ekf_position_mtx_);
+      latest = nero_latest_ekf_pose_;
+    }
+    const Eigen::Matrix4f to_latest =
+      latest ? Eigen::Matrix4f(
+                 pose_to_matrix4f(guess_pose).inverse() * pose_to_matrix4f(latest->pose.pose))
+             : Eigen::Matrix4f::Identity();
+    geometry_msgs::msg::PoseWithCovarianceStamped reset;
+    reset.header.frame_id = param_.frame.map_frame;
+    reset.header.stamp = latest ? rclcpp::Time(latest->header.stamp) : sensor_ros_time;
+    reset.pose.pose = matrix4f_to_pose(out.ndt_result.pose * to_latest);
+    reset.pose.covariance[0] = 0.04;     // x: 0.2 m
+    reset.pose.covariance[7] = 0.04;     // y
+    reset.pose.covariance[14] = 0.01;    // z
+    reset.pose.covariance[21] = 0.0003;  // roll
+    reset.pose.covariance[28] = 0.0003;  // pitch
+    reset.pose.covariance[35] = 0.0012;  // yaw: 2 deg
+    nero_ekf_reset_pub_->publish(reset);
+    initial_pose_buffer_->clear();
+    nero_last_reset_ = sensor_ros_time;
+    RCLCPP_WARN(
+      get_logger(),
+      "[NERO_NDT_GNSS_RESEED] EKF reset by %.2f m to (%.2f, %.2f) at %.3f (scan %.3f + %.3f s of "
+      "the EKF's own motion)",
+      jump, reset.pose.pose.position.x, reset.pose.pose.position.y,
+      rclcpp::Time(reset.header.stamp).seconds(), sensor_ros_time.seconds(),
+      (rclcpp::Time(reset.header.stamp) - sensor_ros_time).seconds());
+    diagnostics_scan_points_->add_key_value("nero_gnss_reseed", 2);
+  }
+  return out;
 }
 
 void NDTScanMatcher::callback_regularization_pose(
@@ -484,9 +781,10 @@ bool NDTScanMatcher::callback_sensor_points_main(
     pose_to_matrix4f(interpolation_result.interpolated_pose.pose.pose);
   auto output_cloud = std::make_shared<pcl::PointCloud<PointSource>>();
   ndt_ptr_->align(*output_cloud, initial_pose_matrix);
-  const pclomp::NdtResult ndt_result = ndt_ptr_->getResult();
+  pclomp::NdtResult ndt_result =
+    ndt_ptr_->getResult();  // [nero LOCLOST] not const: NERO_NDT_GNSS_RESEED may replace it
 
-  const geometry_msgs::msg::Pose result_pose_msg = matrix4f_to_pose(ndt_result.pose);
+  geometry_msgs::msg::Pose result_pose_msg = matrix4f_to_pose(ndt_result.pose);
   std::vector<geometry_msgs::msg::Pose> transformation_msg_array;
   for (const auto & pose_matrix : ndt_result.transformation_array) {
     geometry_msgs::msg::Pose pose_ros = matrix4f_to_pose(pose_matrix);
@@ -586,6 +884,32 @@ bool NDTScanMatcher::callback_sensor_points_main(
   // check is_converged
   bool is_converged = (is_ok_iteration_num || is_local_optimal_solution_oscillation) && is_ok_score;
 
+  // [nero 2026-12-03 LOCLOST] NERO_NDT_GNSS_RESEED: the RTK-seeded match replaces this one when it
+  // is accepted
+  Eigen::Matrix4f covariance_initial_pose_matrix = initial_pose_matrix;
+  if (nero_reseed_.enabled) {
+    const auto reseed = nero_try_gnss_reseed(
+      sensor_ros_time, interpolation_result.interpolated_pose.pose.pose, ndt_result, score,
+      is_converged, score_threshold);
+    if (reseed) {
+      ndt_result = reseed->ndt_result;
+      result_pose_msg = matrix4f_to_pose(ndt_result.pose);
+      transformation_msg_array.clear();
+      for (const auto & pose_matrix : ndt_result.transformation_array) {
+        transformation_msg_array.push_back(matrix4f_to_pose(pose_matrix));
+      }
+      score = reseed->score;
+      is_converged = true;
+      covariance_initial_pose_matrix = reseed->seed;
+      diagnostics_scan_points_->add_key_value("iteration_num", ndt_result.iteration_num);
+      diagnostics_scan_points_->add_key_value(
+        "transform_probability", ndt_result.transform_probability);
+      diagnostics_scan_points_->add_key_value(
+        "nearest_voxel_transformation_likelihood",
+        ndt_result.nearest_voxel_transformation_likelihood);
+    }
+  }
+
   // covariance estimation
   const Eigen::Quaterniond map_to_base_link_quat = Eigen::Quaterniond(
     result_pose_msg.orientation.w, result_pose_msg.orientation.x, result_pose_msg.orientation.y,
@@ -599,7 +923,7 @@ bool NDTScanMatcher::callback_sensor_points_main(
     param_.covariance.covariance_estimation.covariance_estimation_type !=
     CovarianceEstimationType::FIXED_VALUE) {
     const Eigen::Matrix2d estimated_covariance_2d =
-      estimate_covariance(ndt_result, initial_pose_matrix, sensor_ros_time);
+      estimate_covariance(ndt_result, covariance_initial_pose_matrix, sensor_ros_time);
     const Eigen::Matrix2d estimated_covariance_2d_scaled =
       estimated_covariance_2d * param_.covariance.covariance_estimation.scale_factor;
     const double default_cov_xx = param_.covariance.output_pose_covariance[0];
