@@ -87,10 +87,32 @@ public:
       gate_pub_ = create_publisher<std_msgs::msg::Header>("~/dust_gate", rclcpp::QoS(10));
     }
 
+    // [nero 2026-12-03 UNKOUTLINE-1203, unkshape] the bloom stage: off unless bloom.enabled (NERO_E1R_BLOOM); off = the
+    // component as before
+    BloomParams bp;
+    bp.enabled = declare_parameter<bool>("bloom.enabled", false);
+    bp.min_distance = declare_parameter<double>("bloom.min_distance", bp.min_distance);
+    bp.max_distance = declare_parameter<double>("bloom.max_distance", bp.max_distance);
+    bp.core_min_intensity = static_cast<int>(declare_parameter<int64_t>("bloom.core_min_intensity", bp.core_min_intensity));
+    bp.max_intensity = static_cast<int>(declare_parameter<int64_t>("bloom.max_intensity", bp.max_intensity));
+    bp.max_ratio = declare_parameter<double>("bloom.max_ratio", bp.max_ratio);
+    bp.azimuth_reach = declare_parameter<double>("bloom.azimuth_reach", bp.azimuth_reach);
+    bp.elevation_reach = declare_parameter<double>("bloom.elevation_reach", bp.elevation_reach);
+    bp.range_tol_abs = declare_parameter<double>("bloom.range_tol_abs", bp.range_tol_abs);
+    bp.range_tol_rel = declare_parameter<double>("bloom.range_tol_rel", bp.range_tol_rel);
+    bp.column_half_width = declare_parameter<double>("bloom.column_half_width", bp.column_half_width);
+    bp.column_min_z = declare_parameter<double>("bloom.column_min_z", bp.column_min_z);
+    bp.column_max_z = declare_parameter<double>("bloom.column_max_z", bp.column_max_z);
+    bp.column_max = static_cast<int>(declare_parameter<int64_t>("bloom.column_max", bp.column_max));
+    if (bp.enabled) bloom_ = std::make_unique<BloomParams>(bp);
+
     pub_ = create_publisher<PointCloud2>("output", rclcpp::SensorDataQoS().keep_last(5));
     if (publish_removed) {
       pub_removed_ =
         create_publisher<PointCloud2>("~/debug/removed/pointcloud", rclcpp::SensorDataQoS().keep_last(5));
+    }
+    if (publish_removed && bloom_) {
+      pub_bloom_ = create_publisher<PointCloud2>("~/debug/bloom/pointcloud", rclcpp::SensorDataQoS().keep_last(5));
     }
     sub_ = create_subscription<PointCloud2>(
       "input", rclcpp::SensorDataQoS().keep_last(5),
@@ -115,9 +137,63 @@ public:
           dp.gate_max_abs_y < 0.0 ? dp.max_abs_y : std::min(dp.gate_max_abs_y, dp.max_abs_y));
       }
     }
+    if (bloom_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "[NERO_E1R_BLOOM] bloom stage on: drop returns at %.1f-%.1f m, intensity <= %d and <= %.2f x a core (intensity >= %d) within %.3f rad "
+        "azimuth / %.3f rad elevation at its range (+-%.2f m + %.3f x range), unless their column (+-%.3f rad) holds > %d returns at that range "
+        "outside the core's rows between z %.2f and %.2f m",
+        bloom_->min_distance, bloom_->max_distance, bloom_->max_intensity, bloom_->max_ratio, bloom_->core_min_intensity,
+        bloom_->azimuth_reach, bloom_->elevation_reach, bloom_->range_tol_abs, bloom_->range_tol_rel, bloom_->column_half_width,
+        bloom_->column_max, bloom_->column_min_z, bloom_->column_max_z);
+    }
   }
 
 private:
+  // [nero 2026-12-03 unkshape] every output goes through here: without the bloom stage exactly the publish as before
+  void emit(const PointCloud2 & cloud)
+  {
+    if (!bloom_) {
+      pub_->publish(cloud);
+      return;
+    }
+    emit_bloom(cloud);
+  }
+  void emit(std::unique_ptr<PointCloud2> cloud)
+  {
+    if (!bloom_) {
+      pub_->publish(std::move(cloud));
+      return;
+    }
+    emit_bloom(*cloud);
+  }
+  void emit_bloom(const PointCloud2 & cloud)
+  {
+    BloomStats st;
+    const auto b0 = std::chrono::steady_clock::now();
+    const auto bloom = find_bloom(cloud, *bloom_, st);
+    const double bms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count();
+    bloom_ms_sum_ += bms;
+    bloom_ms_max_ = std::max(bloom_ms_max_, bms);
+    ++bloom_calls_;
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 10000, "[NERO_E1R_BLOOM] stage time: %zu frames, mean %.3f ms, max %.3f ms", bloom_calls_,
+      bloom_ms_sum_ / static_cast<double>(bloom_calls_), bloom_ms_max_);
+    const size_t n_bloom = bloom ? static_cast<size_t>(std::count(bloom->begin(), bloom->end(), true)) : 0;
+    if (n_bloom == 0) {
+      pub_->publish(cloud);
+      return;
+    }
+    pub_->publish(remove_points(cloud, *bloom));
+    if (pub_bloom_) pub_bloom_->publish(remove_points(cloud, *bloom, true));
+    bloom_dropped_ += n_bloom;
+    ++bloom_frames_;
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "[NERO_E1R_BLOOM] dropped %zu bloom returns beside %zu saturated returns (%zu in %zu frames so far)", n_bloom, st.cores,
+      bloom_dropped_, bloom_frames_);
+  }
+
   void on_cloud(const PointCloud2::ConstSharedPtr & msg)
   {
     const auto t0 = std::chrono::steady_clock::now();
@@ -126,16 +202,16 @@ private:
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 10000,
         "cloud lacks x/y/z/intensity/distance (float32 x/y/z/distance): passed through unchanged");
-      pub_->publish(*msg);
+      emit(*msg);
       return;
     }
     const size_t n_drop = static_cast<size_t>(std::count(drop->begin(), drop->end(), true));
     if (!dust_) {
       if (n_drop == 0) {
-        pub_->publish(*msg);
+        emit(*msg);
       } else {
         auto out = std::make_unique<PointCloud2>(remove_points(*msg, *drop));
-        pub_->publish(std::move(out));
+        emit(std::move(out));
         if (pub_removed_) pub_removed_->publish(remove_points(*msg, *drop, true));
         total_dropped_ += n_drop;
         ++frames_with_drops_;
@@ -153,12 +229,12 @@ private:
       if (gate_pub_ && st.gate_open) gate_pub_->publish(msg->header);
       if (n_dust == 0) {
         if (n_drop == 0) {
-          pub_->publish(*msg);
+          emit(*msg);
         } else {
-          pub_->publish(std::move(*kept_storage));
+          emit(std::move(*kept_storage));
         }
       } else {
-        pub_->publish(remove_points(kept, *dust));
+        emit(remove_points(kept, *dust));
         if (pub_removed_) pub_removed_->publish(remove_points(kept, *dust, true));
         dust_dropped_ += n_dust;
         ++dust_frames_;
@@ -189,6 +265,13 @@ private:
 
   Params params_;
   std::unique_ptr<DustStage> dust_;
+  std::unique_ptr<BloomParams> bloom_;
+  size_t bloom_dropped_{0};
+  size_t bloom_frames_{0};
+  size_t bloom_calls_{0};
+  double bloom_ms_sum_{0.0};
+  double bloom_ms_max_{0.0};
+  rclcpp::Publisher<PointCloud2>::SharedPtr pub_bloom_;
   size_t dust_dropped_{0};
   size_t dust_frames_{0};
   size_t total_dropped_{0};

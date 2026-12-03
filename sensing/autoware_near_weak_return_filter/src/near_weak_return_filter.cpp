@@ -700,6 +700,97 @@ std::optional<std::vector<bool>> DustStage::process(
   return dust;
 }
 
+std::optional<std::vector<bool>> find_bloom(const PointCloud2 & cloud, const BloomParams & params, BloomStats & stats)
+{
+  stats = BloomStats{};
+  const auto fz = field(cloud, "z");
+  const auto fi = field(cloud, "intensity");
+  const auto fd = field(cloud, "distance");
+  const auto fa = field(cloud, "azimuth");
+  const auto fe = field(cloud, "elevation");
+  if (!fz || !fi || !fd || !fa || !fe) return std::nullopt;
+  for (const auto & f : {*fz, *fd, *fa, *fe}) {
+    if (f.datatype != PointField::FLOAT32) return std::nullopt;
+  }
+  const size_t n = static_cast<size_t>(cloud.width) * cloud.height;
+  if (cloud.point_step == 0 || cloud.data.size() < n * cloud.point_step) return std::nullopt;
+  std::vector<bool> bloom(n, false);
+  if (n == 0 || params.azimuth_reach <= 0.0 || params.elevation_reach <= 0.0 || params.column_half_width <= 0.0)
+    return bloom;
+  struct R
+  {
+    float az, el, d, z;
+    double i;
+  };
+  // cores, candidates, and the column pool (returns in the column height band and range span)
+  std::vector<uint32_t> cores, cand, colp;
+  std::vector<R> r(n);
+  const double d_lo = params.min_distance, d_hi = params.max_distance;
+  const double tol_hi = params.range_tol_abs + params.range_tol_rel * (d_hi + 1.0);
+  for (size_t k = 0; k < n; ++k) {
+    const uint8_t * p = cloud.data.data() + k * cloud.point_step;
+    const auto inten = read_number(p, *fi);
+    R & q = r[k];
+    q.az = read_float(p, *fa);
+    q.el = read_float(p, *fe);
+    q.d = read_float(p, *fd);
+    q.z = read_float(p, *fz);
+    q.i = inten ? *inten : -1.0;
+    if (!inten || !std::isfinite(q.az) || !std::isfinite(q.el) || !std::isfinite(q.d) || !std::isfinite(q.z)) continue;
+    if (q.d >= d_lo && q.d <= d_hi + 1.0 && q.i >= params.core_min_intensity) cores.push_back(static_cast<uint32_t>(k));
+    if (q.d >= d_lo && q.d <= d_hi && q.i <= params.max_intensity) cand.push_back(static_cast<uint32_t>(k));
+    if (q.z >= params.column_min_z && q.z <= params.column_max_z && q.d >= d_lo - tol_hi && q.d <= d_hi + 1.0 + tol_hi)
+      colp.push_back(static_cast<uint32_t>(k));
+  }
+  stats.cores = cores.size();
+  if (cores.empty() || cand.empty()) return bloom;
+  // cores on an (azimuth, elevation) grid of reach-sized cells; the column pool on azimuth cells of column_half_width
+  auto ca = [&](float a) { return static_cast<int64_t>(std::floor(a / params.azimuth_reach)); };
+  auto ce = [&](float e) { return static_cast<int64_t>(std::floor(e / params.elevation_reach)); };
+  auto cc = [&](float a) { return static_cast<int64_t>(std::floor(a / params.column_half_width)); };
+  std::unordered_map<int64_t, std::vector<uint32_t>> core_grid, col_grid;
+  for (const auto k : cores) core_grid[cell_key(ca(r[k].az), ce(r[k].el), 0)].push_back(k);
+  for (const auto k : colp) col_grid[cell_key(cc(r[k].az), 0, 0)].push_back(k);
+  for (const auto k : cand) {
+    const R & q = r[k];
+    bool is_bloom = false;
+    for (int64_t ia = ca(q.az) - 1; ia <= ca(q.az) + 1 && !is_bloom; ++ia) {
+      for (int64_t ie = ce(q.el) - 1; ie <= ce(q.el) + 1 && !is_bloom; ++ie) {
+        const auto it = core_grid.find(cell_key(ia, ie, 0));
+        if (it == core_grid.end()) continue;
+        for (const auto c : it->second) {
+          const R & o = r[c];
+          if (std::abs(q.az - o.az) > params.azimuth_reach || std::abs(q.el - o.el) > params.elevation_reach) continue;
+          const double tol = params.range_tol_abs + params.range_tol_rel * o.d;
+          if (std::abs(q.d - o.d) > tol || q.i > params.max_ratio * o.i) continue;
+          // a standing object at the core's range in this column, outside the core's rows?
+          int outside = 0;
+          for (int64_t ic = cc(q.az) - 1; ic <= cc(q.az) + 1 && outside <= params.column_max; ++ic) {
+            const auto jt = col_grid.find(cell_key(ic, 0, 0));
+            if (jt == col_grid.end()) continue;
+            for (const auto m : jt->second) {
+              const R & w = r[m];
+              if (std::abs(w.az - q.az) > params.column_half_width) continue;
+              if (std::abs(w.el - o.el) <= params.elevation_reach + 0.002) continue;
+              if (std::abs(w.d - o.d) <= tol && ++outside > params.column_max) break;
+            }
+          }
+          if (outside <= params.column_max) {
+            is_bloom = true;
+            break;
+          }
+        }
+      }
+    }
+    if (is_bloom) {
+      bloom[k] = true;
+      ++stats.bloom;
+    }
+  }
+  stats.candidates = cand.size();
+  return bloom;
+}
+
 PointCloud2 remove_points(const PointCloud2 & cloud, const std::vector<bool> & drop, bool keep_dropped)
 {
   PointCloud2 out;

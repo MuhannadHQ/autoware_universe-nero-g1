@@ -159,6 +159,51 @@ private:
   double last_external_open_{-1e18};
 };
 
+// [nero 2026-12-03 UNKOUTLINE-1203, unkshape] BLOOM: a saturated return (a car's rear reflector or plate at 8-17 m)
+// smears into the neighbouring pixels of the E1R's receiver: a halo of very weak returns (intensity 1-3) at exactly the
+// reflector's range, up to ~0.1 rad to the side and 3 rows up / down, also over pixels whose own return is the far
+// background (11-29 17:38:20.8-21.6: ca72's reflector at 10-12.5 m, intensity 135-255, halo 7-9 pixels toward the
+// path, nothing from the top lidar there; the UNKNOWN outline followed it 0.85 m beyond the car's side and
+// obstacle_stop braked at -2.57). A return is BLOOM when ALL hold:
+//  - min_distance <= distance <= max_distance (beyond min_distance the top lidar covers the obstacle band, so an E1R
+//    return of a real surface there is never the only evidence of it; nearer returns are never touched),
+//  - intensity <= max_intensity and <= max_ratio x the core's intensity,
+//  - a core (intensity >= core_min_intensity, distance >= min_distance) lies within azimuth_reach / elevation_reach of
+//    it at the same range (|d - d_core| <= range_tol_abs + range_tol_rel x d_core),
+//  - it is a horizontal streak, not a standing object: in its own column (|azimuth difference| <= column_half_width)
+//    at most column_max returns at the core's range lie outside the core's rows (|elevation - elevation_core| >
+//    elevation_reach) between column_min_z and column_max_z (base_link; the road under a car and the trees over it are
+//    not counted). A person, a pole or a bicycle beside the reflector stands taller than the core's rows.
+// It runs on what the stages before it keep. Off (bloom.enabled false) = the component exactly as before.
+struct BloomParams
+{
+  bool enabled{false};
+  double min_distance{6.0};         // [m] sensor range
+  double max_distance{25.0};        // [m]
+  int core_min_intensity{100};
+  int max_intensity{3};
+  double max_ratio{0.1};
+  double azimuth_reach{0.11};       // [rad] ~10 E1R pixels
+  double elevation_reach{0.033};    // [rad] 3 rows
+  double range_tol_abs{0.3};        // [m]
+  double range_tol_rel{0.02};
+  double column_half_width{0.004};  // [rad]
+  double column_min_z{0.35};        // [m] base_link
+  double column_max_z{2.5};         // [m] base_link
+  int column_max{0};
+};
+
+struct BloomStats
+{
+  size_t cores{0};
+  size_t candidates{0};
+  size_t bloom{0};
+};
+
+// true = bloom. std::nullopt when the cloud lacks x / y / z / intensity / distance / azimuth / elevation (float32 + intensity).
+std::optional<std::vector<bool>> find_bloom(
+  const sensor_msgs::msg::PointCloud2 & cloud, const BloomParams & params, BloomStats & stats);
+
 // The input with the dropped points removed; every kept point's bytes and the order are unchanged.
 sensor_msgs::msg::PointCloud2 remove_points(
   const sensor_msgs::msg::PointCloud2 & cloud, const std::vector<bool> & drop, bool keep_dropped = false);

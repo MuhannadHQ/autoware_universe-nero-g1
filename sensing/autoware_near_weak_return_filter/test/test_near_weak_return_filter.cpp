@@ -424,3 +424,124 @@ TEST(NearDustStage, HoldStaysOpenOnAShortTail)
   EXPECT_TRUE(st.gate_open);
   EXPECT_GT(count_drops(d, 0, v.size()), 0u);
 }
+
+// [nero 2026-12-03 UNKOUTLINE-1203, unkshape] the bloom stage
+namespace
+{
+using autoware::near_weak_return_filter::BloomParams;
+using autoware::near_weak_return_filter::BloomStats;
+using autoware::near_weak_return_filter::find_bloom;
+
+constexpr double kRow = 0.0107;   // E1R row spacing [rad]
+constexpr double kCol = 0.0108;   // E1R column spacing [rad]
+
+// 11-29 17:38:21.0 in miniature: a parked car's rear at 12.4 m (body intensity 15, rows -1..8, azimuth 0.108-0.173), its
+// reflector saturated in rows 3-4 at azimuth 0.130-0.141, the halo (intensity 1-3) in rows 1-4 out to azimuth 0.054,
+// the far background (33.9 m) showing through two pixels of row 2, and trees over the car at the car's range (z ~6 m).
+struct Scene
+{
+  std::vector<Ret> rs;
+  size_t halo_from{0}, halo_to{0};
+};
+Scene parked_car_with_reflector(double d)
+{
+  Scene s;
+  for (int row = -1; row <= 8; ++row)
+    for (double az = 0.108; az <= 0.173 + 1e-9; az += kCol) s.rs.push_back({az, row * kRow, d, 15});
+  for (int row = 3; row <= 4; ++row)
+    for (double az = 0.130; az <= 0.141 + 1e-9; az += kCol) s.rs.push_back({az, row * kRow + 0.0001, d - 0.05, 200});
+  for (double az = 0.075; az <= 0.086 + 1e-9; az += kCol) s.rs.push_back({az, 2 * kRow, 33.9, 33});
+  for (int row = 45; row <= 50; ++row)
+    for (double az = 0.054; az <= 0.097 + 1e-9; az += kCol) s.rs.push_back({az, row * kRow, d, 60});
+  s.halo_from = s.rs.size();
+  for (int row = 1; row <= 4; ++row)
+    for (double az = 0.054; az <= 0.097 + 1e-9; az += kCol) {
+      if (row == 2 && az > 0.07 && az < 0.09) continue;  // the background pixels
+      s.rs.push_back({az, row * kRow, d + 0.05, static_cast<uint8_t>(az < 0.08 ? 1 : 3)});
+    }
+  s.halo_to = s.rs.size();
+  return s;
+}
+
+BloomParams on()
+{
+  BloomParams p;
+  p.enabled = true;
+  return p;
+}
+}  // namespace
+
+TEST(BloomStage, DropsTheHaloBesideASaturatedReflector)
+{
+  const auto s = parked_car_with_reflector(12.4);
+  BloomStats st;
+  const auto b = find_bloom(e1r_cloud(s.rs), on(), st);
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(count_drops(b, s.halo_from, s.halo_to), s.halo_to - s.halo_from);
+  EXPECT_EQ(count_drops(b, 0, s.halo_from), 0u);  // the car's body, its reflector, the background and the trees stay
+  EXPECT_EQ(st.bloom, s.halo_to - s.halo_from);
+}
+
+TEST(BloomStage, KeepsADarkPersonStandingBesideTheReflector)
+{
+  auto s = parked_car_with_reflector(12.4);
+  // a person in dark clothes (intensity 2) at the car's range, azimuth 0.043-0.054, from the road to ~1.9 m
+  const size_t from = s.rs.size();
+  for (double az = 0.043; az <= 0.054 + 1e-9; az += kCol)
+    for (int row = -1; row <= 13; ++row) s.rs.push_back({az, row * kRow + 0.0002, 12.42, 2});
+  BloomStats st;
+  const auto b = find_bloom(e1r_cloud(s.rs), on(), st);
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(count_drops(b, from, s.rs.size()), 0u);
+}
+
+TEST(BloomStage, NeverTouchesNearReturns)
+{
+  const auto s = parked_car_with_reflector(5.0);  // inside min_distance 6 m: AEB's and the dust stages' range
+  BloomStats st;
+  const auto b = find_bloom(e1r_cloud(s.rs), on(), st);
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(count_drops(b, 0, s.rs.size()), 0u);
+}
+
+TEST(BloomStage, KeepsWeakReturnsAtAnotherRange)
+{
+  auto s = parked_car_with_reflector(12.4);
+  const size_t from = s.rs.size();
+  for (double az = 0.054; az <= 0.097 + 1e-9; az += kCol) s.rs.push_back({az, 5 * kRow, 13.5, 1});  // 1.1 m behind the reflector
+  BloomStats st;
+  const auto b = find_bloom(e1r_cloud(s.rs), on(), st);
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(count_drops(b, from, s.rs.size()), 0u);
+}
+
+TEST(BloomStage, NothingWithoutASaturatedCore)
+{
+  auto s = parked_car_with_reflector(12.4);
+  for (auto & r : s.rs)
+    if (r.i == 200) r.i = 90;  // below core_min_intensity
+  BloomStats st;
+  const auto b = find_bloom(e1r_cloud(s.rs), on(), st);
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(count_drops(b, 0, s.rs.size()), 0u);
+  EXPECT_EQ(st.cores, 0u);
+}
+
+TEST(BloomStage, KeepsReturnsAboveTheIntensityCap)
+{
+  auto s = parked_car_with_reflector(12.4);
+  for (size_t k = s.halo_from; k < s.halo_to; ++k) s.rs[k].i = 4;
+  BloomStats st;
+  const auto b = find_bloom(e1r_cloud(s.rs), on(), st);
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(count_drops(b, 0, s.rs.size()), 0u);
+}
+
+TEST(BloomStage, MissingAzimuthIsNotFiltered)
+{
+  const auto c = make_cloud({{12.0f, 0.5f, 0.5f, 1}, {12.0f, 0.4f, 0.5f, 250}});
+  auto c2 = c;
+  c2.fields.erase(c2.fields.begin() + 6);  // azimuth
+  BloomStats st;
+  EXPECT_FALSE(find_bloom(c2, on(), st).has_value());
+}
