@@ -135,6 +135,7 @@ public:
   bool nero_commit_zone_holds(const char * where);
   bool nero_busy_shift_ahead(double lookahead, double & shift, double & shift_at, double & over, double & over_at) const;
   bool nero_busy_shift_toward() const;  // NERO_LC_BUSY_TOWARD (lcfinish-3)
+  double nero_busy_own_hold() const;    // NERO_LC_BUSY_OWN (lczone): the last change holding its own lean waits for the base zone
   bool nero_commit_zone_recheck();
   // NERO_LC_GAP_AHEAD (mainlane-7): a candidate check dropped a passer coming from behind within the last 0.5 s (a gap is planned). Non-virtual.
   bool nero_gap_picked() const;
@@ -148,6 +149,7 @@ public:
   // NERO_LC_APPROVE_CHECK preview (Fable research/fable_lc2check): true = a moving car behind in the target lane fails both the approved
   // form of R79's S_crit at the speed it can read within the next second and the abort RSS at the end of the change
   bool nero_approve_preview_refuses(const LaneChangePath & path, std::string & why) const;
+  bool nero_lead_approve_refuses(std::string & why) const;  // NERO_LC_LEAD_APPROVE
   double nero_pace_cap(double & s_leave, double & s_lc, double & v_lat) const;  // NERO_LC_GAP_AHEAD_PACE: speed cap up to the leave (-1 none)
   // streamjoin job: the car's rolling wait acts for this direction; this change starts from the robot standing at its
   // waiting stop with two or more changes due (NERO_LC_MULTI_STAND_*). Non-virtual.
