@@ -3395,6 +3395,89 @@ void NormalLaneChange::updateLaneChangeStatus()
       }
     }
   }
+  // NERO_LC_PATH_CLEAR=<gap m>[,<mode>] (lchold 2026-12-03, QUEUE LCHOLD5823-1203; sim S5 1203-194802 35.11 s): the waiting left change
+  // was approved 19 m before car 5823, which stood in the robot's own lane (static avoidance passing it in lane at its hard margin), and
+  // in the same cycle obstacle_stop put its stop on 5823 (STOP@10.95 m): the approved path's footprint did not clear the standing car.
+  // The robot slowed on its frozen path, a car behind then made the path unsafe, NERO_LC_ABORT_ROOM refused the abort (5823 inside the
+  // return length) and NERO_BPP_ABORT_KEEP_SOA held it: a stand until the target lane's stream ended (lczone 174131 / 212633 / 214515 the
+  // same). No lane_change check looks at a standing object in the CURRENT lane against the path (upstream neither). With the switch the
+  // path about to be approved must keep at least <gap> m between the robot's footprint and every standing object that touches the
+  // current lanes, from the robot to the end of its lane changing: closer -> the approval waits (the lean is held, the search goes on;
+  // static avoidance keeps its in-lane pass, the change comes once the path clears). The approved path is not touched (no new cancel or
+  // abort). 1 = act (default), 2 = log only (the gap next to each approval). Unset = the car.
+  {
+    struct PathClear
+    {
+      double gap{-1.0};
+      int mode{1};
+    };
+    static const PathClear path_clear = [] {
+      PathClear p;
+      if (const char * e = std::getenv("NERO_LC_PATH_CLEAR"); e != nullptr) {
+        p.gap = std::atof(e);
+        if (const char * c = std::strchr(e, ','); c != nullptr) p.mode = std::atoi(c + 1);
+      }
+      return p;
+    }();
+    if (path_clear.gap > 0.0 && status_.is_safe && status_.is_valid_path && status_.lane_change_path.path.points.size() >= 2) {
+      using utils::path_safety_checker::filter::velocity_filter;
+      const auto & lanes_polygon = *common_data_ptr_->lanes_polygon_ptr;
+      const auto stopped_th = common_data_ptr_->lc_param_ptr->safety.th_stopped_object_velocity;
+      std::vector<const ExtendedPredictedObject *> standing;
+      const auto consider = [&](const auto & objs) {
+        for (const auto & o : objs) {
+          if (o.dist_from_ego + 0.5 * o.shape.dimensions.x < -2.0 || o.dist_from_ego - 0.5 * o.shape.dimensions.x > 60.0) continue;
+          if (!velocity_filter(o.initial_twist, -std::numeric_limits<double>::epsilon(), stopped_th)) continue;
+          if (boost::geometry::disjoint(o.initial_polygon, lanes_polygon.current)) continue;
+          standing.push_back(&o);
+        }
+      };
+      consider(filtered_objects_.current_lane);
+      consider(filtered_objects_.others);
+      if (!standing.empty()) {
+        const auto & pts = status_.lane_change_path.path.points;
+        const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
+        const size_t i0 = autoware::motion_utils::findNearestIndex(pts, getEgoPosition());
+        const auto & lc_end = status_.lane_change_path.info.lane_changing_end.position;
+        double s = 0.0;
+        double min_d = std::numeric_limits<double>::max();
+        double min_s = 0.0;
+        const ExtendedPredictedObject * min_o = nullptr;
+        for (size_t i = i0; i < pts.size(); ++i) {
+          if (i > i0) s += autoware_utils::calc_distance2d(pts.at(i - 1), pts.at(i));
+          const auto fp = utils::lane_change::get_ego_footprint(pts.at(i).point.pose, vi);
+          for (const auto * o : standing) {
+            const double d = boost::geometry::distance(fp, o->initial_polygon);
+            if (d < min_d) {
+              min_d = d;
+              min_s = s;
+              min_o = o;
+            }
+          }
+          if (autoware_utils::calc_distance2d(pts.at(i).point.pose.position, lc_end) < 1.0) break;
+        }
+        const bool hold = min_o != nullptr && min_d < path_clear.gap;
+        if (hold && path_clear.mode == 1) {
+          status_.is_safe = false;
+          c.n = 0;
+        }
+        static std::chrono::steady_clock::time_point last_log{};
+        const auto now = std::chrono::steady_clock::now();
+        if (min_o != nullptr && now - last_log > std::chrono::milliseconds(hold ? 300 : 1000)) {
+          last_log = now;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_PATH_CLEAR] %s %s: the path to approve passes standing %s (%.1f m ahead) at %.2f m, %.1f m along (%s %.2f m; "
+            "prepare %.1f s, v %.2f, %zu standing)",
+            direction_ == Direction::LEFT ? "L" : "R",
+            hold ? (path_clear.mode == 1 ? "safe path held" : "would hold (log only)") : "passes",
+            autoware_utils::to_hex_string(min_o->uuid).substr(0, 6).c_str(), min_o->dist_from_ego, min_d, min_s,
+            hold ? "<" : ">=", path_clear.gap, status_.lane_change_path.info.duration.prepare, getEgoVelocity(),
+            standing.size());
+        }
+      }
+    }
+  }
   status_.lane_change_path.path.header = getRouteHeader();
 }
 
