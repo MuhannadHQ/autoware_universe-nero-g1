@@ -15,6 +15,7 @@
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
 #include "autoware/behavior_path_planner_common/utils/nero_geom_fast.hpp"  // NERO_BPP_GEOM_FAST (trjrate-2)
 #include "autoware/behavior_path_planner_common/utils/nero_mu.hpp"  // NERO_BPP_PROJ_FAST
+#include "nero_proj.hpp"  // NERO_SOA_INLANE_OUT: copy-free projection of the movers
 
 #include "autoware/behavior_path_planner_common/utils/drivable_area_expansion/static_drivable_area.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/objects_filtering.hpp"
@@ -880,6 +881,269 @@ bool neroCrossTarget(const ObjectData & obj, const double now_s, double & v_pass
   hold_m = e.hold_m;
   return true;
 }
+
+// ---- nero (2026-12-03, soacrawl job, QUEUE PARKCRAWL-1129; 29 Nov C#6 19:31 "bad": 12 s at 1.0 m/s past parked car 4e52 with the
+// opposite lane free).
+//  NERO_SOA_INLANE_OUT=<gap_m>[,<behind_m>,<ahead_m>,<v_move>,<ahead_s>,<vru_clear>,<vru_ahead_m>,<clear_s>,<behind_s>,<veh_clear>,
+//                      <onc_clear>]
+//     NERO_SOA_INLANE_SOFT caps an object's margin at the in-lane margin (the body 0.1 m inside the own lane's line) and
+//     NERO_SOA_INLANE_HOLD keeps that cap (at max(in-lane, hard)) while the object stays a target. When the box pokes so far in that
+//     the capped margin leaves the body less than obstacle_slow_down's full-speed gap to the box (its car-static table: the 1.0 m/s
+//     floor at <= min_lat_margin 0.4, full speed at max_lat_margin 0.5), the robot crawls past at the floor although the lane beside
+//     may be free. C#6 (sim 1203-162739 / 163311 / 164445, the 29 Nov build 163004): 4e52 in-lane 0.62-0.63 -> held at the hard 0.71
+//     (body-to-box 0.30 by this module, 0.15-0.39 by obstacle_slow_down): 9-12 s at 1.0 m/s, the opposite lane empty; with the hold
+//     off (what-if 1203-163538) the stock 1.06 passed at 0.55 m with no floor.
+//     With this switch the cap (in-lane or held) gives way to the stock margin when the capped margin - half the vehicle width <
+//     gap_m (default 0.5) and the side the shift goes to has been clear for clear_s (1.0 s); a busy side brings the cap back at once
+//     (the robot keeps the hard margin and obstacle_slow_down slows it, as today). Clear = none of these on that side, from 0.3 m off
+//     the path centre out to where the deeper (stock) line would put the robot's body side (B) plus a clearance:
+//       - a pedestrian / bicycle (any speed) within B + vru_clear (1.5 m), from 3 m behind ego to the object's far end + vru_ahead_m (8);
+//       - an oncoming or crossing vehicle (heading >= 60 deg off the path) moving >= v_move (1.0 m/s) within B + onc_clear (2.5 m),
+//         from 3 m behind ego to the object's far end + ahead_m (30) + ahead_s (6 s) x its speed;
+//       - a vehicle moving with the robot >= v_move in another track (its centre >= 1.0 m further out than ego's) within B + veh_clear
+//         (3.0 m): behind within max(behind_m (60), behind_s (8 s) x its closing speed), ahead up to the object's far end + 10 m.
+//         These cover NERO_SOA_SIDE's move-out check (RSS, lateral_distance_max_threshold 2.0 m, cars behind / alongside): a release
+//         it would call unsafe makes SIDE pause the move and stop before the target (S5 sim 1203-171642, c4 with 30 m / 4 s / 1.5 m:
+//         `[NERO_SOA_SIDE] 4d39 46.6 m behind 9.9 m/s unsafe for the move out (plan 1.50 m ...)` -> 9 s + 7 s stands at 5823).
+//     (C#6: a65a, a person walking 3.7-4.0 m left of the path at the far side of the opposite lane, is outside B + 1.5 = 3.4 m.)
+//     Once the cap has come back for an object (its side busy, or its gap >= gap_m again) after the robot had moved out past the
+//     capped line, that object is not released again while it stays tracked (no left-right-left, CAP1122-WEAVE (b)); a cap back
+//     before the robot moved out (the object still far ahead) moves nothing and leaves a later release possible.
+//     A vehicle in the robot's own track (a follower or a leader on its line) does not make the side busy. The hard margin, the
+//     drivable bound and every other check judge the deeper line as any pass over the line. Unset = the car.
+//     Log [NERO_SOA_INLANE_OUT] (release / cap back / waiting, per object).
+namespace nero_inlane_out
+{
+struct Cfg
+{
+  bool on{false};
+  double gap_m{0.5}, behind_m{60.0}, ahead_m{30.0}, v_move{1.0}, ahead_s{6.0}, vru_clear{1.5}, vru_ahead_m{8.0}, clear_s{1.0},
+    behind_s{8.0}, veh_clear{3.0}, onc_clear{2.5};
+};
+inline const Cfg & cfg()
+{
+  static const Cfg c = [] {
+    Cfg r;
+    const char * v = std::getenv("NERO_SOA_INLANE_OUT");
+    if (v == nullptr || !*v) return r;
+    r.on = true;
+    std::sscanf(
+      v, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.gap_m, &r.behind_m, &r.ahead_m, &r.v_move, &r.ahead_s, &r.vru_clear,
+      &r.vru_ahead_m, &r.clear_s, &r.behind_s, &r.veh_clear, &r.onc_clear);
+    return r;
+  }();
+  return c;
+}
+struct Mover
+{
+  double s, l, v, rel_deg;  // arc length from ego along the path, lateral (+ left), speed, heading relative to the path
+  uint8_t label;
+  std::string id;
+  bool vru;
+};
+struct Out
+{
+  std::chrono::steady_clock::time_point clear_since{}, seen{};
+  bool clear{false}, released{false}, revoked{false};  // revoked: the cap came back once -> no second release (no weave)
+};
+struct State
+{
+  std::vector<Mover> movers;  // this cycle (filterTargetObjects)
+  double ego_l{0.0}, ego_v{0.0};
+  std::map<std::string, Out> out;  // per target (uuid bytes)
+};
+inline State & st()
+{
+  static State s;
+  return s;
+}
+inline std::string id8(const unique_identifier_msgs::msg::UUID & u)
+{
+  char b[16];
+  std::snprintf(b, sizeof(b), "%02x%02x", u.uuid[0], u.uuid[1]);
+  return b;
+}
+// the movers near the path this cycle, in the path's frame (ego = 0). One copy-free projector per cycle (nero_proj::Proj, the
+// module's NERO_SOA_PROJ_FAST helper) and one cumulative arc length: one nearest-segment scan per mover, no path copies.
+inline void collect(const PathWithLaneId & path, const std::shared_ptr<const PlannerData> & planner_data)
+{
+  using autoware_perception_msgs::msg::ObjectClassification;
+  auto & S = st();
+  S.movers.clear();
+  if (!cfg().on || path.points.size() < 2 || !planner_data->dynamic_object) return;
+  const auto & ego = planner_data->self_odometry->pose.pose;
+  const auto & pts = path.points;
+  const nero_proj::Proj<std::vector<PathPointWithLaneId>> proj(pts);
+  const auto * pj = &proj;
+  std::vector<double> cum(pts.size(), 0.0);
+  for (size_t i = 1; i < pts.size(); ++i) {
+    const auto & a = pts[i - 1].point.pose.position;
+    const auto & b = pts[i].point.pose.position;
+    cum[i] = cum[i - 1] + std::hypot(b.x - a.x, b.y - a.y);
+  }
+  // arc length and lateral offset (+ left) of p on the path, from its nearest segment
+  const auto project = [&](const geometry_msgs::msg::Point & p, double & s, double & l, size_t & seg) {
+    seg = pj->nearestSegment(p);
+    const double lon = pj->lonToSegment(seg, p);
+    s = cum[seg] + (std::isfinite(lon) ? lon : 0.0);
+    const auto & a = pts[seg].point.pose.position;
+    const auto & b = pts[seg + 1].point.pose.position;
+    const double dx = b.x - a.x, dy = b.y - a.y, n = std::hypot(dx, dy);
+    l = n > 1e-6 ? (dx * (p.y - a.y) - dy * (p.x - a.x)) / n : 0.0;
+  };
+  double s_ego = 0.0, l_ego = 0.0;
+  size_t seg_ego = 0;
+  project(ego.position, s_ego, l_ego, seg_ego);
+  S.ego_l = l_ego;
+  S.ego_v = std::abs(planner_data->self_odometry->twist.twist.linear.x);
+  for (const auto & o : planner_data->dynamic_object->objects) {
+    const auto & p = o.kinematics.initial_pose_with_covariance.pose;
+    if (std::hypot(p.position.x - ego.position.x, p.position.y - ego.position.y) > 120.0) continue;
+    const auto label = utils::getHighestProbLabel(o.classification);
+    const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
+    const double v = std::hypot(tw.x, tw.y);
+    const bool vru = label == ObjectClassification::PEDESTRIAN || label == ObjectClassification::BICYCLE;
+    if (!vru && v < cfg().v_move) continue;
+    Mover m;
+    double s_o = 0.0;
+    size_t seg = 0;
+    project(p.position, s_o, m.l, seg);
+    m.s = s_o - s_ego;
+    const double ph = tf2::getYaw(pts.at(seg).point.pose.orientation);
+    double oy = tf2::getYaw(p.orientation);
+    if (tw.x < 0.0) oy += M_PI;  // a twist backwards along the box: the motion's heading
+    double d = std::remainder(oy - ph, 2.0 * M_PI);
+    m.rel_deg = std::abs(d) * 180.0 / M_PI;
+    m.v = v;
+    m.label = label;
+    m.vru = vru;
+    m.id = id8(o.object_id);
+    S.movers.push_back(m);
+  }
+}
+// is the side the shift for `object` goes to clear up to the deeper line's body side `body` (from the path centre, toward the
+// shift)? (why = the first object that makes it busy)
+inline bool sideClear(const ObjectData & object, const double body, std::string * why)
+{
+  const auto & c = cfg();
+  const auto & S = st();
+  const bool left = utils::static_obstacle_avoidance::isOnRight(object);  // an object on the right is passed on the left
+  const double far = object.longitudinal + std::max(object.length, 0.0);
+  const double ego_side = left ? S.ego_l : -S.ego_l;
+  const std::string me = id8(object.object.object_id);
+  for (const auto & m : S.movers) {
+    if (m.id == me) continue;
+    const double side = left ? m.l : -m.l;
+    if (side < 0.3) continue;  // the avoidance side only
+    bool busy = false;
+    const char * kind = "";
+    if (m.vru) {
+      busy = side < body + c.vru_clear && m.s > -3.0 && m.s < far + c.vru_ahead_m;
+      kind = "a person / bicycle";
+    } else if (m.rel_deg >= 60.0) {
+      busy = side < body + c.onc_clear && m.s > -3.0 && m.s < far + c.ahead_m + c.ahead_s * m.v;
+      kind = m.rel_deg >= 120.0 ? "oncoming" : "crossing";
+    } else if (side >= ego_side + 1.0 && side < body + c.veh_clear) {  // another track than the robot's own (a follower / leader
+                                                                     // on its line is not busy)
+      if (m.s < 0.0) {
+        busy = m.s > -std::max(c.behind_m, c.behind_s * std::max(m.v - S.ego_v, 0.0));
+        kind = "coming up beside";
+      } else {
+        busy = m.s < far + 10.0;
+        kind = "beside ahead";
+      }
+    }
+    if (busy) {
+      if (why) {
+        char b[192];
+        std::snprintf(
+          b, sizeof(b), "%s %s (label %u, %.1f m/s, %.1f m %s, %.1f m %s of the path)", kind, m.id.c_str(), m.label, m.v,
+          std::abs(m.s), m.s >= 0.0 ? "ahead" : "behind", std::abs(m.l), m.l >= 0.0 ? "left" : "right");
+        *why = b;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+// the cap `capped` (< stock) leaves the body under gap_m to the box: release it (true -> the caller returns stock) when the side
+// has been clear for clear_s; a busy side keeps / brings back the cap at once
+inline bool release(
+  const ObjectData & object, const std::string & nkey, const double capped, const double stock, const double half_w,
+  const char * what)
+{
+  const auto & c = cfg();
+  if (!c.on || capped >= stock) return false;
+  const double gap = capped - half_w;
+  auto & S = st();
+  const auto now = std::chrono::steady_clock::now();
+  for (auto it = S.out.begin(); it != S.out.end();) {  // forget objects not seen for 5 s
+    if (it->first != nkey && std::chrono::duration<double>(now - it->second.seen).count() > 5.0) {
+      it = S.out.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  auto & o = S.out[nkey];
+  o.seen = now;
+  const auto & u = object.object.object_id.uuid;
+  const bool left = utils::static_obstacle_avoidance::isOnRight(object);
+  // the capped and the stock (deeper) lines, toward the shift side, from the path centre
+  const double ovh = object.overhang_points.empty() ? 0.0 : object.overhang_points.front().first;
+  const double line_cap = std::abs(calcShiftLength(left, ovh, capped));
+  const double line_stock = std::abs(calcShiftLength(left, ovh, stock));
+  const double body = line_stock + half_w;
+  const bool moved_out = (left ? S.ego_l : -S.ego_l) > line_cap + 0.05;  // the robot is out past the capped line
+  if (gap >= c.gap_m) {
+    if (o.released) {
+      o.revoked = o.revoked || moved_out;
+      RCLCPP_INFO(
+        rclcpp::get_logger("static_obstacle_avoidance"),
+        "[NERO_SOA_INLANE_OUT] %02x%02x: the %s margin %.2f leaves %.2f m to the box (>= %.2f): the in-lane cap is kept", u[0], u[1],
+        what, capped, gap, c.gap_m);
+    }
+    o.released = false;
+    o.clear = false;
+    return false;
+  }
+  std::string why;
+  const bool clear = sideClear(object, body, &why);
+  if (!clear) {
+    static rclcpp::Clock busy_clock(RCL_STEADY_TIME);
+    if (o.released) {
+      o.revoked = o.revoked || moved_out;
+      RCLCPP_INFO(
+        rclcpp::get_logger("static_obstacle_avoidance"),
+        "[NERO_SOA_INLANE_OUT] %02x%02x: cap back (%s margin %.2f, %.2f m to the box; line %.2f -> %.2f, ego %.2f): the %s side is "
+        "busy: %s%s",
+        u[0], u[1], what, capped, gap, line_stock, line_cap, left ? S.ego_l : -S.ego_l, left ? "left" : "right", why.c_str(),
+        moved_out ? " (the robot had moved out: no second release for this object)" : "");
+    } else {
+      RCLCPP_INFO_THROTTLE(
+        rclcpp::get_logger("static_obstacle_avoidance"), busy_clock, 1000,
+        "[NERO_SOA_INLANE_OUT] %02x%02x: cap kept (%s margin %.2f, %.2f m to the box < %.2f): the %s side is busy: %s", u[0], u[1],
+        what, capped, gap, c.gap_m, left ? "left" : "right", why.c_str());
+    }
+    o.released = false;
+    o.clear = false;
+    return false;
+  }
+  if (!o.clear) {
+    o.clear = true;
+    o.clear_since = now;
+  }
+  const double clear_for = std::chrono::duration<double>(now - o.clear_since).count();
+  if (!o.released && !o.revoked && clear_for >= c.clear_s) {
+    o.released = true;
+    RCLCPP_INFO(
+      rclcpp::get_logger("static_obstacle_avoidance"),
+      "[NERO_SOA_INLANE_OUT] %02x%02x: in-lane cap released: the %s margin %.2f leaves %.2f m to the box (< %.2f); the %s side "
+      "clear for %.1f s up to %.2f m -> stock %.2f (line %.2f -> %.2f)",
+      u[0], u[1], what, capped, gap, c.gap_m, left ? "left" : "right", clear_for, body, stock, line_cap, line_stock);
+  }
+  return o.released;
+}
+}  // namespace nero_inlane_out
 
 namespace filtering_utils
 {
@@ -1938,6 +2202,12 @@ std::optional<double> getAvoidMargin(
               nero_inlane_mem.erase(it);
             } else {
               const double held = std::max(inlane, min_avoid_margin + keep);
+              // NERO_SOA_INLANE_OUT (nero_inlane_out above): the held cap gives way to the stock margin while it leaves the body under
+              // gap_m to the box and the side the shift goes to is clear (the hold memory stays: a busy side brings the cap back)
+              if (held < stock && nero_inlane_out::release(object, nkey, held, stock, 0.5 * vehicle_width, "held")) {
+                it->second = nnow;
+                return stock;
+              }
               if (held < stock) {
                 it->second = nnow;
                 static rclcpp::Clock hold_clock(RCL_STEADY_TIME);
@@ -1964,7 +2234,59 @@ std::optional<double> getAvoidMargin(
               "[NERO_SOA_INLANE] %02x%02x: margin %.2f -> %.2f (room to the lane line %.2f, hard %.2f)",
               object.object.object_id.uuid[0], object.object.object_id.uuid[1], stock, inlane, room, min_avoid_margin);
           }
+          // NERO_SOA_INLANE_OUT: the in-lane cap gives way to the stock margin as the held one does
+          if (nero_inlane_out::release(object, nkey, inlane, stock, 0.5 * vehicle_width, "in-lane")) {
+            return stock;
+          }
           return inlane;
+        }
+        // NERO_SOA_INLANE_HARD=<max_over_m> (soacrawl 2026-12-03, QUEUE OUTLINESTUCK-1202): the in-lane test above is all or nothing
+        // (in-lane margin >= hard): a box that leaves the hard margin INSIDE the lane but fails the test's 0.1 m by a few cm gets the
+        // stock margin, i.e. a line that puts the body over the lane line. S5's parked car 5823 (in-lane 0.67 vs hard 0.71: the body
+        // 0.06 m inside the line at the hard margin): the field's first target cycle earned the in-lane verdict (1.10 m line, held;
+        // crawled past at obstacle_slow_down's floor with cars beside), the sim's replayed box drifts 0.33 m toward the kerb 44 -> 30 m
+        // out and in 46 of 68 draws (12-02) the first cycle read stock: a 1.50 m line, the body 0.29 m into the next lane, where moving
+        // cars made NERO_SOA_SIDE stop the robot 2 m before 5823 (stand to the end, or the lane change's approved-path hold on
+        // 5823 itself) = OUTLINESTUCK-1202. With the switch such an object is capped at the hard margin (+ keep_m) when that keeps
+        // the body at most max_over_m (default 0.0) past the line, with or without an earlier verdict (and NERO_SOA_INLANE_HOLD
+        // remembers it as a verdict); NERO_SOA_INLANE_OUT gives it the stock margin while the side is clear. The hard margin is never
+        // cut. Unset = the car.
+        // Vehicles only (CAR / TRUCK / BUS / TRAILER: a parked vehicle's box is steady): an UNKNOWN hull that grows or jumps (a wall
+        // piece) keeps READY's handling. Sim 1203-191418 (wall_W026): wall piece 6274 capped while its body was 0.05 m inside the
+        // line -> NERO_SOA_INLANE_HOLD latched it and the anchor memory capped its line at 1.31 (READY's draw: 1.70); the return
+        // began ~7 m earlier, the robot met the wall outline 0.45 m further right and obstacle_stop held it there to the end.
+        static const std::optional<double> nero_inlane_hard = []() -> std::optional<double> {
+          const char * v = std::getenv("NERO_SOA_INLANE_HARD");
+          if (v == nullptr || !*v) return std::nullopt;
+          RCLCPP_INFO(
+            rclcpp::get_logger("static_obstacle_avoidance"),
+            "[NERO_SOA_INLANE_HARD] on: a vehicle box (CAR / TRUCK / BUS / TRAILER) whose hard margin keeps the body inside the "
+            "lane (<= %.2f m past the line) is capped at the hard margin",
+            std::atof(v));
+          return std::atof(v);
+        }();
+        const auto nero_hard_label = utils::getHighestProbLabel(object.object.classification);
+        const bool nero_hard_vehicle =
+          nero_hard_label == ObjectClassification::CAR || nero_hard_label == ObjectClassification::TRUCK ||
+          nero_hard_label == ObjectClassification::BUS || nero_hard_label == ObjectClassification::TRAILER;
+        if (nero_inlane_hard && nero_hard_vehicle && inlane < min_avoid_margin + keep && min_avoid_margin + keep < stock) {
+          const double over = min_avoid_margin + keep - inlane + *nero_inlane_tol;  // body past the line at the hard margin
+          if (over <= *nero_inlane_hard) {
+            if (nero_inlane_hold_s > 0.0 && keep <= 0.0) {
+              nero_inlane_mem[nkey] = nnow;
+            }
+            static rclcpp::Clock hard_clock(RCL_STEADY_TIME);
+            RCLCPP_INFO_THROTTLE(
+              rclcpp::get_logger("static_obstacle_avoidance"), hard_clock, 500,
+              "[NERO_SOA_INLANE_HARD] %02x%02x: capped at the hard margin %.2f (stock %.2f; in-lane %.2f; the body %.2f m %s the "
+              "line; room to the lane line %.2f)",
+              object.object.object_id.uuid[0], object.object.object_id.uuid[1], min_avoid_margin + keep, stock, inlane,
+              std::abs(over), over > 0.0 ? "past" : "inside", room);
+            if (nero_inlane_out::release(object, nkey, min_avoid_margin + keep, stock, 0.5 * vehicle_width, "hard")) {
+              return stock;
+            }
+            return min_avoid_margin + keep;
+          }
         }
       }
     }
@@ -3523,6 +3845,8 @@ void filterTargetObjects(
   if (data.current_lanelets.empty()) {
     return;
   }
+
+  nero_inlane_out::collect(data.reference_path_rough, planner_data);  // NERO_SOA_INLANE_OUT: this cycle's movers
 
   const rclcpp::Time now = rclcpp::Clock(RCL_ROS_TIME).now();
   const auto push_target_object = [&data, &now, &parameters](auto & object) {

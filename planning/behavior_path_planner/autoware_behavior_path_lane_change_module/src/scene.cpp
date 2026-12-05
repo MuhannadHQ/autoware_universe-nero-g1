@@ -3639,6 +3639,86 @@ bool NormalLaneChange::nero_lc_giveup()
           }
         }
         v_ref = std::max(v_ref, l.v);
+        // NERO_LC_GIVEUP_HOLDV=1,1 (soacrawl 2026-12-03, QUEUE GIVEUPREFUSED-1203): the latch is not used on a lane whose way
+        // straight on has no route to the goal (the held change is the only way, e.g. toward U-turn 2123447: 2124013 -> 2123443
+        // ends in the map). There the give-up it makes due is refused by the mission planner (`no route straight on from ego's
+        // lane to the goal`), the lamp goes off for the 3 s wait and the held lean was given back early (S5b 1203-145853 40.6 s,
+        // S5 r2 1203-141447 80.9 s: from 54 m instead of ~34 m). The zone, its 3 m/s gate and the lean-back then run on the last
+        // 8 s as without the latch (the car's timing). Only lanes the latch had raised are tested (the routing graph's own route
+        // from the first ordinary lane straight on, as NERO_LC_GIVEUP_DEADEND tests it), once per lane and route. Every lane
+        // with a way straight on keeps the latch. Unset / 1 = as HOLDV=1.
+        static const bool holdv_deadend = [] {
+          const char * e = std::getenv("NERO_LC_GIVEUP_HOLDV");
+          const char * c = e != nullptr ? std::strchr(e, ',') : nullptr;
+          const bool on = c != nullptr && std::atoi(c + 1) > 0;
+          if (on) {
+            RCLCPP_INFO(
+              rclcpp::get_logger("lane_change"),
+              "[NERO_LC_GIVEUP_HOLDV] on (2nd field): the latch is not used where the way straight on has no route to the goal");
+          }
+          return on;
+        }();
+        if (holdv_deadend && l.v > v_ref8 + 1e-3) {
+          struct NeroDeadEnd
+          {
+            lanelet::Id lane{lanelet::InvalId};
+            int32_t sec{0};
+            uint32_t nanosec{0};
+            bool dead{false};
+            lanelet::Id wp{lanelet::InvalId};
+          };
+          static NeroDeadEnd de{};
+          if (de.lane != cur.id() || de.sec != stamp.sec || de.nanosec != stamp.nanosec) {
+            de = NeroDeadEnd{cur.id(), stamp.sec, stamp.nanosec, false, lanelet::InvalId};
+            const auto straightest = [](const lanelet::ConstLanelet & from, const lanelet::ConstLanelets & cands) {
+              const auto fcl = from.centerline2d();
+              double fyaw = 0.0;
+              if (fcl.size() >= 2) {
+                fyaw = std::atan2(
+                  fcl[fcl.size() - 1].y() - fcl[fcl.size() - 2].y(), fcl[fcl.size() - 1].x() - fcl[fcl.size() - 2].x());
+              }
+              lanelet::ConstLanelet b = cands.front();
+              double ba = 1e9;
+              for (const auto & n : cands) {
+                const auto ncl = n.centerline2d();
+                if (ncl.size() < 2) continue;
+                double a = std::abs(std::remainder(
+                  std::atan2(ncl.back().y() - ncl.front().y(), ncl.back().x() - ncl.front().x()) - fyaw, 2.0 * M_PI));
+                if (std::string(n.attributeOr("turn_direction", "else")) == "straight") a -= 10.0;
+                if (a < ba) {
+                  ba = a;
+                  b = n;
+                }
+              }
+              return b;
+            };
+            const auto nexts = rh->getNextLanelets(cur);
+            lanelet::ConstLanelet goal_ll;
+            if (nexts.empty()) {
+              de.dead = true;
+            } else if (rh->getGoalLanelet(&goal_ll)) {
+              lanelet::ConstLanelet wl = straightest(cur, nexts);
+              for (int hop = 0; hop < 3; ++hop) {
+                const bool ordinary = static_cast<double>(lanelet::geometry::length(wl.centerline2d())) >= 15.0 &&
+                                      !wl.hasAttribute("turn_direction");
+                if (ordinary) break;
+                const auto nn = rh->getNextLanelets(wl);
+                if (nn.empty()) break;
+                wl = straightest(wl, nn);
+              }
+              de.wp = wl.id();
+              de.dead = !rh->getRoutingGraphPtr()->getRoute(wl, goal_ll, 0);
+            }
+            if (de.dead) {
+              RCLCPP_INFO(
+                logger_,
+                "[NERO_LC_GIVEUP_HOLDV] lane %ld: the way straight on (%ld) has no route to the goal: the latch (%.1f m/s) is not "
+                "used, the give-up zone and the lean-back stay at the last 8 s (%.1f m/s; a give-up here would be refused)",
+                cur.id(), de.wp, l.v, v_ref8);
+            }
+          }
+          if (de.dead) v_ref = v_ref8;
+        }
       }
       // give up when ego would now have to start braking for the change's waiting stop (at the terminal start): braking from
       // v_ref at the car's wait deceleration (NERO_LC_WAIT_DECEL, else 0.5 m/s2) + 1 s + margin. A robot coming at speed gives up

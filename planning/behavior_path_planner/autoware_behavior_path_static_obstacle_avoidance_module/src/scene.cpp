@@ -5149,6 +5149,38 @@ bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data) 
       nero_side_who_.c_str(), room);
     return false;
   }
+  // NERO_SOA_INLANE_HARD (soacrawl 2026-12-03, QUEUE OUTLINESTUCK-1202): a target capped at its hard margin with the body 0.0-0.1 m
+  // inside the lane line (NERO_SOA_INLANE_HARD / NERO_SOA_INLANE_HOLD's held cap) never passes at the holds above (0.5 / 0.1 m off the
+  // line), so a car behind in the next lane stopped the robot before it, and with cars coming the stop lasted to the end (sim
+  // 1203-172927, S5's 5823: plan 1.20 after a cap back, hold 0.30, hard need 1.16, in-lane limit at ego 1.21). With the switch,
+  // when no hold above keeps the hard margin, a hold at the hard need (+ <= 0.05 m, never past the lane line at ego) is tried: the
+  // body stays inside its lane (an in-lane pass, as B judges in-lane plans; the field passed 5823 this way at 3.2-3.8 km/h with
+  // cars beside), obstacle_slow_down slows it by its table. Nothing else changes: same trigger, same room / jerk test, the stop
+  // before the target when even this does not keep the hard margin or fit. Unset = the car.
+  static const bool nero_hold_at_need = [] {
+    const char * v = std::getenv("NERO_SOA_INLANE_HARD");
+    return v != nullptr && *v != '\0';
+  }();
+  if (!pass && nero_hold_at_need) {
+    const auto h0 = neroInLaneShiftLimit(data, left, 0.0);
+    if (h0 && std::min(h0.value(), sign * desired) >= need - 1.0e-3) {
+      const double tg = std::max(need, std::min({h0.value(), sign * desired, need + 0.05}));
+      const double e = std::max(
+        nero_ovl::MIN_EASE_DISTANCE, autoware::motion_utils::calc_longitudinal_dist_from_jerk(
+                                       std::abs(tg - actual), helper_->getLateralMaxJerkLimit(), std::max(v, 1.0)));
+      if (room >= e + front + nero_ovl::BESIDE_MARGIN) {
+        RCLCPP_WARN(
+          getLogger(),
+          "[NERO_SOA_INLANE_HARD] %s unsafe for the move out: no hold 0.1+ m off the line keeps the hard margin (hold "
+          "limit %.2f, need %.2f): pass in the lane at %.2f m (in-lane limit at ego %.2f, within %.1f m)",
+          nero_side_who_.c_str(), hold.value(), need, tg, h0.value(), e);
+        hold = h0;
+        target = tg;
+        ease = e;
+        pass = true;
+      }
+    }
+  }
   if (!pass && !set_stop(room)) {
     RCLCPP_WARN_THROTTLE(
       getLogger(), *clock_, 500,
