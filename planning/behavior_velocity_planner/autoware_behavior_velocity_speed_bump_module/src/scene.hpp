@@ -88,6 +88,10 @@ private:
     const PathPolygonIntersectionStatus & path_polygon_intersection_status);
 
   float speed_bump_slow_down_speed_;
+
+  // NERO_SPEED_BUMP_FACTOR (scene.cpp): the SLOW_DOWN planning factor while the bump limits the robot
+  void nero_add_planning_factor(
+    const PathWithLaneId & path, const std::vector<PathPointWithLaneId> & before);
 };
 
 }  // namespace autoware::behavior_velocity_planner

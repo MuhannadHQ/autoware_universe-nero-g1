@@ -20,9 +20,15 @@
 
 #include <rclcpp/rclcpp.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace autoware::behavior_velocity_planner
 {
@@ -79,6 +85,44 @@ SpeedBumpModule::SpeedBumpModule(
   }
 }
 
+namespace
+{
+// NERO_SPEED_BUMP_FACTOR=1 | <a m/s2>[,<t s>] (lcnosafe 2026-12-03, QUEUE BUMPFACTOR-1203; upstream main publishes none either):
+// the speed_bump module publishes a SLOW_DOWN planning factor while the bump limits the robot: the bump's section (slow start ->
+// slow end) is on the path, the plan speed this module lowered there was above the bump's slow_down_speed, and ego is in the
+// section or close enough that it must be slowing for it now: within (v_e^2 - v_b^2) / (2 a) + v_e t of the slow start (default
+// a 0.5 m/s2, t 1.0 s). Before it, 0 of 20,389 speed_bump factor messages of 29 Nov drive B carried one and every bump slow-down
+// showed reason None on the dashboard (#4 17:34:01 "why", #10 17:40:37-45). The factor only reports: the path and its speeds are
+// untouched. Unset = the car (no factor, as upstream).
+struct NeroSpeedBumpFactorParam
+{
+  bool on{false};
+  double a{0.5};
+  double t{1.0};
+};
+const NeroSpeedBumpFactorParam & nero_speed_bump_factor_param()
+{
+  static const NeroSpeedBumpFactorParam p = [] {
+    NeroSpeedBumpFactorParam q;
+    const char * e = std::getenv("NERO_SPEED_BUMP_FACTOR");
+    if (e == nullptr || *e == '\0') return q;
+    double a = -1.0;
+    double t = -1.0;
+    const int n = std::sscanf(e, "%lf,%lf", &a, &t);
+    if (n < 1 || a <= 0.0) return q;  // 0 / negative / unreadable = off
+    q.on = true;
+    if (std::string(e) != "1") q.a = a;
+    if (n >= 2 && t >= 0.0) q.t = t;
+    return q;
+  }();
+  return p;
+}
+bool nero_speed_bump_factor_on()
+{
+  return nero_speed_bump_factor_param().on;
+}
+}  // namespace
+
 bool SpeedBumpModule::modifyPathVelocity(PathWithLaneId * path)
 {
   if (path->points.empty()) {
@@ -102,7 +146,71 @@ bool SpeedBumpModule::modifyPathVelocity(PathWithLaneId * path)
     debug_data_.speed_bump_polygon.push_back(create_point(p.x(), p.y(), ego_pos.z));
   }
 
-  return applySlowDownSpeed(*path, speed_bump_slow_down_speed_, path_polygon_intersection_status);
+  // NERO_SPEED_BUMP_FACTOR (see nero_speed_bump_factor_param): the path's plan speeds before the bump's slow-down
+  std::vector<PathPointWithLaneId> nero_before;
+  if (nero_speed_bump_factor_on()) {
+    nero_before = path->points;
+  }
+  const bool applied =
+    applySlowDownSpeed(*path, speed_bump_slow_down_speed_, path_polygon_intersection_status);
+  if (applied && !nero_before.empty()) {
+    nero_add_planning_factor(*path, nero_before);
+  }
+  return applied;
+}
+
+
+void SpeedBumpModule::nero_add_planning_factor(
+  const PathWithLaneId & path, const std::vector<PathPointWithLaneId> & before)
+{
+  const auto & fp = nero_speed_bump_factor_param();
+  if (!fp.on || path.points.empty() || before.empty()) {
+    return;
+  }
+  const double v_b = speed_bump_slow_down_speed_;
+  const auto & ego_pose = planner_data_->current_odometry->pose;
+  const double v_e = std::max(0.0, planner_data_->current_velocity->twist.linear.x);
+  geometry_msgs::msg::Pose start_pose =
+    debug_data_.slow_start_poses.empty() ? path.points.front().point.pose : debug_data_.slow_start_poses.back();
+  geometry_msgs::msg::Pose end_pose = path.points.back().point.pose;
+  if (!debug_data_.slow_end_points.empty()) {
+    end_pose.position = debug_data_.slow_end_points.back();
+  }
+  const double to_start =
+    autoware::motion_utils::calcSignedArcLength(path.points, ego_pose.position, start_pose.position);
+  const double to_end = autoware::motion_utils::calcSignedArcLength(path.points, ego_pose.position, end_pose.position);
+  if (to_end < 0.0) {
+    return;  // ego is past the section
+  }
+  const double d_act = std::max(0.0, (v_e * v_e - v_b * v_b) / (2.0 * fp.a)) + v_e * fp.t;
+  if (to_start > d_act) {
+    return;  // not slowing for it yet
+  }
+  // the plan speed in the section before this module: the bump limits the robot only if it lowered it
+  const double s_start = autoware::motion_utils::calcSignedArcLength(before, 0, start_pose.position);
+  const double s_end = autoware::motion_utils::calcSignedArcLength(before, 0, end_pose.position);
+  double v_before = 0.0;
+  double s = 0.0;
+  for (size_t i = 0; i < before.size(); ++i) {
+    if (i > 0) {
+      const auto & p0 = before.at(i - 1).point.pose.position;
+      const auto & p1 = before.at(i).point.pose.position;
+      s += std::hypot(p1.x - p0.x, p1.y - p0.y);
+    }
+    if (s >= s_start - 0.05 && s <= s_end + 0.05) {
+      v_before = std::max(v_before, static_cast<double>(before.at(i).point.longitudinal_velocity_mps));
+    }
+  }
+  if (v_before <= v_b + 0.05) {
+    return;  // the plan was already at or under the bump's speed there: the bump does not limit the robot
+  }
+  char detail[96];
+  std::snprintf(
+    detail, sizeof(detail), "speed_bump %ld on lanelet %ld: %.1f km/h", static_cast<long>(module_id_),
+    static_cast<long>(lane_id_), v_b * 3.6);
+  planning_factor_interface_->add(
+    path.points, ego_pose, start_pose, end_pose, autoware_internal_planning_msgs::msg::PlanningFactor::SLOW_DOWN,
+    autoware_internal_planning_msgs::msg::SafetyFactorArray{}, true /*is_driving_forward*/, v_b, v_b, 0.0, 0.0, detail);
 }
 
 bool SpeedBumpModule::applySlowDownSpeed(

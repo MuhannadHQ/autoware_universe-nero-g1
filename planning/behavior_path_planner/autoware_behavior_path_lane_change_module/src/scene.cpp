@@ -849,6 +849,28 @@ NeroGiveupState & nero_giveup_state()
   return s;
 }
 
+// NERO_LC_GIVEUP_DEBUG=1 (lcnosafe 2026-12-03, QUEUE LCNOSAFE-1203; log only): every give-up check prints its inputs and its
+// decision ("[NERO_LC_GIVEUP_DBG] ..."), at most once per 100 ms per lane change instance, so a give-up that did not act can be
+// read cycle by cycle (29 Nov 17:40:47-58, 2097124: no give-up, a stand at the waiting stop). Unset = no line.
+bool nero_giveup_debug_on()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_GIVEUP_DEBUG");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
+  return on;
+}
+bool nero_giveup_debug_every(const void * self)
+{
+  if (!nero_giveup_debug_on()) return false;
+  static std::unordered_map<const void *, std::chrono::steady_clock::time_point> last;
+  const auto now = std::chrono::steady_clock::now();
+  auto & l = last[self];
+  if (now - l < std::chrono::milliseconds(100)) return false;
+  l = now;
+  return true;
+}
+
 // streamjoin job (NERO_LC_MULTI_STAND_PREPARE): the predicted time at which ego reaches the candidate's lane-changing
 // start (the end of its prepare segment) along the given ego prediction; 0 once ego is past it
 double nero_time_to_lc_start(
@@ -3533,6 +3555,12 @@ bool NormalLaneChange::nero_lc_giveup()
         }
       }
     }
+    if (!(leaves_route && !goal_near) && nero_giveup_debug_every(this)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_GIVEUP_DBG] %s lane %ld tgt %ld: off (leaves_route %d goal_near %d) safe %d", 
+        direction_ == Direction::LEFT ? "L" : "R", cur.id(), target_lanes.front().id(), leaves_route ? 1 : 0, goal_near ? 1 : 0,
+        status_.is_safe ? 1 : 0);
+    }
     if (leaves_route && !goal_near) {
       auto & gs = nero_giveup_state();
       const auto stamp = getRouteHeader().stamp;
@@ -3546,6 +3574,72 @@ bool NormalLaneChange::nero_lc_giveup()
       while (!v_hist.empty() && now_s - v_hist.front().first > std::chrono::seconds(8)) v_hist.pop_front();
       double v_ref = v_e;
       for (const auto & h : v_hist) v_ref = std::max(v_ref, h.second);
+      const double v_ref8 = v_ref;
+      // NERO_LC_GIVEUP_HOLDV=1 (lcnosafe 2026-12-03, QUEUE LCNOSAFE-1203): the zone and the 3 m/s gate are judged at the highest
+      // speed the robot had on this lane under this route while a route change from it was wanted (per direction; a new lane or a
+      // new route starts over), not only over the last 8 s. Any slow-down inside the approach then no longer shrinks the zone or
+      // shuts the gate: a bump (#10 17:40:46), the rolling wait's own cap (2.5 m/s at the give-up point at 15 km/h), an approved
+      // change aborted near the stop (sim ns_03 run 2: v_ref 2.99 after the abort, 29 s stand at 2097125's stop). The latch also
+      // carries over a lane switch under the same route and direction when it was last fed <= 20 s before: two changes due in a row
+      // (#10: left lane 2097124 -> middle 2097125 -> right 2097126), the first made during the bump at 2 m/s, the second's give-up
+      // code first ran 6 s after it with 2.46 m/s as the last 8 s' best -> stand at 2097125's stop (sim ns_07 nochase / chase20 on
+      // TIMED_VB_NEW). A robot that entered the lane slowly (after a turn, lcgv c13: no route change was wanted on the way there)
+      // never had 3 m/s for this change and keeps the wait. Unset = the car.
+      static const bool holdv = [] {
+        const char * e = std::getenv("NERO_LC_GIVEUP_HOLDV");
+        return e != nullptr && std::atoi(e) > 0;
+      }();
+      double v_latch = -1.0;
+      if (holdv) {
+        struct NeroHoldV
+        {
+          lanelet::Id lane{lanelet::InvalId};
+          int32_t sec{0};
+          uint32_t nanosec{0};
+          double v{0.0};
+          std::chrono::steady_clock::time_point fed{};
+        };
+        static std::array<NeroHoldV, 3> latch{};
+        auto & l = latch.at(direction_ == Direction::LEFT ? 0 : (direction_ == Direction::RIGHT ? 1 : 2));
+        const bool same_route = l.sec == stamp.sec && l.nanosec == stamp.nanosec;
+        if (!same_route) {
+          l = NeroHoldV{cur.id(), stamp.sec, stamp.nanosec, 0.0, now_s};
+        } else if (l.lane != cur.id()) {
+          // a lane switch under the same route: the approach speed carries over from a latch fed in the last 20 s, or when the new
+          // lane lies beside the latched one (or beside its successor) on this change's side = the robot made a change of this
+          // route toward it (sim ns_09 nochase VB_NEW: the first change took 22 s with a stand at the bump, the 20 s alone reset
+          // the latch to 2.49 m/s -> stand at 2097125's stop). A latch from further back on the route starts over.
+          const bool recent = now_s - l.fed <= std::chrono::seconds(20);
+          bool beside = false;
+          if (!recent && l.lane != lanelet::InvalId && rh->getLaneletMapPtr()->laneletLayer.exists(l.lane)) {
+            const auto from = rh->getLaneletsFromId(l.lane);
+            lanelet::ConstLanelets cands{from};
+            for (const auto & n : rh->getNextLanelets(from)) cands.push_back(n);
+            for (const auto & c : cands) {
+              const auto nb = direction_ == Direction::LEFT ? rh->getLeftLanelet(c, false, false) : rh->getRightLanelet(c, false, false);
+              beside = beside || (nb && nb->id() == cur.id());
+            }
+          }
+          l = NeroHoldV{cur.id(), stamp.sec, stamp.nanosec, (recent || beside) ? l.v : 0.0, now_s};
+        }
+        l.fed = now_s;
+        l.v = std::max(l.v, v_ref);
+        v_latch = l.v;
+        if (l.v > v_ref + 0.3) {
+          static lanelet::Id holdv_logged_lane = lanelet::InvalId;
+          static int32_t holdv_logged_sec = 0;
+          if (holdv_logged_lane != cur.id() || holdv_logged_sec != stamp.sec) {
+            holdv_logged_lane = cur.id();
+            holdv_logged_sec = stamp.sec;
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_GIVEUP_HOLDV] lane %ld: the robot slowed from %.1f to %.1f m/s on its approach: the give-up zone is judged "
+              "at %.1f m/s (the last 8 s alone: %.1f m/s)",
+              cur.id(), l.v, v_e, l.v, v_ref);
+          }
+        }
+        v_ref = std::max(v_ref, l.v);
+      }
       // give up when ego would now have to start braking for the change's waiting stop (at the terminal start): braking from
       // v_ref at the car's wait deceleration (NERO_LC_WAIT_DECEL, else 0.5 m/s2) + 1 s + margin. A robot coming at speed gives up
       // before its slow-down (it keeps its speed); one that entered the lane slowly (after a turn) still gets its time to find a gap.
@@ -3647,6 +3741,20 @@ bool NormalLaneChange::nero_lc_giveup()
       static std::chrono::steady_clock::time_point last_giveup{};
       const bool fast_enough = v_ref >= 3.0 || nofit || nero_c1_gate == 2;
       const bool rested = now_s - last_giveup > std::chrono::seconds(20);
+      if (nero_giveup_debug_every(this)) {
+        const auto sit = nero_sight_state().find(this);
+        const bool sl = sit != nero_sight_state().end() && now_s - sit->second.last < std::chrono::milliseconds(500);
+        const bool fire = due && !same && (to_ts <= go_at || nofit) && !status_.is_safe && fast_enough && rested && nero_c1_gate != 1;
+        RCLCPP_INFO(
+          logger_,
+          "[NERO_LC_GIVEUP_DBG] %s lane %ld tgt %ld: to_ts %.1f to_end %.1f go_at %.1f ret_at %.1f v %.2f v_ref %.2f (8 s %.2f, latch %.2f) "
+          "| due %d same %d refused %d safe %d fast %d rested %d c1 %d nofit %d | sight %s view %.1f need %.1f | %s",
+          direction_ == Direction::LEFT ? "L" : "R", cur.id(), target_lanes.front().id(), to_ts, to_end, go_at, ret_at, v_e, v_ref,
+          v_ref8, v_latch,
+          due ? 1 : 0, same ? 1 : 0, gs.refused ? 1 : 0, status_.is_safe ? 1 : 0, fast_enough ? 1 : 0, rested ? 1 : 0, nero_c1_gate,
+          nofit ? 1 : 0, sl ? (sit->second.lacking ? "lacking" : "ok") : "-", sl ? sit->second.view : -1.0, sl ? sit->second.need : -1.0,
+          fire ? "GIVE UP" : (to_ts <= go_at ? "in zone, held by a gate" : "before the zone"));
+      }
       if (due && !same && (to_ts <= go_at || nofit) && !status_.is_safe && fast_enough && rested && nero_c1_gate != 1) {
         // NERO_LC_GIVEUP_NOFIT also arms the 20 s rest only when a change is really given up: a lane with no lane after it
         // (nothing given up, the change waits as before) must not hold the next give-up (stops e16 U-turn: the left change
