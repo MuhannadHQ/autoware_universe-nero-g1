@@ -594,6 +594,10 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
         nlc != nullptr && nlc->nero_commit_zone_recheck()) {
       return {LaneChangeStates::Cancel, "NeroCommitZone"};
     }
+    // keepright-3: the waiting keep-right change whose rear view gate stopped passing ends once its drift is back at the centre
+    if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get()); nlc != nullptr && nlc->nero_kr_cancel_ready()) {
+      return {LaneChangeStates::Cancel, "NeroKeepRightView"};
+    }
     return {LaneChangeStates::Normal, "WaitingForApproval"};
   }
 

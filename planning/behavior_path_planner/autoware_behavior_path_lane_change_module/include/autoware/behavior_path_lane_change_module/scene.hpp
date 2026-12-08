@@ -205,6 +205,13 @@ public:
   // lane closer than S_crit = dv 0.4 + dv^2 / 6 + v_e 1.0. Only blocks; unset = upstream. Non-virtual: no layout change.
   bool nero_keep_right_discretionary() const;
   bool nero_keep_right_gate_blocks() const;
+  // keepright-3 (2026-12-08, KEEPRIGHT_DESIGN.md; NERO_LC_KEEP_RIGHT_GATE field 5 = 1): the rear view meter's gate verdict of this
+  // cycle ("" = passes; cached per cycle), this keep-right change's drift state (utils/nero_kr.hpp), the approval hold (the crossing
+  // waits until the drift was held <lean s> at the line) and the waiting change's cancel once a given-back drift is back. Non-virtual.
+  bool nero_kr_instance() const;
+  std::string nero_kr_gate_why() const;
+  bool nero_kr_hold_approval() const;
+  bool nero_kr_cancel_ready() const;
 
   // NERO_LC_QUEUE (mainlane-19, LCQUEUE step 1, option A; scene.cpp): a change at the lane end beside a slow target-lane queue.
   // nero_queue_on: the switch is set (static); nero_queue_eval: the per-cycle evaluation (lead L, follower F, histories, phase) and

@@ -55,6 +55,7 @@
 #include "autoware/behavior_path_lane_change_module/utils/nero_wait_fast.hpp"  // NERO_LC_WAIT_FAST (lcwaitcost)
 #include "autoware/behavior_path_lane_change_module/utils/nero_tail_lazy.hpp"  // NERO_LC_TAIL_LAZY (lcjitter)
 #include "autoware/behavior_path_lane_change_module/utils/nero_coll_fast.hpp"  // NERO_LC_COLL_FAST (lcwaitcost3)
+#include "autoware/behavior_path_lane_change_module/utils/nero_kr.hpp"  // keepright-3: the rear view meter
 #include "autoware/behavior_path_planner_common/marker_utils/colors.hpp"  // NERO_LC_TAIL_LAZY: the markers' candidate count
 #include <cstring>  // NERO_LC_WAIT_FAST: memcmp
 #include <type_traits>  // NERO_LC_WAIT_FAST
@@ -67,6 +68,7 @@
 #include <boost/geometry/algorithms/covered_by.hpp>  // NERO_LC_QUEUE
 #include <boost/uuid/uuid_io.hpp>
 #include <tf2/utils.h>
+#include <lanelet2_core/geometry/Lanelet.h>
 #include <lanelet2_core/geometry/LineString.h>
 
 #include <lanelet2_core/geometry/Point.h>
@@ -1307,8 +1309,13 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       }
       return m;
     }();
+    // keepright-3 (NERO_LC_KEEP_RIGHT_GATE field 5 = 1, KEEPRIGHT_DESIGN "move sideways slowly in two parts"): a keep-right change
+    // drifts to the line (body NERO_LC_INCH_SIGNAL_GAP inside it) with the lamp on before it crosses, as NERO_LC_WAIT_STEADY=2's held
+    // lean, also when NERO_LC_SAUDI_DIR keeps right changes from inching; the lean is taken only while the rear view gate passes this
+    // cycle, and given back (lamp off, then the change cancelled) the cycle it does not. Never the nose-in.
+    const bool kr_lean = wait_steady == 2 && inch_over >= 0.0 && !is_approved && nero_kr_instance();
     if (
-      inch_over >= 0.0 && saudi_dir_ok && !is_approved && path.points.size() >= 2 &&
+      inch_over >= 0.0 && (saudi_dir_ok || kr_lean) && !is_approved && path.points.size() >= 2 &&
       direction_ != Direction::NONE && wait_steady != 1) {
       const auto & ego_pose = common_data_ptr_->get_ego_pose();
       const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
@@ -1649,16 +1656,46 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             direction_ == Direction::LEFT ? "L" : "R", closing_id.c_str());
         }
         if (!hl.taken && now_h < hl.release_until) closing_id = closing_id.empty() ? "(just released)" : closing_id;
-        if (!hl.taken && !view_short && beside_id.empty() && closing_id.empty() && !nero_busy_lamp_off()) {
+        // keepright-3: the keep-right drift follows the rear view gate cycle by cycle (a block latches the give-back until the
+        // waiting change is cancelled: nero_kr_cancel_ready)
+        bool kr_block = false;
+        if (kr_lean) {
+          auto & ks = nero_kr::state(this);
+          if (now_h - ks.last > std::chrono::milliseconds(500)) {
+            ks = nero_kr::State{};  // a new wait
+            ks.taken_since = now_h;
+          }
+          ks.kr = true;
+          // this cycle's verdict refuses / releases the lean; the latch (returning) is set by nero_kr_cancel_ready, which only a
+          // requested (candidate) instance is asked (this block also runs for the idle instance the manager keeps)
+          const auto gw = nero_kr_gate_why();
+          kr_block = ks.returning || !gw.empty();
+          if (kr_block && hl.taken) {
+            hl.taken = false;
+            hl.carried = false;
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_KEEP_RIGHT_GATE] R drift given back: %s; robot %.2f m toward the line",
+              gw.empty() ? "the change is being cancelled" : gw.c_str(), ego_lat);
+          }
+        }
+        if (!hl.taken && !kr_block && !view_short && beside_id.empty() && closing_id.empty() && !nero_busy_lamp_off()) {
           hl.taken = true;
           RCLCPP_INFO(
             logger_, "[NERO_LC_WAIT_STEADY] %s lean taken to %.2f m (body %.2f m inside the line), held until the crossing",
             direction_ == Direction::LEFT ? "L" : "R", signal, room - 0.5 * vi.vehicle_width_m - signal);
         }
+        if (kr_lean) {
+          auto & ks = nero_kr::state(this);
+          if (hl.taken && !ks.taken) ks.taken_since = now_h;
+          ks.taken = hl.taken;
+          ks.ego_lat = ego_lat;
+          ks.signal = signal;
+          ks.last = now_h;
+        }
         if (!hl.taken && nero_lc_debug_every("held_lean_wait", 1000)) {
           RCLCPP_INFO(
             logger_, "[NERO_LC_WAIT_STEADY] %s lane centre kept: %s", direction_ == Direction::LEFT ? "L" : "R",
-            view_short ? "the lane behind is not seen far enough"
+            kr_block ? "the keep-right drift is given back" : view_short ? "the lane behind is not seen far enough"
                        : (!beside_id.empty() ? ("a car beside / in the blind spot: " + beside_id).c_str()
                                              : ("a car closing behind without a yield: " + closing_id).c_str()));
         }
@@ -3364,6 +3401,10 @@ void NormalLaneChange::updateLaneChangeStatus()
   }
   status_.is_safe = found_safe_path && !nero_hold_for_passing && !nero_commit_wait && !nero_sight_hold && !nero_young_hold &&
                     !nero_abort_settle && !nero_yield_hold && !nero_busy_clear_hold && c.n >= min_safe_cycles;
+  // keepright-3: a keep-right change crosses only from the drift held <lean s> at the line, with the rear view gate passing now
+  if (status_.is_safe && nero_kr_hold_approval()) {
+    status_.is_safe = false;
+  }
   // NERO_LC_APPROVE_CHECK=<mode> (lc2check 2026-12-01, QUEUE LC2CHECK-1201; sim S5 1201-103035 65.26 / 66.05 s): the change was approved
   // on the candidate check (`[NERO_LC_SHIFTER] L ACCEPT`, 4d6006 26 m behind at 8.0 m/s let out of the RSS by NERO_LC_R79's S_crit) and the
   // approved path's own check called it unsafe 0.8 s later (`approved path unsafe (abort rss ...): 4d6006 ... rss 6.9 min_lon 8.2 gap
@@ -4548,9 +4589,69 @@ bool NormalLaneChange::isLaneChangeRequired()
     return false;
   }
 
-  if (nero_keep_right_gate_blocks()) {
-    nero_req_log("no: keep-right gate");
-    return false;
+  {
+    // keepright-4 (NERO_LC_KEEP_RIGHT_GATE field 10 <steady s>, src 1): a keep-right change is requested only after the gate passed
+    // without a break for <steady s> (run 1208-090842: a view jumping 58 m <-> 6-12 m from one second to the next and a car ahead
+    // at 48-50 m against lead_m 50 gave 5 lamp-on / cancel cycles in 33 s). The per-cycle verdict still gives a drift back at once.
+    struct Streak
+    {
+      double pass_since{-1.0};
+      double last{-1.0};
+    };
+    static std::unordered_map<const NormalLaneChange *, Streak> streaks;
+    const bool blocks = nero_keep_right_gate_blocks();
+    if (nero_kr_instance()) {
+      auto & st = streaks[this];
+      const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+      const double now = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+      // keepright-4 (field 11 <request margin m>): only a pass with the view <request margin> beyond S_crit counts for the streak
+      const auto & ks = nero_kr::state(this);
+      const bool spare = ks.view >= ks.need + nero_kr::param().req_margin;
+      const bool good = !blocks && spare && !ks.lead_soon && ks.reg_soon_d < 0.0;
+      if (!good || st.last < 0.0 || now - st.last > 0.3 || now < st.last) {
+        st.pass_since = good ? now : -1.0;
+      } else if (st.pass_since < 0.0) {
+        st.pass_since = now;
+      }
+      st.last = now;
+      if (!blocks && (!good || now - st.pass_since < nero_kr::param().steady_s)) {
+        static double last_log = -1.0;
+        if (now - last_log >= 1.0 || now < last_log) {
+          last_log = now;
+          if (ks.reg_soon_d >= 0.0) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_KEEP_RIGHT_GATE] gate passes, but a junction / crosswalk %.1f m ahead comes before the drift and the "
+              "crossing: keep-right change not requested",
+              ks.reg_soon_d);
+          } else if (ks.lead_soon) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_KEEP_RIGHT_GATE] gate passes, but a slower car %.1f m ahead in the target lane would hold the crossing: "
+              "keep-right change not requested",
+              ks.lead_soon_d);
+          } else if (!good) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_KEEP_RIGHT_GATE] gate passes on the edge (rear view %.1f m < S_crit %.1f m + %.1f m): keep-right change not "
+              "requested",
+              ks.view, ks.need, nero_kr::param().req_margin);
+          } else {
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_KEEP_RIGHT_GATE] gate passes %.1f s of %.1f s before the keep-right change is requested",
+              now - st.pass_since, nero_kr::param().steady_s);
+          }
+        }
+        nero_req_log("no: keep-right gate passes, not yet steady");
+        return false;
+      }
+    } else if (auto it = streaks.find(this); it != streaks.end()) {
+      it->second = Streak{};
+    }
+    if (blocks) {
+      nero_req_log("no: keep-right gate");
+      return false;
+    }
   }
 
   // NERO_LC_COMMIT_ZONE=<D0>,<D1> (izlanechange 2026-11-23, Ahmed 22 Nov: "went left too early", "didnt make new plan"):
@@ -5116,10 +5217,38 @@ bool NormalLaneChange::nero_keep_right_discretionary() const
 
 bool NormalLaneChange::nero_keep_right_gate_blocks() const
 {
+  return !nero_kr_gate_why().empty();
+}
+
+bool NormalLaneChange::nero_kr_instance() const
+{
+  return nero_kr::param().src == 1 && type_ == LaneChangeModuleType::NORMAL && direction_ == Direction::RIGHT &&
+         nero_keep_right_discretionary();
+}
+
+// The gate's verdict ("" = passes). keepright-3: computed once per planning cycle per instance (the request, the held lean, the
+// approval hold and the waiting change's cancel ask it in the same cycle), keyed by the odometry stamp.
+std::string NormalLaneChange::nero_kr_gate_why() const
+{
   if (!nero_keep_right_discretionary()) {
-    return false;
+    return "";
+  }
+  struct Cache
+  {
+    int32_t sec{-1};
+    uint32_t nsec{0};
+    std::string why;
+  };
+  static std::unordered_map<const NormalLaneChange *, Cache> cache;
+  const auto & odom_stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+  {
+    auto & c = cache[this];
+    if (c.sec == odom_stamp.sec && c.nsec == odom_stamp.nanosec) {
+      return c.why;
+    }
   }
   const auto & g = nero_keep_right_gate();
+  const auto & kp = nero_kr::param();
   const double v_e = std::max(0.0, getEgoVelocity());
   // the speed ego drives at: the planner's max_vel, or the external limit when lower (the car's 20 km/h cap)
   double v_max = common_data_ptr_->bpp_param_ptr->max_vel;
@@ -5127,37 +5256,98 @@ bool NormalLaneChange::nero_keep_right_gate_blocks() const
     v_max = std::min(v_max, static_cast<double>(planner_data_->external_limit_max_velocity->max_velocity));
   }
   const auto speed = [](const auto & o) { return std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y); };
-  const auto block = [&](const char * why, const double a, const double b) {
+  // keepright-3 (NERO_LC_KEEP_RIGHT_GATE field 5 >= 1): the rear view meter, measured every cycle on the car's occupancy grid
+  // (utils/nero_kr.hpp / src/nero_kr.cpp): the target lane behind ego's rear, every branch leading into it
+  nero_kr::Result mr;
+  const bool metered = kp.src >= 1;
+  if (metered) {
+    std::vector<lanelet::ConstLanelets> chains;
+    const auto & tl = common_data_ptr_->lanes_ptr->target;
+    if (!tl.empty()) {
+      // keepright-4: the meter walks the lanes behind the target lanelet itself (routing graph, every branch, range + 20 m),
+      // not the module's preceding_target (computed when the lane set changes, for the module's own checks, cut at the current
+      // lanes): runs 1208-091858 / 092419 read "no mapped lane behind" (view 0 or a fixed 16 m) with mapped lanes behind.
+      // The chain runs on through the target lanes up to the one holding ego's rear bumper.
+      const auto & ep = common_data_ptr_->get_ego_pose();
+      const auto & q = ep.orientation;
+      const double eyaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+      const double ro = common_data_ptr_->bpp_param_ptr->vehicle_info.rear_overhang_m;
+      const lanelet::BasicPoint2d rp(ep.position.x - std::cos(eyaw) * ro, ep.position.y - std::sin(eyaw) * ro);
+      // keepright-5: ego's rear bumper is in ITS lane, never inside a target lanelet (the old `inside` test never matched, the
+      // chain stopped at tl.front() and every cell read "no mapped lane behind" once the rear passed its end: run 1208-100823
+      // view 0 for 5-14 s on a straight at 5.6 m/s). Find the target lanelet beside the rear by arc length along the target
+      // lanes, and take one more (the meter walks back from the rear's projection; a lanelet ahead costs nothing).
+      size_t k_end = 0;
+      {
+        geometry_msgs::msg::Pose rpose = ep;
+        rpose.position.x = rp.x();
+        rpose.position.y = rp.y();
+        const double s_r = lanelet::utils::getArcCoordinates(tl, rpose).length;
+        double acc = 0.0;
+        const size_t n_tl = std::min<size_t>(tl.size(), 4);
+        for (size_t i = 0; i < n_tl; ++i) {
+          k_end = i;
+          acc += lanelet::utils::getLaneletLength2d(tl[i]);
+          if (s_r <= acc) break;
+        }
+        k_end = std::min(k_end + 1, n_tl - 1);
+      }
+      const lanelet::ConstLanelets head(tl.begin(), tl.begin() + static_cast<std::ptrdiff_t>(k_end) + 1);
+      const auto seqs =
+        common_data_ptr_->route_handler_ptr->getPrecedingLaneletSequence(tl.front(), kp.range + 20.0, {tl.front()});
+      for (const auto & seq : seqs) {
+        if (chains.size() >= 8) break;
+        auto ch = seq;
+        ch.insert(ch.end(), head.begin(), head.end());
+        chains.push_back(ch);
+      }
+      if (chains.empty()) chains.push_back(head);
+      auto & ks = nero_kr::state(this);
+      ks.chains.clear();
+      for (const auto & ch : chains) {
+        if (!ks.chains.empty()) ks.chains += " | ";
+        for (size_t i = 0; i < ch.size(); ++i) {
+          ks.chains += (i ? "<" : "") + std::to_string(ch[ch.size() - 1 - i].id());
+        }
+      }
+    }
+    std::vector<nero_kr::Obj> objs;
+    if (planner_data_ && planner_data_->dynamic_object) {
+      objs.reserve(planner_data_->dynamic_object->objects.size());
+      for (const auto & o : planner_data_->dynamic_object->objects) {
+        nero_kr::Obj x;
+        x.pose = o.kinematics.initial_pose_with_covariance.pose;
+        x.lx = o.shape.dimensions.x;
+        x.ly = o.shape.dimensions.y;
+        x.h = o.shape.dimensions.z;
+        x.v = std::hypot(
+          o.kinematics.initial_twist_with_covariance.twist.linear.x, o.kinematics.initial_twist_with_covariance.twist.linear.y);
+        x.id = autoware_utils::to_hex_string(o.object_id);
+        objs.push_back(x);
+      }
+    }
+    // the grid's age against the odometry stamp (the planner's clock may be the system clock under a replay's sim time)
+    const rclcpp::Time now(odom_stamp, RCL_ROS_TIME);
+    mr = nero_kr::measure(
+      planner_data_ ? planner_data_->occupancy_grid.get() : nullptr, now, chains, common_data_ptr_->get_ego_pose(),
+      common_data_ptr_->bpp_param_ptr->vehicle_info.rear_overhang_m, objs);
+  }
+  std::string why;
+  double need_log = -1.0;
+  const auto block = [&](const char * w, const double a, const double b) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%s %.1f / %.1f", w, a, b);
+    why = buf;
     if (nero_kr_log_tick()) {
       RCLCPP_INFO(
         logger_, "[NERO_LC_KEEP_RIGHT_GATE] keep-right change held (%s %.1f / %.1f), v_e %.1f (max %.1f), end in %.0f m",
-        why, a, b, v_e, v_max, common_data_ptr_->transient_data.dist_to_terminal_end);
+        w, a, b, v_e, v_max, common_data_ptr_->transient_data.dist_to_terminal_end);
     }
-    return true;
   };
-  // (a) a slower or standing car ahead in the target lane: stay left and pass it first (a standing one within lead_m, a
-  // moving one also when ego at its maximum would reach it within lead_t: merging behind it means following it)
-  const auto & lead = filtered_objects_.target_lane_leading;
-  for (const auto * set : {&lead.moving, &lead.stopped, &lead.stopped_at_bound}) {
-    for (const auto & o : *set) {
-      const double v = speed(o);
-      if (v >= v_max - g.lead_dv) {
-        continue;
-      }
-      const bool reach = v >= 0.5 && o.dist_from_ego / std::max(v_max - v, 0.1) < g.lead_t;
-      if (o.dist_from_ego < g.lead_m || reach) {
-        return block("slower car ahead in the target lane: m / m/s", o.dist_from_ego, v);
-      }
-    }
-  }
-  // (b) never merge blind: the rear view of the target lane must cover S_crit for an unseen car at the limit + 30 km/h
-  // the rear view of the target lane: 40 m (the 10-19/20 rule). A car following ego does not shorten it: the robot's left /
-  // right / top / front lidars see the next lane past it (Ahmed 10-24; the 10-19 rule's 31.5 m assumed the low rear lidar)
-  const double view = 40.0;
+  const auto & target = common_data_ptr_->lanes_ptr->target;
   // the unseen car comes along the target lane BEHIND ego: the highest speed limit of the target lanelet beside ego and
   // the preceding target lanelets (a junction piece's own turn limit, e.g. 10 km/h, is not the limit of the road behind
   // it; run 1024-220631); a lanelet without a tag counts as 50 km/h
-  const auto & target = common_data_ptr_->lanes_ptr->target;
   double limit_kmh = target.empty() ? 50.0 : target.front().attributeOr("speed_limit", 50.0);
   for (const auto & seq : common_data_ptr_->lanes_ptr->preceding_target) {
     for (const auto & ll : seq) {
@@ -5165,18 +5355,184 @@ bool NormalLaneChange::nero_keep_right_gate_blocks() const
     }
   }
   const double v_phantom = (limit_kmh + 30.0) / 3.6;
-  if (view < nero_scrit(v_e, v_phantom)) {
-    return block("rear view m < S_crit m for an unseen car", view, nero_scrit(v_e, v_phantom));
-  }
-  // every seen car behind in the target lane needs S_crit
-  const double rear = common_data_ptr_->bpp_param_ptr->vehicle_info.rear_overhang_m;
-  for (const auto & o : filtered_objects_.target_lane_trailing) {
-    const double gap = -o.dist_from_ego - rear - 0.5 * o.shape.dimensions.x;
-    if (gap < nero_scrit(v_e, speed(o))) {
-      return block("car behind in the target lane: gap m < S_crit m", gap, nero_scrit(v_e, speed(o)));
+  const double need = nero_scrit(v_e, v_phantom);
+  need_log = need;
+  // keepright-4: rule (a) as it will stand at the crossing (run 1208-092419: a drift held 3 s next to the line was given back when
+  // a standing car in the target lane came within lead_m 50.0 m): the request (not the drift) also holds for a slower car that
+  // would trigger rule (a) after the request streak + the held drift + 2 s of ramp at today's closing speed
+  {
+    auto & ks = nero_kr::state(this);
+    ks.lead_soon = false;
+    ks.lead_soon_d = -1.0;
+    if (kp.src == 1) {
+      const double T = kp.steady_s + kp.lean_s + 2.0;
+      const auto & lead = filtered_objects_.target_lane_leading;
+      for (const auto * set : {&lead.moving, &lead.stopped, &lead.stopped_at_bound}) {
+        for (const auto & o : *set) {
+          const double v = speed(o);
+          if (v >= v_max - g.lead_dv) continue;
+          const double d = o.dist_from_ego - std::max(v_e - v, 0.0) * T;
+          const bool reach = v >= 0.5 && d / std::max(v_max - v, 0.1) < g.lead_t;
+          if (d < g.lead_m || reach) {
+            ks.lead_soon = true;
+            ks.lead_soon_d = o.dist_from_ego;
+          }
+        }
+      }
     }
   }
-  return false;
+  // keepright-4: the junction / crosswalk ahead (run 1208-094055 t 47 / 94: a drift requested 30-40 m before a junction slowed with
+  // the road below v_min and was dropped by the module's own "near regulatory element" check): the request waits while the next
+  // regulatory element is closer than the module's prepare length + the held drift + 2 s of ramp
+  {
+    auto & ks = nero_kr::state(this);
+    ks.reg_soon_d = -1.0;
+    if (kp.src == 1 && !common_data_ptr_->transient_data.is_ego_near_current_terminal_start) {
+      const bool only_tl = getStopTime() >= lane_change_parameters_->th_stop_time;
+      const double d_reg = utils::lane_change::get_distance_to_next_regulatory_element(common_data_ptr_, only_tl, only_tl);
+      const double need_d = common_data_ptr_->transient_data.max_prepare_length + v_e * (kp.lean_s + 2.0);
+      if (d_reg < need_d) ks.reg_soon_d = d_reg;
+    }
+  }
+  [&] {
+    // keepright-3 (src 1): (c) no keep-right change below <v_min> (KEEPRIGHT_DESIGN: slow forward is harmful, the closing speed of
+    // the unseen car rises: 0 m/s needs 53 m, 4.5 m/s 34 m); (e) <gap s> between two changes
+    if (kp.src == 1 && v_e < kp.v_min) {
+      block("speed below the keep-right minimum: m/s", v_e, kp.v_min);
+      return;
+    }
+    if (kp.src == 1 && nero_kr::since_last_end() < kp.gap_s) {
+      block("a lane change ended s ago, minimum s", nero_kr::since_last_end(), kp.gap_s);
+      return;
+    }
+    // (a) a slower or standing car ahead in the target lane: stay left and pass it first (a standing one within lead_m, a
+    // moving one also when ego at its maximum would reach it within lead_t: merging behind it means following it)
+    const auto & lead = filtered_objects_.target_lane_leading;
+    for (const auto * set : {&lead.moving, &lead.stopped, &lead.stopped_at_bound}) {
+      for (const auto & o : *set) {
+        const double v = speed(o);
+        if (v >= v_max - g.lead_dv) {
+          continue;
+        }
+        const bool reach = v >= 0.5 && o.dist_from_ego / std::max(v_max - v, 0.1) < g.lead_t;
+        if (o.dist_from_ego < g.lead_m || reach) {
+          block("slower car ahead in the target lane: m / m/s", o.dist_from_ego, v);
+          return;
+        }
+      }
+    }
+    // (b) never merge blind: the rear view of the target lane must cover S_crit for an unseen car at the limit + 30 km/h.
+    // Source 0 / 2: 40 m (the 10-19/20 rule; a car following ego was taken not to shorten it). Source 1: the meter's view (the
+    // robot reliably tracks cars behind in the next lane only within ~17-25 m: keepright 29 Nov, seerange 12-01).
+    const double view = kp.src == 1 ? mr.view : 40.0;
+    if (view < need) {
+      block(
+        kp.src == 1 ? "rear view (meter) m < S_crit m for an unseen car" : "rear view m < S_crit m for an unseen car", view,
+        need);
+      return;
+    }
+    // every seen car behind in the target lane needs S_crit
+    const double rear = common_data_ptr_->bpp_param_ptr->vehicle_info.rear_overhang_m;
+    for (const auto & o : filtered_objects_.target_lane_trailing) {
+      const double gap = -o.dist_from_ego - rear - 0.5 * o.shape.dimensions.x;
+      if (gap < nero_scrit(v_e, speed(o))) {
+        block("car behind in the target lane: gap m < S_crit m", gap, nero_scrit(v_e, speed(o)));
+        return;
+      }
+    }
+  }();
+  if (metered) {
+    static double last_log = 0.0;
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (t - last_log >= 1.0) {
+      last_log = t;
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_REAR_METER] src %d view %.1f m (first unseen %.1f m: %s; %d/%d cells, %d branch%s, grid age %.2f s) need %.1f m "
+        "at v_e %.1f (unseen car %.0f km/h) -> %s%s%s [lanes back: %s]",
+        kp.src, mr.view, mr.first_unseen, mr.why.c_str(), mr.cells_seen, mr.cells, mr.branches, mr.branches == 1 ? "" : "es",
+        mr.grid_age, need_log, v_e, v_phantom * 3.6, why.empty() ? "passes" : "held: ", why.c_str(),
+        kp.src == 2 ? (mr.view < need_log ? " | meter alone would HOLD" : " | meter alone would pass") : "",
+        nero_kr::state(this).chains.c_str());
+    }
+    const auto & ks = nero_kr::state(this);
+    nero_kr::publish_markers(
+      mr, common_data_ptr_->get_ego_pose(), rclcpp::Time(odom_stamp, RCL_ROS_TIME), need_log, why,
+      ks.kr ? &ks : nullptr);
+  }
+  {
+    auto & ks = nero_kr::state(this);
+    ks.view = kp.src == 1 ? mr.view : 40.0;
+    ks.need = need_log;
+  }
+  auto & c = cache[this];
+  c.sec = odom_stamp.sec;
+  c.nsec = odom_stamp.nanosec;
+  c.why = why;
+  return why;
+}
+
+bool NormalLaneChange::nero_kr_hold_approval() const
+{
+  if (!nero_kr_instance()) {
+    return false;
+  }
+  const auto why = nero_kr_gate_why();
+  auto & ks = nero_kr::state(this);
+  const auto now = std::chrono::steady_clock::now();
+  const bool lean_active = now - ks.last < std::chrono::milliseconds(300);  // the held lean ran this cycle
+  std::string hold;
+  char b[200];
+  if (!why.empty()) {
+    hold = "gate: " + why;
+  } else if (ks.returning) {
+    hold = "the drift is being given back";
+  } else if (lean_active && !ks.taken) {
+    hold = "the drift is not taken";
+  } else if (lean_active && now - ks.taken_since < std::chrono::duration<double>(nero_kr::param().lean_s)) {
+    std::snprintf(
+      b, sizeof(b), "the drift is held %.1f s of %.1f s", std::chrono::duration<double>(now - ks.taken_since).count(),
+      nero_kr::param().lean_s);
+    hold = b;
+  } else if (lean_active && ks.ego_lat < ks.signal - 0.15) {
+    std::snprintf(b, sizeof(b), "the robot is %.2f m toward the line of %.2f m", ks.ego_lat, ks.signal);
+    hold = b;
+  }
+  static auto last_hold_log = std::chrono::steady_clock::time_point{};
+  if (!hold.empty() && now - last_hold_log > std::chrono::seconds(1)) {
+    last_hold_log = now;
+    RCLCPP_INFO(logger_, "[NERO_LC_KEEP_RIGHT_GATE] the crossing waits: %s", hold.c_str());
+  }
+  return !hold.empty();
+}
+
+bool NormalLaneChange::nero_kr_cancel_ready() const
+{
+  if (!nero_kr_instance()) {
+    return false;
+  }
+  auto & ks = nero_kr::state(this);
+  const auto now = std::chrono::steady_clock::now();
+  const bool lean_active = now - ks.last < std::chrono::milliseconds(300);
+  const auto why = nero_kr_gate_why();
+  if (!why.empty() && !ks.returning) {
+    ks.returning = true;
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_KEEP_RIGHT_GATE] waiting keep-right change: %s -> the drift is given back, the lamp off, then cancelled",
+      why.c_str());
+  }
+  if (!ks.returning) {
+    return false;
+  }
+  if (lean_active && ks.ego_lat >= 0.1) {
+    return false;  // still coming back to the centre (the held lean's own smooth ramp)
+  }
+  RCLCPP_INFO(
+    logger_, "[NERO_LC_KEEP_RIGHT_GATE] waiting keep-right change cancelled (NeroKeepRightView), robot %.2f m off the centre",
+    lean_active ? ks.ego_lat : 0.0);
+  nero_kr::note_end();
+  ks = nero_kr::State{};
+  return true;
 }
 
 bool NormalLaneChange::is_near_regulatory_element() const
@@ -5225,6 +5581,14 @@ TurnSignalInfo NormalLaneChange::get_current_turn_signal_info() const
 
   if (getModuleType() != LaneChangeModuleType::NORMAL || get_current_lanes().empty()) {
     return original_turn_signal_info;
+  }
+
+  // keepright-3: a keep-right drift being given back (the rear view gate holds) shows no lamp
+  if (nero_kr::param().src == 1 && direction_ == Direction::RIGHT) {
+    const auto & ks = nero_kr::state(this);
+    if (ks.kr && ks.returning) {
+      return original_turn_signal_info;
+    }
   }
 
   if (direction_ != Direction::LEFT && direction_ != Direction::RIGHT) {
@@ -13822,6 +14186,11 @@ bool NormalLaneChange::nero_rolling_wait_dir() const
 
 void NormalLaneChange::nero_note_finished() const
 {
+  // keepright-3: <gap s> between two changes (NERO_LC_KEEP_RIGHT_GATE field 9) counts from the end of any finished change
+  if (nero_kr::param().src == 1 && type_ == LaneChangeModuleType::NORMAL) {
+    nero_kr::note_end();
+    nero_kr::state(this) = nero_kr::State{};
+  }
   // only a change made from the waiting place with two or more changes due is continued by the next one
   if (nero_stand_start()) {
     nero_finish_times()[static_cast<int>(direction_)] = NeroFinish{std::chrono::steady_clock::now(), this};

@@ -22,6 +22,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>  // NERO_LC_GIVEUP
 
+#include "autoware/behavior_path_lane_change_module/utils/nero_kr.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
@@ -39,6 +41,11 @@ void LaneChangeModuleManager::init(rclcpp::Node * node)
   // init manager interface
   initInterface(node, {""});
   initParams(node);
+  // keepright-3: the rear view meter's markers (NERO_LC_REAR_METER 7th field = 1), one publisher per planner node
+  if (nero_kr::param().src >= 1 && nero_kr::param().markers > 0 && !nero_kr::marker_pub()) {
+    nero_kr::marker_pub() = node->create_publisher<visualization_msgs::msg::MarkerArray>(
+      "/planning/nero/rear_meter", rclcpp::QoS(1));
+  }
   // NERO_LC_GIVEUP: one publisher per planner node (the mission planner re-routes on it; the bridge can show it)
   if (std::getenv("NERO_LC_GIVEUP") != nullptr && !nero_lc_giveup_pub()) {
     nero_lc_giveup_pub() = node->create_publisher<geometry_msgs::msg::PoseArray>(
