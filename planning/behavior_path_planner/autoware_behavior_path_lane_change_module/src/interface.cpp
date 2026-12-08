@@ -144,6 +144,12 @@ bool LaneChangeInterface::nero_abl_idle_skip()
 void LaneChangeInterface::postProcess()
 {
   if (getCurrentStatus() == ModuleStatus::RUNNING) {
+    // NERO_LC_STAND_OUT (abortsoa v12b): held stuck behind a standing car the approved path squeezes, a stand-start change around it
+    if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get()); nlc != nullptr) {
+      nlc->nero_stand_out(post_process_safety_status_.is_safe);
+      // NERO_LC_RUN_CLEAR (abortsoa v12d): an approved path that passes a standing current-lane car too closely is bumped sideways
+      nlc->nero_run_clear(post_process_safety_status_.is_safe);
+    }
     const auto safety_status = module_type_->isApprovedPathSafe();
     post_process_safety_status_ =
       module_type_->evaluateApprovedPathWithUnsafeHysteresis(safety_status);
@@ -629,6 +635,11 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
   // We also check if the ego can return to the current lane, as prepare segment might be out of the
   // lane, for example, during an evasive maneuver around a static object.
   if (is_preparing && can_return_to_current) {
+    // NERO_LC_CANCEL_CLEAR (abortsoa v12c): no cancel onto the previous module's squeeze of a standing car (held, STAND_OUT after)
+    if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get());
+        nlc != nullptr && nlc->nero_cancel_squeeze_refuse()) {
+      return {LaneChangeStates::Warning, "NeroCancelClear"};
+    }
     return {LaneChangeStates::Cancel, "SafeToCancel"};
   }
 

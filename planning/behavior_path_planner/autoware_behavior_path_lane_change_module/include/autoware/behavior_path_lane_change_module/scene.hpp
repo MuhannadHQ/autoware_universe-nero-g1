@@ -108,6 +108,32 @@ public:
   // abort not finished, footprint inside the current lanes) -> cancel. Both empty / false when the switch is unset (non-virtual).
   std::optional<std::string> nero_abort_room_refuse(bool decide = true);  // decide false: record positions only (every cycle)
   bool nero_abort_stalled();
+  // NERO_LC_CANCEL_CLEAR (abortsoa v12c): true = refuse a prepare-phase cancel whose line squeezes a standing current-lane car
+  bool nero_cancel_squeeze_refuse();
+  // NERO_LC_ABORT_CLEAR=<gap m>[,<mode>] (abortsoa): at the approval, the path an abort would return to (the previous module's output)
+  // must clear every parked vehicle beside it by <gap>, else the approval waits (safe_count reset). Non-virtual.
+  void nero_abort_clear_check(int & safe_count);
+  void nero_stuck_clear(lane_change::TargetObjects & objs) const;  // NERO_LC_STUCK_CLEAR (abortsoa v12)
+  // NERO_LC_STUCK_CLEAR 3rd field (abortsoa v12b): log the stand-start candidates around the held standing cars (log only)
+  void nero_stand_probe(
+    const lane_change::TargetObjects & objs, const ExtendedPredictedObjects & held_objs, double gap_need) const;
+  // NERO_LC_STAND_OUT (abortsoa v12b): held stuck on an approved change that squeezes a standing car, a stand-start change around it
+  // replaces the approved path (called by the interface before the approved path's safety check; approved_safe = the last verdict)
+  void nero_stand_out(bool approved_safe);
+  std::optional<LaneChangePath> nero_stand_out_pick(
+    const lane_change::TargetObjects & objs, const ExtendedPredictedObjects & standing, double gap_need, double max_head_deg,
+    std::string & why) const;
+  // NERO_LC_RUN_CLEAR (abortsoa v12d): while the change is approved and moving, an approved path that passes a standing car of the
+  // current lanes closer than the trigger is bumped sideways toward the target lane (same change, same end; called by the interface
+  // before the approved path's safety check; approved_safe = the last verdict). Non-virtual.
+  void nero_run_clear(bool approved_safe);
+  // NERO_LC_ABORT_CLEAR v6: the least footprint gap of the path an abort returns to from a standing object (len m from the robot)
+  double nero_return_clearance(const ExtendedPredictedObject & o, double len) const;
+  // NERO_LC_ABORT_CLEAR v7: the same on the path an abort decided now would drive (calcAbortPath's NERO_LC_ABORT_SMOOTH return);
+  // d0 / L / firm = the return's start offset, length and limits
+  double nero_abort_return_clearance(
+    const ExtendedPredictedObject & o, double len, double & d0, double & L, bool & firm, bool force_firm = false,
+    double v_plan = -1.0, double extra_lag = 0.0) const;
   bool nero_smooth_return_possible() const;  // NERO_LC_ABORT_SMOOTH: the smooth return keeps the body inside the current lanes
   bool nero_return_fits(double extra_lag, bool log) const;  // NERO_LC_ABORT_SMOOTH: the firm return after lag + extra_lag fits
   // NERO_LC_GIVEUP (scene.cpp): true while a held route change near the lane end is given up (ego carries on, re-route asked)
