@@ -158,6 +158,75 @@ std::optional<double> nero_bs_ahead_skip()
   return m;
 }
 
+// NERO_BS_OWN_PATH=<follow_overlap_m>,<lead_margin_m>,<lead_heading_deg>[,<follow_deadband_m>[,<follow_max_decel_mps2>]]
+// (junction 2026-12-08, QUEUE BSFOLLOW +
+// BSLEAD-1129; unset = the car): a vehicle on the robot's OWN path is not a blind-spot target of the vehicle check.
+// - a FOLLOWER: behind the robot's rear (as the old follower test) and its box reaches more than follow_overlap_m into
+//   the robot's band across the lane (squeeze_clear < -follow_overlap_m): it cannot pass on the turn side without
+//   moving out first, at any speed and whatever the robot's yaw (the old test wanted < -0.2 m and a robot < 20 deg off
+//   its lane, or < 3 m/s: a follower 0-0.2 m into the band at >= 3 m/s held the robot 11.7 s, planning sim fol56366
+//   l12 / l14). Re-judged every cycle: once it is out of the band by more than follow_deadband_m (0.15) it is a passer
+//   candidate again; a car that was never in the band (a squeezer just outside it, lp56366's mid cells +0.08 m) is never
+//   such a follower. empty / nan = off.
+//   A follower does not close in: it is exempted only while the braking it needs to stay behind the robot's rear,
+//   (v_obj - v_ego)^2 / (2 * its gap behind the rear), is at most follow_max_decel_mps2 (default 1.0). A car coming
+//   up fast in the band is left to the passer test as before (planning sim lp56366 v11_lft_dp2: 11 m/s, 16.3 m behind,
+//   0.05 m into the band, needs 2.90 m/s2; the placed followers of fol56366 / bs1534 need at most 0.45 m/s2 while the
+//   robot slows for its line).
+// - a LEADER: its rear more than lead_margin_m ahead of the robot's front AND, on a predicted path that meets ego's
+//   turn path, it travels ALONG that path (every pose from where it meets ego's turn path to where it leaves it within
+//   lead_heading_deg of ego's path heading at the nearest point): the robot only follows it, the obstacle modules keep
+//   it (29 Nov C#5 a6b003 making the robot's own U-turn ahead of it). A vehicle ahead that CROSSES ego's turn path
+//   (a passer that has just passed) stays a target: NERO_BS_AHEAD_SKIP's every-vehicle-ahead cut a real passer's hold
+//   0.3-0.4 s short (lp56366 v5_onc_dp0). empty / nan = off.
+struct NeroBsOwnPath
+{
+  std::optional<double> follow_overlap{};
+  std::optional<double> lead_margin{};
+  double lead_heading{30.0 * M_PI / 180.0};
+  double follow_deadband{0.15};
+  double follow_max_decel{1.0};
+};
+
+const NeroBsOwnPath & nero_bs_own_path()
+{
+  static const NeroBsOwnPath p = []() {
+    NeroBsOwnPath r;
+    const char * env = std::getenv("NERO_BS_OWN_PATH");
+    if (!env || !*env) {
+      return r;
+    }
+    std::vector<std::optional<double>> v;
+    std::stringstream ss(env);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      try {
+        const double d = std::stod(item);
+        v.push_back(std::isfinite(d) ? std::optional<double>(d) : std::nullopt);
+      } catch (...) {
+        v.push_back(std::nullopt);
+      }
+    }
+    if (v.size() > 0) {
+      r.follow_overlap = v.at(0);
+    }
+    if (v.size() > 1) {
+      r.lead_margin = v.at(1);
+    }
+    if (v.size() > 2 && v.at(2)) {
+      r.lead_heading = v.at(2).value() * M_PI / 180.0;
+    }
+    if (v.size() > 3 && v.at(3)) {
+      r.follow_deadband = v.at(3).value();
+    }
+    if (v.size() > 4 && v.at(4)) {
+      r.follow_max_decel = v.at(4).value();
+    }
+    return r;
+  }();
+  return p;
+}
+
 bool nero_bs_debug()
 {
   static const bool on = []() {
@@ -874,6 +943,24 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
       band_left_lane, lane_lateral_at(geo.road_centerline, ego_fp[ci].x(), ego_fp[ci].y()));
   }
   double min_unsafe_clear = std::numeric_limits<double>::max();
+  const auto & own_path = nero_bs_own_path();
+  // NERO_BS_OWN_PATH leader test: ego's path heading at the nearest turn-lanelet point of (x, y)
+  // (structured bindings cannot be captured by a C++17 lambda: copies)
+  const size_t own_ls = lane_start;
+  const size_t own_le = lane_end;
+  auto ego_path_yaw_at = [&path_ip, own_ls, own_le](const double x, const double y) {
+    double best = std::numeric_limits<double>::max();
+    double yaw = 0.0;
+    for (size_t i = own_ls; i <= own_le && i < path_ip.points.size(); ++i) {
+      const auto & q = path_ip.points.at(i).point.pose;
+      const double d = std::hypot(q.position.x - x, q.position.y - y);
+      if (d < best) {
+        best = d;
+        yaw = tf2::getYaw(q.orientation);
+      }
+    }
+    return yaw;
+  };
 
   // --- objects (upstream filter_attention_objects + collect_unsafe_objects, vehicles only) ---
   const double heading_thr = prm.heading_deg * M_PI / 180.0;
@@ -934,6 +1021,7 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
       }
     }
     bool follower = false;
+    bool own_follower = false;  // NERO_BS_OWN_PATH made it a follower (the old test did not)
     double obj_rear_past_front = std::numeric_limits<double>::lowest();  // NERO_BS_AHEAD_SKIP
     double band_clear = 0.0;     // its right side's clearance to the robot's straight band
     double squeeze_clear = 0.0;  // the same across the lane (squeezer test)
@@ -963,6 +1051,45 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
       follower =
         max_x < band_rear + 0.5 && ((squeeze_clear < -0.2 && ego_rel_yaw < 20.0 * M_PI / 180.0) ||
                                     (band_clear < follower_margin && std::abs(v) < 3.0));
+      // NERO_BS_OWN_PATH (BSFOLLOW): behind the rear and reaching into the robot's band = a follower
+      // at any speed and robot yaw (it cannot pass on the turn side without moving out first)
+      // (a track that was such a follower stays one until it is out of the band by more than
+      // follow_deadband: the band is measured from the robot's rear corners across the lane, which
+      // moves with the robot's yaw and the lane's bends - bs1534: a follower 1.2 m left of the
+      // robot's trail went from 0.14 m into the band to 0.00 before the line)
+      bool & was_own = nero_own_follow_[oid];
+      const bool behind = max_x < band_rear + 0.5;
+      const bool in_band =
+        own_path.follow_overlap && squeeze_clear < -own_path.follow_overlap.value();
+      const bool held_in =
+        own_path.follow_overlap && was_own && squeeze_clear < own_path.follow_deadband;
+      was_own = behind && (in_band || held_in);
+      // it does not close in: the braking it needs to stay behind the robot's rear (speeds as scalars:
+      // the larger closing when the robot is already turned, i.e. the passer side)
+      const double gap_behind = std::max(band_rear - max_x, 0.5);
+      const double closing = v - velocity;
+      const double need_decel = closing > 0.0 ? closing * closing / (2.0 * gap_behind) : 0.0;
+      const bool closes_in = need_decel > own_path.follow_max_decel;
+      if (!follower && was_own && closes_in) {
+        RCLCPP_INFO_THROTTLE(
+          logger_, *clock_, 1000,
+          "[NERO_BS_OWN_FOLLOW] lane %ld obj %s %s v %.2f: its front %.1f m behind the robot's rear, %.2f m "
+          "into its band, closing %.2f m/s: it needs %.2f m/s2 to stay behind (> %.2f) -> it closes in, "
+          "a passer candidate",
+          lane_id_, oid.c_str(), label_name(label), v, band_rear - max_x, -squeeze_clear, closing,
+          need_decel, own_path.follow_max_decel);
+      }
+      if (!follower && was_own && !closes_in) {
+        follower = true;
+        own_follower = true;
+        RCLCPP_INFO_THROTTLE(
+          logger_, *clock_, 1000,
+          "[NERO_BS_OWN_FOLLOW] lane %ld obj %s %s v %.2f: its front %.1f m behind the robot's rear, "
+          "%.2f m into its band (robot %.0f deg off its lane): a follower on the robot's own path, "
+          "not a blind-spot target",
+          lane_id_, oid.c_str(), label_name(label), v, band_rear - max_x, -squeeze_clear,
+          ego_rel_yaw * 180.0 / M_PI);
+      }
     }
     std::string iv;
     bool unsafe = false;
@@ -1021,6 +1148,39 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
         if (!o_out) {
           continue;
         }
+        // NERO_BS_OWN_PATH (BSLEAD-1129): ahead of the robot's front and travelling ALONG ego's turn
+        // path on this predicted path (every pose from where it meets ego's turn path to where it
+        // leaves it within lead_heading of ego's heading there) = a leader the robot follows
+        if (own_path.lead_margin && obj_rear_past_front > own_path.lead_margin.value()) {
+          bool along = true;
+          double worst_dh = 0.0;
+          const double t_end = o_out.value() + 1e-6;
+          for (size_t k = k_in; k < poses.size() && 0.1 * static_cast<double>(k) <= t_end; k += 2) {
+            const auto & pk = poses.at(k);
+            const double dh = std::abs(norm_angle(
+              tf2::getYaw(pk.orientation) - ego_path_yaw_at(pk.position.x, pk.position.y)));
+            worst_dh = std::max(worst_dh, dh);
+            if (dh > own_path.lead_heading) {
+              along = false;
+              break;
+            }
+          }
+          if (along) {
+            char lb[112];
+            std::snprintf(
+              lb, sizeof(lb), " path(%.2f)[%.1f,%.1f]LEADER(%.0fdeg)", pp.confidence, o_in.value(),
+              o_out.value(), worst_dh * 180.0 / M_PI);
+            iv += lb;
+            RCLCPP_INFO_THROTTLE(
+              logger_, *clock_, 1000,
+              "[NERO_BS_LEADER] lane %ld obj %s %s v %.2f: its rear %.1f m ahead of the robot's front, "
+              "travelling along ego's turn path (within %.0f deg) on its path [%.1f,%.1f] s: a leader, "
+              "not a blind-spot target",
+              lane_id_, oid.c_str(), label_name(label), v, obj_rear_past_front,
+              worst_dh * 180.0 / M_PI, o_in.value(), o_out.value());
+            continue;
+          }
+        }
         // a vehicle braking hard enough to stop >= 1 m before it reaches ego's turn path will not
         // meet ego ("be dynamic": its own motion shows it): no conflict on this path this cycle;
         // checked again as soon as it stops braking
@@ -1067,7 +1227,9 @@ BlindSpotModule::NeroVehDecision BlindSpotModule::neroVehicleCheck(
         std::fmod(now.seconds(), 1000.0), lane_id_, short_id(object).c_str(), label_name(label), v,
         dyaw * 180.0 / M_PI, heading_ok ? "" : "(no)", object.shape.dimensions.y, lat_gap,
         gap_ok ? "" : "(no)", squeeze_clear,
-        follower ? " FOLLOWER" : (yielded ? " STOOD(yield)" : ""), ego_in, ego_out,
+        follower ? (own_follower ? " FOLLOWER(own)" : " FOLLOWER")
+                 : (yielded ? " STOOD(yield)" : ""),
+        ego_in, ego_out,
         iv.empty() ? " no crossing" : iv.c_str(),
         unsafe ? "UNSAFE"
                : (heading_ok && speed_ok && gap_ok && !follower && !yielded ? "safe" : "ignored"));

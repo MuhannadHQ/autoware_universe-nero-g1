@@ -145,6 +145,26 @@ const NeroMergeOrder & nero_merge_order_param()
   return m;
 }
 
+// NERO_IX_JOIN_BEHIND=1 (junction, 2026-12-08, QUEUE MERGEBEHIND-1201; unset = the car; acts only with NERO_IX_MERGE_ORDER).
+// A path that MERGE_ORDER would leave out but for its timing (it joins ego's way and goes on in ego's direction at every pose,
+// so no crosser, no wrong-way car, never NO_EXIT's path) whose FIRST pose in ego's lane polygon has the object's front (+ half
+// its width) behind ego's rear along ego's way joins ego's lane BEHIND the robot: every place of ego's lane ahead of that it can
+// reach only through the robot. It is a follower, not a merge: no conflict, every cycle from its current motion (a car that
+// joins beside or ahead of ego, or crosses, is checked as before). MERGE_ORDER's "ego clears every place of it" test flips on
+// a robot that crawls (ego's time to those places grows without bound): ix5 crosser_early, a4d20200 ~10 m behind re-stopped
+// the robot 0.7-1.6 s as it crawled off after a merger's stop. Logs `[NERO_IX_JOIN_BEHIND]` per object (1 /s).
+// i2: the joining place is judged by time, as MERGE_ORDER judges every pose: ego's rear passes it at least the margin before
+// the car gets there (ego's lane polygon starts at a robot crawling off its stop line, so a car 10 m behind joins it
+// level with the robot's rear now: i1's distance test flipped there). Only the later poses failing = it closes in behind.
+bool nero_join_behind()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_IX_JOIN_BEHIND");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  return on;
+}
+
 double nero_cut_extra()
 {
   static const double extra = [] {
@@ -3056,6 +3076,10 @@ void IntersectionModule::updateObjectInfoManagerCollision(
       }
     }
     int nero_mo_skipped = 0;  // NERO_IX_MERGE_ORDER
+    int nero_jb_skipped = 0;  // NERO_IX_JOIN_BEHIND
+    double nero_jb_behind = 0.0;
+    double nero_jb_slack = 0.0;
+    std::pair<double, double> nero_jb_in{0.0, 0.0};
     int nero_mo_past = 0;
     double nero_mo_slack = 0.0, nero_mo_margin = 0.0;
     std::pair<double, double> nero_mo_in{0.0, 0.0};
@@ -3275,6 +3299,7 @@ void IntersectionModule::updateObjectInfoManagerCollision(
         const double ego_rear_s = closest_arc_coords.length - planner_data_->vehicle_info_.rear_overhang_m;
         bool ordered = !pp.empty() && b0 <= e0 && e0 < pp.size();
         bool all_past = true;
+        bool crosses = false;  // NERO_IX_JOIN_BEHIND: the heading test failed (not only the timing)
         double slack = std::numeric_limits<double>::max();
         for (size_t i = b0; ordered && i <= e0; ++i) {
           const double oy = tf2::getYaw(pp.at(i).orientation);
@@ -3285,6 +3310,7 @@ void IntersectionModule::updateObjectInfoManagerCollision(
             std::fabs(autoware_utils::normalize_radian(oy - lane_yaw)) >=
             planner_param_.common.attention_area_angle_threshold) {
             ordered = false;  // it crosses ego's lane there
+            crosses = true;
             break;
           }
           // the object's front along ego's way (+ half its width: a corner of a box that is still turning in)
@@ -3298,6 +3324,29 @@ void IntersectionModule::updateObjectInfoManagerCollision(
           const double s_i = static_cast<double>(i) * dt - (nero_mo_ego_time(d_need) + margin);
           slack = std::min(slack, s_i);
           if (s_i < 0.0) ordered = false;  // it is there before ego, with ego or less than the margin after it
+        }
+        if (!ordered && !crosses && nero_join_behind() && !pp.empty() && b0 <= e0 && e0 < pp.size()) {
+          // NERO_IX_JOIN_BEHIND: its first pose in ego's lane polygon is behind ego's rear = it joins behind the robot
+          const double oy0 = tf2::getYaw(pp.at(b0).orientation);
+          geometry_msgs::msg::Pose front0 = pp.at(b0);
+          front0.position.x += 0.5 * predicted_object.shape.dimensions.x * std::cos(oy0);
+          front0.position.y += 0.5 * predicted_object.shape.dimensions.x * std::sin(oy0);
+          const double d0 = lanelet::utils::getArcCoordinates(concat_lanelets, front0).length +
+                            0.5 * predicted_object.shape.dimensions.y - ego_rear_s;
+          // i2: ego's lane polygon starts at the robot when it crawls off its stop line, so the place where a car behind
+          // joins is level with the robot's rear NOW (ix5 crosser_early: d0 0.0-0.3 m, in ego's way from 3.0 s): judge
+          // that place by time, as MERGE_ORDER judges every pose (ego's rear passes it >= the margin before the car gets
+          // there). Only the poses after it failed = the car closes in from behind along ego's lane = a follower.
+          const double s0 =
+            d0 <= 0.0 ? 0.0 : static_cast<double>(b0) * dt - (nero_mo_ego_time(d0) + margin);
+          if (s0 >= 0.0) {
+            if (nero_jb_skipped++ == 0) {
+              nero_jb_behind = -d0;
+              nero_jb_slack = s0;
+              nero_jb_in = {object_enter_time, object_exit_time};
+            }
+            continue;
+          }
         }
         if (ordered) {
           if (nero_mo_skipped++ == 0) {
@@ -3642,6 +3691,36 @@ void IntersectionModule::updateObjectInfoManagerCollision(
             ? "ego's rear is already past every place of it"
             : fmt::format("ego clears every place of it >= {:.1f} s more than the margin before it", nero_mo_slack).c_str(),
           nero_mo_margin, unsafe_interval ? "another path UNSAFE" : "safe");
+      }
+    }
+    if (nero_jb_skipped > 0) {  // NERO_IX_JOIN_BEHIND: one line per object and second (the node's logger: /rosout)
+      static std::unordered_map<std::string, double> nero_jb_last_log;
+      const double now = clock_->now().seconds();
+      const std::string id = nero_hex_id(predicted_object);
+      auto & last = nero_jb_last_log[id];
+      if (now - last >= 1.0 || now < last) {
+        if (nero_jb_last_log.size() > 256) nero_jb_last_log.clear();
+        nero_jb_last_log[id] = now;
+        std::string name = logger_.get_name();
+        const auto dot = name.rfind('.');
+        if (dot != std::string::npos) name = name.substr(0, dot);
+        const auto & op = predicted_object.kinematics.initial_pose_with_covariance.pose;
+        const auto & ego_p = planner_data_->current_odometry->pose;
+        const double ey = tf2::getYaw(ego_p.orientation);
+        const double dx = op.position.x - ego_p.position.x, dy = op.position.y - ego_p.position.y;
+        RCLCPP_INFO(
+          rclcpp::get_logger(name),
+          "[NERO_IX_JOIN_BEHIND] lane %ld ego (%.1f, %.1f) v %.2f: %s %s at (%.1f, %.1f) = %.1f ahead %.1f left of ego, v %.2f, "
+          "heading %+.0f deg vs ego: %d path(s) join ego's lane %.1f m behind ego's rear now, %.1f s after ego's rear passes "
+          "that place beyond the margin, heading along it (in it %.1f-%.1f s): a follower, no conflict -> %s",
+          lane_id_, ego_p.position.x, ego_p.position.y, planner_data_->current_velocity->twist.linear.x, id.c_str(),
+          nero_interp_label(predicted_object), op.position.x, op.position.y, dx * std::cos(ey) + dy * std::sin(ey),
+          -dx * std::sin(ey) + dy * std::cos(ey),
+          std::hypot(
+            predicted_object.kinematics.initial_twist_with_covariance.twist.linear.x,
+            predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y),
+          autoware_utils::normalize_radian(tf2::getYaw(op.orientation) - ey) * 180.0 / M_PI, nero_jb_skipped, nero_jb_behind,
+          nero_jb_slack, nero_jb_in.first, nero_jb_in.second, unsafe_interval ? "another path UNSAFE" : "safe");
       }
     }
     if (nero_adj_skipped > 0) {  // NERO_IX_ADJACENT_OWN: one line per object and cycle that had paths left out

@@ -213,6 +213,8 @@ private:
   //! yield memory per track id: (seen moving >= 1 m/s, stood after that and not faster than
   //! resume_v since)
   std::map<std::string, std::pair<bool, bool>> nero_veh_stood_;
+  //! NERO_BS_OWN_PATH: tracks that were followers in the robot's band (kept until they move out by the deadband)
+  std::map<std::string, bool> nero_own_follow_;
   std::map<std::string, std::deque<std::pair<double, double>>>
     nero_veh_vhist_;  //!< (t, v) per track, 1.5 s
   std::optional<NeroVehGeometry> neroVehBuildGeometry(
