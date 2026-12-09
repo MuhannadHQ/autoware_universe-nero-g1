@@ -10713,7 +10713,10 @@ void StaticObstacleAvoidanceModule::insertStopPoint(
       const auto & estimated_pose = shifted_path.path.points.at(idx).point.pose;
       if (!utils::isEgoWithinOriginalLane(
             data.current_lanelets, estimated_pose, planner_data_->parameters)) {
-        return idx - 1;
+        // NERO (2026-12-09 13:47 car abort): when the path starts at ego (a route set from where the car stands) and its
+        // first point is already outside the lane, idx - 1 wrapped round to SIZE_MAX and calcSignedArcLength threw
+        // std::out_of_range, killing behavior_planning_container. Stop at the path's first point instead (= ego).
+        return idx > 0 ? idx - 1 : size_t{0};
       }
     }
 
