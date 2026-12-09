@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <list>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -128,21 +129,42 @@ lanelet::ConstLanelets getPrevLanelets(
   return previous_lanelets;
 }
 
+// NERO_IX_STRIP_ENDS=1 (ixarc, 2026-12-09): see generatePathLanelet. Unset / 0 = the car (a span shorter than 1.5 m is a
+// one-point strip, as before).
+bool nero_strip_ends()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_IX_STRIP_ENDS");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  return on;
+}
+
 // end inclusive
-lanelet::ConstLanelet generatePathLanelet(
+// ixarc (2026-12-09; upstream f21a7e11 #12173 returns std::nullopt the same way, via create_safe_lanelet): the strip of the
+// path from start_idx to end_idx, one point a side every `interval` m. A strip is never EMPTY any more. start_idx > end_idx
+// (generatePathLanelets' ego_or_entry2exit when ego's closest index on the path lies past the assigned lane's end: ego
+// already past the lane along the path, or so far off the path that its nearest index is past it, 12-09 12:52 hand-held
+// U-turn) gave a lanelet with no points at all. lanelet::utils::getArcCoordinates(path_lanelets.all, ego) picks it as the
+// closest lanelet whenever ego is inside no other strip (boost's comparable_distance to an empty polygon is 0), and
+// toArcCoordinates -> lanelet::geometry::closestSegment on its empty centre line is the SIGSEGV of 11-05, 12-01, 12-02,
+// 12-03 (x2) and 12-09 (behavior_planning_container exit -11: no trajectory, autonomous refused until Autoware restarts).
+// Such a span now gives no strip (std::nullopt) and the callers skip it. An empty strip added no length and no area to
+// anything, so the decisions of every cycle that did not crash stay the same.
+// NERO_IX_STRIP_ENDS=1 additionally keeps every strip >= 2 points a side whenever its span allows (lanelet2's geometry
+// needs >= 2 points; one-point strips are what 71ca358e8 guarded getLaneletAngle against after the 11-21 SIGSEGV): a span
+// shorter than `interval` (only its first point kept) keeps its last point too, and a span of a single path point gives
+// no strip. Spans of >= 2 kept points are unchanged either way.
+std::optional<lanelet::ConstLanelet> generatePathLanelet(
   const autoware_internal_planning_msgs::msg::PathWithLaneId & path, const size_t start_idx,
   const size_t end_idx, const double width, const double interval)
 {
+  if (start_idx > end_idx || end_idx >= path.points.size()) {
+    return std::nullopt;
+  }
   lanelet::Points3d lefts;
   lanelet::Points3d rights;
-  size_t prev_idx = start_idx;
-  for (size_t i = start_idx; i <= end_idx; ++i) {
-    const auto & p = path.points.at(i).point.pose;
-    const auto & p_prev = path.points.at(prev_idx).point.pose;
-    if (i != start_idx && autoware_utils::calc_distance2d(p_prev, p) < interval) {
-      continue;
-    }
-    prev_idx = i;
+  const auto push_side_points = [&](const geometry_msgs::msg::Pose & p) {
     const double yaw = tf2::getYaw(p.orientation);
     const double x = p.position.x;
     const double y = p.position.y;
@@ -153,11 +175,31 @@ lanelet::ConstLanelet generatePathLanelet(
     const double right_y = y + width / 2 * std::cos(yaw);
     lefts.emplace_back(lanelet::InvalId, left_x, left_y, p.position.z);
     rights.emplace_back(lanelet::InvalId, right_x, right_y, p.position.z);
+  };
+  size_t prev_idx = start_idx;
+  for (size_t i = start_idx; i <= end_idx; ++i) {
+    const auto & p = path.points.at(i).point.pose;
+    const auto & p_prev = path.points.at(prev_idx).point.pose;
+    if (i != start_idx && autoware_utils::calc_distance2d(p_prev, p) < interval) {
+      continue;
+    }
+    prev_idx = i;
+    push_side_points(p);
+  }
+  if (nero_strip_ends()) {
+    const auto & p_first = path.points.at(start_idx).point.pose;
+    const auto & p_last = path.points.at(end_idx).point.pose;
+    if (lefts.size() == 1 && end_idx > start_idx && autoware_utils::calc_distance2d(p_first, p_last) > 1e-3) {
+      push_side_points(p_last);
+    }
+    if (lefts.size() < 2) {
+      return std::nullopt;
+    }
   }
   lanelet::LineString3d left = lanelet::LineString3d(lanelet::InvalId, lefts);
   lanelet::LineString3d right = lanelet::LineString3d(lanelet::InvalId, rights);
-
-  return lanelet::Lanelet(lanelet::InvalId, left, right);
+  const lanelet::ConstLanelet strip = lanelet::Lanelet(lanelet::InvalId, left, right);
+  return strip;
 }
 
 std::optional<std::pair<size_t, const lanelet::CompoundPolygon3d &>> getFirstPointInsidePolygons(
@@ -1142,15 +1184,27 @@ std::optional<PathLanelets> IntersectionModule::generatePathLanelets(
   // entry2ego if exist
   const auto [assigned_lane_start, assigned_lane_end] = assigned_lane_interval;
   if (closest_idx > assigned_lane_start) {
-    path_lanelets.all.push_back(
-      ::generatePathLanelet(path, assigned_lane_start, closest_idx, width, path_lanelet_interval));
+    if (const auto entry2ego =
+          ::generatePathLanelet(path, assigned_lane_start, closest_idx, width, path_lanelet_interval)) {
+      path_lanelets.all.push_back(entry2ego.value());
+    }
   }
 
-  // ego_or_entry2exit
+  // ego_or_entry2exit (ixarc: none when ego's closest index is past the lane's end; it then stays an empty lanelet, as
+  // upstream f21a7e11, and is not in `all`: its users in updateObjectInfoManagerCollision take an empty lane, as before)
   const auto ego_or_entry_start = std::max(closest_idx, assigned_lane_start);
-  path_lanelets.ego_or_entry2exit =
-    generatePathLanelet(path, ego_or_entry_start, assigned_lane_end, width, path_lanelet_interval);
-  path_lanelets.all.push_back(path_lanelets.ego_or_entry2exit);
+  if (const auto ego_or_entry2exit =
+        generatePathLanelet(path, ego_or_entry_start, assigned_lane_end, width, path_lanelet_interval)) {
+    path_lanelets.ego_or_entry2exit = ego_or_entry2exit.value();
+    path_lanelets.all.push_back(path_lanelets.ego_or_entry2exit);
+  } else {
+    RCLCPP_WARN_THROTTLE(
+      logger_, *clock_, 1000,
+      "[NERO_IX] path_strip lane %ld: no ego lane strip this cycle: ego's closest index %zu on the 0.1 m path, the "
+      "assigned lane %zu..%zu (%s; before ixarc an empty strip here was the getArcCoordinates SIGSEGV)",
+      lane_id_, closest_idx, assigned_lane_start, assigned_lane_end,
+      closest_idx > assigned_lane_end ? "ego past the lane's end" : "a single path point left");
+  }
 
   // next
   if (assigned_lane_end < path.points.size() - 1) {
@@ -1158,9 +1212,10 @@ std::optional<PathLanelets> IntersectionModule::generatePathLanelets(
     const auto next_lane_interval_opt = util::findLaneIdsInterval(path, {next_id});
     if (next_lane_interval_opt) {
       const auto [next_start, next_end] = next_lane_interval_opt.value();
-      path_lanelets.next =
-        generatePathLanelet(path, next_start, next_end, width, path_lanelet_interval);
-      path_lanelets.all.push_back(path_lanelets.next.value());
+      if (const auto next = generatePathLanelet(path, next_start, next_end, width, path_lanelet_interval)) {
+        path_lanelets.next = next.value();
+        path_lanelets.all.push_back(path_lanelets.next.value());
+      }
     }
   }
 
@@ -1175,14 +1230,16 @@ std::optional<PathLanelets> IntersectionModule::generatePathLanelets(
   if (first_inside_conflicting_idx_opt && last_inside_conflicting_idx_opt) {
     const auto first_inside_conflicting_idx = first_inside_conflicting_idx_opt.value();
     const auto last_inside_conflicting_idx = last_inside_conflicting_idx_opt.value().first;
-    lanelet::ConstLanelet conflicting_interval = generatePathLanelet(
-      path, first_inside_conflicting_idx, last_inside_conflicting_idx, width,
-      path_lanelet_interval);
-    path_lanelets.conflicting_interval_and_remaining.push_back(std::move(conflicting_interval));
+    if (const auto conflicting_interval = generatePathLanelet(
+          path, first_inside_conflicting_idx, last_inside_conflicting_idx, width,
+          path_lanelet_interval)) {
+      path_lanelets.conflicting_interval_and_remaining.push_back(conflicting_interval.value());
+    }
     if (last_inside_conflicting_idx < assigned_lane_end) {
-      lanelet::ConstLanelet remaining_interval = generatePathLanelet(
-        path, last_inside_conflicting_idx, assigned_lane_end, width, path_lanelet_interval);
-      path_lanelets.conflicting_interval_and_remaining.push_back(std::move(remaining_interval));
+      if (const auto remaining_interval = generatePathLanelet(
+            path, last_inside_conflicting_idx, assigned_lane_end, width, path_lanelet_interval)) {
+        path_lanelets.conflicting_interval_and_remaining.push_back(remaining_interval.value());
+      }
     }
   }
   return path_lanelets;
