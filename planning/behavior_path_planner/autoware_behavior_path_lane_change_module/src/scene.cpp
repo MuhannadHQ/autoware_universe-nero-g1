@@ -1006,6 +1006,14 @@ std::unordered_map<const void *, bool> & nero_lean_first_map()
   static std::unordered_map<const void *, bool> m;
   return m;
 }
+// NERO_LC_TERMINAL_OVERRUN's borrow (mainlc-20): per instance, the metres this cycle's borrow moved dist_to_terminal_start forward
+// (0 when none; written by update_transient_data every cycle). NERO_LC_STOP_COMFORT's reach (3rd / 4th field) is the place the borrow
+// still REACHES from the true terminal start, so it takes this back out (see insert_stop_point_on_current_lanes).
+std::unordered_map<const void *, double> & nero_overrun_borrow()
+{
+  static std::unordered_map<const void *, double> m;
+  return m;
+}
 // NERO_LC_APPROVE_CHECK: set while nero_approve_check_unsafe() runs isApprovedPathSafe() on a path not yet approved (its log line and
 // debug markers are the approved path's own: kept out of that call), and the first unsafe object it found
 // NERO_LC_R79_YIELD's per-car history (the R79 block in isLaneChangePathSafe; moved here unchanged by lc2check so that
@@ -1036,6 +1044,7 @@ std::string & nero_preapprove_why()
 void NormalLaneChange::update_transient_data(const bool is_approved)
 {
   nero_lean_first_map()[this] = false;  // NERO_LC_LEAN_CARRY 2nd field: set again below when this cycle carries the lean
+  nero_overrun_borrow()[this] = 0.0;    // NERO_LC_TERMINAL_OVERRUN: set again below when this cycle borrows
   if (
     !common_data_ptr_ || !common_data_ptr_->is_data_available() ||
     !common_data_ptr_->is_lanes_available()) {
@@ -1138,6 +1147,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         transient_data.next_dist_buffer.min -= borrow;
       }
       transient_data.dist_to_terminal_start += borrow;
+      nero_overrun_borrow()[this] = borrow;
       if (nero_lc_debug_every("terminal_overrun", 1000)) {
         RCLCPP_INFO(
           logger_, "[NERO_LC_OVERRUN] %.2f m past the terminal start at %.2f m/s: %.2f m borrowed from the %s (next %.1f)",
@@ -5920,8 +5930,11 @@ BehaviorModuleOutput NormalLaneChange::generateOutput()
         const char * stop_why = "closer return: current lanes' end";
         const auto & td = common_data_ptr_->transient_data;
         if (ret_a > 0.0 && td.next_dist_buffer.min < calculation::eps) {
-          const double reach_arc =
-            from_front + td.dist_to_terminal_start + lane_change_parameters_->lane_change_finish_judge_buffer - 0.8;
+          // mainlc-20: from the true terminal start (a borrow of this cycle taken back out, as in insert_stop_point_on_current_lanes)
+          const auto bit = nero_overrun_borrow().find(this);
+          const double reach_arc = from_front + td.dist_to_terminal_start -
+                                   (bit == nero_overrun_borrow().end() ? 0.0 : bit->second) +
+                                   lane_change_parameters_->lane_change_finish_judge_buffer - 0.8;
           const double ret_end_arc = motion_utils::calcSignedArcLength(
             output.path.points, output.path.points.front().point.pose.position, abort_path_->info.shift_line.end.position);
           const double v = std::max(0.0, getEgoVelocity());
@@ -6302,11 +6315,25 @@ void NormalLaneChange::insert_stop_point_on_current_lanes(
     return s_clamp;
   });
   // NERO_LC_STOP_COMFORT a_reach (mainlc-13): the last change's latest stop the overrun borrow still reaches
+  // mainlc-20: measured from the TRUE terminal start (this cycle's borrow taken back out). Why: y2_60f qp3 repeat 1209-031828: the
+  // closer's return ended 0.67 m past the terminal start at 1.21 m/s, the borrow (1.17 m) had moved dist_to_terminal_start, the
+  // latch put the stop at that moved reach 1.7 m ahead (0.5 m true) -> stood 2.48 m past it (borrow limit 1.5 m): no candidate,
+  // stranded 29 s with the left lane free (Ahmed's U-turn remark). Without a borrow (or with the car's switches) nothing changes.
+  const double nero_borrow_now = [&] {
+    const auto it = nero_overrun_borrow().find(this);
+    return it == nero_overrun_borrow().end() ? 0.0 : it->second;
+  }();
   const double arc_reach =
     transient_data.next_dist_buffer.min < calculation::eps
-      ? dist_from_path_front + transient_data.dist_to_terminal_start +
+      ? dist_from_path_front + transient_data.dist_to_terminal_start - nero_borrow_now +
           lane_change_parameters_->lane_change_finish_judge_buffer - 0.8
       : std::numeric_limits<double>::infinity();
+  if (nero_borrow_now > 0.0 && std::isfinite(arc_reach) && nero_lc_debug_tick("comfort_reach_unborrowed")) {
+    const double s_e = motion_utils::calcSignedArcLength(path.points, path.points.front().point.pose.position, getEgoPosition());
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_STOP_COMFORT] reach from the true terminal start: %.1f m ahead (this cycle's borrow %.2f m taken out)",
+      arc_reach - s_e, nero_borrow_now);
+  }
   const auto dist_to_terminal_stop = nero_comfort_stop_arc(
     dist_to_terminal_stop_placed, path,
     dist_from_path_front + transient_data.dist_to_terminal_end - bpp_param_ptr->base_link2front, true, arc_reach);
@@ -7110,6 +7137,11 @@ double nero_dist_to_end_of_adjacency(
 }
 }  // namespace
 
+namespace
+{
+bool nero_queue_pace_on();  // NERO_LC_QUEUE_PACE: the switch (defined with NeroQueuePaceCfg)
+}  // namespace
+
 std::vector<LaneChangePhaseMetrics> NormalLaneChange::get_lane_changing_metrics(
   const PathWithLaneId & prep_segment, const LaneChangePhaseMetrics & prep_metric,
   const double shift_length, const double dist_to_reg_element,
@@ -7190,6 +7222,9 @@ std::vector<LaneChangePhaseMetrics> NormalLaneChange::get_lane_changing_metrics(
       }
     }
   }
+  // NERO_LC_QUEUE_PACE: in the queue mode inside the pace zone only the car's shape, as near the terminal start (where the gentle
+  // candidates are never offered): a 5-7 deg diagonal at 2 m/s takes 23-33 s beside a queue whose follower would have to hold that long
+  if (nero_gentle_ok && nero_queue_pace_on() && nero_queue_eval()) nero_gentle_ok = false;
   return calculation::calc_shift_phase_metrics(
     common_data_ptr_, shift_length, prep_metric.velocity, max_path_velocity,
     prep_metric.sampled_lon_accel, max_lane_changing_length, nero_gentle_ok);
@@ -8638,6 +8673,168 @@ const NeroQueueCfg & nero_queue_cfg()
   }();
   return c;
 }
+// NERO_LC_QUEUE_PACE=<zone m>[,<dv m/s>[,<floor m/s>[,<ease m/s2>[,<keep s>[,<soft 0|1>]]]]] (mainlc-16 2026-12-08, QUEUE S5QUEUE-1208, qp1;
+// design /work/ahmed/mainlc/s5/QUEUE_PACE.md). Needs NERO_LC_QUEUE. S5 bench q_long (run 1208-223833, the car's build): the robot
+// passed a U-turn queue moving ~2 m/s at 5.56 m/s, crawled the last 15 m at 1.2 m/s and stood at its terminal stop; the queue rule's
+// HOLDING test (the follower's gap not shrinking, the follower not faster than the robot + 0.3 m/s) can never pass for a robot that
+// stands or crawls beside a moving queue, so it stood until a driver stopped for it. With the switch, while a ROUTE change waits for
+// approval within <zone> m of its terminal start and a slow MOVING queue car was the car ahead in the target lane within <keep> s
+// (within 20 m of the nose, <= min(v_q, NERO_LC_HOLD_V + 0.3) over 1 s; it or the car beside / just behind >= 0.5 m/s), the waiting output gets ONE more speed
+// cap (min with every other cap and stop, eased at <ease> <= 1.0 m/s2, never a hard brake), from the SLOT beside the robot = the
+// target-lane cars whose centres are next ahead (L) and next behind (F) of the robot's body centre:
+// - the slot fits (L's rear to F's front, less 2 s of F's closing on L, >= the front need at L's speed + 0.3 m + the robot + g_rear
+//   + 0.3 m; 0.6 m of hysteresis; no F: it fits): RIDE at max(L's speed + up to 0.7 m/s while the robot is behind its place, F's
+//   speed, <floor>), never above v_follow (the queue rule's own following speed behind L, <= v_q); nearer L than the need: DROP_IN,
+//   L's 2.5 s mean speed - min(<dv>, 0.2 + 0.5 x the shortfall) until L has pulled ahead;
+// - it does not fit: DROP, F's mean speed - <dv> (not below <floor>; 0 beside a car slower than <floor> + 0.3): F passes, the next
+//   slot comes alongside. The robot only ever falls back along the queue: no gap is forced, nobody is cut off;
+// - L more than 20 m ahead / none inside <keep> s: KEEP, NERO_LC_HOLD_V - 0.1 (no sprint between two waves of the queue).
+// Riding in a slot the robot is as fast as its follower, so the EXISTING rule can see F HOLDING and judge the change as today.
+// Also with the switch: (1) the queue mode may be ACTIVE inside <zone> while pacing is engaged or an approved change is under the
+// queue rule (every other condition of ACTIVE unchanged; its candidates there have the car's shape, never NERO_LC_GRADUAL's gentle
+// ones, as near the terminal start); (2) an approved change under the queue rule stays <= NERO_LC_HOLD_V - 0.1
+// until COMMITTED (it stays in the rule's speed range); (3) <soft> = 1 (default): inside <zone> but not yet near the terminal start,
+// an unsafe queue verdict with the body still in its lane does not latch the queue hold (a stand mid-road beside a moving queue):
+// the car's own handling of an unsafe approved change decides there (cancel / return, then pacing again); 0 = the queue hold.
+// Standing queue, fast lane, empty lane, no L: nothing is capped. Never raises a speed, never approves, no check is loosened.
+// qp2 (fields 7, 8; run 1208-232749 q_long with qp1: the rule approved with L 2.1 m ahead, on the approved path obstacle_stop
+// (stop_margin 5.0 m to L's footprint now, any car slower than 3.0 / 3.5 m/s; the rule's own v_follow was 0 too) stood the robot
+// in its lane, the moving F closed, the change was cancelled):
+// <os> = obstacle_stop's stop margin (m, default 5.0; 0 = off). Behind an L that obstacle_stop stops for (its 1 s max < 3.5 m/s):
+// - the robot's place in the slot is obstacle_stop's RELEASE distance: g_f >= <os> + 0.4 + d_free(v), d_free(v) = v^2 / 2 + v / 2 =
+//   the smoother's way to shed v (normal.min_acc -1.0, min_jerk -1.0), v = the riding speed there; the slot fits only with that
+//   need + g_rear, RIDE never goes nearer (v <= the speed whose d_free fits g_f - <os> - 0.2);
+// - inside the zone, not yet near the terminal start, a CANDIDATE is "WAIT front (obstacle_stop release)" while L's rear is
+//   nearer than <os> + 0.2 + d_free(max(the robot's speed, a near F's speed)) (a standing L: + the way to COMMITTED): the rule
+//   approves only where the approved path does not make obstacle_stop stop the robot now. One more hold, nothing is loosened;
+// - an approved change there, until COMMITTED, is capped at the speed whose d_free fits g_f - <os> - 0.2 (not below 0.3 m/s:
+//   the standstill behind L is obstacle_stop's), eased: the robot follows L at the release distance instead of running into the stop.
+// <fa> (m/s2, default 0.3; 0 = off): in the same place a candidate is "WAIT rear (F speeds up)" while F (within 15 m) gained
+// more than <fa> over the last ~1 s (runs 1208-233242 / 1208-234020: approved at a start-up, F was faster a second later).
+// qp3 (fields 9, 10; mainlc-18 2026-12-09; both unset / 0 = qp2 exactly). Stress runs with qp2: r_q_long_c 1209-010349 (a courteous
+// driver q14 stood 20 s for the robot, but q13 was between them: the robot rode beside q13 for 12 s (DROP_IN tracks L's mean speed,
+// the cap 0.50 was run at 0.83 m/s) and the gap behind q13 came 1.3 s after q14 had given up), q_long_cl 1209-010933 and
+// r_q_long_c seed 2 1209-012322 (the car's own check approved at 3.0 m/s behind a queue car 17 m ahead that was slowing / with a
+// queue car beside; 2 s later 'approved path unsafe', abort from 0.2-0.3 m, the courteous driver lost).
+// <fb> (m/s2, <= 1.0; 0 = off): FALL_BACK = the robot lets one queue car go ahead and takes the slot behind it, when that slot is
+// held open:
+//   A. the slot fits but L is too near (qp2's DROP_IN) and the car behind either stands (>= 1 s, >= g_rear behind the tail) with at
+//      least 13 m free between L's rear and its front (more than the widest jam gap: it is not waiting for room, it yields), or
+//      there is none within 30 m;
+//   B. F comes up from behind (moving, more than 0.3 m/s faster than the robot or closing, its front within 10 m of the tail) and
+//      the car behind F stands (>= 1 s) with at least 13 m free between them: F passes first, then A behind it.
+//   The cap is the RELEASE speed behind that car instead of a speed tracking it: 0 until its rear is <os> + 0.4 m ahead of the
+//   nose (B: until it has passed), then the speed whose stopping way fits the room to obstacle_stop's stop point (the queue rule's
+//   v_follow behind a faster car), so the robot stands with the lamp on, the car pulls ahead at its own speed, and the robot is
+//   rolling at the release distance when the rule can approve. Braked at <fb> (the smoother's normal limits), and ANCHORED AT THE
+//   ROBOT: every other cap here is written as max(cap, sqrt(v0^2 - 2 a s)) from the nearest path point with v0 = the robot's own
+//   speed of this cycle, so the path's limit at the robot is always the robot's speed and the cap starts on the next point (1 m
+//   path grid from the robot: ~1.7 m ahead on the trajectory); the smoother (10 dense points of 0.2 s x v, then 4 m steps) sees
+//   the cap inside its dense reach only above 1.7 m / 2 s = 0.85 m/s and then holds its speed (a stop: while d_free(v) < 1.7 m) =
+//   the 0.83 m/s run under the 0.50 cap of 1209-010349 55.6-61 s and the 0.51 m/s creep under cap 0.00 at 43-45 s. FALL_BACK writes
+//   max(cap, v0 - 0.3) on the nearest point and the two behind it; its stand (cap 0) is ONE stop point fixed on the road, at the
+//   smoother's stopping way + 0.5 s x v + 0.3 m from where the stand began, tracked like the terminal stop (1209-010349 84-92 s:
+//   0.85 m/s -> 0, command >= -0.8 m/s2), never more than 0.4 m behind the robot (the controller's overshoot stop is -3.4 m/s2
+//   from 0.5 m). At most 12 s per car, then qp2's law (no long stand mid-road).
+// <vd> (m/s; 0 = off): inside the zone, not yet near the terminal start, with pacing engaged, a candidate is approved by the car's
+//   OWN check (the queue rule not active) only if the target-lane car ahead (the rule's L and the slot's L, rear within 40 m) is
+//   (1) at least <vd> faster than the robot, (2) its rear at least the queue rule's front need ahead of the nose (behind a car
+//   obstacle_stop stops for also <os> + 0.2 + d_free(the robot's speed)), (3) not a queue car in a wave inside the rule's place
+//   (robot <= NERO_LC_HOLD_V, rear within 15 m, its 1 s max speed in v_q .. v_q + 1.5), and (4) no car passes the robot (F faster
+//   than the robot + 0.3 with its front less than 1 m behind the tail) or is let pass (FALL_BACK). Else WAIT: the pace cap settles
+//   the robot behind that car and the queue rule, whose prediction follows it, judges. A refusal only: no check is loosened.
+// qp4 (field 11; mainlc-20 2026-12-09; unset / 0 = qp3 exactly). Stress run q_long_c seed 2 with qp3, 1209-033131: the queue started up
+// beside the robot (L q10 4.2 -> 4.5 m/s, pulling away: <vd> no longer refused), the car behind in the slot (q11, 5.8-6.1 m behind the
+// tail) gained 0.74-0.76 m/s2 (2.90 -> 3.16 m/s) while the robot was still easing to the RIDE cap (3.36 -> 3.18 m/s): slower than the
+// robot at that moment, so the car's own check let it out (NERO_LC_R79 "3 of 3 pass S_crit: RSS skipped"; NERO_LC_REAR_ACCEL's 0.8 m/s2
+// was not reached before 26.91 s) on 5 cycles, approval 26.02 s; 0.6 s later q11 was 0.8 m/s faster ('approved path unsafe'), abort
+// from 0.02 m at 27.11 s, a second request. The same window was open in the passes (seed 0 1209-021824: one safe cycle at 25.71 s,
+// then REAR_ACCEL read 0.80 at 25.81 s): 0.74-0.80 m/s2 is the bench queue's start-up, on either side of that threshold by chance.
+// <ra> (m/s2; 0 = off): in the same place as <vd> (inside the zone, not yet near the terminal start, pacing engaged, the queue rule not
+//   active, a CANDIDATE), the car's own check does not approve while the car behind (the slot's F and the rule's F: moving >= 0.5 m/s,
+//   its front within 15 m of the tail, beside the robot included) gained more than <ra> over its newest sample >= 0.8 s old (the
+//   measure of <fa>, which holds the queue rule's candidates in the same way): "WAIT rear (the car's own check ...: <id> speeds up
+//   behind)". It ends ~0.2 s after that car stops gaining (a yield: at once). A refusal only: no check is loosened, no cap changes.
+// Log: "[NERO_LC_QUEUE_PACE] <phase> | L .. | F .. | ego .. | cap .. | why" every cycle it caps (RIDE / DROP_IN / DROP / KEEP /
+// FALL_BACK waiting, GO approved), "idle" once a second inside the zone with a target-lane car near, "cand | .. WAIT front (the
+// car's own check: ..)" for <vd>, "cand | .. WAIT rear (the car's own check: ..)" for <ra>, "on:" once.
+// Unset = the car (not one value changes).
+struct NeroQueuePaceCfg
+{
+  double zone{-1.0};
+  double dv{1.0};
+  double floor{0.5};
+  double ease{0.8};
+  double keep{12.0};
+  int soft{1};
+  double os{5.0};
+  double fa{0.3};
+  double fb{0.0};  // qp3: FALL_BACK's braking (0 = off)
+  double vd{0.0};  // qp3: the car's own check approves only behind a car this much faster than the robot (0 = off)
+  double ra{0.0};  // qp4: the car's own check waits while the car behind gained more than this over ~1 s (0 = off)
+  bool on() const { return zone > 0.0 && nero_queue_cfg().v_q > 0.0; }
+};
+const NeroQueuePaceCfg & nero_queue_pace_cfg()
+{
+  static const NeroQueuePaceCfg c = [] {
+    NeroQueuePaceCfg r;
+    if (const char * e = std::getenv("NERO_LC_QUEUE_PACE")) {
+      double soft = 1.0;
+      std::sscanf(
+        e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.zone, &r.dv, &r.floor, &r.ease, &r.keep, &soft, &r.os, &r.fa, &r.fb, &r.vd,
+        &r.ra);
+      r.soft = soft > 0.5 ? 1 : 0;
+      r.dv = std::clamp(r.dv, 0.2, 2.0);
+      r.floor = std::clamp(r.floor, 0.0, 1.5);
+      r.ease = std::clamp(r.ease, 0.2, 1.0);
+      r.keep = std::clamp(r.keep, 1.0, 60.0);
+      r.os = std::clamp(r.os, 0.0, 10.0);
+      r.fa = std::clamp(r.fa, 0.0, 5.0);
+      r.fb = std::clamp(r.fb, 0.0, 1.0);
+      r.vd = std::clamp(r.vd, 0.0, 5.0);
+      r.ra = std::clamp(r.ra, 0.0, 5.0);
+      if (r.on()) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_QUEUE_PACE] on: a waiting route change within %.0f m of its terminal start paces beside a slow moving target-lane "
+          "queue (drop back at %.2f m/s below the cars, not below %.2f m/s, eased at %.2f m/s2, kept %.0f s after the last queue car; "
+          "soft %d; obstacle_stop release %.1f m, F speeding up %.2f m/s2; fall back %.2f m/s2, the car's own check behind a car "
+          "%.2f m/s faster and not while the car behind gains %.2f m/s2 [0 = off]): a speed cap and more holds in the zone, the queue "
+          "rule decides as before",
+          r.zone, r.dv, r.floor, r.ease, r.keep, r.soft, r.os, r.fa, r.fb, r.vd, r.ra);
+      } else if (r.zone > 0.0) {
+        RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_QUEUE_PACE] set but NERO_LC_QUEUE is not: off");
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+bool nero_queue_pace_on()
+{
+  return nero_queue_pace_cfg().on();
+}
+// NERO_LC_QUEUE_PACE <os>: the way the smoother needs to shed the speed v before a stop point (normal.min_acc -1.0, min_jerk -1.0),
+// and its inverse (the speed whose way fits `room`)
+double nero_queue_pace_dfree(const double v)
+{
+  const double u = std::max(0.0, v);
+  return 0.5 * u * u + 0.5 * u;
+}
+double nero_queue_pace_v_os(const double room)
+{
+  return room <= 0.0 ? 0.0 : -0.5 + std::sqrt(0.25 + 2.0 * room);
+}
+constexpr double kNeroPaceOsBuf = 0.4;   // pacing places the robot this far past the release distance
+constexpr double kNeroPaceOsGate = 0.2;  // the candidate hold / the caps keep this much
+constexpr double kNeroPaceOsV = 3.5;     // obstacle_stop stops for cars below this (obstacle_velocity_threshold_from_stop)
+constexpr double kNeroPaceYieldRoom = 13.0;  // qp3: a standing car with this much free ahead of it is not waiting for room (jam gaps <= 10 m)
+constexpr double kNeroPaceFbMax = 12.0;      // qp3: FALL_BACK at most this long for one car (s)
+constexpr double kNeroPaceFbLead = 0.3;      // qp3: FALL_BACK's cap is anchored this far below the robot's speed (m/s)
+constexpr double kNeroPaceFbStopGap = 0.3;   // qp3: FALL_BACK's stop point: this far past the smoother's stopping way (m)
+constexpr double kNeroPaceFbStopBack = 0.4;  // qp3: ... and never further behind a robot that ran over it (m; the controller's
+                                             // overshoot stop: weak -0.8 m/s2 from 0.3 m, strong -3.4 m/s2 from 0.5 m)
+constexpr double kNeroPaceWaveV = 1.5;       // qp3 <vd>: a queue car in a wave: its 1 s max speed up to v_q + this
 // NERO_LC_R79_REAR's S_crit parameters (a, t_react, t_gap) for the FAR test (a <= 0 / unset: 2.5, as the R79 block's default)
 const std::array<double, 3> & nero_queue_r79()
 {
@@ -8782,14 +8979,56 @@ struct NeroQueueCar
 constexpr int kNeroQueueIn = 0;
 constexpr int kNeroQueueAstride = 1;
 constexpr int kNeroQueueCommitted = 2;
+// NERO_LC_QUEUE_PACE: one car of the slot beside the robot, and this cycle's pacing decision (filled only with the switch set)
+struct NeroQueuePaceCar
+{
+  bool found{false};
+  std::string uid;
+  std::string id{"-"};
+  double v{0.0}, v_avg{0.0}, v_max1{0.0}, span{0.0}, gf{0.0}, gr{0.0}, closing{0.0};
+  double len{0.0};  // qp3
+  double a{0.0};    // qp4 <ra>: its speed gain over the newest sample at least 0.8 s old (m/s2; as the rule's F.a)
+};
+struct NeroQueuePaceEval
+{
+  bool in_zone{false};
+  bool engaged{false};
+  NeroQueuePaceCar lead, fol;  // the cars whose centres are next ahead / next behind of the robot's body centre
+  double need{0.0};            // the front need at L's speed + 0.3 m
+  double cap{-1.0};            // the speed cap of this cycle (< 0: none)
+  bool fb{false};              // qp3: FALL_BACK (braked at <fb>, the cap anchored at the robot)
+  std::string phase{"idle"};
+  std::string why{"-"};
+};
+struct NeroQueuePaceState
+{
+  double t_eval{-1e9};   // the last evaluation (a pause > 1 s: a new request, start again)
+  double t_queue{-1e9};  // the last cycle with a slow moving queue car ahead
+  std::string l_uid, f_uid, fit_key;
+  bool fit{false};
+  double last_idle_log{-1e9};
+  std::string fb_uid;   // qp3: the car FALL_BACK lets go ahead, and since when
+  double fb_t0{-1e9};
+  double fb_stop_x{0.0}, fb_stop_y{0.0};  // qp3: FALL_BACK's stand: its stop point, fixed on the road while the stand lasts
+  double fb_stop_t{-1e9};
+};
+std::unordered_map<const void *, NeroQueuePaceState> & nero_queue_pace_states()
+{
+  static std::unordered_map<const void *, NeroQueuePaceState> m;
+  return m;
+}
 struct NeroQueueEval
 {
   double t{-1e9}, obj_stamp{-1.0}, ego_x{0.0}, ego_y{0.0};
   bool active{false};
+  bool zone_only{false};  // NERO_LC_QUEUE_PACE: ACTIVE inside the pace zone, not yet near the terminal start
+  bool near_ts{false};    // qp3 <vd>: near the terminal start
+  double lead_vmax{0.0};  // qp3 <vd>: L's 1 s max speed
   std::string why{"-"};
   NeroQueueCar lead, fol;
   int phase{kNeroQueueIn};
   double ego_v{0.0}, ego_lat{0.0}, over{0.0};
+  NeroQueuePaceEval pace;
 };
 struct NeroQueueState
 {
@@ -9093,6 +9332,7 @@ bool NormalLaneChange::nero_queue_eval() const
   const double tail = -vi.rear_overhang_m;
   e.ego_v = v_e;
   e.ego_lat = td.target_lanes_ego_arc.distance;
+  e.near_ts = td.is_ego_near_current_terminal_start;
   // the phase from the footprint: IN (inside its lanes), ASTRIDE (a corner over the line), COMMITTED (the body centre past it)
   {
     const auto fp = utils::lane_change::get_ego_footprint(ego, vi);
@@ -9205,6 +9445,7 @@ bool NormalLaneChange::nero_queue_eval() const
     }
     L.a = old != nullptr ? (lead->v - (*old)[1]) / std::max(1e-3, now - (*old)[0]) : 0.0;
     lead_span = lead->h->h.empty() ? 0.0 : now - lead->h->h.front()[0];
+    e.lead_vmax = lead_vmax;
   }
   if (fol != nullptr) {
     auto & F = e.fol;
@@ -9239,14 +9480,210 @@ bool NormalLaneChange::nero_queue_eval() const
       F.held = h.held ? now - h.held_since : 0.0;
     }
   }
-  // ACTIVE
   const double hold_v = nero_hold().v > 0.0 ? nero_hold().v : 2.5;
+  // NERO_LC_QUEUE_PACE (see NeroQueuePaceCfg): the slot beside the robot and this cycle's speed cap; pace_zone = the queue mode may
+  // be ACTIVE here although the robot is not yet near the terminal start. Switch unset: nothing below runs, pace_zone stays false.
+  bool pace_zone = false;
+  if (const auto & pc = nero_queue_pace_cfg(); pc.on()) {
+    auto & ps = nero_queue_pace_states()[this];
+    if (now < ps.t_eval || now - ps.t_eval > 1.0) ps = NeroQueuePaceState{};
+    ps.t_eval = now;
+    auto & P = e.pace;
+    P.in_zone = type_ == LaneChangeModuleType::NORMAL && !nero_keep_right_discretionary() && td.dist_to_terminal_start <= pc.zone &&
+                td.dist_to_terminal_start > -100.0;
+    if (P.in_zone) {
+      // the slot: target-lane cars (centre in the target lanes or the lanes leading in, not in the robot's own lanes) by their
+      // centre against the robot's body centre; last cycle's L / F keep their side for 0.5 m (no flicker beside a car)
+      const double c0 = 0.5 * (nose + tail);
+      const Seen * ls = nullptr;
+      const Seen * fs = nullptr;
+      double l_pos = 0.0, f_pos = 0.0;
+      const auto in_slot_lane = [&](const Seen & s) {
+        const lanelet::BasicPoint2d c(s.o->initial_pose.position.x, s.o->initial_pose.position.y);
+        if (boost::geometry::covered_by(c, lp.current)) return false;
+        return boost::geometry::covered_by(c, lp.target) ||
+               std::any_of(lp.preceding_target.begin(), lp.preceding_target.end(), [&c](const auto & poly) {
+                 return boost::geometry::covered_by(c, poly);
+               });
+      };
+      for (const auto & s : seen) {
+        if (!in_slot_lane(s)) continue;
+        const double pos = s.o->dist_from_ego + (s.uid == ps.l_uid ? 0.5 : (s.uid == ps.f_uid ? -0.5 : 0.0));
+        if (pos >= c0) {
+          if (ls == nullptr || pos < l_pos) {
+            ls = &s;
+            l_pos = pos;
+          }
+        } else if (s.gr <= 30.0 && (fs == nullptr || pos > f_pos)) {
+          fs = &s;
+          f_pos = pos;
+        }
+      }
+      const auto fill = [&](const Seen & s, NeroQueuePaceCar & c) {
+        c.found = true;
+        c.uid = s.uid;
+        c.id = s.uid.substr(0, 6);
+        c.v = s.v;
+        c.gf = s.gf;
+        c.gr = s.gr;
+        c.len = s.o->shape.dimensions.x;
+        c.v_max1 = s.v;
+        double sum = 0.0;
+        const std::array<double, 4> * old = nullptr;  // the newest sample at least hold_s old: its closing on the robot's tail
+        const std::array<double, 4> * old_a = nullptr;  // qp4 <ra>: the newest sample at least 0.8 s old: its speed gain
+        for (const auto & q : s.h->h) {
+          sum += q[1];
+          if (now - q[0] <= 1.0 + 1e-3) c.v_max1 = std::max(c.v_max1, q[1]);
+          if (now - q[0] >= cfg.hold_s - 0.05) old = &q;
+          if (now - q[0] >= 0.8) old_a = &q;
+        }
+        c.a = old_a != nullptr ? (s.v - (*old_a)[1]) / std::max(1e-3, now - (*old_a)[0]) : 0.0;
+        c.v_avg = s.h->h.empty() ? s.v : sum / static_cast<double>(s.h->h.size());
+        c.span = s.h->h.empty() ? 0.0 : now - s.h->h.front()[0];
+        c.closing = old != nullptr ? ((*old)[3] - s.gr) / std::max(1e-3, now - (*old)[0]) : 0.0;
+      };
+      if (ls != nullptr) fill(*ls, P.lead);
+      if (fs != nullptr) fill(*fs, P.fol);
+      ps.l_uid = P.lead.uid;
+      ps.f_uid = P.fol.uid;
+      const auto & L = P.lead;
+      const auto & F = P.fol;
+      constexpr double v_move = 0.5;   // a queue car that moves
+      constexpr double r_ahead = 20.0;  // L within this of the nose
+      constexpr double margin = 0.3;
+      // a queue car the rule can take the robot in behind / ahead of: not faster than the follower HOLDING allows (the robot <=
+      // NERO_LC_HOLD_V, the follower <= the robot + 0.3) and <= v_q, over the last second
+      const double v_eng = std::min(cfg.v_q, hold_v + 0.3);
+      const bool l_near = L.found && L.gf <= r_ahead;
+      const bool l_slow = l_near && L.span >= 0.9 && L.v_max1 <= v_eng;
+      if (l_slow && (L.v >= v_move || (F.found && F.gr <= 10.0 && F.v >= v_move && F.v_max1 <= v_eng))) ps.t_queue = now;
+      P.engaged = now - ps.t_queue <= pc.keep;
+      const auto drop = [&](const double v_car, const double d) {
+        const double c = std::min(v_car, cfg.v_q) - d;
+        return c >= pc.floor ? c : (v_car >= pc.floor + 0.3 ? pc.floor : 0.0);
+      };
+      char pw[160] = "";
+      if (!P.engaged) {
+        std::snprintf(
+          pw, sizeof(pw), "%s", !l_near ? "no target-lane car within 20 m ahead"
+                                        : (l_slow ? "the queue stands" : "the car ahead is not a slow queue car (1 s)"));
+      } else if (!l_near) {
+        P.phase = "KEEP";
+        P.cap = hold_v - 0.1;
+        std::snprintf(pw, sizeof(pw), "no car within 20 m ahead, a queue car %.1f s ago", now - ps.t_queue);
+      } else {
+        P.need = nero_queue_need(L.v, L.v) + margin;
+        // <os>: behind a car obstacle_stop stops for, the place is obstacle_stop's release distance at the riding speed there
+        const bool l_os = pc.os > 0.0 && L.v_max1 < kNeroPaceOsV;
+        if (l_os) {
+          const double v_m = std::min(std::max({L.v, F.found ? F.v : 0.0, pc.floor}), cfg.v_q);
+          P.need = std::max(P.need, pc.os + kNeroPaceOsBuf + nero_queue_pace_dfree(v_m));
+        }
+        const double e_f = L.gf - P.need;
+        bool fit = true;
+        double s_pred = 0.0, s_need = 0.0;
+        if (F.found) {
+          s_need = P.need + cfg.g_rear + margin;
+          s_pred = L.gf + F.gr - std::max(0.0, F.v_avg - L.v_avg) * 2.0;
+          const std::string key = L.uid + "|" + F.uid;
+          fit = s_pred >= s_need - ((key == ps.fit_key && ps.fit) ? 2.0 * margin : 0.0);
+          ps.fit_key = key;
+          ps.fit = fit;
+        } else {
+          ps.fit_key.clear();
+          ps.fit = true;
+        }
+        if (!fit) {
+          P.phase = "DROP";
+          P.cap = drop(F.v_avg, pc.dv);
+          std::snprintf(
+            pw, sizeof(pw), "the slot %.1f m < %.1f m: %s", s_pred, s_need,
+            F.v_avg < pc.floor + 0.3 ? "F stands, waiting for it to open" : "F passes first");
+        } else if (e_f < 0.0) {
+          P.phase = "DROP_IN";
+          P.cap = drop(L.v_avg, std::clamp(0.2 + 0.5 * -e_f, 0.2, pc.dv));
+          std::snprintf(
+            pw, sizeof(pw), "the slot fits, L %.1f m too near%s: L pulls ahead", -e_f, l_os ? " for obstacle_stop's release" : "");
+        } else {
+          P.phase = "RIDE";
+          const double up = std::clamp(0.5 * (e_f - margin), 0.0, 0.7);
+          P.cap = std::min(std::max({L.v + up, F.found ? F.v : 0.0, pc.floor}), nero_queue_v_follow(L.gf, L.v));
+          if (l_os) P.cap = std::min(P.cap, nero_queue_pace_v_os(L.gf - pc.os - kNeroPaceOsGate));
+          std::snprintf(
+            pw, sizeof(pw), "in the slot (%.1f m behind its place%s)", std::max(0.0, e_f - margin),
+            l_os ? " = obstacle_stop's release" : "");
+        }
+      }
+      // qp3 <fb> (see NeroQueuePaceCfg): FALL_BACK = let one queue car go ahead and take the slot held open behind it. It replaces
+      // this cycle's phase and cap only; the pair, the slot test and 'engaged' above are qp2's. <fb> unset: nothing here runs.
+      if (pc.fb > 0.0 && P.engaged) {
+        const auto stood = [&](const NeroQueuePaceCar & c) { return c.found && c.span >= 0.9 && c.v_max1 < v_move; };
+        std::string target;
+        double cap_fb = 0.0;
+        char fw[160] = "";
+        // B: F comes up from behind and the car behind it holds a slot open: F passes first
+        if (F.found && F.v >= v_move && F.gr <= 10.0 && (F.v > v_e + 0.3 || F.closing > cfg.closing)) {
+          const Seen * f2s = nullptr;
+          for (const auto & s : seen) {
+            if (s.uid == F.uid || s.uid == L.uid || s.o->dist_from_ego >= fs->o->dist_from_ego || !in_slot_lane(s)) continue;
+            if (f2s == nullptr || s.o->dist_from_ego > f2s->o->dist_from_ego) f2s = &s;
+          }
+          if (f2s != nullptr) {
+            NeroQueuePaceCar f2;
+            fill(*f2s, f2);
+            const double room = f2.gr - F.gr - F.len;  // F's rear -> the front of the car behind it
+            if (stood(f2) && room >= kNeroPaceYieldRoom) {
+              target = F.uid;
+              std::snprintf(
+                fw, sizeof(fw), "F passes first: the car behind it (%s) stands with %.1f m open, the slot behind F", f2.id.c_str(),
+                room);
+            }
+          }
+        }
+        // A: the slot fits, L is too near (qp2's DROP_IN), and the slot behind L is held open (F stands with room) or empty
+        if (target.empty() && P.phase == "DROP_IN") {
+          const double room = L.gf + (nose - tail) + F.gr;  // L's rear -> F's front
+          if (!F.found || (stood(F) && F.gr >= cfg.g_rear && room >= kNeroPaceYieldRoom)) {
+            const bool l_os = pc.os > 0.0 && L.v_max1 < kNeroPaceOsV;
+            target = L.uid;
+            cap_fb = std::min(
+              nero_queue_v_follow(L.gf, L.v), l_os ? nero_queue_pace_v_os(L.gf - pc.os - kNeroPaceOsBuf) : cfg.v_q);
+            if (cap_fb < 0.3) cap_fb = 0.0;  // no crawl below 0.3 m/s: stand (as the GO cap's 0.3)
+            if (F.found) {
+              std::snprintf(
+                fw, sizeof(fw), "the slot behind L is open (F stands, %.1f m): L %.1f m too near, %s", room, P.need - L.gf,
+                cap_fb > 0.0 ? "its release speed" : "standing until it is ahead");
+            } else {
+              std::snprintf(
+                fw, sizeof(fw), "the slot behind L is open (no F): L %.1f m too near, %s", P.need - L.gf,
+                cap_fb > 0.0 ? "its release speed" : "standing until it is ahead");
+            }
+          }
+        }
+        if (!target.empty()) {
+          if (target != ps.fb_uid) {
+            ps.fb_uid = target;
+            ps.fb_t0 = now;
+          }
+          if (now - ps.fb_t0 <= kNeroPaceFbMax) {  // else qp2's law for this car (no long stand mid-road)
+            P.phase = "FALL_BACK";
+            P.cap = cap_fb;
+            P.fb = true;
+            std::snprintf(pw, sizeof(pw), "%s", fw);
+          }
+        }
+      }
+      P.why = pw;
+      pace_zone = P.engaged || st.appr_active || clock_.now().seconds() - st.appr_t < 0.5;
+    }
+  }
+  // ACTIVE
   char why[200] = "";
   if (type_ != LaneChangeModuleType::NORMAL) {
     std::snprintf(why, sizeof(why), "not a route change");
   } else if (nero_keep_right_discretionary()) {
     std::snprintf(why, sizeof(why), "keep-right change");
-  } else if (!td.is_ego_near_current_terminal_start) {
+  } else if (!td.is_ego_near_current_terminal_start && !pace_zone) {
     std::snprintf(why, sizeof(why), "not near the terminal start (%.1f m)", td.dist_to_terminal_start);
   } else if (v_e > hold_v) {
     std::snprintf(why, sizeof(why), "ego v %.2f > %.2f", v_e, hold_v);
@@ -9266,6 +9703,7 @@ bool NormalLaneChange::nero_queue_eval() const
     std::snprintf(why, sizeof(why), "L %s v %.2f > %.2f within 1 s", e.lead.id.c_str(), lead_vmax, cfg.v_q);
   } else {
     e.active = true;
+    e.zone_only = !td.is_ego_near_current_terminal_start;
   }
   e.why = why;
   ev = e;
@@ -9287,6 +9725,67 @@ std::optional<PathSafetyStatus> NormalLaneChange::nero_queue_path_check(
   auto & st = nero_queue_states()[this];
   if (!nero_queue_eval()) {
     if (approved) st.appr_active = false;
+    // NERO_LC_QUEUE_PACE <vd> (qp3, see NeroQueuePaceCfg): the queue rule is not active, so the car's own check would judge this
+    // CANDIDATE. Inside the pace zone, not yet near the terminal start, with pacing engaged, it may approve only behind a car that
+    // pulls away, from at least the queue rule's / obstacle_stop's front distance, and not beside a car that passes or that the
+    // robot lets pass (FALL_BACK): else WAIT (the pace cap settles the robot behind that car and the queue rule judges). It only
+    // refuses; never the approved path, never near the terminal start. <vd> unset: nothing here runs.
+    // qp4 <ra>: nor while the car behind gains speed (the car's own check takes a car that speeds up at less than
+    // NERO_LC_REAR_ACCEL's rate at its speed of now). Each of <vd> / <ra> unset: its part does not run.
+    if (const auto & pc = nero_queue_pace_cfg(); !approved && pc.on() && (pc.vd > 0.0 || pc.ra > 0.0)) {
+      const auto & ev = st.ev;
+      const auto & P = ev.pace;
+      if (P.in_zone && P.engaged && !ev.near_ts) {
+        const auto & cfg = nero_queue_cfg();
+        const double v_e = ev.ego_v;
+        const double hold_v = nero_hold().v > 0.0 ? nero_hold().v : 2.5;
+        char b[200] = "";
+        const char * side = "front";
+        if (pc.vd > 0.0) {
+          const auto car = [&](const char * id, const double v, const double gap, const double v_max1) {
+            if (b[0] != '\0' || gap > 40.0) return;
+            double need = nero_queue_need(v_e, v);
+            if (pc.os > 0.0 && v < kNeroPaceOsV) need = std::max(need, pc.os + kNeroPaceOsGate + nero_queue_pace_dfree(v_e));
+            if (v < v_e + pc.vd) {
+              std::snprintf(b, sizeof(b), "%s v %.2f g_f %.1f is not pulling away: < ego %.2f + %.2f", id, v, gap, v_e, pc.vd);
+            } else if (gap < need) {
+              std::snprintf(b, sizeof(b), "%s v %.2f g_f %.1f < %.1f: too near", id, v, gap, need);
+            } else if (v_e <= hold_v && gap <= 15.0 && v_max1 > cfg.v_q && v_max1 <= cfg.v_q + kNeroPaceWaveV) {
+              std::snprintf(
+                b, sizeof(b), "%s v %.2f g_f %.1f, a queue car in a wave (1 s max %.2f): the queue rule judges once it is <= %.2f",
+                id, v, gap, v_max1, cfg.v_q);
+            }
+          };
+          if (P.fb) {
+            std::snprintf(b, sizeof(b), "FALL_BACK: %s", P.why.c_str());
+          } else if (P.fol.found && P.fol.gr < 1.0 && P.fol.v > v_e + 0.3) {
+            std::snprintf(b, sizeof(b), "%s v %.2f g_r %.1f passes the robot", P.fol.id.c_str(), P.fol.v, P.fol.gr);
+          }
+          if (ev.lead.found) car(ev.lead.id.c_str(), ev.lead.v, ev.lead.gap, ev.lead_vmax);
+          if (P.lead.found && P.lead.uid != ev.lead.uid) car(P.lead.id.c_str(), P.lead.v, P.lead.gf, P.lead.v_max1);
+        }
+        if (pc.ra > 0.0 && b[0] == '\0') {
+          const auto rear = [&](const char * id, const double v, const double gr, const double a) {
+            if (b[0] != '\0' || gr > 15.0 || v < 0.5 || a <= pc.ra) return;
+            std::snprintf(b, sizeof(b), "%s v %.2f g_r %.1f speeds up %.2f m/s2 behind", id, v, gr, a);
+            side = "rear";
+          };
+          if (P.fol.found) rear(P.fol.id.c_str(), P.fol.v, P.fol.gr, P.fol.a);
+          if (ev.fol.found && ev.fol.uid != P.fol.uid) rear(ev.fol.id.c_str(), ev.fol.v, ev.fol.gap, ev.fol.a);
+        }
+        if (b[0] != '\0') {
+          char line[520];
+          std::snprintf(
+            line, sizeof(line),
+            "[NERO_LC_QUEUE_PACE] cand | L %s v %.2f g_f %.1f | F %s v %.2f g_r %.1f | ego v %.2f | WAIT %s (the car's own "
+            "check does not approve here: %s)",
+            P.lead.id.c_str(), P.lead.v, P.lead.gf, P.fol.id.c_str(), P.fol.v, P.fol.gr, v_e, side, b);
+          st.cand_pending = line;
+          st.cand_pending_safe = false;
+          return PathSafetyStatus{false, false};
+        }
+      }
+    }
     return std::nullopt;
   }
   const auto & ev = st.ev;
@@ -9299,7 +9798,7 @@ std::optional<PathSafetyStatus> NormalLaneChange::nero_queue_path_check(
   if (s_stop_out != nullptr) *s_stop_out = qp.s_stop;
   // along the prediction: the leave (the first pose whose footprint is not within the current lanes) and COMMITTED (the body
   // centre past the line)
-  double t_leave = -1.0, s_leave = 0.0, v_leave = 0.0, t_comm = -1.0, s_acc = 0.0;
+  double t_leave = -1.0, s_leave = 0.0, v_leave = 0.0, t_comm = -1.0, s_acc = 0.0, s_comm = -1.0;
   size_t i_leave = qp.pp.size();
   {
     const double off = 0.5 * (vi.max_longitudinal_offset_m - vi.rear_overhang_m);
@@ -9317,6 +9816,7 @@ std::optional<PathSafetyStatus> NormalLaneChange::nero_queue_path_check(
         const lanelet::BasicPoint2d c(q.pose.position.x + off * std::cos(yaw), q.pose.position.y + off * std::sin(yaw));
         if (!boost::geometry::covered_by(c, lp.current)) {
           t_comm = q.time;
+          s_comm = s_acc;
           break;
         }
       }
@@ -9365,6 +9865,20 @@ std::optional<PathSafetyStatus> NormalLaneChange::nero_queue_path_check(
   // option A: the prediction completes (the body centre past the line before its standstill behind L)
   const bool committed_now = ev.phase == kNeroQueueCommitted;
   const bool completes = committed_now || t_comm >= 0.0;
+  // NERO_LC_QUEUE_PACE <os> / <fa> (qp2, see NeroQueuePaceCfg): two more holds for a CANDIDATE inside the pace zone, not yet near
+  // the terminal start (never for the approved path, never near the terminal start: the car's flow there). Unset: both stay true.
+  bool os_ok = true, fa_ok = true;
+  double os_need = 0.0;
+  if (const auto & pc = nero_queue_pace_cfg(); pc.on() && !approved && !committed_now && ev.zone_only) {
+    const bool f_near = ev.fol.found && ev.fol.gap <= 15.0;
+    if (pc.os > 0.0 && ev.lead.found && ev.lead.v < kNeroPaceOsV) {
+      os_need = pc.os + kNeroPaceOsGate + nero_queue_pace_dfree(std::max(v_e, f_near ? ev.fol.v : 0.0));
+      // a standing L: obstacle_stop's stop behind it must lie past COMMITTED (else the robot stands in its lane or astride)
+      if (ev.lead.v < 0.5 && s_comm >= 0.0) os_need = std::max(os_need, pc.os + kNeroPaceOsGate + s_comm);
+      os_ok = ev.lead.gap >= os_need;
+    }
+    fa_ok = !(pc.fa > 0.0 && f_near && ev.fol.a > pc.fa);
+  }
   // every other object: today's checks (L and F leave the lists of this path; F holding shields the cars behind it)
   PathSafetyStatus others{true, false};
   {
@@ -9393,12 +9907,20 @@ std::optional<PathSafetyStatus> NormalLaneChange::nero_queue_path_check(
   if (committed_now) {
     safe = others.is_safe;
     tag = others.is_safe ? "GO" : "GO others unsafe: " + nero_first_unsafe(dbg);
+  } else if (!os_ok) {
+    char b[120];
+    std::snprintf(b, sizeof(b), "WAIT front (obstacle_stop release: g_f %.1f < %.1f)", ev.lead.gap, os_need);
+    tag = b;
   } else if (!front_ok) {
     char b[120];
     std::snprintf(b, sizeof(b), "WAIT front t %.1f v %.2f gap %.1f need %.1f", f_t, f_v, f_gap, f_need);
     tag = b;
   } else if (!rear_ok) {
     tag = "WAIT rear";
+  } else if (!fa_ok) {
+    char b[120];
+    std::snprintf(b, sizeof(b), "WAIT rear (F speeds up %.2f m/s2)", ev.fol.a);
+    tag = b;
   } else if (!completes) {
     tag = "WAIT astride";
   } else if (!others.is_safe) {
@@ -9435,7 +9957,7 @@ std::optional<PathSafetyStatus> NormalLaneChange::nero_queue_path_check(
     st.cand_pending = std::string(head) + " | " + tag + tail;
     st.cand_pending_safe = safe;
   }
-  return PathSafetyStatus{safe, (!committed_now && !rear_ok) || others.is_trailing_object};
+  return PathSafetyStatus{safe, (!committed_now && (!rear_ok || !fa_ok)) || others.is_trailing_object};
 }
 
 void NormalLaneChange::nero_queue_note_candidate() const
@@ -9512,6 +10034,16 @@ std::optional<PathSafetyStatus> NormalLaneChange::nero_queue_hysteresis(const Pa
   if (cap_only) {
     st.safe_n = 0;
     st.unsafe_n = 0;
+  } else if (
+    !safe && !st.hold && active && st.ev.zone_only && phase == kNeroQueueIn && nero_queue_pace_cfg().on() &&
+    nero_queue_pace_cfg().soft > 0) {
+    // NERO_LC_QUEUE_PACE <soft>: inside the pace zone, not yet near the terminal start, the body in its lane: no queue hold (it would
+    // stand the robot mid-road beside a moving queue, where no follower can hold for it); the unsafe verdict goes to the car's own
+    // handling of an approved change (cancel / return to the lane), the change waits again and paces on
+    st.safe_n = 0;
+    st.unsafe_n = 0;
+    print(check + " (pace zone, in its lane: no queue hold, the car's handling)");
+    return std::nullopt;
   } else if (!safe) {
     st.safe_n = 0;
     ++st.unsafe_n;
@@ -9572,19 +10104,116 @@ void NormalLaneChange::nero_queue_cap_output(PathWithLaneId & path) const
   constexpr double ease = 0.8;
   const double v0 = ev.ego_v;
   const size_t ego_idx = autoware::motion_utils::findNearestIndex(path.points, getEgoPosition());
+  // NERO_LC_QUEUE_PACE: until COMMITTED the approved change stays in the queue rule's speed range (<= NERO_LC_HOLD_V - 0.1): paced
+  // changes are approved at the queue's speed, and above NERO_LC_HOLD_V the rule that approved them would drop out mid-change
+  const double v_top = (nero_queue_pace_cfg().on() && ev.phase != kNeroQueueCommitted)
+                         ? std::min(cfg.v_q, (nero_hold().v > 0.0 ? nero_hold().v : 2.5) - 0.1)
+                         : cfg.v_q;
+  // NERO_LC_QUEUE_PACE <os> (qp2): inside the pace zone, not yet near the terminal start, until COMMITTED: behind an L that
+  // obstacle_stop stops for, not faster than the speed whose stopping way fits the room to obstacle_stop's stop point (eased; not
+  // below 0.3 m/s: the standstill is obstacle_stop's): the robot follows L at the release distance. < 0: none (the car / qp1).
+  double v_os = -1.0;
+  if (const auto & pc = nero_queue_pace_cfg();
+      pc.on() && pc.os > 0.0 && ev.zone_only && ev.phase != kNeroQueueCommitted && ev.lead.found && ev.lead.v < kNeroPaceOsV) {
+    v_os = std::max(0.3, nero_queue_pace_v_os(ev.lead.gap - pc.os - kNeroPaceOsGate));
+    RCLCPP_INFO(
+      logger_,
+      "[NERO_LC_QUEUE_PACE] GO | L %s v %.2f g_f %.1f need %.1f | F %s v %.2f g_r %.1f closing %.2f | ego v %.2f | cap %.2f | "
+      "approved: behind L at obstacle_stop's release distance",
+      ev.lead.id.c_str(), ev.lead.v, ev.lead.gap, pc.os + kNeroPaceOsGate + nero_queue_pace_dfree(v0), ev.fol.id.c_str(), ev.fol.v,
+      ev.fol.gap, ev.fol.closing, v0, std::min(v_os, v_top));
+  }
   double s_acc = 0.0;
   size_t k = 0;
   for (size_t i = ego_idx; i < path.points.size(); ++i) {
     if (i > ego_idx) s_acc += autoware_utils::calc_distance2d(path.points.at(i - 1), path.points.at(i));
     while (k < qp.lim.size() && qp.lim[k][0] < s_acc) ++k;
     const double vf = k < qp.lim.size() ? qp.lim[k][1] : cfg.v_q;
-    const double lim = std::min(vf, std::max(cfg.v_q, std::sqrt(std::max(0.0, v0 * v0 - 2.0 * ease * s_acc))));
+    const double eased = std::sqrt(std::max(0.0, v0 * v0 - 2.0 * ease * s_acc));
+    double lim = std::min(vf, std::max(v_top, eased));
+    if (v_os >= 0.0) lim = std::min(lim, std::max(v_os, eased));
     auto & pv = path.points.at(i).point.longitudinal_velocity_mps;
     pv = std::min(pv, static_cast<float>(lim));
   }
   if (qp.s_stop >= 0.0) {
     const double s_ego = nero_mu::calcSignedArcLength(path.points, size_t{0}, getEgoPosition());
     utils::insertStopPoint(std::max(0.0, s_ego) + qp.s_stop, path);
+  }
+}
+
+void NormalLaneChange::nero_queue_pace_output(PathWithLaneId & path) const
+{
+  // NERO_LC_QUEUE_PACE (see NeroQueuePaceCfg): the waiting output's speed cap of this cycle's pacing decision (nero_queue_eval),
+  // eased from the robot's speed; min with every cap and stop already on the path. Switch unset: returns at once.
+  const auto & pc = nero_queue_pace_cfg();
+  if (!pc.on() || path.points.size() < 2) return;
+  nero_queue_eval();
+  const auto & P = nero_queue_states()[this].ev.pace;
+  if (!P.in_zone) return;
+  const double v0 = std::max(0.0, getEgoVelocity());
+  const auto & td = common_data_ptr_->transient_data;
+  char line[520];
+  std::snprintf(
+    line, sizeof(line),
+    "[NERO_LC_QUEUE_PACE] %s | L %s v %.2f g_f %.1f need %.1f | F %s v %.2f g_r %.1f closing %.2f | ego v %.2f to_ts %.1f | cap %.2f | %s",
+    P.phase.c_str(), P.lead.id.c_str(), P.lead.v, P.lead.gf, P.need, P.fol.id.c_str(), P.fol.v, P.fol.gr, P.fol.closing, v0,
+    td.dist_to_terminal_start, P.cap, P.why.c_str());
+  if (P.cap < 0.0) {
+    auto & ps = nero_queue_pace_states()[this];
+    const double now = clock_.now().seconds();
+    // idle: once a second, and only with a target-lane car beside / near (an empty target lane prints nothing)
+    if ((P.lead.found || P.fol.found) && (now < ps.last_idle_log || now - ps.last_idle_log > 1.0)) {
+      ps.last_idle_log = now;
+      RCLCPP_INFO(logger_, "%s", line);
+    }
+    return;
+  }
+  RCLCPP_INFO(logger_, "%s", line);
+  const size_t ego_idx = autoware::motion_utils::findNearestIndex(path.points, getEgoPosition());
+  double s_acc = 0.0;
+  if (P.fb) {
+    // qp3 FALL_BACK (see NeroQueuePaceCfg). Never a zero-speed point more than kNeroPaceFbStopBack behind the robot.
+    auto & ps = nero_queue_pace_states()[this];
+    const double now = clock_.now().seconds();
+    if (P.cap <= 0.0) {
+      // stand: ONE stop point, fixed on the road while the stand lasts (a stop renewed from the robot every cycle is never
+      // reached), no nearer than the smoother's normal stopping way from this speed (d_free, + 0.5 s for a robot that still
+      // accelerates): it brakes to it at its normal limits like to any stop line
+      const double s_ego = std::max(0.0, nero_mu::calcSignedArcLength(path.points, size_t{0}, getEgoPosition()));
+      if (now < ps.fb_stop_t || now - ps.fb_stop_t > 0.25) {
+        const double s_end = autoware::motion_utils::calcArcLength(path.points);
+        const double d = nero_queue_pace_dfree(v0) + 0.5 * v0 + kNeroPaceFbStopGap;
+        const auto at = autoware::motion_utils::calcInterpolatedPose(path.points, std::min(s_ego + d, s_end)).position;
+        ps.fb_stop_x = at.x;
+        ps.fb_stop_y = at.y;
+      }
+      ps.fb_stop_t = now;
+      auto at = getEgoPosition();
+      at.x = ps.fb_stop_x;
+      at.y = ps.fb_stop_y;
+      const double s_stop = nero_mu::calcSignedArcLength(path.points, size_t{0}, at);
+      utils::insertStopPoint(std::max({0.0, s_ego - kNeroPaceFbStopBack, s_stop}), path);
+      return;
+    }
+    // moving: the cap anchored at the robot: kNeroPaceFbLead below its speed on the nearest point and the two behind it (the
+    // robot is between two points of the 1 m grid, and a later stage holds each speed to its next point), <fb> from there; the
+    // smoother brakes at its normal limits (-1.0 m/s2, -1.0 m/s3). A robot slower than the cap is not touched.
+    ps.fb_stop_t = -1e9;
+    const double a_fb = std::max(pc.ease, pc.fb);
+    const double v_s = std::max(P.cap, v0 - kNeroPaceFbLead);
+    for (size_t i = ego_idx >= 2 ? ego_idx - 2 : 0; i < path.points.size(); ++i) {
+      if (i > ego_idx) s_acc += autoware_utils::calc_distance2d(path.points.at(i - 1), path.points.at(i));
+      const double lim = std::max(P.cap, std::sqrt(std::max(0.0, v_s * v_s - 2.0 * a_fb * s_acc)));
+      auto & pv = path.points.at(i).point.longitudinal_velocity_mps;
+      pv = std::min(pv, static_cast<float>(lim));
+    }
+    return;
+  }
+  for (size_t i = ego_idx; i < path.points.size(); ++i) {
+    if (i > ego_idx) s_acc += autoware_utils::calc_distance2d(path.points.at(i - 1), path.points.at(i));
+    const double lim = std::max(P.cap, std::sqrt(std::max(0.0, v0 * v0 - 2.0 * pc.ease * s_acc)));
+    auto & pv = path.points.at(i).point.longitudinal_velocity_mps;
+    pv = std::min(pv, static_cast<float>(lim));
   }
 }
 

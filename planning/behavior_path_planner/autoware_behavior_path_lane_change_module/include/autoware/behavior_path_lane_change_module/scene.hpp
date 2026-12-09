@@ -237,6 +237,9 @@ public:
   std::optional<PathSafetyStatus> nero_queue_hysteresis(const PathSafetyStatus & approved_path_safety_status);
   bool nero_queue_hold_latched() const;
   void nero_queue_cap_output(PathWithLaneId & path) const;
+  // NERO_LC_QUEUE_PACE (mainlc-16, scene.cpp NeroQueuePaceCfg): the waiting output's speed cap beside a slow moving target-lane queue
+  // (called by LaneChangeInterface::planWaitingApproval; returns at once with the switch unset). Non-virtual: no layout change.
+  void nero_queue_pace_output(PathWithLaneId & path) const;
 
   PathSafetyStatus evaluateApprovedPathWithUnsafeHysteresis(
     PathSafetyStatus approved_path_safety_status) override;

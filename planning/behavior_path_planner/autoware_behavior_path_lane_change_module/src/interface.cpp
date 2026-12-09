@@ -399,6 +399,11 @@ BehaviorModuleOutput LaneChangeInterface::planWaitingApproval()
       }
     }
   }
+  // NERO_LC_QUEUE_PACE (mainlc-16, scene.cpp NeroQueuePaceCfg): beside a slow moving target-lane queue the waiting change rides at the
+  // queue's speed in a slot that fits / lets the cars of one that does not pass (a speed cap only, min with the caps above). Unset = the car.
+  if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get()); nlc != nullptr) {
+    nlc->nero_queue_pace_output(out.path);
+  }
   out.turn_signal_info = module_type_->get_current_turn_signal_info();
   // NERO_LC_BUSY_CLEAR (lclate 2026-11-30): no lamp while a change asked early by the busy extension waits for static avoidance's shift ahead
   if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get()); nlc != nullptr && nlc->nero_busy_lamp_off()) {
