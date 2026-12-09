@@ -6047,6 +6047,31 @@ BehaviorModuleOutput NormalLaneChange::generateOutput()
         "and its stop stay the output", common_data_ptr_->transient_data.dist_to_terminal_start);
     }
   }
+  // NERO_LC_ABORT_KEEP=1 (mainlc-29, LCABORT-MRM): ANY abort path stays the output while the abort runs and the candidate search
+  // of this cycle finds no lane change path (la20 above keeps only the closer's return built past the stock tests). Why: a firm
+  // closer return that passed the stock tests, started deep in the crossing (heading 6.5 deg), met `lc 0 no_lc 4` on the next
+  // cycle -> the previous module's lane-following path 1.9 m beside the robot became the output -> control_validator
+  // max_distance_deviation (1.0 m) + trajectory_deviation -> EMERGENCY_STOP 1 s, command -3.7 m/s2 (sim x_d60 1209-130133 45.7 s,
+  // x_d60_nb 1208-183759 46.1 s). The abort itself is unchanged: it ends as before (hasFinishedAbort / NeroAbortStalled), its
+  // stop is insert_stop_point on the current lanes as for a kept abort. Unset = the car.
+  static const bool nero_abort_keep = [] {
+    const char * v = std::getenv("NERO_LC_ABORT_KEEP");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  if (
+    nero_abort_keep && !status_.is_valid_path && !nero_keep_return && isAbortState() && abort_path_ &&
+    abort_path_->path.points.size() >= 2) {
+    nero_keep_return = true;
+    if (nero_lc_debug_every("abort_keep", 1000)) {
+      const double dev = prev_module_output_.path.points.size() >= 2
+                           ? autoware::motion_utils::calcLateralOffset(prev_module_output_.path.points, getEgoPosition())
+                           : 0.0;
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_KEEP] abort: no lane change candidate this cycle: the abort path stays the output (the previous "
+        "module's path would be %.2f m beside the robot), %.1f m of it left", std::abs(dev),
+        motion_utils::calcSignedArcLength(abort_path_->path.points, getEgoPosition(), abort_path_->info.shift_line.end.position));
+    }
+  }
   if (!status_.is_valid_path && !nero_keep_return) {
     RCLCPP_DEBUG(logger_, "No valid path found. Returning previous module's path as output.");
     insert_stop_point(get_current_lanes(), prev_module_output_.path);
