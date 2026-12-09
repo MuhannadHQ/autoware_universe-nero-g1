@@ -23,6 +23,7 @@
 
 #include <autoware/motion_utils/trajectory/trajectory.hpp>  // NERO_BPP_ABORT_KEEP_SOA
 #include <autoware_lanelet2_extension/utility/query.hpp>
+#include <autoware_lanelet2_extension/utility/utilities.hpp>  // NERO_BPP_OFFROUTE_NEAR
 #include <lanelet2_core/geometry/Lanelet.h>
 #include <lanelet2_core/geometry/Polygon.h>
 #include <magic_enum.hpp>
@@ -37,6 +38,7 @@
 #include <cstdlib>
 #include <functional>
 #include <optional>
+#include <sstream>  // NERO_BPP_OFFROUTE_NEAR
 #include <iostream>
 #include <memory>
 #include <string>
@@ -196,6 +198,90 @@ BehaviorModuleOutput offRouteStandOutput(
   return output;
 }
 
+// hopass 2026-12-09 (field case D, 12-08 20:14 on e66; A 12-09 08:56): NERO_BPP_OFFROUTE_NEAR=<m>,<deg> (1 = 1.5,45). Stock: the
+// moment base_link leaves the route lanelets with no scene module running (a person driving 1.3 m right of the plan, 20 deg off,
+// base_link 0.1-0.3 m over the lane's right line) the output is createGoalAroundPath = a 1 m path AT THE GOAL, 0 km/h: the
+// trajectory is hundreds of metres from the car (validator ERROR, the bridge reads "the path is 900 m from the car"). With the
+// switch, while the car is out of route with no module running, OUTSIDE the current route lanelet by at most <m> and its heading
+// within <deg> of that lanelet's direction (rolling or standing), the scene modules run as in route on the reference path of the
+// current route lanelet (what stock does once any module is running). NERO_BPP_OFFROUTE_START's stopped-at-the-route-start case
+// keeps priority; "ego beyond the goal" (inside the goal lanelet, or past the goal by > 1 m beside it) stays stock. Unset = stock.
+struct OffRouteNearCfg
+{
+  bool on{false};
+  double max_m{1.5};
+  double max_deg{45.0};
+};
+const OffRouteNearCfg & offRouteNearCfg()
+{
+  static const OffRouteNearCfg cfg = [] {
+    OffRouteNearCfg c;
+    const char * e = std::getenv("NERO_BPP_OFFROUTE_NEAR");
+    if (!e || !*e || std::string(e) == "0") return c;
+    std::vector<double> v;
+    std::stringstream ss(e);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      try {
+        v.push_back(std::stod(tok));
+      } catch (...) {
+        v.push_back(std::nan(""));
+      }
+    }
+    if (v.empty() || !std::isfinite(v[0]) || v[0] <= 0.0) return c;
+    c.on = true;
+    if (!(v.size() == 1 && v[0] == 1.0)) c.max_m = v[0];  // "1" alone = the defaults
+    if (v.size() >= 2 && std::isfinite(v[1]) && v[1] > 0.0 && v[1] < 90.0) c.max_deg = v[1];
+    std::fprintf(
+      stderr,
+      "[NERO_BPP_OFFROUTE_NEAR] on (behavior_path_planner): out of route, no module running, <= %.2f m outside the route lanelet "
+      "and <= %.0f deg off its direction -> the scene modules run on the lane's reference path (stock: a 1 m path at the goal)\n",
+      c.max_m, c.max_deg);
+    return c;
+  }();
+  return cfg;
+}
+struct OffRouteNearState
+{
+  bool active{false};
+  bool known{false};
+  std::chrono::steady_clock::time_point last_log{};
+  int unlogged{0};
+};
+OffRouteNearState & offRouteNearState()
+{
+  static OffRouteNearState s;
+  return s;
+}
+// one line per entry / exit, at most one per 2 s (changes in between are counted in the next line)
+void offRouteNearLog(const bool active, const std::string & what)
+{
+  auto & st = offRouteNearState();
+  if (st.known && st.active == active) return;
+  const bool first = !st.known;
+  st.known = true;
+  st.active = active;
+  if (first && !active) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - st.last_log < std::chrono::seconds(2)) {
+    ++st.unlogged;
+    return;
+  }
+  st.last_log = now;
+  std::fprintf(
+    stderr, "[NERO_BPP_OFFROUTE_NEAR] %s%s\n", what.c_str(),
+    st.unlogged > 0 ? (" (" + std::to_string(st.unlogged) + " changes in the last 2 s not logged)").c_str() : "");
+  st.unlogged = 0;
+}
+double nearYaw(const geometry_msgs::msg::Quaternion & q)
+{
+  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+}
+double nearAngleDiffDeg(const double a, const double b)
+{
+  return std::abs(std::remainder(a - b, 2.0 * M_PI)) * 180.0 / M_PI;
+}
+
 // This is a temporary process until motion planning can take the terminal pose into account
 bool keep_input_points(const std::vector<std::shared_ptr<SceneModuleStatus>> & statuses)
 {
@@ -303,7 +389,49 @@ BehaviorModuleOutput PlannerManager::run(const std::shared_ptr<PlannerData> & da
     return true;
   });
 
-  if (!is_any_module_running && is_out_of_route && !nero_offroute_start) {
+  // hopass: NERO_BPP_OFFROUTE_NEAR (see offRouteNearCfg): just outside the route lanelet, roughly along it -> run as in route
+  const bool nero_offroute_near = std::invoke([&]() {
+    if (!offRouteNearCfg().on || is_any_module_running || nero_offroute_start) return false;
+    if (!is_out_of_route) {
+      offRouteNearLog(false, "ended: back in the route");
+      return false;
+    }
+    const auto & cfg = offRouteNearCfg();
+    const auto & route_lanelet = current_route_lanelet_->value();
+    if (route_lanelet.id() == lanelet::InvalId || route_lanelet.centerline().size() < 2) return false;  // no route lanelet: stock
+    const auto & pose = data->self_odometry->pose.pose;
+    const double dist = offRouteDistanceToLanelet(route_lanelet, pose);
+    const double dyaw =
+      nearAngleDiffDeg(lanelet::utils::getLaneletAngle(route_lanelet, pose.position), nearYaw(pose.orientation));
+    const double speed =
+      std::hypot(data->self_odometry->twist.twist.linear.x, data->self_odometry->twist.twist.linear.y);
+    char buf[384];
+    // inside the route lanelet and still "out of route" = ego beyond the goal (stock); likewise past the goal beside it
+    bool beyond_goal = dist <= 1e-3;
+    lanelet::ConstLanelet goal_lane;
+    if (!beyond_goal && data->route_handler->getGoalLanelet(&goal_lane) && goal_lane.id() == route_lanelet.id()) {
+      const double ego_s = lanelet::utils::getArcCoordinates({goal_lane}, pose).length;
+      const double goal_s = lanelet::utils::getArcCoordinates({goal_lane}, data->route_handler->getGoalPose()).length;
+      beyond_goal = ego_s > goal_s + 1.0;
+    }
+    const bool near = !beyond_goal && dist <= cfg.max_m && dyaw <= cfg.max_deg;
+    if (near) {
+      std::snprintf(
+        buf, sizeof(buf),
+        "out of route, no module running: %.2f m outside route lanelet %ld, %.1f deg off it, %.2f m/s -> the scene modules run "
+        "on its reference path (stock: a 1 m path at the goal)",
+        dist, static_cast<long>(route_lanelet.id()), dyaw, speed);
+    } else {
+      std::snprintf(
+        buf, sizeof(buf), "ended: %s (%.2f m outside route lanelet %ld, %.1f deg off it, %.2f m/s) -> stock goal-around path",
+        beyond_goal ? "ego beyond the goal" : (dist > cfg.max_m ? "too far" : "heading too far off"), dist,
+        static_cast<long>(route_lanelet.id()), dyaw, speed);
+    }
+    offRouteNearLog(near, buf);
+    return near;
+  });
+
+  if (!is_any_module_running && is_out_of_route && !nero_offroute_start && !nero_offroute_near) {
     BehaviorModuleOutput result_output = utils::createGoalAroundPath(data);
     RCLCPP_WARN_THROTTLE(
       logger_, clock_, 5000,
