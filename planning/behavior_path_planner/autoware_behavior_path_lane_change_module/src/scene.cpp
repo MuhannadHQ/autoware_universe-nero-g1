@@ -1111,6 +1111,13 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
   // lies ~0.5 m past the terminal start, so the robot can reach the terminal start still at ~1 m/s: with the 0.3 m/s gate the module had
   // no candidate for 0.55 s, dropped its request (new RTC request, lctiming LAMP_ONLY; lamp itself held) while braking to the latched
   // stop 10 m before the lanes' end (y2_60f la13 repeat 1208-202641). 1.5 = the 1st version's "stands / crawls" default.
+  // 5th field <m_stand m> (mainlc-22 la21, 2026-12-09; needs the 3rd field): a robot that STANDS (< the 2nd field) past the last
+  // change's terminal start by more than the finish judge buffer - 0.5 m (1.5 m) borrows the whole finish buffer while at least
+  // <m_stand> of it is left ahead of the robot (the change's start then lies that much ahead instead of 0.5 m; its end is the
+  // lanes' end, as it already is for a robot 1.5 m past). Why: y2_60f_d65 la20 1209-060915: the closer return's stop came 4.0 m
+  // ahead at 2.37 m/s, the robot stood 1.51 m past the terminal start (0.31 m past its stop): 1.51 + 0.5 > 2.0 = no borrow, no
+  // candidate, the module's stop 11.5 m behind = not placed, the robot rolled on to the lanes' end and stood there 22 s with the
+  // left lane free (Ahmed's U-turn remark); 9.6 m of change still fitted with 0.49 m to spare. Unset field = la20 exactly.
   {
     struct NeroOverrun
     {
@@ -1118,24 +1125,36 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       double v{1.5};
       bool last{false};
       double v_last{-1.0};
+      double m_stand{-1.0};
     };
     static const NeroOverrun overrun = [] {
       NeroOverrun o;
       int last = 0;
       if (const char * e = std::getenv("NERO_LC_TERMINAL_OVERRUN")) {
-        std::sscanf(e, "%lf,%lf,%d,%lf", &o.m, &o.v, &last, &o.v_last);
+        std::sscanf(e, "%lf,%lf,%d,%lf,%lf", &o.m, &o.v, &last, &o.v_last, &o.m_stand);
       }
       o.last = last > 0;
       if (o.v_last <= 0.0) {
         o.v_last = o.v;
       }
+      if (o.last && o.m_stand > 0.0 && o.m_stand < 0.5) {
+        std::fprintf(
+          stderr, "[NERO_LC_OVERRUN] on: a robot standing (< %.2f m/s) past the last change's terminal start borrows the whole "
+          "finish judge buffer while >= %.2f m of it is left ahead (unset: only while 0.5 m is left)\n", o.v, o.m_stand);
+      } else {
+        o.m_stand = -1.0;
+      }
       return o;
     }();
     const double past = -transient_data.dist_to_terminal_start;
-    const double borrow = past + 0.5;
     const double ego_v = std::abs(common_data_ptr_->get_ego_speed());
-    const bool in_reach = overrun.m > 0.0 && !is_approved && past >= 0.0 && past < overrun.m;
     const bool last_change = overrun.last && transient_data.next_dist_buffer.min < 1e-3;
+    const double fin_buffer = common_data_ptr_->lc_param_ptr->lane_change_finish_judge_buffer;
+    // la21 (5th field m_stand): what is left of the finish buffer ahead of a standing robot, when that is less than 0.5 m
+    const bool stand_rest = overrun.m_stand > 0.0 && last_change && ego_v < overrun.v && past + 0.5 > fin_buffer &&
+                            past + overrun.m_stand <= fin_buffer;
+    const double borrow = stand_rest ? fin_buffer : past + 0.5;
+    const bool in_reach = overrun.m > 0.0 && !is_approved && past >= 0.0 && past < overrun.m;
     const bool standing = in_reach && ego_v < (last_change ? std::max(overrun.v, overrun.v_last) : overrun.v);
     const bool from_next = ego_v < overrun.v && transient_data.next_dist_buffer.min - borrow >= 5.0;
     const bool from_finish =
@@ -2608,6 +2627,15 @@ double nero_steady_s()
 // strands the robot at the lane end (sim y2_40nb la10 1208-183328: back in the middle lane 13 m before its end, every new change
 // candidate "footprint exceeds target lane boundary" into the U-turn, stood to the scene's end), so it is kept for a closer no normal
 // brake avoids; below a_end the change goes on as on the car (a 40 km/h car 20 m back needing 3.0 m/s2 brakes for it).
+// 10th field <a_stop m/s2> (mainlc-21 la20, 2026-12-09; 0 / absent = off = qp4): the room that near-terminal return needs before the
+// current lanes' end is its length + the robot's own stop after it (v^2 / (2 a_stop) + the front overhang + 0.5 m), never more than the
+// stock rule's fixed end-of-lane buffer (10 m). Why: y2_60f_d65 la19b 1209-052938 (the closer seen 0.65 m over the line, ~2 m further
+// along than in the runs before): at 41.73 s the return (12.3 m, the same as in the qp4 run 1209-053148 where it cleared the car by
+// 0.82 m) was refused 8 cycles for "no room before the current lanes' end, 20.9 m" (12.3 + 10.0 = 22.3), the change went on asking the
+// 60 km/h car 4.9 -> 6.0 m/s2, it brakes 4: contact 45.2 s. From 3.05 m/s the stop after the return needs 4.7 m at 1.0 m/s2; 8.6 m
+// were there. Also with this field (or NERO_LC_STOP_COMFORT's 5th): such a return and its stop stay the output while the change has
+// no candidate (the robot passed the change's terminal start on its return): the car's code drops the abort path there for the
+// previous module's path with no stop (1209-053148 46.02 s).
 struct NeroAbortCloser
 {
   bool on{false};
@@ -2620,6 +2648,7 @@ struct NeroAbortCloser
   double rear_react{1.0};
   double a_ret_max{0.0};
   double a_end{0.0};
+  double a_stop{0.0};
 };
 const NeroAbortCloser & nero_abort_closer()
 {
@@ -2628,8 +2657,8 @@ const NeroAbortCloser & nero_abort_closer()
     const char * v = std::getenv("NERO_LC_ABORT_CLOSER");
     if (v == nullptr || *v == '\0' || std::string(v) == "0") return r;
     const int n = std::sscanf(
-      v, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.a_need, &r.clear, &r.a_lat, &r.j_lat, &r.react, &r.rear_gap, &r.rear_react,
-      &r.a_ret_max, &r.a_end);
+      v, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.a_need, &r.clear, &r.a_lat, &r.j_lat, &r.react, &r.rear_gap, &r.rear_react,
+      &r.a_ret_max, &r.a_end, &r.a_stop);
     if (n < 1) return r;
     r.on = true;
     r.a_need = std::max(0.5, r.a_need);
@@ -2641,6 +2670,7 @@ const NeroAbortCloser & nero_abort_closer()
     r.rear_react = std::max(0.0, r.rear_react);
     r.a_ret_max = std::clamp(r.a_ret_max, 0.0, 10.0);  // mainlc-8: was 4.0 (x_d30_nb 1208-171214: a_ret 3.18 refused at 3.0 vs a_need 5.4)
     r.a_end = std::clamp(r.a_end, 0.0, 20.0);
+    r.a_stop = r.a_end > 0.0 ? std::clamp(r.a_stop, 0.0, 3.0) : 0.0;  // la20: only with the near-terminal return
     std::fprintf(
       stderr, "[NERO_LC_ABORT_CLOSER] on: an unsafe target-lane car behind that needs >= %.2f m/s2 to stay behind (react %.2f s) is "
       "acted on at once; the firm return (a_lat %.2f, jerk %.2f) may start over the line when it clears that car by >= %.2f m from its "
@@ -2655,6 +2685,12 @@ const NeroAbortCloser & nero_abort_closer()
       std::fprintf(
         stderr, "[NERO_LC_ABORT_CLOSER] near the change's terminal: a closer that needs >= %.2f m/s2 is still aborted for (its own return, "
         "stop at the current lanes' end)\n", r.a_end);
+    }
+    if (r.a_stop > 0.0) {
+      std::fprintf(
+        stderr, "[NERO_LC_ABORT_CLOSER] near the change's terminal: that return's room before the current lanes' end is its length + "
+        "the robot's stop at %.2f m/s2 + the front overhang + 0.5 m (at most the stock end-of-lane buffer); the return and its stop "
+        "stay the output while the change has no candidate\n", r.a_stop);
     }
     return r;
   }();
@@ -5861,12 +5897,157 @@ double & nero_closer_reach_t()
   static double t = -1.0e9;
   return t;
 }
+// la21 (7th field short): how far before the reach that return's stop aimed (0 = at the reach); the latch right after it keeps it
+double & nero_closer_reach_aim()
+{
+  static double a = 0.0;
+  return a;
+}
+// NERO_LC_STOP_COMFORT 5th field <tail m> and 6th field <t_pre s> (mainlc-21 la20, 2026-12-09; need the 4th field ret; unset = qp4).
+// Why: y2_60f_d65 qp4 1209-053148 (the closer seen 0.65 m over the line): the closer's return (12.3 m) ended 0.1-0.3 m BEFORE / AFTER
+// the last change's reach (the place the re-change still starts from), la16's rule wants the reach >= 0.5 m past the return's end,
+// so at 44.73 s (body 0.33 m clear, braking 0.72 m/s2 would do) the stop stayed at the lanes' end, the robot rolled past the reach
+// at 2.35 m/s and stood at the lanes' end with no candidate to the scene's end (Ahmed: "it gav up on the uturn").
+// <tail>: where the reach lies less than 0.5 m past the return's end (qp4: never the reach), the stop goes to the reach when the
+//   return's sideways offset still left there is <= tail (the robot then stands in its own lane, at most that far from the path it
+//   returns to; 12.3 m return: 0.03 m / 5 deg at 1.1 m before its end, 0.17 m / 13 deg at 2.0 m, 0.27 m / 16 deg at 2.4 m);
+//   the abort is finished when the robot stands at that stop with its footprint inside the current lanes (the stock end = passing
+//   the return's end, which lies at / behind the stop).
+// <t_pre>: there (only there) the braking for the reach may also begin once the closer's front is within t_pre s (its closing speed)
+//   of the robot's rear, or beside it. The least side clearance of a pass is at its first overlap (the robot keeps moving back in);
+//   a stop published 0.5 s before it changes the robot's speed by ~0.03 m/s until then (d50 1209-052308: stop out 44.23 s,
+//   acc -0.05 at 44.58, -0.45 at 44.92), so nothing of la18's loss (0.4 m for braking 2.5 s astride). Without it a return that
+//   ends ~2 m past the reach (1209-052938's place) gets its stop ~2 m ahead at 2.4 m/s (la15's hard brake).
+// 7th field <short m> and 8th field <a_short m/s2> (mainlc-22 la21, 2026-12-09; need the 5th field tail; unset = la20 exactly).
+// Why: the reach (terminal start + 1.2 m) leaves the stop 0.3 m of overshoot before the last change's borrow ends (1.5 m), and the
+// robot's stops land 0.0-0.33 m past their point (the controller's stopping state begins 0.49 m before it and then slows ~0.75
+// m/s2: early places 1209-060246 / 060454 / 061125 stood 1.31 / 1.39 / 1.35 m past the terminal start; late places, the stop
+// first out 4.0-4.1 m ahead at 2.4-2.5 m/s: 1209-061601 1.35 m, 1209-060915 1.51 m = no borrow, no candidate, no stop, rolled to
+// the lanes' end and stood there to the scene's end, Ahmed: "it gav up on the uturn").
+// <short>: the closer return's stop for the last change aims this far BEFORE the reach, so the stand has short + 0.3 m to the
+//   borrow's end. Less than <short> where the place that far back still has more than <tail> of the return's offset, or where
+//   stopping there from this speed asks more than <a_short> (v^2 / 2 d): then as far back as both allow (0 = la20's place).
+//   Fixed once the stop is taken; the latch right after the return keeps the same place. Nothing changes before the stop is
+//   taken (t_pre / closer passed / body clear as la20): no braking is added before the closer's arrival.
+// <a_short>: see <short> (0.85: a stop first out 3.5 m ahead at 2.4 m/s; la20's late places were 0.71 / 0.77 with command
+//   minima -1.49 / -1.59). Clamped 0.3-1.5; absent = 0.85.
+// 9th-12th fields <behind s>,<a_go m/s2>,<tail_b m>,<a_b m/s2> (mainlc-23 la22, 2026-12-09; need the 5th field tail; unset = la21
+// exactly). Why: d65_y6 la21 1209-071555 (the closer brakes 6 m/s2, stands 7-9 m behind the robot, drives on once the robot is back
+// on its side): the return ended 3.4 m past the reach (the body 0.3 m clear of the target lanes only 1.1 m before the reach;
+// la21's other 21 runs: 1.9-8.1 m before it). 44.13 s `no stop at the reach 4.2 m ahead yet (0.45 m of its offset left there,
+// tail 0.40: too far out)`, 45.22 s `fits ... closer front at the robot's rear in 1000000000.0 s` = a closer that stays behind
+// never "passes" and never comes within t_pre, so only la19's "body 0.3 m clear" was left: 45.58 s, the reach 1.1 m ahead at
+// 2.27 m/s (2.4 m/s2 > a_reach) -> no stop, the robot rolled past the borrow window to the lanes' end and stood there to the
+// scene's end, no re-change, no U-turn (Ahmed: "it gav up on the uturn sfter the cancel of lane change").
+// <behind>: where t_pre acts (the reach less than 0.5 m past the return's end) the stop may also be taken while NO car behind in
+//   the target lanes can reach the robot's rear before the robot's body is clear of them, even though the robot brakes for the
+//   stop: every such car (the closer, seen now; any object touching the target lanes or the lanes before them, its front
+//   behind the robot's front) keeps its present speed (no credit for its braking) and from the moment the robot's body is out
+//   of its lanes speeds up <a_go>; the robot brakes evenly to the stop from now (the real robot lags ~0.5 s and is further on);
+//   <behind> s after the body is 0.3 m clear (footprint at the path's poses, + the robot's sideways distance from the path
+//   towards the target lanes) that car's front must still be >= 1.0 m short of the robot's rear. A car beside the robot, the
+//   closer not in the object list, a stop place less than 0.4 m clear = not taken (la21's conditions go on as they are).
+//   A closer that does pass arrives while the robot is astride, so this is false until la21's own conditions hold (checked
+//   on all 21 la21 runs with a passing closer: -3.2 m .. -34.7 m at la21's take, 1.0 needed; s5/work/m23/behind_eval.py);
+//   nothing brakes earlier before a passing closer.
+// <a_go>: see <behind> (2.0; d65_y6's car drives on at 1.5). Absent = 2.0.
+// <tail_b>: with this rule the stop place may have up to this much of the return's offset left (tail 0.40 refused the reach at
+//   44.13 s with 0.45 m: the robot's footprint there is 0.75 m clear of the target lanes, 0.6 m clear 0.5 m before it). The
+//   place is la21's (short / a_short, cut back while more than <tail_b> is left there). Never less than <tail>; absent = 0.5.
+// <a_b>: the rule takes the stop only while v^2 / (2 x distance) <= this (1.0: the robot brakes with a car behind it, and a
+//   first stop at 1.49 gave la15's command -3.5). Never more than a_reach; absent = 1.0.
+struct NeroReachTail
+{
+  double tail{-1.0};
+  double t_pre{-1.0};
+  double shrt{-1.0};
+  double a_short{0.85};
+  double behind{-1.0};  // la22: s after the body is clear (< 0 = off)
+  double a_go{2.0};
+  double tail_b{0.5};
+  double a_b{1.0};
+};
+const NeroReachTail & nero_reach_tail()
+{
+  static const NeroReachTail c = [] {
+    NeroReachTail r;
+    double a = -1.0, a_reach = -1.0, tail = -1.0, t_pre = -1.0, shrt = -1.0, a_short = -1.0;
+    double t_m = -1.0, a_go = -1.0, tail_b = -1.0, a_b = -1.0;  // la22
+    int latch = 0, ret = 0;
+    if (const char * v = std::getenv("NERO_LC_STOP_COMFORT")) {
+      const int n = std::sscanf(
+        v, "%lf,%d,%lf,%d,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &a, &latch, &a_reach, &ret, &tail, &t_pre, &shrt, &a_short, &t_m,
+        &a_go, &tail_b, &a_b);
+      if (n >= 5 && ret > 0 && a_reach > 0.0 && tail > 0.0) {
+        r.tail = std::clamp(tail, 0.01, 1.0);
+        r.t_pre = n >= 6 && t_pre > 0.0 ? std::clamp(t_pre, 0.05, 2.0) : -1.0;
+        if (n >= 7 && shrt > 0.0) {
+          r.shrt = std::clamp(shrt, 0.05, 1.0);
+          r.a_short = n >= 8 && a_short > 0.0 ? std::clamp(a_short, 0.3, 1.5) : 0.85;
+          std::fprintf(
+            stderr, "[NERO_LC_STOP_COMFORT] on: a closer's near-end return stops up to %.2f m before the last change's reach "
+            "(less where that place has more than %.2f m of the return's offset left or asks more than %.2f m/s2), the latch "
+            "after it keeps that place\n", r.shrt, r.tail, r.a_short);
+        }
+        std::fprintf(
+          stderr, "[NERO_LC_STOP_COMFORT] on: a closer's near-end return whose end lies within 0.5 m of / past the last change's reach "
+          "stops at the reach when <= %.2f m of its sideways offset is left there; the abort ends when the robot stands at that stop "
+          "inside its lanes; braking for it from %.2f s before the closer's front reaches the robot's rear (< 0: only once the "
+          "closer passed or the body is 0.3 m clear)\n", r.tail, r.t_pre);
+        if (n >= 9 && t_m > 0.0) {
+          r.behind = std::clamp(t_m, 0.1, 3.0);
+          r.a_go = n >= 10 && a_go >= 0.0 ? std::min(a_go, 5.0) : 2.0;
+          r.tail_b = std::clamp(n >= 11 && tail_b > 0.0 ? tail_b : 0.5, r.tail, 1.0);
+          r.a_b = std::clamp(n >= 12 && a_b > 0.0 ? a_b : 1.0, 0.3, std::max(0.3, a_reach));
+          std::fprintf(
+            stderr, "[NERO_LC_STOP_COMFORT] on: there the stop is also taken while no car behind in the target lanes can reach "
+            "the robot's rear before its body is clear of them (each at its present speed, + %.2f m/s2 once the body is out of its "
+            "lanes; >= 1.0 m short %.2f s after the body is 0.3 m clear), at a place with <= %.2f m of the return's offset left "
+            "and >= 0.4 m clear, braking <= %.2f m/s2\n", r.a_go, r.behind, r.tail_b, r.a_b);
+        }
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+// la20: the reach stop of a closer's return, per instance (hasFinishedAbort reads it)
+struct NeroReachStop
+{
+  const void * path{nullptr};   // the abort path it was taken for
+  double t{-1.0e9};             // steady time of the last cycle it was the output's stop
+  bool tail{false};             // taken where the reach lies < 0.5 m past the return's end (5th field)
+  geometry_msgs::msg::Point p;  // its place
+  double off{0.0};              // the return's offset left there
+  double aim{0.0};              // la21 (7th field short): how far before the reach it lies
+  bool behind{false};           // la22 (9th field behind): taken while the closer stays behind
+};
+std::unordered_map<const void *, NeroReachStop> & nero_reach_stops()
+{
+  static std::unordered_map<const void *, NeroReachStop> m;
+  return m;
+}
 }  // namespace
 
 BehaviorModuleOutput NormalLaneChange::generateOutput()
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
-  if (!status_.is_valid_path) {
+  // la20 (NERO_LC_ABORT_CLOSER a_stop / NERO_LC_STOP_COMFORT tail): a closer's return built past the stock tests stays the output
+  // while the change has no candidate. The status is searched again every cycle of an abort; past the change's terminal start
+  // (no borrow while approved) it finds nothing -> "no valid path" -> the abort path was dropped for the previous module's path,
+  // its stop for the module's own (10 m behind: none). y2_60f_d65 qp4 1209-053148 46.02 s, 1.2 m before the return's end.
+  bool nero_keep_return = false;
+  if (!status_.is_valid_path && (nero_abort_closer().a_stop > 0.0 || nero_reach_tail().tail > 0.0) && isAbortState() && abort_path_) {
+    const auto kit = nero_closer_states().find(this);
+    nero_keep_return =
+      kit != nero_closer_states().end() && kit->second.bypass_path != nullptr && kit->second.bypass_path == abort_path_.get();
+    if (nero_keep_return && nero_lc_debug_every("abort_closer_keep_return", 1000)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_CLOSER] closer return: no candidate this cycle (%.1f m to the change's terminal start): the return "
+        "and its stop stay the output", common_data_ptr_->transient_data.dist_to_terminal_start);
+    }
+  }
+  if (!status_.is_valid_path && !nero_keep_return) {
     RCLCPP_DEBUG(logger_, "No valid path found. Returning previous module's path as output.");
     insert_stop_point(get_current_lanes(), prev_module_output_.path);
     return prev_module_output_;
@@ -5939,7 +6120,7 @@ BehaviorModuleOutput NormalLaneChange::generateOutput()
             output.path.points, output.path.points.front().point.pose.position, abort_path_->info.shift_line.end.position);
           const double v = std::max(0.0, getEgoVelocity());
           const double room = reach_arc - from_front;
-          const double a_need = room > 0.1 ? v * v / (2.0 * room) : 1.0e9;
+          double a_need = room > 0.1 ? v * v / (2.0 * room) : 1.0e9;
           // once taken for this return it is kept (no flip back to the lanes' end while the robot brakes for it)
           static std::unordered_map<const void *, std::pair<const void *, double>> taken;
           auto & tk = taken[this];
@@ -5959,6 +6140,50 @@ BehaviorModuleOutput NormalLaneChange::generateOutput()
               autoware_utils::to_footprint(getEgoPose(), bp.base_link2front, bp.base_link2rear, bp.vehicle_width), lpp->target);
           }
           bool passed = kept || body_clear >= 0.3;
+          // la20 (5th field tail, see nero_reach_tail): the reach less than 0.5 m past the return's end, <= tail of the return's
+          // offset left there (between the two path points around it)
+          const auto & tl = nero_reach_tail();
+          auto & rs = nero_reach_stops()[this];
+          const bool rs_kept = rs.path == abort_path_.get() && now_s - rs.t < 1.0;
+          const auto off_at = [&](const double arc) {
+            const auto & sh = abort_path_->shifted_path.shift_length;
+            const auto & op = output.path.points;
+            double s_acc = 0.0;
+            for (size_t i = 0; sh.size() == op.size() && i + 1 < op.size(); ++i) {
+              const double s_next = s_acc + autoware_utils::calc_distance2d(op.at(i), op.at(i + 1));
+              if (s_next >= arc) {
+                const double x = s_next > s_acc + 1e-6 ? std::clamp((arc - s_acc) / (s_next - s_acc), 0.0, 1.0) : 1.0;
+                return std::abs(sh.at(i) + x * (sh.at(i + 1) - sh.at(i)));
+              }
+              s_acc = s_next;
+            }
+            return 1.0e9;
+          };
+          // la21 (7th / 8th fields short, a_short, see nero_reach_tail): the stop aims `aim` m before the reach: at most <short>,
+          // braking <= <a_short> from here, at least 0.5 m ahead, <= tail of the return's offset left there; fixed once taken
+          double aim = 0.0;
+          if (tl.shrt > 0.0) {
+            if (rs_kept) {
+              aim = rs.aim;
+            } else {
+              aim = std::clamp(std::min(room - v * v / (2.0 * tl.a_short), room - 0.5), 0.0, tl.shrt);
+              while (aim > 0.0 && reach_arc - aim < ret_end_arc + 0.5 && off_at(reach_arc - aim) > tl.tail) {
+                aim = aim > 0.1 ? aim - 0.1 : 0.0;
+              }
+            }
+            if (aim > 0.0) {
+              a_need = room - aim > 0.1 ? v * v / (2.0 * (room - aim)) : 1.0e9;
+            }
+          }
+          double goal_arc = reach_arc - aim;  // aim 0 (short unset): the reach itself, la20 (la22: the rule's own place below)
+          bool tail_zone = tl.tail > 0.0 && goal_arc < ret_end_arc + 0.5;
+          double off_reach = tail_zone ? off_at(goal_arc) : 1.0e9;
+          bool tail_ok = tail_zone && off_reach <= tl.tail;
+          bool behind = false;       // la22: taken by the 9th field's rule this cycle
+          char behind_txt[640] = "";
+          const bool tail_kept = kept && rs_kept && rs.tail;
+          const bool goal_kept = tl.shrt > 0.0 && kept && rs_kept;  // la21: a stop taken with <short> set is not dropped again
+          double arrive_in = -1.0;  // 6th field t_pre: the closer's front at the robot's rear in this many s (0 = beside)
           double closer_ahead = -999.0;
           if (!passed && planner_data_ && planner_data_->dynamic_object && !cit->second.id0.empty()) {
             const double ego_front = from_front + common_data_ptr_->bpp_param_ptr->base_link2front;
@@ -5975,15 +6200,201 @@ BehaviorModuleOutput NormalLaneChange::generateOutput()
                 closer_obj->kinematics.initial_pose_with_covariance.pose.position);
               closer_ahead = s_c - 0.5 * closer_obj->shape.dimensions.x - ego_front;
               passed = closer_ahead > 0.0;
+              // la21: t_pre only where la20 has it (the reach itself less than 0.5 m past the return's end), also when <short>
+              // brings the stop that near the return's end: no braking is added before the closer's arrival
+              if (!passed && tail_ok && tl.t_pre > 0.0 && reach_arc < ret_end_arc + 0.5) {
+                const double gap = from_front - common_data_ptr_->bpp_param_ptr->base_link2rear -
+                                   (s_c + 0.5 * closer_obj->shape.dimensions.x);
+                const double closing = std::abs(closer_obj->kinematics.initial_twist_with_covariance.twist.linear.x) - v;
+                arrive_in = gap <= 0.0 ? 0.0 : (closing > 0.1 ? gap / closing : 1.0e9);
+                passed = arrive_in <= tl.t_pre;
+              }
+              // la22 (9th-12th fields behind, a_go, tail_b, a_b, see nero_reach_tail): the closer stays behind. In t_pre's zone
+              // the stop is also taken while no car behind in the target lanes can reach the robot's rear before the robot's
+              // body is clear of them, the robot braking for the stop from now.
+              if (!passed && tl.behind > 0.0 && reach_arc < ret_end_arc + 0.5) {
+                const auto & bp = *common_data_ptr_->bpp_param_ptr;
+                const auto & lpp = common_data_ptr_->lanes_polygon_ptr;
+                const auto & op = output.path.points;
+                // the place: la21's, with tail_b for tail
+                double aim_b = 0.0;
+                if (tl.shrt > 0.0) {
+                  aim_b = std::clamp(std::min(room - v * v / (2.0 * tl.a_short), room - 0.5), 0.0, tl.shrt);
+                  while (aim_b > 0.0 && off_at(reach_arc - aim_b) > tl.tail_b) {
+                    aim_b = aim_b > 0.1 ? aim_b - 0.1 : 0.0;
+                  }
+                }
+                const double goal_b = reach_arc - aim_b;
+                const double d_stop = goal_b - from_front;
+                const double off_b = off_at(goal_b);
+                const double a_b = d_stop > 0.1 ? v * v / (2.0 * d_stop) : 1.0e9;
+                const char * why = "";
+                double d_out = -1.0, d_clear = -1.0, clr_stop = -1.0, t_out = 0.0, t_clear = 0.0, dev = 0.0;
+                double slack = 1.0e9, w_gap = 0.0, w_v = 0.0;
+                std::string w_id = "none";
+                if (!lpp || lpp->target.empty() || op.size() < 2) {
+                  why = "no target lanes";
+                } else if (v < 0.3) {
+                  why = "the robot stands";
+                } else if (off_b > tl.tail_b) {
+                  why = "too far out at the stop";
+                } else if (a_b > tl.a_b) {
+                  why = "braking over a_b";
+                } else {
+                  // the body against the target lanes along the path, from the robot to the stop, every 0.2 m (heading at a
+                  // path point = the direction between its neighbours); + the robot's sideways distance from the path now
+                  // (only towards the target lanes: there the robot is less clear than the path's pose says)
+                  dev = std::max(
+                    0.0, (direction_ == Direction::LEFT ? 1.0 : -1.0) * nero_mu::calcLateralOffset(op, getEgoPosition()));
+                  const auto yaw_at = [&op](const size_t i) {
+                    const auto & p0 = op.at(i > 0 ? i - 1 : 0).point.pose.position;
+                    const auto & p1 = op.at(std::min(i + 1, op.size() - 1)).point.pose.position;
+                    return std::atan2(p1.y - p0.y, p1.x - p0.x);
+                  };
+                  bool at_stop = false;
+                  double s_acc = 0.0, next = from_front;
+                  for (size_t i = 0; i + 1 < op.size() && !at_stop; ++i) {
+                    const auto & p0 = op.at(i).point.pose.position;
+                    const auto & p1 = op.at(i + 1).point.pose.position;
+                    const double seg = std::hypot(p1.x - p0.x, p1.y - p0.y);
+                    const double y0 = yaw_at(i);
+                    const double dy = autoware_utils::normalize_radian(yaw_at(i + 1) - y0);
+                    while (!at_stop && next <= s_acc + seg) {
+                      const double x = seg > 1.0e-6 ? std::clamp((next - s_acc) / seg, 0.0, 1.0) : 0.0;
+                      geometry_msgs::msg::Pose q;
+                      q.position.x = p0.x + x * (p1.x - p0.x);
+                      q.position.y = p0.y + x * (p1.y - p0.y);
+                      q.position.z = p0.z;
+                      q.orientation = autoware_utils::create_quaternion_from_yaw(y0 + x * dy);
+                      const double c = boost::geometry::distance(
+                        autoware_utils::to_footprint(q, bp.base_link2front, bp.base_link2rear, bp.vehicle_width), lpp->target);
+                      if (d_out < 0.0 && c > dev) d_out = next - from_front;
+                      if (d_clear < 0.0 && c >= 0.3 + dev) d_clear = next - from_front;
+                      clr_stop = c;
+                      at_stop = next >= goal_b;
+                      next = std::min(next + 0.2, goal_b);
+                    }
+                    s_acc += seg;
+                  }
+                  if (!at_stop || d_clear < 0.0 || clr_stop < 0.4 + dev) {
+                    why = "the body is not 0.4 m clear at the stop";
+                  } else {
+                    // even braking to the stop from now: the time to a place d ahead (d <= d_stop)
+                    const auto t_to = [&](const double d) {
+                      return d <= 0.0 ? 0.0 : (2.0 * d_stop / v) * (1.0 - std::sqrt(std::max(0.0, 1.0 - d / d_stop)));
+                    };
+                    t_out = t_to(std::max(0.0, d_out));
+                    t_clear = t_to(d_clear);
+                    const double t_all = t_clear + tl.behind;
+                    const double rear = from_front - bp.base_link2rear;
+                    const auto & path_front = op.front().point.pose.position;
+                    for (const auto & o : planner_data_->dynamic_object->objects) {
+                      const auto & o_pose = o.kinematics.initial_pose_with_covariance.pose;
+                      bool in_lanes = &o == closer_obj;
+                      if (!in_lanes) {
+                        const auto o_poly = autoware_utils::to_polygon2d(o_pose, o.shape);
+                        in_lanes = !boost::geometry::disjoint(o_poly, lpp->target);
+                        for (size_t k = 0; !in_lanes && k < lpp->preceding_target.size(); ++k) {
+                          in_lanes = !boost::geometry::disjoint(o_poly, lpp->preceding_target.at(k));
+                        }
+                      }
+                      if (!in_lanes) continue;
+                      const double s_o = nero_mu::calcSignedArcLength(op, path_front, o_pose.position);
+                      const double half = 0.5 * o.shape.dimensions.x;
+                      if (s_o - half > ego_front) continue;  // its rear ahead of the robot's front: passed
+                      const double g = rear - (s_o + half);
+                      const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
+                      const double v_o = std::hypot(tw.x, tw.y);
+                      const double go = std::max(0.0, t_all - t_out);
+                      const double sl = g <= 0.0 ? -999.0 : g + d_clear - v_o * t_all - 0.5 * tl.a_go * go * go;
+                      if (sl < slack) {
+                        slack = sl;
+                        w_gap = g;
+                        w_v = v_o;
+                        w_id = boost::uuids::to_string(autoware_utils::to_boost_uuid(o.object_id)).substr(0, 6);
+                      }
+                    }
+                    if (slack < 1.0) why = w_gap <= 0.0 ? "a car beside the robot" : "a car behind can reach the robot first";
+                  }
+                }
+                behind = why[0] == '\0';
+                std::snprintf(
+                  behind_txt, sizeof(behind_txt),
+                  "; behind: %s%s (stop %.1f m ahead, %.2f m before the reach, %.2f m of the offset left there <= %.2f, braking "
+                  "%.2f <= %.2f; the body out of the target lanes %.1f m ahead in %.2f s, 0.3 m clear %.1f m ahead in %.2f s, "
+                  "%.2f m clear at the stop, the robot %.2f m off the path towards them now; nearest car behind %s gap %.1f m at %.2f m/s: %.1f m short "
+                  "of the robot's rear %.2f s after that with a_go %.1f, >= 1.0)",
+                  behind ? "no car behind can reach the robot before its body is clear" : "no, ", why, d_stop, aim_b,
+                  off_b < 1.0e8 ? off_b : -1.0, tl.tail_b, std::min(a_b, 99.0), tl.a_b, d_out, t_out, d_clear, t_clear, clr_stop,
+                  dev, w_id.c_str(), w_gap, w_v, std::clamp(slack, -999.0, 999.0), tl.behind, tl.a_go);
+                if (behind) {
+                  passed = true;
+                  aim = aim_b;
+                  a_need = a_b;
+                  goal_arc = goal_b;
+                  tail_zone = true;
+                  off_reach = off_b;
+                  tail_ok = true;
+                }
+              }
             }
           }
-          const bool use_reach = passed && reach_arc < end_arc - 0.1 && reach_arc >= ret_end_arc + 0.5 &&
-                                 reach_arc > from_front && (kept || a_need <= ret_a);
+          // la20: a tail stop once taken holds also when the robot stands a little past it (it is this return's last stop)
+          const bool use_reach = passed && goal_arc < end_arc - 0.1 &&
+                                 (goal_arc >= ret_end_arc + 0.5 || tail_ok || tail_kept || goal_kept) &&
+                                 (goal_arc > from_front || ((tail_kept || goal_kept) && reach_arc > from_front - 0.5)) &&
+                                 (kept || a_need <= ret_a);
+          // la21: what the lines below add when <short> is set (the place they print is the stop's own)
+          char aim_txt[160] = "";
+          if (tl.shrt > 0.0) {
+            std::snprintf(
+              aim_txt, sizeof(aim_txt), "; short: the stop is %.2f m before the reach %.1f m ahead (<= %.2f, a_short %.2f)", aim,
+              room, tl.shrt, tl.a_short);
+          }
           if (use_reach) {
             tk = {abort_path_.get(), now_s};
             nero_closer_reach_t() = now_s;
-            stop_arc = reach_arc;
+            nero_closer_reach_aim() = aim;
+            stop_arc = goal_arc;
             stop_why = "closer return: the last change's reach";
+            if (tl.tail > 0.0) {
+              const bool first = !rs_kept;
+              const bool in_tail = rs_kept ? rs.tail : goal_arc < ret_end_arc + 0.5;
+              if (first || in_tail) {
+                if (const auto pt = motion_utils::calcLongitudinalOffsetPoint(output.path.points, 0, goal_arc)) rs.p = *pt;
+                if (off_reach < 1.0e8) rs.off = off_reach;
+              }
+              rs.path = abort_path_.get();
+              rs.t = now_s;
+              rs.tail = in_tail;
+              rs.aim = aim;
+              if (first) rs.behind = behind;  // la22
+              if (rs.behind && !behind) std::snprintf(behind_txt, sizeof(behind_txt), "; behind: kept");
+              if (in_tail && (first || nero_lc_debug_every("abort_closer_reach_tail", 1000))) {
+                RCLCPP_INFO(
+                  logger_,
+                  "[NERO_LC_STOP_COMFORT] closer return, tail: stop at the reach %.1f m ahead, %.1f m before the return's end (%.2f m "
+                  "of its offset left there, <= %.2f) at %.2f m/s, braking %.2f m/s2; closer %s front at the robot's rear in %.1f s "
+                  "(t_pre %.2f; -1 = not asked), the body %.2f m clear of the target lanes%s%s%s",
+                  goal_arc - from_front, ret_end_arc - goal_arc, rs.off, rs.behind ? tl.tail_b : tl.tail, v,
+                  std::min(a_need, 99.0), cit->second.id0.c_str(), arrive_in, tl.t_pre, body_clear, aim_txt, behind_txt,
+                  first ? " [taken]" : "");
+              } else if (!in_tail && first && tl.shrt > 0.0) {
+                RCLCPP_INFO(
+                  logger_,
+                  "[NERO_LC_STOP_COMFORT] closer return: stop %.1f m ahead, %.1f m past the return's end, at %.2f m/s, braking %.2f "
+                  "m/s2%s [taken]", goal_arc - from_front, goal_arc - ret_end_arc, v, std::min(a_need, 99.0), aim_txt);
+              }
+            }
+          } else if (tail_zone && nero_lc_debug_every("abort_closer_reach_tail_no", 1000)) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_STOP_COMFORT] closer return, tail: no stop at the reach %.1f m ahead yet (%.1f m before the return's end, "
+              "%.2f m of its offset left there, tail %.2f: %s; braking %.2f m/s2, limit %.2f; closer %s front at the robot's rear "
+              "in %.1f s, t_pre %.2f; the body %.2f m clear%s%s)",
+              goal_arc - from_front, ret_end_arc - goal_arc, off_reach < 1.0e8 ? off_reach : -1.0, tl.tail,
+              tail_ok ? "fits" : "too far out there: the stop stays at the lanes' end", std::min(a_need, 99.0), ret_a,
+              cit->second.id0.c_str(), arrive_in, tl.t_pre, body_clear, aim_txt, behind_txt);
           }
           if (nero_lc_debug_every("abort_closer_reach_stop", 1000)) {
             RCLCPP_INFO(
@@ -6708,7 +7119,29 @@ bool NormalLaneChange::hasFinishedAbort() const
     abort_path_->path.points, getEgoPosition(), abort_path_->info.shift_line.end.position);
   lane_change_debug_.distance_to_abort_finished = distance_to_finish;
 
-  const auto has_finished_abort = distance_to_finish < 0.0;
+  auto has_finished_abort = distance_to_finish < 0.0;
+  // NERO_LC_STOP_COMFORT 5th field tail (la20, see nero_reach_tail): a closer's return that stops at the last change's reach before
+  // its own end is finished when the robot stands at that stop with its footprint inside the current lanes
+  if (!has_finished_abort && nero_reach_tail().tail > 0.0 && current_lane_change_state_ == LaneChangeStates::Abort) {
+    const auto rit = nero_reach_stops().find(this);
+    if (
+      rit != nero_reach_stops().end() && rit->second.path == abort_path_.get() && nero_steady_s() - rit->second.t < 1.0 &&
+      std::abs(getEgoVelocity()) < 0.1 &&
+      autoware_utils::calc_distance2d(getEgoPosition(), rit->second.p) < 1.0 + rit->second.aim) {  // la21: + what it aimed short
+      const auto & curr_lanes_poly = common_data_ptr_->lanes_polygon_ptr->current;
+      has_finished_abort =
+        !curr_lanes_poly.empty() && utils::isEgoWithinOriginalLane(curr_lanes_poly, getEgoPose(), planner_data_->parameters, 0.0);
+      if (nero_lc_debug_every(has_finished_abort ? "abort_closer_reach_stand" : "abort_closer_reach_stand_no", 1000)) {
+        RCLCPP_INFO(
+          logger_,
+          "[NERO_LC_STOP_COMFORT] closer return, tail: the robot stands %.2f m from its reach stop, %.1f m before the return's end "
+          "(%.2f m of its offset was left at the stop): %s",
+          autoware_utils::calc_distance2d(getEgoPosition(), rit->second.p), distance_to_finish, rit->second.off,
+          has_finished_abort ? "footprint inside the current lanes, the abort is finished"
+                             : "footprint not inside the current lanes, the abort goes on");
+      }
+    }
+  }
   if (has_finished_abort && nero_abort_smooth().on && current_lane_change_state_ == LaneChangeStates::Abort) {
     nero_abort_end_s() = nero_steady_s();  // NERO_LC_ABORT_SMOOTH settle
   }
@@ -12532,6 +12965,7 @@ bool NormalLaneChange::calcAbortPath()
       return std::atan2(q.y - p.y, q.x - p.x);
     };
     std::string why;
+    double nero_room_need = -1.0;  // la20 (log only): the room a refused near-terminal return needed
     if (pts.size() >= 3) {
       const size_t seg = autoware::motion_utils::findNearestSegmentIndex(pts, current_pose.position);
       const double d0 = autoware::motion_utils::calcLateralOffset(pts, current_pose.position, seg);
@@ -12568,11 +13002,18 @@ bool NormalLaneChange::calcAbortPath()
         v_cap > 0.0 ? nero_abort_room_states()[this].quick_xlag : 0.0, closer ? nero_abort_closer().a_lat : -1.0,
         closer ? nero_abort_closer().j_lat : -1.0);
       const double T = prof.q.T + nero_abort_smooth().t_lag, a_pk = prof.q.a_pk, j_pk = prof.q.j_pk, L = prof.total;
-      const double stop_dist = calculation::calc_stopping_distance(common_data_ptr_->lc_param_ptr);
+      const double stock_stop_dist = calculation::calc_stopping_distance(common_data_ptr_->lc_param_ptr);
+      // NERO_LC_ABORT_CLOSER 10th field a_stop (la20, see nero_abort_closer): past the stock tests the stop after the return is
+      // the robot's own stop from its speed, front at the lanes' end (never more than the stock buffer)
+      const double a_stop = stock_refusal.empty() ? 0.0 : nero_abort_closer().a_stop;
+      const double stop_dist =
+        a_stop > 0.0 ? std::min(stock_stop_dist, v * v / (2.0 * a_stop) + common_data_ptr_->bpp_param_ptr->base_link2front + 0.5)
+                     : stock_stop_dist;
       // the closer's return past the stock tests: room to the current lanes' end (not the change's terminal start)
       const double room = stock_refusal.empty() ? common_data_ptr_->transient_data.dist_to_terminal_start
                                                 : common_data_ptr_->transient_data.dist_to_terminal_end;
       if (L + stop_dist > room) {
+        nero_room_need = L + stop_dist;
         why = stock_refusal.empty() ? "no room before the terminal" : "no room before the current lanes' end";
       } else {
         PathWithLaneId out;
@@ -12646,6 +13087,12 @@ bool NormalLaneChange::calcAbortPath()
               "return, %.1f m + stop %.1f m within the %.1f m to the current lanes' end", stock_refusal.c_str(),
               common_data_ptr_->transient_data.dist_to_terminal_start, L, stop_dist,
               common_data_ptr_->transient_data.dist_to_terminal_end);
+            if (a_stop > 0.0 && stop_dist < stock_stop_dist) {
+              RCLCPP_INFO(
+                logger_, "[NERO_LC_ABORT_CLOSER] a_stop: the stop after the return is %.1f m (from %.2f m/s at %.2f m/s2 + the front "
+                "overhang + 0.5 m; the stock end-of-lane buffer %.1f m %s)", stop_dist, v, a_stop, stock_stop_dist,
+                L + stock_stop_dist > room ? "would have refused this return" : "fits too");
+            }
           }
           return true;
         }
@@ -12657,6 +13104,11 @@ bool NormalLaneChange::calcAbortPath()
       RCLCPP_INFO(
         logger_, "[NERO_LC_ABORT_CLOSER] the stock abort refused (%s) and the closer's own return failed (%s, %.1f m to the "
         "current lanes' end): no abort", stock_refusal.c_str(), why.c_str(), common_data_ptr_->transient_data.dist_to_terminal_end);
+      if (nero_abort_closer().a_stop > 0.0 && nero_room_need > 0.0) {
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_ABORT_CLOSER] a_stop: that return needs %.1f m (its length + the robot's stop at %.2f m/s2 + the front "
+          "overhang + 0.5 m, at most the stock end-of-lane buffer)", nero_room_need, nero_abort_closer().a_stop);
+      }
       return false;
     }
     RCLCPP_INFO(logger_, "[NERO_LC_ABORT_SMOOTH] %s: the stock abort path", why.c_str());
@@ -15647,14 +16099,18 @@ double NormalLaneChange::nero_comfort_stop_arc(
     // la17 (mainlc-14): right after a closer's return that stopped at this reach (4th field), the new latch keeps that place
     // instead of the nearer comfort place. Why: y2_60f la16 1208-215147: braking 0.2-0.3 m/s2 for the reach over the return, then
     // the latch put the stop 2.0 m ahead (2.6 m short of the reach) at 2.00 m/s -> -1.44 m/s2 over 1 s.
+    // la21 (7th field short): the place that return's stop aimed at (short of the reach), or the comfort place where that lies
+    // past it (a robot that stands past the aimed place keeps its stop where it stands); never past the reach
+    const double aim = nero_closer_reach_aim();
+    const double keep = aim > 0.0 ? std::max(out, arc_reach - aim) : arc_reach;
     if (nero_lc_debug_tick("comfort_reach_kept")) {
       RCLCPP_INFO(
         logger_,
         "[NERO_LC_STOP_COMFORT] last change after a closer return: stop kept at the reach %.1f m ahead (comfort place %.1f m) at "
-        "%.2f m/s",
-        arc_reach - s_ego, out - s_ego, v);
+        "%.2f m/s%s",
+        keep - s_ego, out - s_ego, v, aim > 0.0 ? " (short: the return's stop place, before the reach)" : "");
     }
-    out = arc_reach;
+    out = keep;
   }
   if (use_latch && out >= s_ego) {
     if (const auto pt = motion_utils::calcLongitudinalOffsetPoint(path.points, 0, out)) {
