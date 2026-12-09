@@ -140,6 +140,9 @@ public:
   {
     return idx < nero_ra_total_.size() ? nero_ra_total_.at(idx) : fallback;
   }
+  // NERO_SOA_EGO_ANCHOR (hopass): this instance's shift state is a seed (the car's own offset as the base offset, no line of its
+  // own registered yet). Set every cycle by the scene (nero_anchor_on_); false = the car as before. See neroAnchorCandidates.
+  void neroEgoAnchorSeeded(const bool seeded) { nero_ea_seeded_ = seeded; }
 
 private:
   /**
@@ -349,6 +352,7 @@ private:
   std::unordered_map<std::string, double> nero_ra_seen_;  // target uuid -> the last time [s] it was a target
   std::unordered_map<std::string, double> nero_ra_low_;  // target uuid -> since when [s] its need is smaller than its memory
   double nero_ml_until_{-1.0};  // anchorped research: NERO_SOA_ANCHOR_MEMLOG logs the memory every cycle until this time [s]
+  bool nero_ea_seeded_{false};  // NERO_SOA_EGO_ANCHOR: the registered state is a seed (neroEgoAnchorSeeded)
 
   double base_offset_{0.0};
 };

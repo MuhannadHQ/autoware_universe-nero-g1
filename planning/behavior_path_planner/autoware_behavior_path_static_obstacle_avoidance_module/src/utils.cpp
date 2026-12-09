@@ -1589,6 +1589,34 @@ bool isCloseToStopFactor(
   return is_close_to_stop_factor;
 }
 
+// NERO_SOA_STOPPED_DEVIATING (hopass, 2026-12-09): a vehicle turned off the lane's heading (MERGING / DEVIATING) whose
+// box reaches past the threshold into ego's lane is "never avoid" upstream: it is taken to be pulling in or out, so ego
+// waits. Field 12-09 09:15 (B): a car parked nose-in into a bay mapped as a road lane (2185232, so not "parked" by the
+// shiftable ratio), its rear in ego's lane, stood still the whole time; obstacle_stop held the robot behind it until a
+// person drove round. Once such a vehicle has stood still at least <s> seconds (and moved no more than the ambiguous
+// vehicle's th_moving_distance), it is not "never" any more: it goes on to the ambiguous stopped vehicle rules (stop time,
+// wait-and-see for MERGING / DEVIATING, the policy), like any other stopped vehicle. Unset / 0 = off.
+double nero_stopped_deviating_s()
+{
+  static const double s = [] {
+    const char * v = std::getenv("NERO_SOA_STOPPED_DEVIATING");
+    const double r = v ? std::max(0.0, std::atof(v)) : 0.0;
+    std::fprintf(stderr, "[NERO_SOA] stopped_deviating=%.1f\n", r);
+    return r;
+  }();
+  return s;
+}
+
+bool neroStillTurnedVehicle(
+  const ObjectData & object, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  const double s = nero_stopped_deviating_s();
+  if (s <= 0.0) return false;
+  return object.stop_time > s &&
+         autoware_utils::calc_distance2d(object.init_pose, object.getPose()) <=
+           parameters->distance_threshold_for_ambiguous_vehicle;
+}
+
 bool isNeverAvoidanceTarget(
   ObjectData & object, const AvoidancePlanningData & data,
   const std::shared_ptr<const PlannerData> & planner_data,
@@ -1613,7 +1641,7 @@ bool isNeverAvoidanceTarget(
   if (object.behavior == ObjectData::Behavior::MERGING) {
     object.info = ObjectInfo::MERGING_TO_EGO_LANE;
     if (
-      isOnRight(object) && !object.is_parked &&
+      isOnRight(object) && !object.is_parked && !neroStillTurnedVehicle(object, parameters) &&
       object.overhang_points.front().first > parameters->th_overhang_distance) {
       RCLCPP_DEBUG(
         rclcpp::get_logger(logger_namespace),
@@ -1621,7 +1649,7 @@ bool isNeverAvoidanceTarget(
       return true;
     }
     if (
-      !isOnRight(object) && !object.is_parked &&
+      !isOnRight(object) && !object.is_parked && !neroStillTurnedVehicle(object, parameters) &&
       object.overhang_points.front().first < -1.0 * parameters->th_overhang_distance) {
       RCLCPP_DEBUG(
         rclcpp::get_logger(logger_namespace),
@@ -1633,7 +1661,7 @@ bool isNeverAvoidanceTarget(
   if (object.behavior == ObjectData::Behavior::DEVIATING) {
     object.info = ObjectInfo::DEVIATING_FROM_EGO_LANE;
     if (
-      isOnRight(object) && !object.is_parked &&
+      isOnRight(object) && !object.is_parked && !neroStillTurnedVehicle(object, parameters) &&
       object.overhang_points.front().first > parameters->th_overhang_distance) {
       RCLCPP_DEBUG(
         rclcpp::get_logger(logger_namespace),
@@ -1641,7 +1669,7 @@ bool isNeverAvoidanceTarget(
       return true;
     }
     if (
-      !isOnRight(object) && !object.is_parked &&
+      !isOnRight(object) && !object.is_parked && !neroStillTurnedVehicle(object, parameters) &&
       object.overhang_points.front().first < -1.0 * parameters->th_overhang_distance) {
       RCLCPP_DEBUG(
         rclcpp::get_logger(logger_namespace),

@@ -226,6 +226,27 @@ bool nero_return_debug()
   return on;
 }
 
+// NERO_SOA_SEED_NOT_APPROVED (hopass 2026-12-09, bench 1209-163250_a1-a2anc-stand; acts only on a NERO_SOA_EGO_ANCHOR seed). Stock reads
+// "the avoidance path for this object is already approved" from the SIGN of the previous shift at the object (> 0 beside an
+// object on the right). A NERO_SOA_EGO_ANCHOR instance is seeded with the car's own offset as its base offset: the robot stood
+// 0.32 m left of the lane centre 3.0 m behind truck e3e7 (needs +1.90), nothing registered, and +0.32 read as "approved". The
+// feasibility checks (and the stopped robot's close-distance line from the car to the truck's near end) were skipped, the avoid
+// line became [1.00 > 1.73 m: 0.32 > 1.90] (remaining distance 0.73 m), the trim dropped it (shorter than 1 m) and the registered
+// plan reached its level at the truck's far end: 86 s at obstacle_stop with "safe 1 valid 1 ready 1". With the switch a seeded
+// instance counts as approved only what its registered LINES add toward the object's side at the object, or an offset that
+// keeps the object's hard margin by itself (on the quantize grid, as NERO_SOA_FRAG_GRID reads it).
+bool nero_seed_not_approved()
+{
+  static const bool on = [] {
+    // on with NERO_SOA_EGO_ANCHOR (only a seeded instance is affected); NERO_SOA_SEED_NOT_APPROVED=0 turns it off
+    const char * v = std::getenv("NERO_SOA_SEED_NOT_APPROVED");
+    const bool r = !(v && *v) || std::atoi(v) > 0;
+    std::fprintf(stderr, "[NERO_SOA] seed_not_approved=%d\n", r);
+    return r;
+  }();
+  return on;
+}
+
 void nero_return_log(
   const std::string & why, const AvoidancePlanningData & data, const double ego_shift,
   const double base_offset, const std::optional<ShiftLine> & last)
@@ -497,6 +518,35 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
   // To be consistent with changes in the ego position, the current shift length is considered.
   const auto current_ego_shift = helper_->getEgoShift();
 
+  // NERO_SOA_SEED_NOT_APPROVED: the previous shift at this object is the seeded offset only (no registered line moves the path
+  // toward the object's avoiding side there) and it does not keep the object's hard margin: not an approved avoidance
+  const auto nero_seed_only = [this](const ObjectData & object) {
+    if (!nero_seed_not_approved() || !nero_ea_seeded_ || object.overhang_points.empty()) {
+      return false;
+    }
+    const bool right = utils::static_obstacle_avoidance::isOnRight(object);
+    const double shift = helper_->getShift(object.getPosition());
+    const double by_lines = shift - base_offset_;  // what the registered lines add at the object
+    if ((right && by_lines > 1.0e-2) || (!right && by_lines < -1.0e-2)) {
+      return false;
+    }
+    const auto & op = parameters_->object_parameters.at(utils::getHighestProbLabel(object.object.classification));
+    const double hard = object.is_parked ? op.lateral_hard_margin_for_parked_vehicle : op.lateral_hard_margin;
+    const double need = utils::static_obstacle_avoidance::calcShiftLength(
+      right, object.overhang_points.front().first, 0.5 * data_->parameters.vehicle_width + hard);
+    const double q = std::max(parameters_->quantize_size, 1.0e-3);
+    if (shift * need > 0.0 && std::abs(shift) >= std::round(std::abs(need) / q) * q - 0.02) {
+      return false;
+    }
+    static rclcpp::Clock seed_clock(RCL_STEADY_TIME);
+    RCLCPP_INFO_THROTTLE(
+      rclcpp::get_logger("static_obstacle_avoidance"), seed_clock, 1000,
+      "[NERO_SOA_SEED_NOT_APPROVED] %02x%02x: the shift at it %.2f is the seeded offset (base %.2f, lines add %.2f), it needs %.2f "
+      "for its hard margin: not approved, its line is planned from the car (lon %.2f)",
+      object.object.object_id.uuid[0], object.object.object_id.uuid[1], shift, base_offset_, by_lines, need, object.longitudinal);
+    return true;
+  };
+
   // Calculate feasible shift length
   const auto get_shift_profile =
     [&](
@@ -552,9 +602,9 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
     // NERO_SOA_AMBIGUOUS_FRAGMENT (utils.cpp nero_frag): a vehicle first avoided as its fragment is "approved" only
     // when the approved shift reaches what the vehicle needs
     if (
-      is_approved && nero_frag::keepApprovedShortcut(
-                       object, helper_->getShift(object.getPosition()),
-                       data_->parameters.vehicle_width, parameters_)) {
+      is_approved && !nero_seed_only(object) &&  // NERO_SOA_SEED_NOT_APPROVED
+      nero_frag::keepApprovedShortcut(
+        object, helper_->getShift(object.getPosition()), data_->parameters.vehicle_width, parameters_)) {
       return std::make_pair(desire_shift_length, avoidance_distance);
     }
 
@@ -826,7 +876,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
     const auto feasible_shift_profile = get_shift_profile(o, desire_shift_length);
     // NERO_SOA_AMBIGUOUS_FRAGMENT: as in get_shift_profile (a vehicle first avoided as its fragment)
     const auto approved_covers = [&]() {
-      return is_approved(o) &&
+      return is_approved(o) && !nero_seed_only(o) &&  // NERO_SOA_SEED_NOT_APPROVED
              nero_frag::keepApprovedShortcut(
                o, helper_->getShift(o.getPosition()), data_->parameters.vehicle_width, parameters_);
     };
@@ -2810,6 +2860,29 @@ AvoidLineArray ShiftLineGenerator::neroAnchorCandidates(
       nero_ra_diff_lon_ = l.end_longitudinal;
       why << "the fresh plan is at " << l.end_shift_length << " at " << l.end_longitudinal << " m, the registered path at " << reg;
       break;
+    }
+  }
+  // NERO_SOA_EGO_ANCHOR (hopass 12-09, sim 1209-162909 mpw-a2anc-roll-dbg): a seeded instance holds the car's own offset as its
+  // base offset and has NO registered line. The loop above finds only a registered path UNDER the fresh plan, and the loop below
+  // reads the registered lines' ends: with none of them, a path ABOVE the fresh plan (the return from the seeded offset, a
+  // smaller need beside the object) was never a difference. "[NERO_SOA_RET] return added from 2.136 ..." and "reg 0 line(s) base
+  // 2.14 | plan kept" every cycle: the robot drove on 2.11 m off the lane centre for good, and an idle seeded instance was never
+  // requested (isExecutionRequested needs a new line). A module that made the shift itself has its plateau and return registered
+  // and is compared at their ends, both ways. So for a seeded instance with nothing registered the fresh plan's line ends are
+  // compared both ways too: its first fresh plan is registered (scene: joined from rest at the seeded offset, mode 2) and from
+  // then on it is a module with its own lines. 0.1 at least: the seeded offset is off the quantize grid (a hold at 2.10 on 2.14).
+  if (!differs && nero_ea_seeded_ && nero_ps_.getShiftLines().empty()) {
+    const double th_seed = std::max(th, 0.1);
+    for (const auto & l : plan) {
+      if (l.end_longitudinal <= near_lon) continue;
+      const double reg = helper_->getLinearShift(l.end.position);
+      if (std::abs(reg - l.end_shift_length) >= th_seed + steep(l.end_longitudinal)) {
+        differs = true;
+        nero_ra_diff_lon_ = l.end_longitudinal;
+        why << "nothing is registered on the seeded offset (NERO_SOA_EGO_ANCHOR): the fresh plan is at " << l.end_shift_length
+            << " at " << l.end_longitudinal << " m, the path at " << reg;
+        break;
+      }
     }
   }
   // a registered level this cycle's needs do not have between the fresh plan's line ends (a line up and down again inside a fresh

@@ -483,6 +483,20 @@ private:
   bool neroOncomingPause(AvoidancePlanningData & data) const;
   // NERO_SOA_ONCOMING_COMMITTED: go through or stop now
   void neroOncomingCommitted(const AvoidancePlanningData & data) const;
+  // NERO_SOA_EGO_ANCHOR (hopass): while a person drives (not AUTONOMOUS) and for a fresh module just after the switch, the
+  // module's shift state is seeded with where the car really is (lateral offset from the reference path), so its plan
+  // starts at the car and carries a person's half-done pass on (or brings the car back) instead of re-planning the whole
+  // shift from the lane centre. Returns true when this cycle seeded the previous shift paths.
+  bool neroEgoAnchorSeed();
+  // ... and the path shifter: base offset = the seeded shift at ego, registered lines dropped (after fillFundamentalData)
+  void neroEgoAnchorBase(const AvoidancePlanningData & data);
+  // NERO_SOA_EGO_ANCHOR (hopass-4): once Autoware drives, a seeded offset with nothing registered returns (frozen in place)
+  void neroAnchorReturn(AvoidancePlanningData & data);
+  // NERO_SOA_EGO_ANCHOR: a quick return's length for a seeded instance (no steeper than the switch's slope)
+  double neroAnchorReturnLength(const double shift, const double length) const;
+  bool nero_anchor_on_{false};      // this instance's shift state comes from a seed (cleared by a reset)
+  bool nero_anchor_now_{false};     // seeded this cycle
+  double nero_anchor_lat_{0.0};     // the seeded lateral offset
   // the pause starts: the path holds `target_shift` (signed) from `ease_distance` ahead on (RC1 freezeShift)
   void neroFreezeShift(
     const AvoidancePlanningData & data, double target_shift, double ease_distance, double return_start = -1.0,

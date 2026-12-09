@@ -40,6 +40,7 @@
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 #include <autoware_utils/math/normalization.hpp>
+#include <autoware_utils/math/unit_conversion.hpp>  // NERO_SOA_EGO_ANCHOR
 #include <boost/geometry/algorithms/area.hpp>  // NERO_SOA_SIDE_LANE debug
 #include <boost/geometry/algorithms/convex_hull.hpp>
 #include <magic_enum.hpp>
@@ -1856,6 +1857,12 @@ bool StaticObstacleAvoidanceModule::isExecutionRequested() const
 
   if (avoid_data_.new_shift_line.empty()) {
     return false;
+  }
+
+  // NERO_SOA_EGO_ANCHOR: a car a person left off its path (seeded shift beyond the execution threshold) asks for the module
+  // with no target too: its return line brings the car back to the lane from where it is
+  if (nero_anchor_on_ && helper_->isShifted()) {
+    return true;
   }
 
   return std::any_of(
@@ -5451,9 +5458,9 @@ void StaticObstacleAvoidanceModule::neroOncomingReturn(AvoidancePlanningData & d
     }
   }
   const double v = std::max(getEgoSpeed(), 1.0);
-  const double length = std::max(
+  const double length = neroAnchorReturnLength(ego_shift, std::max(
     nero_ovl::MIN_EASE_DISTANCE, autoware::motion_utils::calc_longitudinal_dist_from_jerk(
-                                   std::abs(ego_shift), parameters_->lateral_max_jerk_map.back(), v));
+                                   std::abs(ego_shift), parameters_->lateral_max_jerk_map.back(), v)));
   const auto blocker = neroReturnBlocker(data, ego_shift, clear, length);
   if (!blocker.empty()) {
     RCLCPP_WARN_THROTTLE(
@@ -10193,6 +10200,246 @@ bool StaticObstacleAvoidanceModule::isValidShiftLine(
   return true;  // valid shift line.
 }
 
+// ---- NERO_SOA_EGO_ANCHOR (hopass, 2026-12-09) ----
+// Field 12-09 08:55 / 09:15: a person drove part-way round a parked car (or a little into the opposite lane) and pressed
+// Autonomous; the module's shift state was its own previous plan (getEgoShift() = the plan at ego, 0 for a fresh module or
+// after a new route), so every check (INSUFFICIENT_LONGITUDINAL_DISTANCE, CLOSE_DISTANCE_AVOIDANCE, isShifted, the wait point
+// at ego) asked for the whole shift from the lane centre in the metres left, and the path went back to the centre line through
+// the parked car's margin (obstacle_stop held the car). While a person drives (Remote, Local, or the chassis taken from
+// Autoware = the hand-held; never STOP: nobody drives in STOP) and for after_s after it, a module whose plan is more than tol from
+// where the car is takes the car's real lateral offset as its shift at ego (Apollo's lane borrow starts every path at the
+// vehicle's l the same way). Value: <tol m>[~<max m>~<max yaw deg>~<after s>~<every>~<slope>]; unset / 0 = off (the car as
+// before). The defaults: tol 0.3, max 2.5, yaw 30, after 10, every 1, slope 0.75 (Cfg below).
+// max: how far off the reference a car is still anchored (5.0 covers a car about 1.5 m into the opposite lane of e72's 6.9 m home
+// lane). every (default 1): while a person drives and the car or the plan is tol off the reference, the plan is made again from
+// the car every cycle, not only once the car is tol off the kept plan: a kept return bends away from a car driving straight (its
+// S-curve passes 15-20 deg within ~1 m, before the car is tol off it) and the switch then reads "turned" (hopass-4, ol2 runs).
+namespace nero_anchor
+{
+struct Cfg
+{
+  bool on{false};
+  double tol{0.3};
+  double max{2.5};
+  double yaw_deg{30.0};
+  double after_s{10.0};
+  bool every{true};
+  // the steepest path slope (lateral m per m along) of a quick return from a seeded offset: the jerk-sized return of
+  // NERO_SOA_ONCOMING_COMMITTED / neroAnchorReturn at the car's speed (>= 1 m/s) put 4.37 m into 6.0 m (slope 1.46, 56 deg) on
+  // the bench (ol2c13-b3): the robot lagged it by 2 m and lane_departure_checker's trajectory deviation raised an MRM. The
+  // module's own return of the same offset (slope 0.99) was followed within 0.1 m. 0 = off (the jerk length alone)
+  double slope{0.75};
+};
+inline const Cfg & cfg()
+{
+  static const Cfg c = [] {
+    Cfg r;
+    const char * v = std::getenv("NERO_SOA_EGO_ANCHOR");
+    if (v && *v) {
+      std::string t(v);
+      for (auto & ch : t) {
+        if (ch == '~' || ch == ',') ch = ' ';
+      }
+      double a = 0.0, b = r.max, y = r.yaw_deg, s = r.after_s, e = 1.0, k = r.slope;
+      const int n = std::sscanf(t.c_str(), "%lf %lf %lf %lf %lf %lf", &a, &b, &y, &s, &e, &k);
+      if (n >= 1 && a > 0.0) {
+        r.on = true;
+        r.tol = a;
+        if (n >= 2) r.max = b;
+        if (n >= 3) r.yaw_deg = y;
+        if (n >= 4) r.after_s = s;
+        if (n >= 5) r.every = e > 0.5;
+        if (n >= 6) r.slope = std::max(k, 0.0);
+      }
+    }
+    std::fprintf(
+      stderr, "[NERO_SOA] ego_anchor=%d tol %.2f max %.2f yaw %.0f after %.1f every %d slope %.2f\n", r.on, r.tol, r.max,
+      r.yaw_deg, r.after_s, r.every, r.slope);
+    return r;
+  }();
+  return c;
+}
+// the last time (s, ROS clock) the car was not driven by Autoware: one value per planner process
+inline double & last_manual_s()
+{
+  static double t = -1.0e9;
+  return t;
+}
+}  // namespace nero_anchor
+
+double StaticObstacleAvoidanceModule::neroAnchorReturnLength(const double shift, const double length) const
+{
+  // a seeded instance (NERO_SOA_EGO_ANCHOR): a quick return no steeper than cfg().slope. A jerk-limited shift's steepest slope
+  // is 2 x shift / length (the path shifter's four equal jerk phases)
+  const auto & c = nero_anchor::cfg();
+  if (!nero_anchor_on_ || c.slope <= 0.0) {
+    return length;
+  }
+  return std::max(length, 2.0 * std::abs(shift) / c.slope);
+}
+
+bool StaticObstacleAvoidanceModule::neroEgoAnchorSeed()
+{
+  using utils::static_obstacle_avoidance::toShiftedPath;
+  const auto & c = nero_anchor::cfg();
+  nero_anchor_now_ = false;
+  if (!c.on) {
+    return false;
+  }
+  const double now = clock_->now().seconds();
+  const auto & om = planner_data_->operation_mode;
+  using OMS = autoware_adapi_v1_msgs::msg::OperationModeState;
+  const bool autoware_drives = om && om->mode == OMS::AUTONOMOUS && om->is_autoware_control_enabled;
+  // a person drives: Remote, Local, or the chassis taken from Autoware (the hand-held). STOP is nobody: a car that stood in STOP
+  // (placed, or after a cancel) keeps the stock plan (bench c1-b5: a seed of the robot standing 2.10 m off the route lane in STOP
+  // ran static avoidance in start_planner's place and the robot never left the dead-end strip)
+  const bool person =
+    om && (!om->is_autoware_control_enabled || om->mode == OMS::REMOTE || om->mode == OMS::LOCAL);
+  if (person) {
+    nero_anchor::last_manual_s() = now;
+  }
+  const bool recent = now - nero_anchor::last_manual_s() < c.after_s;
+  const bool idle = getCurrentStatus() == ModuleStatus::IDLE;
+  // seed while a person drives; after the switch only a module that has not planned since (fresh, or the idle instance)
+  const bool may_seed = person || (autoware_drives && recent && (!helper_->isInitialized() || idle));
+  const auto drop = [&](const char * why) {
+    // an idle instance still holding a seed once Autoware drives (beyond after_s): back to the stock state, so a stale seed
+    // never launches the module with a phantom shift
+    if (!nero_anchor_on_ || !idle) return;
+    helper_->setPreviousSplineShiftPath(toShiftedPath(getPreviousModuleOutput().path));
+    helper_->setPreviousLinearShiftPath(toShiftedPath(getPreviousModuleOutput().path));
+    helper_->setPreviousReferencePath(getPreviousModuleOutput().path);
+    path_shifter_ = PathShifter{};
+    generator_.reset();
+    nero_anchor_on_ = false;
+    RCLCPP_INFO(getLogger(), "[NERO_SOA_EGO_ANCHOR] dropped the seed of the idle instance (%s)", why);
+  };
+  if (!may_seed) {
+    drop(autoware_drives ? "Autoware drives" : "nobody drives (STOP)");
+    return false;
+  }
+  const auto ref = helper_->getPreviousReferencePath();
+  if (ref.points.size() < 2) {
+    return false;
+  }
+  const auto & ego = getEgoPose();
+  const double lat = nero_mu::calcLateralOffset(ref.points, ego.position);
+  const size_t idx = planner_data_->findEgoIndex(ref.points);
+  const double dyaw = autoware_utils::normalize_radian(
+    tf2::getYaw(ego.orientation) - tf2::getYaw(ref.points.at(idx).point.pose.orientation));
+  if (std::abs(lat) > c.max || std::abs(dyaw) > autoware_utils::deg2rad(c.yaw_deg)) {
+    drop("the car is off the reference beyond the anchor's reach");
+    return false;
+  }
+  const double planned = helper_->getEgoShift();
+  // while a person drives: again from the car every cycle once the car or the plan is off the reference (Cfg::every)
+  const bool each_cycle =
+    c.every && person && (std::abs(lat) >= c.tol || std::abs(planned) >= c.tol);
+  if (!each_cycle && std::abs(lat - planned) < c.tol) {
+    return false;
+  }
+  // flat profile = the car's offset everywhere: this cycle's lines are generated from it (the path shifter gets the same
+  // base offset in neroEgoAnchorBase); the next cycle's previous paths are this cycle's output as usual
+  ShiftedPath sp;
+  sp.path = ref;
+  sp.shift_length.assign(ref.points.size(), lat);
+  for (auto & p : sp.path.points) {
+    p.point.pose = autoware_utils::calc_offset_pose(p.point.pose, 0.0, lat, 0.0);
+  }
+  helper_->setPreviousSplineShiftPath(sp);
+  helper_->setPreviousLinearShiftPath(sp);
+  nero_anchor_on_ = true;
+  nero_anchor_now_ = true;
+  nero_anchor_lat_ = lat;
+  // the seed replaces the shift state (neroEgoAnchorBase drops the registered lines): a quick return frozen into them while
+  // a person drove (NERO_SOA_ONCOMING_COMMITTED) is gone with them, so its flag must not hold back the return after the
+  // switch (hopass bench ol2c-b3: nero_returning_ left set at the person's drive kept neroAnchorReturn off, +4.4 m for 10 s)
+  nero_returning_ = false;
+  RCLCPP_INFO_THROTTLE(
+    getLogger(), *clock_, 500,
+    "[NERO_SOA_EGO_ANCHOR] seed: the car %.2f m from the reference (the plan had %.2f), yaw %.0f deg, %s, %s",
+    lat, planned, autoware_utils::rad2deg(dyaw), autoware_drives ? "just switched to Autoware" : "a person drives",
+    idle ? "idle instance" : (helper_->isInitialized() ? "running" : "fresh"));
+  return true;
+}
+
+void StaticObstacleAvoidanceModule::neroAnchorReturn(AvoidancePlanningData & data)
+{
+  // After the switch a seeded offset is re-planned every cycle while nothing is registered (a manoeuvre that changes every
+  // cycle is never activated, so updatePathShifter registers nothing): its return starts a prepare distance ahead and recedes
+  // as the car speeds up (hopass bench ol2c: 10 s at +4.4 m in the opposite lane up to 20 km/h, then contact with a car that
+  // did not brake). Once Autoware drives, with nothing registered and no target ahead needing the shift, the return is frozen
+  // in place as NERO_SOA_ONCOMING_COMMITTED's quick return does: from the car's offset back to the lane centre, starting where
+  // the rear clears a passed target, over the max-jerk distance at the car's speed (>= 1 m/s), unless the way back is blocked.
+  const auto & om = planner_data_->operation_mode;
+  const bool autoware_drives =
+    om && om->mode == autoware_adapi_v1_msgs::msg::OperationModeState::AUTONOMOUS && om->is_autoware_control_enabled;
+  if (!autoware_drives) {
+    return;
+  }
+  if (!path_shifter_.getShiftLines().empty()) {
+    return;  // something is registered: the module's own flow carries it
+  }
+  const auto ego_shift = helper_->getEgoShift();
+  if (std::abs(ego_shift) < nero_anchor::cfg().tol) {
+    return;
+  }
+  if (nero_returning_ || nero_paused_ || nero_cgw_active_) {
+    RCLCPP_INFO_THROTTLE(
+      getLogger(), *clock_, 1000, "[NERO_SOA_EGO_ANCHOR] the seeded offset (%.2f m) is left to %s", ego_shift,
+      nero_returning_ ? "the oncoming quick return" : (nero_paused_ ? "the oncoming pause" : "the give-way"));
+    return;
+  }
+  const auto & vp = planner_data_->parameters;
+  const auto & points = data.reference_path.points;
+  double clear = 0.0;
+  for (const auto & o : data.target_objects) {
+    if (!o.avoid_required) continue;
+    if (o.longitudinal > vp.base_link2front) return;  // a target ahead still needs the shift
+    const auto poly = autoware_utils::to_polygon2d(o.object.kinematics.initial_pose_with_covariance.pose, o.object.shape);
+    for (const auto & q : poly.outer()) {
+      const double s = nero_mu::calcSignedArcLength(
+        points, getEgoPosition(), autoware_utils::create_point(q.x(), q.y(), 0.0));
+      clear = std::max(clear, s + vp.base_link2rear + nero_ovl::BESIDE_MARGIN);
+    }
+  }
+  const double v = std::max(getEgoSpeed(), 1.0);
+  const double length = neroAnchorReturnLength(ego_shift, std::max(
+    nero_ovl::MIN_EASE_DISTANCE, autoware::motion_utils::calc_longitudinal_dist_from_jerk(
+                                   std::abs(ego_shift), parameters_->lateral_max_jerk_map.back(), v)));
+  const auto blocker = neroReturnBlocker(data, ego_shift, clear, length);
+  if (!blocker.empty()) {
+    RCLCPP_WARN_THROTTLE(
+      getLogger(), *clock_, 1000, "[NERO_SOA_EGO_ANCHOR] the way back into the lane is blocked (%s): the offset is held",
+      blocker.c_str());
+    return;
+  }
+  neroFreezeShift(data, ego_shift, 0.0, clear, length);
+  data.new_shift_line.clear();
+  data.safe_shift_line.clear();
+  RCLCPP_WARN(
+    getLogger(), "[NERO_SOA_EGO_ANCHOR] Autoware drives the seeded offset: back into the lane from %.1f m ahead over %.1f m "
+    "(shift %.2f m, v %.2f)", clear, length, ego_shift, getEgoSpeed());
+}
+
+void StaticObstacleAvoidanceModule::neroEgoAnchorBase(const AvoidancePlanningData & data)
+{
+  const auto & points = data.reference_path.points;
+  const auto ego_idx = data.ego_closest_path_index;
+  if (points.size() < 3 || ego_idx + 2 >= points.size()) {
+    return;
+  }
+  ShiftLine passed;
+  passed.start = points.at(ego_idx > 0 ? ego_idx - 1 : 0).point.pose;
+  passed.end = points.at(ego_idx).point.pose;
+  passed.start_shift_length = nero_anchor_lat_;
+  passed.end_shift_length = nero_anchor_lat_;
+  path_shifter_.setShiftLines(ShiftLineArray{passed});
+  path_shifter_.removeBehindShiftLineAndSetBaseOffset(ego_idx);
+  path_shifter_.setShiftLines(ShiftLineArray{});
+  generator_.reset();
+}
+
 void StaticObstacleAvoidanceModule::updateData()
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
@@ -10208,11 +10455,17 @@ void StaticObstacleAvoidanceModule::updateData()
       getPreviousModuleOutput().reference_path, planner_data_));
   }
 
+  // NERO_SOA_EGO_ANCHOR (hopass): the shift state from where the car is (see neroEgoAnchorSeed)
+  neroEgoAnchorSeed();
+
   debug_data_ = DebugData();
   avoid_data_ = AvoidancePlanningData();
 
   // update base path and target objects.
   fillFundamentalData(avoid_data_, debug_data_);
+  if (nero_anchor_now_) {
+    neroEgoAnchorBase(avoid_data_);
+  }
 
   // NERO_SOA_ABLC_HANDOFF (mainlane): a static avoidance that is not approved yet (a waiting candidate) holds the slot's
   // new-launch lock from the moment it registers a line (updatePathShifter -> lockNewModuleLaunch) until it exits, and the
@@ -10242,6 +10495,9 @@ void StaticObstacleAvoidanceModule::updateData()
   generator_.setData(planner_data_);
   generator_.setPathShifter(path_shifter_);
   generator_.setHelper(helper_);
+  // NERO_SOA_EGO_ANCHOR: a seeded instance with nothing registered takes its first fresh plan (the return from the car's offset
+  // among it) as a module that made the shift itself has it registered (neroAnchorCandidates). false with the switch unset.
+  generator_.neroEgoAnchorSeeded(nero_anchor_on_);
   generator_.update(avoid_data_, debug_data_);
 
   // update shift line and check path safety.
@@ -10314,6 +10570,9 @@ void StaticObstacleAvoidanceModule::updateData()
   if (nero_rcl::on()) {
     neroReturnClear(avoid_data_);  // NERO_SOA_RETURN_CLEAR
   }
+  if (nero_anchor_on_) {
+    neroAnchorReturn(avoid_data_);  // NERO_SOA_EGO_ANCHOR: the seeded offset's return, frozen once Autoware drives
+  }
 
   if (nero_ovl::env().debug) {
     neroOncomingDebugLog();  // NERO_SOA_ONCOMING_DEBUG (log only)
@@ -10366,6 +10625,8 @@ void StaticObstacleAvoidanceModule::initVariables()
   helper_->reset();
   generator_.reset();
   path_shifter_ = PathShifter{};
+  nero_anchor_on_ = false;  // NERO_SOA_EGO_ANCHOR
+  nero_anchor_now_ = false;
   debug_data_ = DebugData();
   debug_marker_.markers.clear();
   resetPathCandidate();
