@@ -2164,15 +2164,38 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
       }
       return m;
     }();
+    // NERO_SOA_ROUTE_LC_SIDE=1 (mainlc-3, 2026-12-08, RLEAN-F2): the hand-over above also for a target on the CHANGE side of
+    // its lane (this module would pass it by shifting AWAY from the route's own lane change), with less than <m> per change
+    // still due between its far end and the end of the current lanes, while the change can still be made before it: its near
+    // end is >= NERO_SOA_ROUTE_LC_PASS m (12 when that switch is unset) past the start of the change zone AND ahead of ego.
+    // Latched per id (2 s unseen), so the hand-over holds as ego closes in while the change waits for a gap (the lane change
+    // keeps its waiting place behind it with room to change; obstacle_stop still stops for it). Abbas W 12-04 16:39 (scene
+    // mainlc/f2_1204, map e66): flat UNKNOWNs of the speed bump at the end of the middle lane, one on its LEFT half 37 m
+    // ahead, a left change due 41 m before the lane ends: this module kept it, planned a 1.10 m shift to the RIGHT (the robot
+    // stood with its nose 4 deg right: Ahmed "it also leans right ?!") and, a launch-locked candidate, kept lane_change_left
+    // from starting for 10 s (34.3-44.7 s), so the robot ran up to the bump instead of changing. An object this module
+    // already shifts for is never handed over. Unset = the car.
+    static const bool route_lc_side = [] {
+      const char * v = std::getenv("NERO_SOA_ROUTE_LC_SIDE");
+      const bool on = v != nullptr && std::atoi(v) > 0;
+      if (on) {
+        std::fprintf(stderr, "[NERO_SOA] route_lc_side=1\n");
+      }
+      return on;
+    }();
     if (route_lc_m > 0.0 && !data.target_objects.empty() && !data.current_lanelets.empty()) {
       const auto & rh = planner_data_->route_handler;
       const double dist_to_end = utils::getDistanceToEndOfLane(getEgoPose(), data.current_lanelets);
       const auto registered = generator_.getRawRegisteredShiftLine();
       static std::unordered_map<std::string, double> last_log;
       static std::unordered_map<std::string, double> pass_kept;  // id -> last time seen kept (NERO_SOA_ROUTE_LC_PASS latch)
+      static std::unordered_map<std::string, double> side_given;  // id -> last time seen handed over (NERO_SOA_ROUTE_LC_SIDE latch)
       const double now_s = clock_->now().seconds();
       for (auto it = pass_kept.begin(); it != pass_kept.end();) {
         it = (now_s - it->second > 2.0) ? pass_kept.erase(it) : std::next(it);
+      }
+      for (auto it = side_given.begin(); it != side_given.end();) {
+        it = (now_s - it->second > 2.0) ? side_given.erase(it) : std::next(it);
       }
       // room between the change zone's start and the object's near end, measured from the OBJECT's own lanelet backwards: the
       // zone = the run of consecutive current lanelets with a lane-changeable neighbour on the given side that ends in the
@@ -2209,6 +2232,32 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
         const bool on_right = utils::static_obstacle_avoidance::isOnRight(o);
         const bool toward_route_lc = (num > 0 && on_right) || (num < 0 && !on_right);
         const double room_after = dist_to_end - (o.longitudinal + o.length);
+        if (
+          route_lc_side && num != 0 && !toward_route_lc && !shifting_for_it &&
+          room_after < route_lc_m * std::abs(num)) {
+          const auto id = to_hex_string(o.object.object_id).substr(0, 8);
+          const double need = route_lc_pass_m > 0.0 ? route_lc_pass_m : 12.0;
+          const double near_end = o.longitudinal - 0.5 * o.length;
+          const bool latched = side_given.count(id) > 0;
+          const double room_before = latched ? 0.0 : room_before_zone(lane, o, num > 0);
+          if (latched || (room_before >= need && near_end >= need)) {
+            side_given[id] = now_s;
+            o.info = ObjectInfo::IS_NOT_TARGET_OBJECT;
+            data.other_objects.push_back(o);
+            static std::unordered_map<std::string, double> side_log;
+            if (!latched || now_s - side_log[id] > 2.0) {
+              side_log[id] = now_s;
+              RCLCPP_INFO(
+                getLogger(),
+                "[NERO_SOA_ROUTE_LC_SIDE] %s left to the lane change module: on the change side, %d change(s) to the %s "
+                "from lane %ld, its near end %.1f m ahead, %.1f m from its far end to the end of the current lanes "
+                "(< %.1f)%s",
+                id.c_str(), std::abs(num), num > 0 ? "left" : "right", lane.id(), near_end, room_after,
+                route_lc_m * std::abs(num), latched ? " [latched]" : "");
+            }
+            continue;
+          }
+        }
         if (route_lc_pass_m > 0.0 && !shifting_for_it && toward_route_lc && room_after < route_lc_m * std::abs(num)) {
           const auto id = to_hex_string(o.object.object_id).substr(0, 8);
           const double room_before = room_before_zone(lane, o, num > 0);
