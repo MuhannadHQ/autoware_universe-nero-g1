@@ -46,6 +46,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>  // NERO_MISSION_DEADEND_START
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -948,6 +949,138 @@ bool nero_plan_from_parking_lot(
     logger, "[NERO_MISSION_PARKING_START_M] start in the parking lot: leaving onto lanelet %ld", path->front().id());
   return true;
 }
+
+// NERO_MISSION_DEADEND_START=<m> (hopass 2026-12-09, field case C, 12-09 09:47-09:50 on e72): the stock rule plans only from the
+// road lanelets that contain base_link. A car standing in a lanelet that leads nowhere (e72's 12.9 m parking strip 2185232: road
+// subtype, no successor, its only neighbour across a solid line) got no route at all ("no chain of lanes leads from lane 2185232").
+// With the switch, ONLY when the stock plan from the route's first checkpoint failed: every other road lanelet within <m> of
+// base_link whose direction there is within 45 deg of the car's heading and that the car stands beside (its closest centre-line
+// pose lies inside it) is tried, planning from that centre-line pose (as NERO_MISSION_PARKING_START_M does). The nearest one that
+// leads to the goal wins; among lanelets within 0.5 m of it, the shortest route. The route keeps the car's real start pose
+// (route_msg.start_pose = the first checkpoint), so behavior_path_planner sees a car out of route at its route start
+// (NERO_BPP_OFFROUTE_START: start_planner's join). A car whose containing lanelets all run > 45 deg off its heading (a wrong-way
+// or crosswise start) is left to the stock refusal. A start the stock rule routes is never changed. Unset = stock.
+std::optional<double> nero_deadend_start_m()
+{
+  static const std::optional<double> m = []() -> std::optional<double> {
+    const char * v = std::getenv("NERO_MISSION_DEADEND_START");
+    if (!v || !*v) return std::nullopt;
+    char * end = nullptr;
+    const double d = std::strtod(v, &end);
+    if (end == v || !std::isfinite(d) || d <= 0.0) return std::nullopt;
+    return d;
+  }();
+  return m;
+}
+
+// false = switch off, a wrong-way start, or no lane next to the car leads to the goal (the caller's stock refusal stands)
+bool nero_plan_from_deadend(
+  const route_handler::RouteHandler & route_handler, const geometry_msgs::msg::Pose & start,
+  const geometry_msgs::msg::Pose & goal, const bool consider_no_drivable_lanes, const rclcpp::Logger & logger,
+  lanelet::ConstLanelets * path)
+{
+  const auto margin = nero_deadend_start_m();
+  if (!margin) return false;
+  constexpr double max_dyaw_deg = 45.0;
+  constexpr double same_dist_m = 0.5;
+  const double yaw = tf2::getYaw(start.orientation);
+  const auto dyaw_deg = [&](const lanelet::ConstLanelet & ll) {
+    return autoware_utils::rad2deg(
+      std::abs(autoware_utils::normalize_radian(lanelet::utils::getLaneletAngle(ll, start.position) - yaw)));
+  };
+  const auto containing = route_handler.getRoadLaneletsAtPose(start);
+  std::ostringstream in_ids;
+  bool own_direction = containing.empty();
+  for (const auto & ll : containing) {
+    in_ids << (in_ids.tellp() > 0 ? "," : "") << ll.id();
+    own_direction = own_direction || dyaw_deg(ll) <= max_dyaw_deg;
+  }
+  if (!own_direction) {
+    RCLCPP_WARN(
+      logger,
+      "[NERO_MISSION_DEADEND_START] no route from lane(s) %s, but none runs within %.0f deg of the car's heading: a wrong-way "
+      "start, refused as stock",
+      in_ids.str().c_str(), max_dyaw_deg);
+    return false;
+  }
+
+  const lanelet::BasicPoint2d p(start.position.x, start.position.y);
+  const double r = *margin + 1.0;
+  const lanelet::BoundingBox2d box(
+    lanelet::BasicPoint2d(p.x() - r, p.y() - r), lanelet::BasicPoint2d(p.x() + r, p.y() + r));
+  struct Cand
+  {
+    double dist;
+    lanelet::ConstLanelet ll;
+  };
+  std::vector<Cand> cands;
+  std::ostringstream tried;
+  const auto map = route_handler.getLaneletMapPtr();
+  for (const auto & llt : std::as_const(*map).laneletLayer.search(box)) {
+    if (!route_handler.isRoadLanelet(llt)) continue;
+    if (std::any_of(containing.begin(), containing.end(), [&](const auto & c) { return c.id() == llt.id(); })) {
+      continue;
+    }
+    const double dist = boost::geometry::distance(llt.polygon2d().basicPolygon(), p);
+    if (dist > *margin) continue;
+    const double dy = dyaw_deg(llt);
+    if (dy > max_dyaw_deg) continue;
+    const auto on_lane = lanelet::utils::getClosestCenterPose(llt, start.position);
+    if (!lanelet::geometry::inside(llt, lanelet::BasicPoint2d(on_lane.position.x, on_lane.position.y))) {
+      tried << " " << llt.id() << "(" << std::fixed << std::setprecision(2) << dist << " m: not beside the car)";
+      continue;
+    }
+    cands.push_back({dist, llt});
+  }
+  std::sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) { return a.dist < b.dist; });
+
+  double nearest_ok = std::numeric_limits<double>::max();
+  double best_m = std::numeric_limits<double>::max();
+  lanelet::ConstLanelets best;
+  lanelet::Id best_from = lanelet::InvalId;
+  double best_dist = 0.0;
+  for (const auto & [dist, llt] : cands) {
+    if (dist > nearest_ok + same_dist_m) break;
+    const auto on_lane = lanelet::utils::getClosestCenterPose(llt, start.position);
+    lanelet::ConstLanelets candidate;
+    tried << " " << llt.id() << "(" << std::fixed << std::setprecision(2) << dist << " m, " << std::setprecision(0)
+          << dyaw_deg(llt) << " deg: ";
+    if (
+      !route_handler.planPathLaneletsBetweenCheckpoints(on_lane, goal, &candidate, consider_no_drivable_lanes) ||
+      candidate.empty()) {
+      tried << "no route)";
+      continue;
+    }
+    const double length_m = lanelet::utils::getLaneletLength2d(candidate) -
+                             lanelet::utils::getArcCoordinates({candidate.front()}, on_lane).length -
+                             lanelet::utils::getLaneletLength2d(candidate.back()) +
+                             lanelet::utils::getArcCoordinates({candidate.back()}, goal).length;
+    tried << std::setprecision(1) << "route " << length_m << " m from " << candidate.front().id() << ")";
+    nearest_ok = std::min(nearest_ok, dist);
+    if (length_m < best_m) {
+      best_m = length_m;
+      best = candidate;
+      best_from = llt.id();
+      best_dist = dist;
+    }
+  }
+  if (best.empty()) {
+    RCLCPP_WARN(
+      logger,
+      "[NERO_MISSION_DEADEND_START] no route from lane(s) %s; no lane within %.1f m of the car leads to the goal either "
+      "(tried:%s): refused",
+      in_ids.str().c_str(), *margin, tried.str().empty() ? " none" : tried.str().c_str());
+    return false;
+  }
+  *path = best;
+  RCLCPP_WARN(
+    logger,
+    "[NERO_MISSION_DEADEND_START] no route from lane(s) %s (the car's): route from lanelet %ld (%.2f m from the car), %.1f m, "
+    "first route lanelet %ld; the start pose stays the car's (tried:%s)",
+    in_ids.str().empty() ? "none" : in_ids.str().c_str(), best_from, best_dist, best_m, best.front().id(),
+    tried.str().c_str());
+  return true;
+}
 }  // namespace
 
 namespace
@@ -1063,9 +1196,16 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
   RouteSections route_sections;
 
   // NERO_MISSION_PARKING_START_M: a start in a parking lot may leave onto any lane next to it
-  const auto plan_between = [&](const Pose & a, const Pose & b, lanelet::ConstLanelets * path) {
-    return nero_plan_from_parking_lot(route_handler_, a, b, param_.consider_no_drivable_lanes, logger, path) ||
-           route_handler_.planPathLaneletsBetweenCheckpoints(a, b, path, param_.consider_no_drivable_lanes);
+  // NERO_MISSION_DEADEND_START: from the route's first checkpoint only, after the stock plan failed: a lane beside the car
+  const auto plan_between = [&](const Pose & a, const Pose & b, lanelet::ConstLanelets * path, const bool from_start) {
+    if (
+      nero_plan_from_parking_lot(route_handler_, a, b, param_.consider_no_drivable_lanes, logger, path) ||
+      route_handler_.planPathLaneletsBetweenCheckpoints(a, b, path, param_.consider_no_drivable_lanes)) {
+      return true;
+    }
+    if (!from_start) return false;
+    path->clear();
+    return nero_plan_from_deadend(route_handler_, a, b, param_.consider_no_drivable_lanes, logger, path);
   };
 
   // NERO_KEEP_RIGHT: plan to the rightmost lane of the goal's road; the operator's goal if that fails
@@ -1075,7 +1215,7 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
     keep_right_goal = nero_keep_right_goal(points.back());
     if (keep_right_goal) {
       lanelet::ConstLanelets probe;
-      if (plan_between(points.at(points.size() - 2), *keep_right_goal, &probe)) {
+      if (plan_between(points.at(points.size() - 2), *keep_right_goal, &probe, points.size() == 2)) {
         checkpoints.back() = *keep_right_goal;
       } else {
         RCLCPP_WARN(logger, "[NERO_KEEP_RIGHT] no route to the rightmost lane; keeping the goal");
@@ -1103,7 +1243,7 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
     const auto start_check_point = checkpoints.at(i - 1);
     const auto goal_check_point = checkpoints.at(i);
     lanelet::ConstLanelets path_lanelets;
-    if (!plan_between(start_check_point, goal_check_point, &path_lanelets)) {
+    if (!plan_between(start_check_point, goal_check_point, &path_lanelets, i == 1)) {
       RCLCPP_WARN(logger, "Failed to plan route.");
       return route_msg;
     }
