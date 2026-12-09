@@ -17,6 +17,7 @@
 #include "autoware/behavior_path_lane_change_module/base_class.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -136,6 +137,12 @@ public:
     double v_plan = -1.0, double extra_lag = 0.0) const;
   bool nero_smooth_return_possible() const;  // NERO_LC_ABORT_SMOOTH: the smooth return keeps the body inside the current lanes
   bool nero_return_fits(double extra_lag, bool log) const;  // NERO_LC_ABORT_SMOOTH: the firm return after lag + extra_lag fits
+  // NERO_LC_ABORT_CLOSER (mainlc-6): this cycle's closer (false = none, state cleared); a closer seen within 0.35 s; its firm
+  // return clears it from its arrival on and no current-lane car is close behind. Non-virtual.
+  bool nero_closer_update(bool unsafe);
+  bool nero_closer_active() const;
+  bool nero_closer_return_possible(bool log) const;
+  bool nero_closer_past_terminal() const;  // mainlc-10: a closer near the change's terminal needing >= a_end (9th field)
   // NERO_LC_GIVEUP (scene.cpp): true while a held route change near the lane end is given up (ego carries on, re-route asked)
   bool nero_lc_giveup();
   // lcturn 2026-11-29 C1 (src/nero_c1.cpp). Non-virtual: no layout change.
@@ -194,8 +201,11 @@ public:
   std::string nero_passing_behind() const;  // streamjoin2: passing cars not yet past ego's nose (ids, "" = none)
 
   // NERO_LC_STOP_COMFORT (routelc job): a terminal stop never closer than v^2 / 2a ahead of the moving robot. Non-virtual.
+  // latch (mainlc-11, NERO_LC_STOP_COMFORT 2nd field): the terminal stop it placed keeps its place on the map while it is used.
+  // arc_reach (mainlc-13, 3rd field a_reach): the last change's latest stop place the overrun borrow still reaches (+inf = none).
   double nero_comfort_stop_arc(
-    const double arc_length_to_stop, const PathWithLaneId & path, const double arc_length_hard_end) const;
+    const double arc_length_to_stop, const PathWithLaneId & path, const double arc_length_hard_end,
+    const bool latch = false, const double arc_reach = std::numeric_limits<double>::infinity()) const;
 
   // NERO_LC_KEEP_RIGHT_GATE="<min_end_m>,<lead_dv>,<lead_m>,<lead_t>" (trips job 2026-10-24): a change to the RIGHT that
   // the route does not need soon (ego's current lanes go on > min_end_m: a keep-right change of NERO_KEEP_RIGHT_LANES) is

@@ -1092,28 +1092,63 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
   // candidate can exist for the rest of the wait: 11-08 17:26 the robot stopped 1.4 m past the first of two left changes'
   // terminal start at 93795 (its waiting stop 2 m before it + the chassis' stop overrun) and waited ~50 s with "cands 0" (logsim
   // l2d_1726; l3g_1726: a prepare-window-only patch left the lane-changing phase without room). Unset = the car.
+  // 3rd field <last 1> (mainlc-11, 2026-12-08, Ahmed: "notice it gav up on the uturn sfter the cancel of lane change"): the LAST
+  // change before the route's lane end (no next change: next buffer 0, e.g. into the U-turn lane) borrows too, from its own lane
+  // change finish judge buffer (lane_change_finish_judge_buffer, 2 m: the change then ends at most at the current lanes' end, the
+  // U-turn's mouth), so a robot that stands just past that terminal start (after NERO_LC_ABORT_CLOSER's return, held there by
+  // NERO_LC_STOP_COMFORT's latch) has candidates again; before, the >= 5 m next-buffer test refused it and the robot stood at the
+  // lanes' end with the target lane free (y2_60f la12 1208-185458, 22 s to the scene's end). Unset field = the car.
+  // 4th field <v_last m/s> (mainlc-13, 2026-12-08): the speed gate of that last-change borrow (unset = the 2nd field). The latched stop
+  // lies ~0.5 m past the terminal start, so the robot can reach the terminal start still at ~1 m/s: with the 0.3 m/s gate the module had
+  // no candidate for 0.55 s, dropped its request (new RTC request, lctiming LAMP_ONLY; lamp itself held) while braking to the latched
+  // stop 10 m before the lanes' end (y2_60f la13 repeat 1208-202641). 1.5 = the 1st version's "stands / crawls" default.
   {
-    static const std::pair<double, double> overrun = [] {
-      double m = -1.0, v = 1.5;
+    struct NeroOverrun
+    {
+      double m{-1.0};
+      double v{1.5};
+      bool last{false};
+      double v_last{-1.0};
+    };
+    static const NeroOverrun overrun = [] {
+      NeroOverrun o;
+      int last = 0;
       if (const char * e = std::getenv("NERO_LC_TERMINAL_OVERRUN")) {
-        std::sscanf(e, "%lf,%lf", &m, &v);
+        std::sscanf(e, "%lf,%lf,%d,%lf", &o.m, &o.v, &last, &o.v_last);
       }
-      return std::make_pair(m, v);
+      o.last = last > 0;
+      if (o.v_last <= 0.0) {
+        o.v_last = o.v;
+      }
+      return o;
     }();
     const double past = -transient_data.dist_to_terminal_start;
     const double borrow = past + 0.5;
-    if (
-      overrun.first > 0.0 && !is_approved && past >= 0.0 && past < overrun.first &&
-      std::abs(common_data_ptr_->get_ego_speed()) < overrun.second &&
-      transient_data.next_dist_buffer.min - borrow >= 5.0) {
+    const double ego_v = std::abs(common_data_ptr_->get_ego_speed());
+    const bool in_reach = overrun.m > 0.0 && !is_approved && past >= 0.0 && past < overrun.m;
+    const bool last_change = overrun.last && transient_data.next_dist_buffer.min < 1e-3;
+    const bool standing = in_reach && ego_v < (last_change ? std::max(overrun.v, overrun.v_last) : overrun.v);
+    const bool from_next = ego_v < overrun.v && transient_data.next_dist_buffer.min - borrow >= 5.0;
+    const bool from_finish =
+      last_change && ego_v < overrun.v_last &&
+      borrow <= common_data_ptr_->lc_param_ptr->lane_change_finish_judge_buffer;
+    if (standing && (from_next || from_finish)) {
       transient_data.current_dist_buffer.min -= borrow;
-      transient_data.next_dist_buffer.min -= borrow;
+      if (from_next) {
+        transient_data.next_dist_buffer.min -= borrow;
+      }
       transient_data.dist_to_terminal_start += borrow;
       if (nero_lc_debug_every("terminal_overrun", 1000)) {
         RCLCPP_INFO(
-          logger_, "[NERO_LC_OVERRUN] %.2f m past the terminal start at %.2f m/s: %.2f m borrowed from the end buffer (next %.1f)",
-          past, common_data_ptr_->get_ego_speed(), borrow, transient_data.next_dist_buffer.min);
+          logger_, "[NERO_LC_OVERRUN] %.2f m past the terminal start at %.2f m/s: %.2f m borrowed from the %s (next %.1f)",
+          past, common_data_ptr_->get_ego_speed(), borrow,
+          from_next ? "end buffer" : "last change's finish buffer (no next change)", transient_data.next_dist_buffer.min);
       }
+    } else if (standing && overrun.last && nero_lc_debug_every("terminal_overrun_no", 2000)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_OVERRUN] %.2f m past the terminal start at %.2f m/s: no borrow (next %.1f, finish buffer %.1f)", past,
+        common_data_ptr_->get_ego_speed(), transient_data.next_dist_buffer.min,
+        common_data_ptr_->lc_param_ptr->lane_change_finish_judge_buffer);
     }
   }
 
@@ -2532,6 +2567,106 @@ double nero_steady_s()
 {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+// NERO_LC_ABORT_CLOSER=<a_need m/s2>,<clear m>,<a_lat m/s2>,<j_lat m/s3>,<react s>[,<rear gap m>,<rear react s>] (mainlc-6, 2026-12-08,
+// QUEUE LCABORT-1208; root cause by the Fable helper, mainlc lcabort/FINDINGS.md). Sim k3_fast70 (1208-154440, READY + m1): a right
+// change at 5.56 m/s, a 70 km/h car placed 26.6 m behind in the target lane with the body already 0.17 m over the line. The approved-
+// path check called it unsafe from the first cycle (39.78 s) to the contact (41.82 s), but (1) the unsafe hysteresis (5 cycles) held
+// the verdict to ~40.28 s (0.45 m over) and (2) the abort gate refused silently: the stock abort needs the body in its lane 1 s along
+// the change path and NERO_LC_ABORT_SMOOTH's return needs it in its lane now ("TooLateToAbort", unlogged) -> the change went on into
+// the car. A firm return decided at once would have cleared it (model: side gap 0.54 m with the car braking 4 m/s2); after the
+// hysteresis no return could. With the switch, a CLOSER = a target-lane trailing object judged unsafe this cycle that would need
+// >= <a_need> m/s2 to stay behind the robot (dv^2 / (2 max(gap - dv * react, 0.5)); a yielder in a slow queue, dv <= ~1 m/s, never is):
+//   - its unsafe verdict skips the hysteresis, and the abort may start with the body over the line, when the firm return (limits at
+//     least <a_lat> / <j_lat>, from where the robot will be after NERO_LC_ABORT_SMOOTH's lag) keeps the body's edge (corner included)
+//     >= <clear> m from the closer's inner side from the closer's constant-speed arrival at the robot's rear on (a closer that brakes
+//     arrives later, the robot further back in its lane);
+//   - never when a car of the current lanes is behind the robot within <rear gap> + <rear react> x its closing speed (upstream limits
+//     the abort to an in-lane robot because the current lane's rear cars are not checked: they are checked here) or when
+//     NERO_LC_ABORT_SMOOTH is off (the return modelled is its return);
+//   - the abort's return then uses those limits. No speed is changed (the return keeps the previous module's speeds): no brake is
+//     later or weaker. Unset = the car.
+// 8th field <a_ret_max m/s2> (mainlc-8, 2026-12-08; 0 / absent = off): when the firm return does NOT clear the closer by <clear> under its
+// constant-speed arrival, the abort still goes when the return asks less of the closer than the change does: the brake the closer needs
+// (after <react>) to reach the robot's rear only once the returning body is back <clear> from its inner side for good is <= a_ret_max and
+// below its a_need (the brake the change asks: stay behind the robot in its lane). Sim k3_fast70 repeat (1208-165952): the robot was
+// heading out more steeply (slope 0.084 vs 0.061) when the 70 km/h car appeared, the return cleared it by 0.09 m (< 0.10) -> refused ->
+// the change went on and the car (a_need 6.1 m/s2, it brakes 4) hit it; the return would have asked ~0.4 m/s2 of it.
+// (A cap above the closer's real brake only keeps the robot going on into a car that must brake even harder: the line uses 6.0.)
+// 9th field <a_end m/s2> (mainlc-10, 2026-12-08; 0 / absent = off = the stock terminal tests bind): near the change's terminal (the stock
+// abort tests find no room before its terminal start; the gate's TooNearTerminal) a closer is still aborted for when it needs >= a_end
+// to stay behind: the closer's own firm return, its room checked against the current lanes' END, its stop there. An abort there
+// strands the robot at the lane end (sim y2_40nb la10 1208-183328: back in the middle lane 13 m before its end, every new change
+// candidate "footprint exceeds target lane boundary" into the U-turn, stood to the scene's end), so it is kept for a closer no normal
+// brake avoids; below a_end the change goes on as on the car (a 40 km/h car 20 m back needing 3.0 m/s2 brakes for it).
+struct NeroAbortCloser
+{
+  bool on{false};
+  double a_need{2.5};
+  double clear{0.1};
+  double a_lat{2.0};
+  double j_lat{6.0};
+  double react{0.5};
+  double rear_gap{5.0};
+  double rear_react{1.0};
+  double a_ret_max{0.0};
+  double a_end{0.0};
+};
+const NeroAbortCloser & nero_abort_closer()
+{
+  static const NeroAbortCloser c = [] {
+    NeroAbortCloser r;
+    const char * v = std::getenv("NERO_LC_ABORT_CLOSER");
+    if (v == nullptr || *v == '\0' || std::string(v) == "0") return r;
+    const int n = std::sscanf(
+      v, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.a_need, &r.clear, &r.a_lat, &r.j_lat, &r.react, &r.rear_gap, &r.rear_react,
+      &r.a_ret_max, &r.a_end);
+    if (n < 1) return r;
+    r.on = true;
+    r.a_need = std::max(0.5, r.a_need);
+    r.clear = std::clamp(r.clear, 0.0, 1.0);
+    r.a_lat = std::clamp(r.a_lat, 0.5, 3.0);
+    r.j_lat = std::clamp(r.j_lat, 1.0, 10.0);
+    r.react = std::clamp(r.react, 0.0, 2.0);
+    r.rear_gap = std::max(0.0, r.rear_gap);
+    r.rear_react = std::max(0.0, r.rear_react);
+    r.a_ret_max = std::clamp(r.a_ret_max, 0.0, 10.0);  // mainlc-8: was 4.0 (x_d30_nb 1208-171214: a_ret 3.18 refused at 3.0 vs a_need 5.4)
+    r.a_end = std::clamp(r.a_end, 0.0, 20.0);
+    std::fprintf(
+      stderr, "[NERO_LC_ABORT_CLOSER] on: an unsafe target-lane car behind that needs >= %.2f m/s2 to stay behind (react %.2f s) is "
+      "acted on at once; the firm return (a_lat %.2f, jerk %.2f) may start over the line when it clears that car by >= %.2f m from its "
+      "arrival on; refused for a current-lane car behind within %.1f m + %.1f s x closing speed\n", r.a_need, r.react, r.a_lat, r.j_lat,
+      r.clear, r.rear_gap, r.rear_react);
+    if (r.a_ret_max > 0.0) {
+      std::fprintf(
+        stderr, "[NERO_LC_ABORT_CLOSER] short return: below that clearance the abort still goes when the return asks the closer for "
+        "<= %.2f m/s2 and less than the change asks of it\n", r.a_ret_max);
+    }
+    if (r.a_end > 0.0) {
+      std::fprintf(
+        stderr, "[NERO_LC_ABORT_CLOSER] near the change's terminal: a closer that needs >= %.2f m/s2 is still aborted for (its own return, "
+        "stop at the current lanes' end)\n", r.a_end);
+    }
+    return r;
+  }();
+  return c;
+}
+struct NeroCloserState
+{
+  double at{-1.0e9};  // nero_steady_s() of the last update that found a closer
+  std::string id;
+  double gap{0.0}, dv{0.0}, a_need{0.0}, strip{0.0}, t_arr{0.0}, v_ego{0.0};
+  autoware_utils::Polygon2d poly;
+  double clr{0.0};       // the last return test: the least clearance from the arrival on (m)
+  std::string refused;   // the last return test: why not ("" = fits)
+  const void * bypass_path{nullptr};  // mainlc-10: the abort path built past the stock abort tests (its stop = the lanes' end)
+  std::string id0;     // mainlc-10: the closer of the first verdict and its a_need then (a_end is judged on it)
+  double a_need0{0.0};
+};
+std::unordered_map<const void *, NeroCloserState> & nero_closer_states()
+{
+  static std::unordered_map<const void *, NeroCloserState> m;
+  return m;
+}
 // quintic offset in x = s / L: d(0) = d0, d'(0) = slope0 * L, d''(0) = 0, d(1) = d'(1) = d''(1) = 0
 std::array<double, 6> nero_quintic(const double d0, const double slope0, const double L)
 {
@@ -2546,11 +2681,14 @@ struct NeroSmoothPlan
 };
 // the shortest T in [t min, t max] (0.25 s steps) within the lateral acceleration / jerk limits (t max if none); peak = the
 // largest offset (signed, the one farthest from 0) along the return
-NeroSmoothPlan nero_smooth_plan(const double d0, const double slope0, const double v, const bool firm = false)
+NeroSmoothPlan nero_smooth_plan(
+  const double d0, const double slope0, const double v, const bool firm = false, const double a_ovr = -1.0,
+  const double j_ovr = -1.0)
 {
   const auto & sm = nero_abort_smooth();
-  const double a_lim = firm ? std::max(sm.a_max, sm.a_firm) : sm.a_max;
-  const double j_lim = firm ? std::max(sm.j_max, sm.j_firm) : sm.j_max;
+  // a_ovr / j_ovr > 0 (NERO_LC_ABORT_CLOSER): at least these limits (never gentler than the firm ones)
+  const double a_lim = std::max(firm ? std::max(sm.a_max, sm.a_firm) : sm.a_max, a_ovr);
+  const double j_lim = std::max(firm ? std::max(sm.j_max, sm.j_firm) : sm.j_max, j_ovr);
   const double t_lo = firm ? std::min(sm.t_min, 1.5) : sm.t_min;
   NeroSmoothPlan r;
   r.T = sm.t_max;
@@ -2608,7 +2746,7 @@ struct NeroReturnProfile
 NeroReturnProfile nero_return_profile(
   const std::vector<autoware_internal_planning_msgs::msg::PathPointWithLaneId> & base,
   const std::vector<autoware_internal_planning_msgs::msg::PathPointWithLaneId> & cur, const geometry_msgs::msg::Pose & ego,
-  const double v, const bool firm, const double extra_lag = 0.0)
+  const double v, const bool firm, const double extra_lag = 0.0, const double a_ovr = -1.0, const double j_ovr = -1.0)
 {
   const auto & sm = nero_abort_smooth();
   NeroReturnProfile r;
@@ -2639,7 +2777,7 @@ NeroReturnProfile nero_return_profile(
   } else {
     r.s_lag = 0.0;
   }
-  r.q = nero_smooth_plan(r.d1, r.s1, v, firm);
+  r.q = nero_smooth_plan(r.d1, r.s1, v, firm, a_ovr, j_ovr);
   r.total = r.s_lag + r.q.L;
   r.peak = r.d0;
   for (int k = 0; k <= 120; ++k) {
@@ -5704,6 +5842,17 @@ BehaviorModuleOutput NormalLaneChange::getTerminalLaneChangePath() const
   return output;
 }
 
+// NERO_LC_STOP_COMFORT 4th field ret (mainlc-14, la17): steady time of the last cycle a closer's near-end return stopped at the
+// last change's reach; the comfort latch placed right after that return keeps the same place (no stop jumping nearer).
+namespace
+{
+double & nero_closer_reach_t()
+{
+  static double t = -1.0e9;
+  return t;
+}
+}  // namespace
+
 BehaviorModuleOutput NormalLaneChange::generateOutput()
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
@@ -5742,7 +5891,108 @@ BehaviorModuleOutput NormalLaneChange::generateOutput()
     } else {
       output.path = abort_path_->path;
     }
-    insert_stop_point(get_current_lanes(), output.path);
+    // NERO_LC_ABORT_CLOSER (mainlc-10): a closer's return built past the stock abort tests (calcAbortPath: no room before the change's
+    // terminal start) stops at the current lanes' end, not at that terminal start it already passed (sim y2_40nb 1208-181733: the stop
+    // held the robot astride, 6.8 m into its 12.5 m return, for 29 s with the target lane free)
+    const auto cit = nero_closer_states().find(this);
+    if (cit != nero_closer_states().end() && cit->second.bypass_path != nullptr && cit->second.bypass_path == abort_path_.get()) {
+      const auto & cur = get_current_lanes();
+      if (!cur.empty() && getRouteHandler()->getNumLaneToPreferredLane(cur.back()) != 0 && output.path.points.size() >= 2) {
+        const double from_front = motion_utils::calcSignedArcLength(
+          output.path.points, output.path.points.front().point.pose.position, getEgoPosition());
+        const double end_arc = from_front + common_data_ptr_->transient_data.dist_to_terminal_end -
+                               common_data_ptr_->bpp_param_ptr->base_link2front;
+        // NERO_LC_STOP_COMFORT 4th field ret (mainlc-14): for the LAST change before the lanes' end, the closer's return stops at the
+        // place the re-change still starts from (la15's reach: terminal start + finish judge buffer - 0.8 m), not at the lanes' end,
+        // when that place lies >= 0.5 m past the return's end and the robot can stop there braking <= a_reach (3rd field). Why: y2_60f
+        // la15 1208-212439: the stop went to the lanes' end for the whole return; la15's latch then pulled it back to 2.3 m ahead at
+        // 2.60 m/s ("braking 1.49") and the robot braked 2.28 m/s2 over 1 s, command -3.5 (the stop's lag). Known 15 m ahead at the
+        // abort, the same stop takes the smoother's normal braking. Unset field = la15 exactly.
+        static const double ret_a = [] {
+          double a = -1.0, r = -1.0;
+          int l = 0, f = 0;
+          if (const char * v = std::getenv("NERO_LC_STOP_COMFORT")) {
+            if (std::sscanf(v, "%lf,%d,%lf,%d", &a, &l, &r, &f) == 4 && f > 0 && r > 0.0) return r;
+          }
+          return -1.0;
+        }();
+        double stop_arc = nero_comfort_stop_arc(end_arc, output.path, end_arc);
+        const char * stop_why = "closer return: current lanes' end";
+        const auto & td = common_data_ptr_->transient_data;
+        if (ret_a > 0.0 && td.next_dist_buffer.min < calculation::eps) {
+          const double reach_arc =
+            from_front + td.dist_to_terminal_start + lane_change_parameters_->lane_change_finish_judge_buffer - 0.8;
+          const double ret_end_arc = motion_utils::calcSignedArcLength(
+            output.path.points, output.path.points.front().point.pose.position, abort_path_->info.shift_line.end.position);
+          const double v = std::max(0.0, getEgoVelocity());
+          const double room = reach_arc - from_front;
+          const double a_need = room > 0.1 ? v * v / (2.0 * room) : 1.0e9;
+          // once taken for this return it is kept (no flip back to the lanes' end while the robot brakes for it)
+          static std::unordered_map<const void *, std::pair<const void *, double>> taken;
+          auto & tk = taken[this];
+          const double now_s = nero_steady_s();
+          const bool kept = tk.first == abort_path_.get() && now_s - tk.second < 1.0;
+          // la18 (mainlc-14): only once the closer's rear is ahead of the robot's front. Why: y2_60f la16 1208-215607: braking for
+          // the reach from the abort on (2.96 -> 2.35 m/s by 43.5 s, la15 2.71) left the robot 8.7 m into its 12.5 m return when
+          // car_y2 passed: 0.76 m (la13-la15 0.95-1.32). Until then the stop stays at the lanes' end (la15); a closer not found
+          // in the object list counts as not passed.
+          // la19 (mainlc-14): or once the robot's body is >= 0.3 m clear of the target lanes (back in its own lane, as a driver brakes
+          // after pulling back in). Why: y2_60f la18 1208-220535: the closer passed only after the return ended 0.6 m before the reach
+          // at 2.6 m/s -> 1.69 m past the terminal start, no borrow, stranded (Ahmed's U-turn remark).
+          double body_clear = -1.0;
+          if (const auto & lpp = common_data_ptr_->lanes_polygon_ptr; lpp && !lpp->target.empty()) {
+            const auto & bp = *common_data_ptr_->bpp_param_ptr;
+            body_clear = boost::geometry::distance(
+              autoware_utils::to_footprint(getEgoPose(), bp.base_link2front, bp.base_link2rear, bp.vehicle_width), lpp->target);
+          }
+          bool passed = kept || body_clear >= 0.3;
+          double closer_ahead = -999.0;
+          if (!passed && planner_data_ && planner_data_->dynamic_object && !cit->second.id0.empty()) {
+            const double ego_front = from_front + common_data_ptr_->bpp_param_ptr->base_link2front;
+            const autoware_perception_msgs::msg::PredictedObject * closer_obj = nullptr;
+            for (const auto & o : planner_data_->dynamic_object->objects) {
+              if (boost::uuids::to_string(autoware_utils::to_boost_uuid(o.object_id)).substr(0, 6) == cit->second.id0) {
+                closer_obj = &o;
+                break;
+              }
+            }
+            if (closer_obj != nullptr) {
+              const double s_c = motion_utils::calcSignedArcLength(
+                output.path.points, output.path.points.front().point.pose.position,
+                closer_obj->kinematics.initial_pose_with_covariance.pose.position);
+              closer_ahead = s_c - 0.5 * closer_obj->shape.dimensions.x - ego_front;
+              passed = closer_ahead > 0.0;
+            }
+          }
+          const bool use_reach = passed && reach_arc < end_arc - 0.1 && reach_arc >= ret_end_arc + 0.5 &&
+                                 reach_arc > from_front && (kept || a_need <= ret_a);
+          if (use_reach) {
+            tk = {abort_path_.get(), now_s};
+            nero_closer_reach_t() = now_s;
+            stop_arc = reach_arc;
+            stop_why = "closer return: the last change's reach";
+          }
+          if (nero_lc_debug_every("abort_closer_reach_stop", 1000)) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_STOP_COMFORT] closer return, last change: %s %.1f m ahead (the borrow's reach %.1f m, the return ends %.1f m, "
+              "the lanes' end %.1f m) at %.2f m/s, braking %.2f m/s2 (<= %.2f); closer %s rear %.1f m ahead of the robot's front, the "
+              "body %.2f m clear of the target lanes%s",
+              use_reach ? "stop at the reach" : "stop kept at the lanes' end", stop_arc - from_front, room,
+              ret_end_arc - from_front, end_arc - from_front, v, a_need, ret_a, cit->second.id0.c_str(), closer_ahead, body_clear,
+              passed ? "" : " (closer not passed, body not back in its lane: no braking for the reach yet)");
+          }
+        }
+        set_stop_pose(stop_arc, output.path, stop_why);
+        if (nero_lc_debug_every("abort_closer_bypass_stop", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_ABORT_CLOSER] closer return past the stock tests: stop at the current lanes' end %.1f m ahead "
+            "(the change's terminal start %.1f m)", end_arc - from_front, common_data_ptr_->transient_data.dist_to_terminal_start);
+        }
+      }
+    } else {
+      insert_stop_point(get_current_lanes(), output.path);
+    }
   } else {
     output.path = status_.lane_change_path.path;
 
@@ -6051,9 +6301,15 @@ void NormalLaneChange::insert_stop_point_on_current_lanes(
     }
     return s_clamp;
   });
+  // NERO_LC_STOP_COMFORT a_reach (mainlc-13): the last change's latest stop the overrun borrow still reaches
+  const double arc_reach =
+    transient_data.next_dist_buffer.min < calculation::eps
+      ? dist_from_path_front + transient_data.dist_to_terminal_start +
+          lane_change_parameters_->lane_change_finish_judge_buffer - 0.8
+      : std::numeric_limits<double>::infinity();
   const auto dist_to_terminal_stop = nero_comfort_stop_arc(
     dist_to_terminal_stop_placed, path,
-    dist_from_path_front + transient_data.dist_to_terminal_end - bpp_param_ptr->base_link2front);
+    dist_from_path_front + transient_data.dist_to_terminal_end - bpp_param_ptr->base_link2front, true, arc_reach);
   if (
     filtered_objects_.current_lane.empty() ||
     !lane_change_parameters_->enable_stopped_vehicle_buffer) {
@@ -6192,6 +6448,10 @@ void NormalLaneChange::resetParameters()
   current_lane_change_state_ = LaneChangeStates::Normal;
   abort_path_ = nullptr;
   if (nero_abort_rebase_cfg().on) nero_abort_rebase_states().erase(this);  // NERO_BPP_ABORT_KEEP_SOA bit 4
+  if (const auto it = nero_closer_states().find(this); it != nero_closer_states().end()) {
+    it->second.bypass_path = nullptr;
+    it->second.id0.clear();
+  }
   status_ = LaneChangeStatus();
   unsafe_hysteresis_count_ = 0;
   lane_change_debug_.reset();
@@ -10767,6 +11027,32 @@ PathSafetyStatus NormalLaneChange::evaluateApprovedPathWithUnsafeHysteresis(
     // that car (it needed 1.9 m/s2). Now, if a return fits now but would not after the rest of the hysteresis, the unsafe
     // verdict is passed on at once (abort / cancel as the car decides it). Unset = the car.
     const int th = lane_change_parameters_->cancel.th_unsafe_hysteresis;
+    // NERO_LC_ABORT_CLOSER: a closer's unsafe verdict is passed on at once when its firm return fits (the gate then allows the abort).
+    // mainlc-10: also in the prepare phase once the body is out of the current lanes (the stock cancel needs it inside; sim y12_flow
+    // 1208-181937: car_y2 closing at 8.8 m/s met the robot in prepare 0.2 m over: 6 hysteresis cycles, then "TooNearTerminal")
+    if (nero_closer_update(true) && unsafe_hysteresis_count_ <= th && (!isEgoOnPreparePhase() || !isAbleToReturnCurrentLane()) &&
+        nero_closer_return_possible(true)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_CLOSER] unsafe %d/%d: acted on at once (no hysteresis)", unsafe_hysteresis_count_, th + 1);
+      unsafe_hysteresis_count_ = th + 1;
+      return approved_path_safety_status;
+    }
+    // NERO_LC_DEBUG (log only, LCABORT-1208): the cycles an unsafe verdict waits in the hysteresis, and where the body is meanwhile
+    if (std::getenv("NERO_LC_DEBUG") != nullptr && unsafe_hysteresis_count_ <= th + 1) {
+      const auto & nero_cur_poly = common_data_ptr_->lanes_polygon_ptr->current;
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_FAIL] unsafe cycle %d (acted on from %d): body inside the current lanes %d (tolerance %.2f m), prepare %d, "
+        "stock return (1 s on) %d, v %.2f",
+        unsafe_hysteresis_count_, th + 1,
+        (!nero_cur_poly.empty() &&
+         utils::isEgoWithinOriginalLane(
+           nero_cur_poly, getEgoPose(), planner_data_->parameters, lane_change_parameters_->cancel.overhang_tolerance))
+          ? 1
+          : 0,
+        lane_change_parameters_->cancel.overhang_tolerance, isEgoOnPreparePhase() ? 1 : 0, isAbleToReturnCurrentLane() ? 1 : 0,
+        getEgoVelocity());
+    }
     if (
       nero_abort_smooth().on && nero_abort_smooth().pnr_now == 1 && unsafe_hysteresis_count_ <= th &&
       !isEgoOnPreparePhase()) {
@@ -10785,6 +11071,7 @@ PathSafetyStatus NormalLaneChange::evaluateApprovedPathWithUnsafeHysteresis(
       RCLCPP_DEBUG(logger_, "%s: Lane change is now SAFE. Resetting hysteresis count.", __func__);
     }
     unsafe_hysteresis_count_ = 0;
+    nero_closer_update(false);  // NERO_LC_ABORT_CLOSER: no closer on a safe cycle
   }
   if (unsafe_hysteresis_count_ > lane_change_parameters_->cancel.th_unsafe_hysteresis) {
     RCLCPP_DEBUG(
@@ -11240,6 +11527,12 @@ bool NormalLaneChange::nero_return_fits(const double extra_lag, const bool log) 
   const auto ego = getEgoPose();
   const double tol = lane_change_parameters_->cancel.overhang_tolerance;
   if (curr_lanes_poly.empty() || !utils::isEgoWithinOriginalLane(curr_lanes_poly, ego, planner_data_->parameters, tol)) {
+    // NERO_LC_DEBUG (log only, LCABORT-1208): this refusal was silent
+    if (log && std::getenv("NERO_LC_DEBUG") != nullptr && nero_lc_debug_every("smooth_return_over", 300)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_SMOOTH] stock abort too late and the body is already over the current lanes' line "
+        "(tolerance %.2f m): no return is tried, the change goes on", tol);
+    }
     return false;
   }
   const auto & pts = prev_module_output_.path.points;
@@ -11264,6 +11557,252 @@ bool NormalLaneChange::nero_return_fits(const double extra_lag, const bool log) 
       d0, prof.d1, prof.s_lag, prof.peak, prof.q.T, ok ? "inside the lane, abort" : "outside the lane, no abort");
   }
   return ok;
+}
+
+// NERO_LC_ABORT_CLOSER (see nero_abort_closer): this cycle's closer among the target-lane trailing objects the approved-path check
+// called unsafe (the debug map of this cycle's verdict); the one arriving first. False (state cleared) when none.
+bool NormalLaneChange::nero_closer_update(const bool unsafe)
+{
+  auto & st = nero_closer_states()[this];
+  const auto & cfg = nero_abort_closer();
+  if (!cfg.on || !unsafe || !common_data_ptr_ || !common_data_ptr_->is_lanes_available()) {
+    st.at = -1.0e9;
+    return false;
+  }
+  const auto & dbg = lane_change_debug_.collision_check_objects_after_approval;
+  const auto & tgt_lanes = common_data_ptr_->lanes_ptr->target;
+  const auto & lp = *common_data_ptr_->lanes_polygon_ptr;
+  const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
+  const auto ego = getEgoPose();
+  const double v_ego = getEgoVelocity();
+  const double s_ego = lanelet::utils::getArcCoordinates(tgt_lanes, ego).length;
+  bool found = false;
+  NeroCloserState best;
+  for (const auto & o : filtered_objects_.target_lane_trailing) {
+    const auto it = dbg.find(autoware_utils::to_boost_uuid(o.uuid));
+    if (it == dbg.end() || it->second.is_safe) continue;
+    const double dv = std::max(0.0, o.initial_twist.linear.x) - v_ego;
+    if (dv <= 0.0) continue;
+    double s_obj = lanelet::utils::getArcCoordinates(tgt_lanes, o.initial_pose).length;
+    // mainlc-9: a car behind the target lanes' first lanelet (a slow robot's lanes start a few metres behind it) is projected onto that
+    // lanelet's start (length 0): y1_60 1208-175613 (Abbas left change, 2.7 m/s) read a car ~20 m back as 6.8 m, arriving in 0.5 s, and
+    // refused every return. Such a car takes its (negative) arc length on the module's preceding target lanes; in none of them, the
+    // unclamped projection on the first centreline segment. A car on the target lanes is measured as before.
+    const bool in_tgt = std::any_of(tgt_lanes.begin(), tgt_lanes.end(), [&](const auto & ll) {
+      return lanelet::utils::isInLanelet(o.initial_pose, ll);
+    });
+    if (!in_tgt && !tgt_lanes.empty()) {
+      bool in_prec = false;
+      for (const auto & seq : common_data_ptr_->lanes_ptr->preceding_target) {
+        if (seq.empty() || !std::any_of(seq.begin(), seq.end(), [&](const auto & ll) {
+              return lanelet::utils::isInLanelet(o.initial_pose, ll);
+            })) {
+          continue;
+        }
+        s_obj = lanelet::utils::getArcCoordinates(seq, o.initial_pose).length - lanelet::utils::getLaneletLength2d(seq);
+        in_prec = true;
+        break;
+      }
+      const auto & cl = tgt_lanes.front().centerline2d();
+      if (!in_prec && cl.size() >= 2) {
+        const double ux = cl[1].x() - cl[0].x(), uy = cl[1].y() - cl[0].y(), ul = std::hypot(ux, uy);
+        if (ul > 1.0e-3) {
+          const double along =
+            ((o.initial_pose.position.x - cl[0].x()) * ux + (o.initial_pose.position.y - cl[0].y()) * uy) / ul;
+          if (along < 0.0) s_obj = along;
+        }
+      }
+    }
+    const double gap = s_ego - vi.rear_overhang_m - (s_obj + 0.5 * o.shape.dimensions.x);
+    const double a_need = dv * dv / (2.0 * std::max(gap - dv * cfg.react, 0.5));
+    if (a_need < cfg.a_need) continue;
+    const double t_arr = std::max(gap, 0.0) / dv;
+    if (found && t_arr >= best.t_arr) continue;
+    found = true;
+    best.id = boost::uuids::to_string(autoware_utils::to_boost_uuid(o.uuid)).substr(0, 6);
+    best.gap = gap, best.dv = dv, best.a_need = a_need, best.t_arr = t_arr, best.v_ego = v_ego;
+    best.strip = lp.current.empty() ? -1.0 : boost::geometry::distance(o.initial_polygon, lp.current);
+    best.poly = o.initial_polygon;
+  }
+  if (!found) {
+    st.at = -1.0e9;
+    return false;
+  }
+  best.at = nero_steady_s();
+  best.bypass_path = st.bypass_path;  // mainlc-10: the abort path's marker outlives the closer's updates (la8 1208-182450: wiped)
+  // mainlc-10: the near-terminal test (a_end) is made on the closer's a_need at its FIRST verdict: a car that does not brake needs more
+  // every cycle, and a late abort is the worst of both (la11 y2_40nb 1208-184104: 3.0 at first, >= 4 by 42.0 s -> aborted, still
+  // grazed, then stranded at the lane end)
+  if (!st.id0.empty() && st.id0 == best.id) {
+    best.id0 = st.id0, best.a_need0 = st.a_need0;
+  } else {
+    best.id0 = best.id, best.a_need0 = best.a_need;
+  }
+  st = best;
+  return true;
+}
+
+// a closer found within the last 0.35 s (the verdict is made in postProcess, the gate and the abort path in the next cycle)
+bool NormalLaneChange::nero_closer_active() const
+{
+  const auto it = nero_closer_states().find(this);
+  return nero_abort_closer().on && it != nero_closer_states().end() && nero_steady_s() - it->second.at < 0.35;
+}
+
+// mainlc-10 (9th field): a closer near the change's terminal is aborted for only when it needs >= a_end (see NeroAbortCloser)
+bool NormalLaneChange::nero_closer_past_terminal() const
+{
+  if (!nero_closer_active() || nero_abort_closer().a_end <= 0.0) return false;
+  const auto & st = nero_closer_states()[this];
+  return st.id0 == st.id && st.a_need0 >= nero_abort_closer().a_end;
+}
+
+// the firm return (closer limits) from where the robot will be after the lag keeps the body's edge >= clear from the closer's inner
+// side from its constant-speed arrival on, and no car of the current lanes is close behind the robot
+bool NormalLaneChange::nero_closer_return_possible(const bool log) const
+{
+  if (!nero_closer_active() || !nero_abort_smooth().on || prev_module_output_.path.points.size() < 2) return false;
+  auto & st = nero_closer_states()[this];
+  const auto & cfg = nero_abort_closer();
+  const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
+  const double v_ego = getEgoVelocity();
+  std::string why;
+  double min_clr = 1.0e9;
+  // (1) a car of the current lanes behind the robot (upstream's reason to abort only from inside the lane). mainlc-8: taken from every
+  // object (x_fol4 1208-171800: a follower 4.0 m behind in the robot's lane was in no list this checked - filtered_objects_.others
+  // only where it touched lanes_polygon.current - and the guard never saw it): centre behind base_link, within 1.6 m of the path the
+  // robot returns to; gap = the robot's rear bumper to its front (negative = alongside). With field 8 (a_ret_max > 0) it is judged by
+  // the brake the return asks of it (a_f, below); without, by <rear gap> + <rear react> x its closing speed (as before).
+  const auto & bpts = prev_module_output_.path.points;
+  double f_gap = 1.0e9, f_close = 0.0, f_a = 0.0, f_score = -1.0e9;
+  std::string f_id;
+  if (planner_data_ && planner_data_->dynamic_object) {
+    const auto eg = getEgoPose();
+    const double yaw = tf2::getYaw(eg.orientation), cy = std::cos(yaw), sy = std::sin(yaw);
+    const double tail = std::max(0.0, -vi.min_longitudinal_offset_m);
+    for (const auto & o : planner_data_->dynamic_object->objects) {
+      const auto & p = o.kinematics.initial_pose_with_covariance.pose.position;
+      const double dx = (p.x - eg.position.x) * cy + (p.y - eg.position.y) * sy;
+      if (dx > 0.0 || dx < -60.0) continue;  // ahead: the abort returns behind it (obstacle_stop / the abort room gate)
+      if (std::abs(nero_mu::calcLateralOffset(bpts, p, nero_mu::findNearestSegmentIndex(bpts, p))) > 1.6) continue;
+      const double gap = -dx - tail - 0.5 * o.shape.dimensions.x;
+      const double close = std::max(0.0, o.kinematics.initial_twist_with_covariance.twist.linear.x) - v_ego;
+      const double a_f = close > 0.0 ? close * close / (2.0 * std::max(gap - close * cfg.rear_react, 0.5)) : 0.0;
+      // the worst one: inside the hard floor first, then the largest brake asked (legacy: the least margin)
+      const double score = cfg.a_ret_max > 0.0 ? (gap < cfg.rear_gap ? 1.0e6 - gap : a_f)
+                                               : cfg.rear_gap + cfg.rear_react * std::max(0.0, close) - gap;
+      if (!f_id.empty() && score <= f_score) continue;
+      f_score = score, f_gap = gap, f_close = close, f_a = a_f;
+      f_id = boost::uuids::to_string(autoware_utils::to_boost_uuid(o.object_id)).substr(0, 6);
+    }
+  }
+  if (!f_id.empty()) {
+    const bool refuse = cfg.a_ret_max > 0.0 ? (f_gap < cfg.rear_gap || f_a > cfg.a_ret_max || f_a >= st.a_need)
+                                            : (f_gap < cfg.rear_gap + cfg.rear_react * std::max(0.0, f_close));
+    if (refuse) {
+      char b[200];
+      std::snprintf(
+        b, sizeof(b), "a current-lane car behind (%s) %.1f m back closing at %.1f m/s (a return asks it for %.2f m/s2)", f_id.c_str(),
+        f_gap, f_close, f_a);
+      why = b;
+    } else if (log) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_CLOSER] current-lane car behind %s: %.1f m back closing at %.1f m/s, a return asks it for %.2f m/s2: "
+        "no reason to stay out", f_id.c_str(), f_gap, f_close, f_a);
+    }
+  }
+  // (2) the return's clearance from the closer's arrival on
+  if (why.empty()) {
+    const auto & pts = prev_module_output_.path.points;
+    const auto ego = getEgoPose();
+    const double v = std::max(lane_change_parameters_->trajectory.min_lane_changing_velocity, v_ego);
+    const auto prof =
+      nero_return_profile(pts, status_.lane_change_path.path.points, ego, v, true, 0.0, cfg.a_lat, cfg.j_lat);
+    const double side = (direction_ == Direction::LEFT) ? 1.0 : -1.0;  // the target side's sign of a lateral offset (left +)
+    double d_obj = side * 1.0e9;  // the closer's inner side: its corner nearest to the base path
+    for (const auto & q : st.poly.outer()) {
+      geometry_msgs::msg::Point pt;
+      pt.x = q.x(), pt.y = q.y(), pt.z = ego.position.z;
+      const double d = nero_mu::calcLateralOffset(pts, pt, nero_mu::findNearestSegmentIndex(pts, pt));  // nero_lint: no path copy
+      d_obj = side > 0.0 ? std::min(d_obj, d) : std::max(d_obj, d);
+    }
+    const double w2 = 0.5 * vi.vehicle_width_m;
+    // the corner reach of a body turned by the slope toward the closer's side: heading out (side x slope > 0, the lag) the nose's
+    // outer corner (front of base_link: max_longitudinal_offset), heading back the tail's (rear overhang: -min_longitudinal_offset)
+    // (mainlc-7: a8e6d1758f took the nose over the whole return; on this robot 1.25 m vs 0.35 m, ~0.2 m too much at 10-15 deg)
+    const double nose = vi.max_longitudinal_offset_m, tail = std::max(0.0, -vi.min_longitudinal_offset_m);
+    const double r_arr = std::max(0.0, v_ego * st.t_arr);
+    const double r_end = std::max(r_arr, prof.total);
+    double m_r = r_arr, m_off = 0.0, m_slope = 0.0, m_corner = 0.0;
+    for (int k = 0; k <= 60; ++k) {
+      const double r = r_arr + (r_end - r_arr) * k / 60.0;
+      double off = 0.0, slope = 0.0;
+      prof.at(r, off, slope);
+      const double reach = (side * slope > 0.0) ? nose : tail;
+      const double corner = reach * std::abs(slope) / std::sqrt(1.0 + slope * slope);
+      const double edge = off + side * (w2 + corner);
+      const double clr = side * (d_obj - edge);
+      if (clr < min_clr) min_clr = clr, m_r = r, m_off = off, m_slope = slope, m_corner = corner;
+    }
+    // mainlc-8 (8th field): the brake the short return asks of the closer = it reaches the robot's rear only once the body is back
+    // >= clear from its inner side for good (the last sample of the whole return still short of it, then the next)
+    double a_ret = -1.0, t_clr = 0.0;
+    if (min_clr < cfg.clear && cfg.a_ret_max > 0.0) {
+      double r_clr = 0.0;
+      for (int k = 0; k <= 120; ++k) {
+        const double r = r_end * k / 120.0;
+        double off = 0.0, slope = 0.0;
+        prof.at(r, off, slope);
+        const double reach = (side * slope > 0.0) ? nose : tail;
+        const double corner = reach * std::abs(slope) / std::sqrt(1.0 + slope * slope);
+        if (side * (d_obj - (off + side * (w2 + corner))) < cfg.clear) r_clr = r_end * std::min(k + 1, 120) / 120.0;
+      }
+      t_clr = r_clr / std::max(v_ego, 0.5);
+      const double rem = st.gap - st.dv * cfg.react;  // the gap left when the closer starts braking
+      const double t2 = t_clr - cfg.react;
+      const double a_stay = st.dv * st.dv / (2.0 * std::max(rem, 0.5));
+      if (rem <= 0.0) {
+        a_ret = 1.0e9;
+      } else if (t2 <= 0.0 || st.dv * t2 <= rem) {
+        a_ret = 0.0;
+      } else {
+        const double a_c = 2.0 * (st.dv * t2 - rem) / (t2 * t2);
+        a_ret = (a_c * t2 <= st.dv) ? a_c : a_stay;
+      }
+    }
+    const bool short_ok = a_ret >= 0.0 && std::max(a_ret, f_a) <= cfg.a_ret_max && std::max(a_ret, f_a) < st.a_need;
+    if (min_clr < cfg.clear && short_ok) {
+      if (log || nero_lc_debug_every("abort_closer_short", 300)) RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_CLOSER] short return: clears it by only %.2f m from its arrival, back %.2f m clear of it for good "
+        "%.1f s on: asks the closer for %.2f m/s2 (<= %.2f; the change asks %.2f): abort (start %.2f / %.3f, after the lag %.1f m: "
+        "%.2f / %.3f, peak %.2f, closer's inner side %.2f)", min_clr, cfg.clear, t_clr, a_ret, cfg.a_ret_max, st.a_need, prof.d0,
+        prof.s0, prof.s_lag, prof.d1, prof.s1, prof.peak, d_obj);
+    } else if (min_clr < cfg.clear) {
+      char b[480];
+      std::snprintf(
+        b, sizeof(b), "[a_ret %.2f m/s2 at %.1f s] the firm return clears it by only %.2f m from its arrival (%.1f s, %.1f m on) "
+        "(peak offset %.2f m; least at "
+        "%.1f m on: offset %.2f, slope %.3f, corner %.2f, closer's inner side %.2f; start %.2f / %.3f, after the lag %.1f m: "
+        "%.2f / %.3f)", a_ret, t_clr, min_clr, st.t_arr, r_arr, prof.peak, m_r, m_off, m_slope, m_corner, d_obj, prof.d0, prof.s0,
+        prof.s_lag, prof.d1, prof.s1);
+      why = b;
+    } else if (log) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_CLOSER] return test: least clearance %.2f m at %.1f m on (offset %.2f, slope %.3f, corner %.2f, "
+        "closer's inner side %.2f; start offset %.2f slope %.3f, after the lag %.1f m: %.2f / %.3f, peak %.2f)", min_clr, m_r, m_off,
+        m_slope, m_corner, d_obj, prof.d0, prof.s0, prof.s_lag, prof.d1, prof.s1, prof.peak);
+    }
+  }
+  st.clr = min_clr;
+  st.refused = why;
+  if (log || nero_lc_debug_every("abort_closer", 300)) {
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_ABORT_CLOSER] closer %s: gap %.1f m, closing %.1f m/s (needs %.1f m/s2 to stay behind), arrives in %.1f s, "
+      "%.2f m beside the current lanes: %s%s",
+      st.id.c_str(), st.gap, st.dv, st.a_need, st.t_arr, st.strip, why.empty() ? "the firm return clears it, abort" : "no abort: ",
+      why.empty() ? "" : why.c_str());
+  }
+  return why.empty();
 }
 
 bool NormalLaneChange::calcAbortPath()
@@ -11321,19 +11860,32 @@ bool NormalLaneChange::calcAbortPath()
   const auto [abort_return_idx, abort_return_dist] = get_abort_idx_and_distance(
     lane_change_parameters_->cancel.delta_time + lane_change_parameters_->cancel.duration);
 
+  // NERO_LC_ABORT_CLOSER (mainlc-10): the stock tests below measure the room to finish the CHANGE (its return point on the change
+  // path before the current lanes' end minus the change's buffer; dist_to_terminal_start). Near the route's lane end they refuse every
+  // abort (sim y2_40nb 1208-180959, the change into the left lane ~25 m before the U-turn: the closer said "abort" for 7 cycles, each
+  // ended "abort start idx and return idx is equal", the change went on into a 40 km/h car that never brakes). A closer's return needs
+  // only the room to get back and stop inside the current lanes: its own return below, checked against the lanes' end itself.
+  const bool closer_bypass = nero_closer_past_terminal() && nero_abort_smooth().on && prev_module_output_.path.points.size() >= 2;
+  std::string stock_refusal;
   if (abort_start_idx >= abort_return_idx) {
-    RCLCPP_ERROR(logger_, "abort start idx and return idx is equal. can't compute abort path.");
-    return false;
-  }
+    if (!closer_bypass) {
+      RCLCPP_ERROR(logger_, "abort start idx and return idx is equal. can't compute abort path.");
+      return false;
+    }
+    stock_refusal = "abort start idx and return idx is equal";
+  } else {
+    const auto enough_abort_dist =
+      abort_start_dist + abort_return_dist +
+        calculation::calc_stopping_distance(common_data_ptr_->lc_param_ptr) <=
+      common_data_ptr_->transient_data.dist_to_terminal_start;
 
-  const auto enough_abort_dist =
-    abort_start_dist + abort_return_dist +
-      calculation::calc_stopping_distance(common_data_ptr_->lc_param_ptr) <=
-    common_data_ptr_->transient_data.dist_to_terminal_start;
-
-  if (!enough_abort_dist) {
-    RCLCPP_ERROR(logger_, "insufficient distance to abort.");
-    return false;
+    if (!enough_abort_dist) {
+      if (!closer_bypass) {
+        RCLCPP_ERROR(logger_, "insufficient distance to abort.");
+        return false;
+      }
+      stock_refusal = "insufficient distance to abort";
+    }
   }
 
   // NERO_LC_ABORT_SMOOTH (see nero_abort_smooth): the return from the robot's own offset and heading on the previous
@@ -11379,13 +11931,20 @@ bool NormalLaneChange::calcAbortPath()
                                    cpoly, moved, planner_data_->parameters,
                                    lane_change_parameters_->cancel.overhang_tolerance + sm.ret_tol);
       }
+      // NERO_LC_ABORT_CLOSER: the return from a closer takes at least its limits (the ones its gate test assumed)
+      const bool closer = nero_closer_active();
+      if (closer) firm = true;
       const auto prof = nero_return_profile(
         pts, selected_path.path.points, current_pose, v_cap > 0.0 ? v_cap : v, firm,
-        v_cap > 0.0 ? nero_abort_room_states()[this].quick_xlag : 0.0);
+        v_cap > 0.0 ? nero_abort_room_states()[this].quick_xlag : 0.0, closer ? nero_abort_closer().a_lat : -1.0,
+        closer ? nero_abort_closer().j_lat : -1.0);
       const double T = prof.q.T + nero_abort_smooth().t_lag, a_pk = prof.q.a_pk, j_pk = prof.q.j_pk, L = prof.total;
       const double stop_dist = calculation::calc_stopping_distance(common_data_ptr_->lc_param_ptr);
-      if (L + stop_dist > common_data_ptr_->transient_data.dist_to_terminal_start) {
-        why = "no room before the terminal";
+      // the closer's return past the stock tests: room to the current lanes' end (not the change's terminal start)
+      const double room = stock_refusal.empty() ? common_data_ptr_->transient_data.dist_to_terminal_start
+                                                : common_data_ptr_->transient_data.dist_to_terminal_end;
+      if (L + stop_dist > room) {
+        why = stock_refusal.empty() ? "no room before the terminal" : "no room before the current lanes' end";
       } else {
         PathWithLaneId out;
         out.header = base.header;
@@ -11446,18 +12005,34 @@ bool NormalLaneChange::calcAbortPath()
             "lane in %.2f s / %.1f m, peak offset %.2f m, a_lat %.2f m/s2, jerk %.2f m/s3 (stock: delta %.1f s + %.1f s)%s",
             d0, he * 180.0 / M_PI, getEgoVelocity() * std::sin(he), getEgoVelocity(), T, L, peak, a_pk, j_pk,
             lane_change_parameters_->cancel.delta_time, lane_change_parameters_->cancel.duration,
+            closer ? " [firm, closer limits: NERO_LC_ABORT_CLOSER]" :
             firm ? (stock_late ? " [firm: the car's abort was too late]" :
                     quick ? (v_cap > 0.0 ? " [firm at the creep speed, capped over the return: gate A's pass of a standing car (NERO_LC_ABORT_CLEAR v10)]" :
                                            " [firm: gate A's pass of a standing car (NERO_LC_ABORT_CLEAR v8)]") :
                             " [firm: the gentle return would leave the lane]") : "");
+          nero_closer_states()[this].bypass_path = stock_refusal.empty() ? nullptr : abort_path_.get();
+          if (!stock_refusal.empty()) {
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_ABORT_CLOSER] the stock abort refused (%s, %.1f m to the change's terminal start): the closer's own "
+              "return, %.1f m + stop %.1f m within the %.1f m to the current lanes' end", stock_refusal.c_str(),
+              common_data_ptr_->transient_data.dist_to_terminal_start, L, stop_dist,
+              common_data_ptr_->transient_data.dist_to_terminal_end);
+          }
           return true;
         }
       }
     } else {
       why = "previous path too short";
     }
+    if (!stock_refusal.empty()) {  // no stock path to fall back on (its indices failed)
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_CLOSER] the stock abort refused (%s) and the closer's own return failed (%s, %.1f m to the "
+        "current lanes' end): no abort", stock_refusal.c_str(), why.c_str(), common_data_ptr_->transient_data.dist_to_terminal_end);
+      return false;
+    }
     RCLCPP_INFO(logger_, "[NERO_LC_ABORT_SMOOTH] %s: the stock abort path", why.c_str());
   }
+  if (!stock_refusal.empty()) return false;  // smooth return off (closer_bypass needs it): unreachable
 
 
   const auto abort_start_pose = lane_changing_path.points.at(abort_start_idx).point.pose;
@@ -11529,6 +12104,7 @@ bool NormalLaneChange::calcAbortPath()
 
   abort_path_ = std::make_shared<LaneChangePath>(abort_path);
   if (nero_abort_rebase_cfg().on) nero_abort_rebase_states().erase(this);  // NERO_BPP_ABORT_KEEP_SOA bit 4: stock path, speeds only
+  if (const auto it = nero_closer_states().find(this); it != nero_closer_states().end()) it->second.bypass_path = nullptr;
   return true;
 }
 
@@ -14326,19 +14902,61 @@ bool NormalLaneChange::nero_two_or_more_due() const
            td.lane_changing_length.min + lane_change_parameters_->lane_change_finish_judge_buffer + 1e-3;
 }
 
-// NERO_LC_STOP_COMFORT=<a m/s2> (routelc job 2026-10-26): a lane-change terminal stop (no safe / no valid path, the
+// NERO_LC_STOP_COMFORT=<a m/s2>[,<latch 1>] (routelc job 2026-10-26): a lane-change terminal stop (no safe / no valid path, the
 // next change's terminal) that would lie closer than v^2 / 2a ahead of the moving robot, or behind it, is placed at that
 // distance instead (never past the hard end given). Field: change 2's waiting stop appeared 2.1 m ahead at 11.4 km/h
 // (10-26e #6: -2.50 m/s2; sim o37 -2.65); after a re-engage past the stop it lay behind ego (#38: -2.60 / -3.40). The
 // robot then stops comfortably within the 10 m buffer before the terminal start. Stops for objects are not touched.
-// Unset = the car.
-double NormalLaneChange::nero_comfort_stop_arc(
-  const double arc_length_to_stop, const PathWithLaneId & path, const double arc_length_hard_end) const
+// latch 1 (mainlc-11, 2026-12-08, Ahmed watching y2_60f la12 1208-185458: "notice it gav up on the uturn sfter the cancel of lane
+// change"): the terminal stop of the current lanes, once placed ahead of the moving robot, keeps its place on the map (it was
+// recomputed v^2 / 2a ahead of the robot every cycle, so the robot chased it, and it was dropped as soon as the module's own
+// stop lay more than 10 m behind): after NERO_LC_ABORT_CLOSER's return near the U-turn the robot rolled past the change's
+// terminal start (no candidate exists there) and on to the lanes' end, and stood there 22 s with the left lane free. The latch
+// ends when the module's own stop is far enough ahead again, when the robot passes it by > 0.5 m (then a new one), or after 1 s
+// unused. Unset field = the car.
+// a_reach 3rd field (mainlc-13, 2026-12-08): for the LAST change before the lanes' end (no next change), a new latched stop is
+// pulled back to the latest place NERO_LC_TERMINAL_OVERRUN's last-change borrow still reaches (terminal start + finish judge
+// buffer - 0.5 - 0.3 m for the stop's overshoot) when the robot can stop there braking <= a_reach m/s2; else the comfort place.
+// Why: y2_60f la14 repeat 1208-210339: the closer's return ended 0.7 m before the terminal start at 2.5 m/s, the comfort latch
+// (1.0 m/s2) put the stop 3.0 m ahead = 2.1 m past it, beyond the borrow's 1.5 m: no candidate, stranded 30 s with the left lane
+// free (Ahmed's U-turn remark again). Unset field = la14 exactly.
+namespace
 {
-  static const double a_c = [] {
-    const char * v = std::getenv("NERO_LC_STOP_COMFORT");
-    return v != nullptr ? std::atof(v) : -1.0;
+struct NeroComfortLatch
+{
+  bool on{false};
+  geometry_msgs::msg::Point p;
+  double t{-1.0e9};
+};
+std::unordered_map<const void *, NeroComfortLatch> & nero_comfort_latches()
+{
+  static std::unordered_map<const void *, NeroComfortLatch> m;
+  return m;
+}
+}  // namespace
+
+double NormalLaneChange::nero_comfort_stop_arc(
+  const double arc_length_to_stop, const PathWithLaneId & path, const double arc_length_hard_end,
+  const bool latch, const double arc_reach) const
+{
+  static const std::pair<double, bool> cfg = [] {
+    double a = -1.0;
+    int l = 0;
+    if (const char * v = std::getenv("NERO_LC_STOP_COMFORT")) {
+      std::sscanf(v, "%lf,%d", &a, &l);
+    }
+    return std::make_pair(a, l > 0);
   }();
+  static const double a_reach = [] {
+    double a = -1.0;
+    int l = 0;
+    double r = -1.0;
+    if (const char * v = std::getenv("NERO_LC_STOP_COMFORT")) {
+      std::sscanf(v, "%lf,%d,%lf", &a, &l, &r);
+    }
+    return r;
+  }();
+  const double a_c = cfg.first;
   if (a_c <= 0.0 || path.points.size() < 2) {
     return arc_length_to_stop;
   }
@@ -14346,17 +14964,80 @@ double NormalLaneChange::nero_comfort_stop_arc(
     motion_utils::calcSignedArcLength(path.points, path.points.front().point.pose.position, getEgoPosition());
   const double v = std::max(0.0, getEgoVelocity());
   const double want = s_ego + v * v / (2.0 * a_c);
+  const bool use_latch = cfg.second && latch;
+  auto & lt = nero_comfort_latches()[this];
+  const double now = nero_steady_s();
+  if (use_latch && lt.on && now - lt.t > 1.0) {
+    lt.on = false;
+  }
+  if (use_latch && std::isfinite(arc_length_to_stop) && arc_length_to_stop >= want) {
+    lt.on = false;  // the module's own stop is far enough ahead again
+  }
+  // a latched stop still ahead of the robot (or passed by <= 0.5 m) holds, whatever the module's own stop does now
+  if (use_latch && lt.on && !(std::isfinite(arc_length_to_stop) && arc_length_to_stop >= want)) {
+    const double s_l =
+      motion_utils::calcSignedArcLength(path.points, path.points.front().point.pose.position, lt.p);
+    if (s_l >= s_ego - 0.5 && s_l <= arc_length_hard_end + 1e-3) {
+      lt.t = now;
+      if (nero_lc_debug_tick("comfort_latch")) {
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_STOP_COMFORT] latched stop %.1f m ahead at %.2f m/s (the module's own %.1f m, hard end %.1f m)",
+          s_l - s_ego, v, std::isfinite(arc_length_to_stop) ? arc_length_to_stop - s_ego : -999.0,
+          arc_length_hard_end - s_ego);
+      }
+      return s_l;
+    }
+    lt.on = false;
+  }
   // only a stop ahead of the robot or at most 10 m behind it (a re-engage past it, a few cm of creep): a module with no
   // lane change to make (no shift interval) puts its stop at -inf, which upstream leaves off the path
   constexpr double max_behind = 10.0;
   if (arc_length_to_stop >= want || !std::isfinite(arc_length_to_stop) || arc_length_to_stop < s_ego - max_behind) {
     return arc_length_to_stop;
   }
-  const double out = std::min(want, std::max(arc_length_to_stop, arc_length_hard_end));
+  double out = std::min(want, std::max(arc_length_to_stop, arc_length_hard_end));
+  if (use_latch && a_reach > 0.0 && std::isfinite(arc_reach) && out > arc_reach && arc_reach > s_ego + 0.1) {
+    const double a_need = v * v / (2.0 * (arc_reach - s_ego));
+    if (a_need <= a_reach) {
+      if (nero_lc_debug_tick("comfort_reach")) {
+        RCLCPP_INFO(
+          logger_,
+          "[NERO_LC_STOP_COMFORT] last change: stop pulled back %.1f -> %.1f m ahead (the overrun borrow's reach) at %.2f m/s, "
+          "braking %.2f m/s2 (<= %.2f)",
+          out - s_ego, arc_reach - s_ego, v, a_need, a_reach);
+      }
+      out = arc_reach;
+    } else if (nero_lc_debug_tick("comfort_reach_no")) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_STOP_COMFORT] last change: the borrow's reach %.1f m ahead needs %.2f m/s2 (> %.2f) at %.2f m/s: kept %.1f m",
+        arc_reach - s_ego, a_need, a_reach, v, out - s_ego);
+    }
+  } else if (
+    use_latch && a_reach > 0.0 && std::isfinite(arc_reach) && out < arc_reach && arc_reach <= arc_length_hard_end &&
+    now - nero_closer_reach_t() < 1.0) {
+    // la17 (mainlc-14): right after a closer's return that stopped at this reach (4th field), the new latch keeps that place
+    // instead of the nearer comfort place. Why: y2_60f la16 1208-215147: braking 0.2-0.3 m/s2 for the reach over the return, then
+    // the latch put the stop 2.0 m ahead (2.6 m short of the reach) at 2.00 m/s -> -1.44 m/s2 over 1 s.
+    if (nero_lc_debug_tick("comfort_reach_kept")) {
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_STOP_COMFORT] last change after a closer return: stop kept at the reach %.1f m ahead (comfort place %.1f m) at "
+        "%.2f m/s",
+        arc_reach - s_ego, out - s_ego, v);
+    }
+    out = arc_reach;
+  }
+  if (use_latch && out >= s_ego) {
+    if (const auto pt = motion_utils::calcLongitudinalOffsetPoint(path.points, 0, out)) {
+      lt.on = true;
+      lt.p = *pt;
+      lt.t = now;
+    }
+  }
   if (nero_lc_debug_tick("comfort_stop")) {
     RCLCPP_INFO(
-      logger_, "[NERO_LC_STOP_COMFORT] stop %.1f m ahead at %.2f m/s -> %.1f m (hard end %.1f m)",
-      arc_length_to_stop - s_ego, v, out - s_ego, arc_length_hard_end - s_ego);
+      logger_, "[NERO_LC_STOP_COMFORT] stop %.1f m ahead at %.2f m/s -> %.1f m (hard end %.1f m)%s",
+      arc_length_to_stop - s_ego, v, out - s_ego, arc_length_hard_end - s_ego, use_latch && lt.on ? " latched" : "");
   }
   return out;
 }

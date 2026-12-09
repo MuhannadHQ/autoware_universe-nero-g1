@@ -514,6 +514,25 @@ bool LaneChangeInterface::canTransitFailureState()
 
   const auto [state, reason] = check_transit_failure();
 
+  // NERO_LC_DEBUG (log only, LCABORT-1208): which gate answered for an approved change whose unsafe verdict passed the hysteresis
+  if (
+    std::getenv("NERO_LC_DEBUG") != nullptr && getCurrentStatus() == ModuleStatus::RUNNING && !isWaitingApproval() &&
+    !post_process_safety_status_.is_safe) {
+    static double nero_fail_last = -1.0e9;
+    const double nero_fail_now =
+      std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (nero_fail_now - nero_fail_last > 0.3) {
+      nero_fail_last = nero_fail_now;
+      RCLCPP_INFO(
+        getLogger(),
+        "[NERO_LC_FAIL] %s unsafe (trailing %d): gate state %d reason %s | abort state %d prepare %d can return (stock, 1 s on) %d "
+        "near terminal %d",
+        name().c_str(), post_process_safety_status_.is_trailing_object ? 1 : 0, static_cast<int>(state),
+        std::string(reason).c_str(), module_type_->isAbortState() ? 1 : 0, module_type_->isEgoOnPreparePhase() ? 1 : 0,
+        module_type_->isAbleToReturnCurrentLane() ? 1 : 0, module_type_->is_near_terminal() ? 1 : 0);
+    }
+  }
+
   interface_debug_.failing_reason = reason;
   interface_debug_.lc_state = state;
 
@@ -647,8 +666,13 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
     return {LaneChangeStates::Cancel, "SafeToCancel"};
   }
 
+  // NERO_LC_ABORT_CLOSER (mainlc-10): a closer's return is not held back by the change's terminal; it checks its own room (the current
+  // lanes' end, calcAbortPath) and stops there (sim y12_flow 1208-181937: "TooNearTerminal" every cycle, the change went on, 6-cycle graze)
   if (module_type_->is_near_terminal()) {
-    return {LaneChangeStates::Warning, "TooNearTerminal"};
+    const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get());
+    if (nlc == nullptr || !nlc->nero_closer_past_terminal()) {
+      return {LaneChangeStates::Warning, "TooNearTerminal"};
+    }
   }
 
   if (!module_type_->isAbortEnabled()) {
@@ -660,8 +684,9 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
   if (!can_return_to_current) {
     // NERO_LC_ABORT_SMOOTH: the smooth return turns back at once (no 1 s ride on the change path): possible while its overshoot
     // keeps the footprint inside the current lanes
+    // NERO_LC_ABORT_CLOSER: or, for a closer, the firm return clears it from its arrival on (body over the line allowed)
     const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get());
-    if (nlc == nullptr || !nlc->nero_smooth_return_possible()) {
+    if (nlc == nullptr || !(nlc->nero_smooth_return_possible() || nlc->nero_closer_return_possible(true))) {
       return {LaneChangeStates::Warning, "TooLateToAbort"};
     }
   }
