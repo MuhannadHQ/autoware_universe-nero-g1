@@ -4739,8 +4739,122 @@ bool NormalLaneChange::nero_lc_giveup()
       // after a turn toward the goal road keeps the wait - lcgv c13: given up there over and over, then 30 s standing), and at most
       // one give-up per 20 s (no give-up / re-route ping-pong)
       static std::chrono::steady_clock::time_point last_giveup{};
-      const bool fast_enough = v_ref >= 3.0 || nofit || nero_c1_gate == 2;
-      const bool rested = now_s - last_giveup > std::chrono::seconds(20);
+      static lanelet::Id last_giveup_lane = lanelet::InvalId;  // NERO_LC_GIVEUP_REST_LANE: the lane of the last give-up
+      // NERO_LC_GIVEUP_APEX=<m>[,<s>] (mainlc-45 2026-12-10, MAINLC group C; the real trip t1627: U-turn 2118542 -> Hussain W left
+      // lane 2118539 (26.7 m) -> right turn out 1068899 from the right lane 2118541 = two right changes after the U-turn): a robot
+      // that comes out of a turn never had 3 m/s, so the speed gate below kept it at the change's waiting stop, which lies 2 m after
+      // the U-turn's exit. It stood in the LEFT lane of a main street at the U-turn's apex with 45 km/h traffic coming behind (sim
+      // c2_hu30 flow 1210-223407: 29 s, the last 25 s hidden by the car that stopped behind it; 22/23 Nov U-turn 2118496: 3 of 3
+      // passes stood at the apex, 2 takeovers). With the switch the gate is waived where the lane before ego's lane in the route
+      // is a turn (turn_direction left / right) and the waiting stop lies within <m> of that turn's exit, once a valid change path
+      // has been held for <s> s (default 1.0; held = a valid path not safe, or none with ego at or past its waiting stop): a gap
+      // that is there at the exit is still taken (c2_hu30 eonly:
+      // valid -> safe in 0.6 s, both changes inside the 26.7 m), a held change is given up and the route goes on straight (the
+      // next turn out, or round the block) instead of a stand at the apex. The gap checks, the sight hold and every other
+      // condition of the give-up (due, goal near, refused, rested, NERO_LC_GIVEUP_COUNTING) are untouched. Unset = the car.
+      struct NeroApexParam
+      {
+        double m{-1.0};
+        double s{1.0};
+      };
+      static const NeroApexParam apx = [] {
+        NeroApexParam q;
+        if (const char * e = std::getenv("NERO_LC_GIVEUP_APEX")) {
+          std::sscanf(e, "%lf,%lf", &q.m, &q.s);
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_GIVEUP_APEX] on: a held change whose waiting stop lies within %.1f m after a turn's exit (held %.1f s with a "
+            "valid path) is given up at any speed",
+            q.m, q.s);
+        }
+        return q;
+      }();
+      bool apex = false;
+      double apex_at = -1.0;
+      double apex_held = 0.0;
+      lanelet::Id apex_turn = lanelet::InvalId;
+      if (apx.m >= 0.0) {
+        struct NeroApexHeld
+        {
+          std::chrono::steady_clock::time_point since{};
+          std::chrono::steady_clock::time_point fed{};
+        };
+        static std::unordered_map<const void *, NeroApexHeld> held_since;
+        // held = not safe with a valid path (gap / sight holds), or not safe with ego at or past its waiting stop: there the change
+        // can no longer be planned (c2_hu30 flow READY 1210-223615: an approved change cancelled 3.5 m past the stop, no valid path,
+        // 30 s stand). While ego is still in the turn, before its stop, "no valid path" is only "not yet" and counts nothing
+        const bool at_stop = std::isfinite(to_ts) && std::abs(to_ts) < 1e6 && to_ts <= 0.5;
+        if (!status_.is_safe && (status_.is_valid_path || at_stop)) {
+          // c2b: an entry not fed for 1 s is stale (a module that ended while held - give-up, re-route - leaves its entry, and a
+          // later module can get the same address): the hold starts again, it never inherits an old one's time
+          auto it = held_since.find(this);
+          if (it == held_since.end() || now_s - it->second.fed > std::chrono::seconds(1)) {
+            it = held_since.insert_or_assign(this, NeroApexHeld{now_s, now_s}).first;
+          }
+          it->second.fed = now_s;
+          apex_held = std::chrono::duration<double>(now_s - it->second.since).count();
+        } else {
+          held_since.erase(this);
+        }
+        const double len_cur = static_cast<double>(lanelet::geometry::length(cur.centerline2d()));
+        if (std::isfinite(to_end) && std::isfinite(to_ts) && std::abs(to_end) < 1e6 && std::abs(to_ts) < 1e6) {
+          apex_at = len_cur - to_end + to_ts;  // the waiting stop's arc length on ego's last current lanelet (from its start)
+          lanelet::ConstLanelets prevs;
+          if (apex_at <= apx.m && rh->getPreviousLaneletsWithinRoute(cur, &prevs)) {
+            for (const auto & pl : prevs) {
+              const std::string td = pl.attributeOr("turn_direction", "else");
+              if (td == "left" || td == "right") apex_turn = pl.id();
+            }
+          }
+        }
+        apex = apex_turn != lanelet::InvalId && apex_held >= apx.s;
+        if (apex && v_ref < 3.0 && !nofit && due && !same && !status_.is_safe) {
+          static lanelet::Id apex_logged_lane = lanelet::InvalId;
+          static int32_t apex_logged_sec = 0;
+          if (apex_logged_lane != cur.id() || apex_logged_sec != stamp.sec) {
+            apex_logged_lane = cur.id();
+            apex_logged_sec = stamp.sec;
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_GIVEUP_APEX] lane %ld: the waiting stop lies %.1f m after turn %ld's exit, a valid path held %.1f s at %.2f m/s "
+              "(v_ref %.2f): the give-up's 3 m/s gate is waived",
+              cur.id(), apex_at, apex_turn, apex_held, v_e, v_ref);
+          }
+        }
+      }
+      const bool fast_enough = v_ref >= 3.0 || nofit || nero_c1_gate == 2 || apex;
+      // NERO_LC_GIVEUP_REST_LANE=<s> (mainlc-46 2026-12-10, MAINLC group C): the 20 s rest after a give-up holds the SAME lane
+      // only; a held change in another lane waits <s> s after the last give-up (the re-route is in by then). After the apex give-up
+      // at U-turn 2118542 the new route needs two right changes 92 m on (turn out 2160875) and, held there, the global rest made the
+      // robot brake from 5.6 m/s to its waiting stop and stand until 20 s had passed (c2_hu30 flow c2a 1210-224434: 1 s,
+      // flowc 225630: 2 s). The ping-pong the rest is for (lcgv c13: given up at one place over and over) is one lane: still 20 s.
+      // Unset = the car (20 s for every lane).
+      static const double rest_lane_s = [] {
+        double v = -1.0;
+        if (const char * e = std::getenv("NERO_LC_GIVEUP_REST_LANE")) {
+          v = std::max(0.0, std::atof(e));
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_GIVEUP_REST_LANE] on: the 20 s rest after a give-up holds its own lane; another lane waits %.1f s", v);
+        }
+        return v;
+      }();
+      const bool rested20 = now_s - last_giveup > std::chrono::seconds(20);
+      const bool rested_lane = rest_lane_s >= 0.0 && last_giveup_lane != cur.id() &&
+                               std::chrono::duration<double>(now_s - last_giveup).count() > rest_lane_s;
+      const bool rested = rested20 || rested_lane;
+      if (!rested20 && rested_lane && due && !same && (to_ts <= go_at || nofit) && !status_.is_safe && fast_enough) {
+        static lanelet::Id rl_logged_lane = lanelet::InvalId;
+        static int32_t rl_logged_sec = 0;
+        if (rl_logged_lane != cur.id() || rl_logged_sec != stamp.sec) {
+          rl_logged_lane = cur.id();
+          rl_logged_sec = stamp.sec;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_GIVEUP_REST_LANE] lane %ld: the last give-up was in lane %ld %.1f s ago: the 20 s rest holds that lane only",
+            cur.id(), last_giveup_lane, std::chrono::duration<double>(now_s - last_giveup).count());
+        }
+      }
       if (nero_giveup_debug_every(this)) {
         const auto sit = nero_sight_state().find(this);
         const bool sl = sit != nero_sight_state().end() && now_s - sit->second.last < std::chrono::milliseconds(500);
@@ -4748,11 +4862,13 @@ bool NormalLaneChange::nero_lc_giveup()
         RCLCPP_INFO(
           logger_,
           "[NERO_LC_GIVEUP_DBG] %s lane %ld tgt %ld: to_ts %.1f to_end %.1f go_at %.1f ret_at %.1f v %.2f v_ref %.2f (8 s %.2f, latch %.2f) "
-          "| due %d same %d refused %d safe %d fast %d rested %d c1 %d nofit %d | sight %s view %.1f need %.1f | %s",
+          "| due %d same %d refused %d safe %d fast %d rested %d c1 %d nofit %d apex %d (stop %.1f m after turn %ld, held %.1f s) | "
+          "sight %s view %.1f need %.1f | %s",
           direction_ == Direction::LEFT ? "L" : "R", cur.id(), target_lanes.front().id(), to_ts, to_end, go_at, ret_at, v_e, v_ref,
           v_ref8, v_latch,
           due ? 1 : 0, same ? 1 : 0, gs.refused ? 1 : 0, status_.is_safe ? 1 : 0, fast_enough ? 1 : 0, rested ? 1 : 0, nero_c1_gate,
-          nofit ? 1 : 0, sl ? (sit->second.lacking ? "lacking" : "ok") : "-", sl ? sit->second.view : -1.0, sl ? sit->second.need : -1.0,
+          nofit ? 1 : 0, apex ? 1 : 0, apex_at, apex_turn, apex_held, sl ? (sit->second.lacking ? "lacking" : "ok") : "-",
+          sl ? sit->second.view : -1.0, sl ? sit->second.need : -1.0,
           fire ? "GIVE UP" : (to_ts <= go_at ? "in zone, held by a gate" : "before the zone"));
       }
       // NERO_LC_GIVEUP_COUNTING=<max s> (mainlc-42, QUEUE MAINLC-H6; sim h6yrnc 1210-193150): the give-up read "no safe gap" from
@@ -4840,7 +4956,11 @@ bool NormalLaneChange::nero_lc_giveup()
         // (nothing given up, the change waits as before) must not hold the next give-up (stops e16 U-turn: the left change
         // into 2097020 at 14 s held the cannot-fit give-up until 34 s, after its waiting stop had slowed the robot to 0.4 m/s)
         const auto giveup_before = last_giveup;  // NERO_LC_GIVEUP_DEADEND: a give-up not made does not take the 20 s rest
-        if (!nofit_on) last_giveup = now_s;
+        const auto giveup_lane_before = last_giveup_lane;
+        if (!nofit_on) {
+          last_giveup = now_s;
+          last_giveup_lane = cur.id();
+        }
         const auto nexts = rh->getNextLanelets(cur);
         if (nexts.empty()) {
           static double last_log = 0.0;
@@ -4854,7 +4974,10 @@ bool NormalLaneChange::nero_lc_giveup()
               cur.id(), to_end, target_lanes.front().id());
           }
         } else {
-          if (nofit_on) last_giveup = now_s;
+          if (nofit_on) {
+            last_giveup = now_s;
+            last_giveup_lane = cur.id();
+          }
           // the lane straight on: turn_direction "straight" first, else the smallest heading change
           const auto ccl = cur.centerline2d();
           double cyaw = 0.0;
@@ -4951,6 +5074,7 @@ bool NormalLaneChange::nero_lc_giveup()
             if (rh->getGoalLanelet(&goal_ll) && !rh->getRoutingGraphPtr()->getRoute(wl, goal_ll, 0)) {
               dead_end = true;
               last_giveup = giveup_before;
+              last_giveup_lane = giveup_lane_before;
               static double dl_log = 0.0;
               const double now = std::chrono::duration<double>(now_s.time_since_epoch()).count();
               if (now - dl_log > 2.0) {
