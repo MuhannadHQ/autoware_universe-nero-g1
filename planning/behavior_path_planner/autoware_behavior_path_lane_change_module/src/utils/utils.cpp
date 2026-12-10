@@ -25,6 +25,7 @@
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
 #include "autoware/object_recognition_utils/predicted_path_utils.hpp"
 #include "autoware_utils/math/unit_conversion.hpp"
+#include "autoware_utils/math/normalization.hpp"  // NERO_LC_NEXT_LANE_SLOW (mainlc-27)
 
 // for the geometry types
 #include <autoware/motion_utils/trajectory/path_shift.hpp>
@@ -49,6 +50,8 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <chrono>
+#include <deque>
+#include <unordered_map>
 #include <cstring>
 #include <cstdlib>
 
@@ -1359,6 +1362,213 @@ double nero_intrusion_depth(const autoware_utils::Polygon2d & obj, const lanelet
   return depth;
 }
 
+// NERO_LC_NEXT_LANE_SLOW=<v_max m/s>,<intrusion m> (mainlc-26 S5B, 2026-12-09; TASK-21 candidate 2): for a LEFT change, a SLOW
+// vehicle of the lane beyond the target lane (the U-turn queue in the left lane while the robot changes right -> middle) is not a
+// target-lane object (it goes to `others`: no lane-change RSS, YIELD_SEEN, WAIT_STEADY or QUEUE rear pick on it) when ALL hold:
+// its speed <= v_max; its centre lies outside the true target lanes, their preceding lanes and the current lanes; its body reaches
+// at most <intrusion> m into the true target lanes (a car hugging the line); its most likely predicted path keeps its centre out of
+// the true target lanes. Field / twin: the real-traffic trip's change 1 before Hussain U-turn 2123447 (left-lane queue cars at
+// +2.3..+2.8 m left of the middle centre, 1.4-3.8 m/s: stock RSS `T:` on 1d9b06); twin s5c c_stand on s1 (1209-112301): approved
+// at 10.1 s, then held 10-42 s by `WAIT other` = the stock RSS on the line-huggers q03 / q05 / q07 / q09 (gap to the robot's body at
+// the middle centre >= ~0.55 m at 0.5 m intrusion). A faster car, one that reaches deeper or is predicted into the target lanes keeps
+// today's rule; obstacle_stop / obstacle_cruise / the hard brake still see every object. RIGHT changes are untouched (the lane
+// beyond is the kerb: cars pulling out of parking must stay in the check). Unset = the car.
+// mainlc-27 s4 (2026-12-09), the guards the Fable safety review asked for before the car: the car must have kept its lane for >= 1.0 s
+// (its centre drifting toward the target lane < 0.2 m/s, its heading < 8 deg toward the target lane vs its own lane) and any break puts
+// it back in the target-lane lists for >= 2 s; CAR / TRUCK / BUS only (no motorcycle: it fits beside the robot inside the target lane),
+// length <= 6.5 m; no predicted path = not skipped, and EVERY predicted path with confidence >= 0.3 (plus the most likely one) must keep
+// its centre out of the target lanes; the intrusion is measured against the NEAR bound (the target lane's left bound, not the nearest
+// edge of the lanes' polygon ring), and is at most half the target lane - half the robot - 0.55 m (the robot at the target lane's
+// centre keeps >= 0.55 m from the body).
+namespace
+{
+struct NeroNextLaneSlow
+{
+  double v_max{-1.0};
+  double intrusion{0.5};
+};
+const NeroNextLaneSlow & nero_next_lane_slow()
+{
+  static const NeroNextLaneSlow p = [] {
+    NeroNextLaneSlow r;
+    if (const char * e = std::getenv("NERO_LC_NEXT_LANE_SLOW")) {
+      std::sscanf(e, "%lf,%lf", &r.v_max, &r.intrusion);
+    }
+    return r;
+  }();
+  return p;
+}
+struct NeroNlsHist
+{
+  std::deque<std::pair<double, double>> d;  // (steady s, signed distance of the centre from the near bound, + = away from the target)
+  double first{0.0};
+  double bad_until{0.0};
+  double last{0.0};
+  std::string why;
+};
+std::unordered_map<std::string, NeroNlsHist> & nero_nls_hist()
+{
+  static std::unordered_map<std::string, NeroNlsHist> m;
+  return m;
+}
+}  // namespace
+
+bool nero_next_lane_slow_skip(const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object)
+{
+  const auto & p = nero_next_lane_slow();
+  if (p.v_max <= 0.0 || common_data_ptr->direction != Direction::LEFT) return false;
+  // CAR / TRUCK / BUS only (the most likely class), length <= 6.5 m
+  {
+    using autoware_perception_msgs::msg::ObjectClassification;
+    const uint8_t label = object.classification.label;  // ExtendedPredictedObject keeps the most likely class
+    if (label != ObjectClassification::CAR && label != ObjectClassification::TRUCK && label != ObjectClassification::BUS) {
+      return false;
+    }
+    if (object.shape.dimensions.x > 6.5) return false;
+  }
+  const double v = std::hypot(object.initial_twist.linear.x, object.initial_twist.linear.y);
+  if (v > p.v_max) return false;
+  const auto & lp = *common_data_ptr->lanes_polygon_ptr;
+  if (lp.target.size() < 3) return false;
+  const auto in_target_poly = [&](const lanelet::BasicPoint2d & q) {
+    if (boost::geometry::within(q, lp.target)) return true;
+    return std::any_of(lp.preceding_target.begin(), lp.preceding_target.end(), [&](const auto & pt) {
+      return pt.size() >= 3 && boost::geometry::within(q, pt);
+    });
+  };
+  const lanelet::BasicPoint2d c(object.initial_pose.position.x, object.initial_pose.position.y);
+  if (in_target_poly(c) || (lp.current.size() >= 3 && boost::geometry::within(c, lp.current))) return false;
+  // the lane BEYOND the target lane: the left neighbours (same direction, no shoulder) of the target lanelets and of the lanelets
+  // leading into them, each with the target lanelet it borders; the object's centre must lie in one (not a car behind ego in its own
+  // lane, nor one past the target lanes' end)
+  const auto & lanes = *common_data_ptr->lanes_ptr;
+  std::string key;
+  for (const auto & ll : lanes.target) key += std::to_string(ll.id()) + ",";
+  key += "|";
+  for (const auto & seq : lanes.preceding_target) {
+    for (const auto & ll : seq) key += std::to_string(ll.id()) + ",";
+  }
+  static std::string beyond_key;
+  static std::vector<std::pair<lanelet::ConstLanelet, lanelet::ConstLanelet>> beyond;  // (beyond lanelet, the target lanelet it borders)
+  if (key != beyond_key) {
+    beyond_key = key;
+    beyond.clear();
+    const auto & rh = *common_data_ptr->route_handler_ptr;
+    const auto add = [&](const lanelet::ConstLanelet & ll) {
+      if (const auto l = rh.getLeftLanelet(ll, false, false)) {
+        if (std::none_of(beyond.begin(), beyond.end(), [&](const auto & b) { return b.first.id() == l->id(); })) {
+          beyond.emplace_back(*l, ll);
+        }
+      }
+    };
+    for (const auto & ll : lanes.target) add(ll);
+    for (const auto & seq : lanes.preceding_target) {
+      for (const auto & ll : seq) add(ll);
+    }
+  }
+  const auto bit = std::find_if(beyond.begin(), beyond.end(), [&](const auto & b) {
+    return lanelet::utils::isInLanelet(object.initial_pose, b.first);
+  });
+  if (bit == beyond.end()) return false;
+  // the near bound = the left bound of the target lanelets (the line between the target lane and the lane beyond); a point is measured
+  // against the bound of the target lanelet nearest to it
+  std::vector<std::pair<lanelet::ConstLanelet, lanelet::ConstLineString2d>> tgt;
+  for (const auto & b : beyond) {
+    if (std::none_of(tgt.begin(), tgt.end(), [&](const auto & t) { return t.first.id() == b.second.id(); })) {
+      tgt.emplace_back(b.second, b.second.leftBound2d());
+    }
+  }
+  const auto near_signed = [&](const lanelet::BasicPoint2d & q) {
+    double best = std::numeric_limits<double>::max();
+    double sd = 0.0;
+    for (const auto & t : tgt) {
+      const double dd = boost::geometry::distance(q, t.first.polygon2d().basicPolygon());
+      if (dd < best) {
+        best = dd;
+        sd = lanelet::geometry::signedDistance(t.second, q);  // + = left of the bound = away from the target lane
+      }
+    }
+    return sd;
+  };
+  // the lateral history (kept across cycles per track): >= 1.0 s in the lists' sense of "kept its lane", centre drifting toward the
+  // target < 0.2 m/s, heading < 8 deg toward the target lane; ANY break (drift, heading, a deeper body, a path into the target lanes)
+  // keeps it in the target-lane lists for >= 2 s
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  auto & hm = nero_nls_hist();
+  if (hm.size() > 300) {
+    for (auto it = hm.begin(); it != hm.end();) {
+      it = now - it->second.last > 5.0 ? hm.erase(it) : std::next(it);
+    }
+  }
+  const std::string uid = autoware_utils::to_hex_string(object.uuid);
+  auto & h = hm[uid];
+  if (now - h.last > 1.0) h = NeroNlsHist{};  // a new (or long lost) track
+  if (h.first == 0.0) h.first = now;
+  h.last = now;
+  const double d_now = near_signed(c);
+  if (h.d.empty() || now - h.d.back().first > 0.08) h.d.emplace_back(now, d_now);
+  while (h.d.size() > 2 && now - h.d.front().first > 1.5) h.d.pop_front();
+  double drift = 0.0;  // toward the target lane, m/s
+  for (const auto & smp : h.d) {
+    if (now - smp.first < 0.8) break;
+    drift = (smp.second - d_now) / (now - smp.first);
+  }
+  const double lane_yaw = lanelet::utils::getLaneletAngle(bit->first, object.initial_pose.position);
+  const double rel_yaw = autoware_utils::normalize_radian(tf2::getYaw(object.initial_pose.orientation) - lane_yaw);
+  const double toward_deg = -rel_yaw * 180.0 / M_PI;  // + = heading right, toward the target lane
+  // intrusion into the target lane past the near bound, capped by the room the robot keeps at the target lane's centre
+  double depth = 0.0;
+  for (const auto & q : object.initial_polygon.outer()) {
+    depth = std::max(depth, -near_signed(lanelet::BasicPoint2d(q.x(), q.y())));
+  }
+  const auto & vi = common_data_ptr->bpp_param_ptr->vehicle_info;
+  const double lane_w =
+    lanelet::geometry::distance2d(bit->second.leftBound2d(), bit->second.rightBound2d());  // the bordering target lanelet's width
+  const double intrusion = std::min(p.intrusion, std::max(0.0, 0.5 * lane_w - 0.5 * vi.vehicle_width_m - 0.55));
+  // every predicted path with confidence >= 0.3 (and the most likely one) keeps its centre out of the target lanes; no path = kept
+  bool path_in = object.predicted_paths.empty();
+  {
+    const PredictedPathWithPolygon * best = nullptr;
+    for (const auto & pp : object.predicted_paths) {
+      if (best == nullptr || pp.confidence > best->confidence) best = &pp;
+    }
+    for (const auto & pp : object.predicted_paths) {
+      if (path_in) break;
+      if (&pp != best && pp.confidence < 0.3) continue;
+      for (const auto & ps : pp.path) {
+        if (in_target_poly(lanelet::BasicPoint2d(ps.pose.position.x, ps.pose.position.y))) {
+          path_in = true;
+          break;
+        }
+      }
+    }
+  }
+  if (drift >= 0.2 || toward_deg >= 8.0 || depth > intrusion || path_in) {
+    h.bad_until = now + 2.0;
+    char buf[160];
+    std::snprintf(
+      buf, sizeof(buf), "drift %.2f m/s, heading %.1f deg, into the target lane %.2f m (max %.2f)%s", drift, toward_deg, depth,
+      intrusion, path_in ? (object.predicted_paths.empty() ? ", no predicted path" : ", a predicted path into the target lane") : "");
+    h.why = buf;
+    return false;
+  }
+  if (now - h.first < 1.0 || now < h.bad_until) {
+    return false;
+  }
+  static std::unordered_map<std::string, double> last_log;
+  if (last_log.size() > 500) last_log.clear();
+  const std::string id = uid.substr(0, 6);
+  if (now - last_log[id] > 2.0) {
+    last_log[id] = now;
+    RCLCPP_INFO(
+      get_logger(),
+      "[NERO_LC_NEXT_LANE_SLOW] %s at %.2f m/s in the lane beyond the target lane (into it %.2f m <= %.2f, drift %.2f m/s, heading "
+      "%.1f deg, kept %.1f s, its paths stay out): not a target-lane object",
+      id.c_str(), v, depth, intrusion, drift, toward_deg, now - h.first);
+  }
+  return true;
+}
+
 bool filter_target_lane_objects(
   const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object,
   const double dist_ego_to_current_lanes_center, const bool ahead_of_ego,
@@ -1367,6 +1577,9 @@ bool filter_target_lane_objects(
 {
   using behavior_path_planner::utils::path_safety_checker::filter::is_vehicle;
   using behavior_path_planner::utils::path_safety_checker::filter::velocity_filter;
+  if (nero_next_lane_slow_skip(common_data_ptr, object)) {
+    return false;  // NERO_LC_NEXT_LANE_SLOW: -> others
+  }
   const auto & current_lanes = common_data_ptr->lanes_ptr->current;
   const auto & vehicle_width = common_data_ptr->bpp_param_ptr->vehicle_info.vehicle_width_m;
   const auto & lanes_polygon = *common_data_ptr->lanes_polygon_ptr;

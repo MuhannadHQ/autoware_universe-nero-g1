@@ -646,7 +646,35 @@ struct NeroSightState
   double v_h{0.0};
   std::optional<std::chrono::steady_clock::time_point> ok_since{};  // view long enough since
   std::chrono::steady_clock::time_point lack_last{};                // last cycle with the view short
+  bool blocker_own{false};  // NERO_LC_SIGHT_PEEK: the blocker is ego's own follower (centre in ego's current lanes, behind ego)
 };
+// NERO_LC_SIGHT_PEEK=<inside m> (mainlc-27 S5B, 2026-12-09): NERO_LC_WAIT_STEADY=2 takes no lean while the view behind is short (sim c07
+// hid3 1130-001309: a lean taken at the hug level with a hidden car 31 m back, which passed 0.55 m from the leaning robot), so a robot
+// whose own follower hides the target lane never opens the view: the real-traffic home trip's change 1 before Hussain U-turn 2123447
+// stood 28-29 s at the terminal with the middle lane empty (`view behind 29.7 m < need 50.0 m, hidden by` the chase car 6.8 m back in
+// line), and once standing there is no room left to lean (twin s5d c_stand + WAIT_STEADY=0, mlc77 1209-114729: `hug to 0.93 m (ego at
+// 0.00 m)` for 110 s at the waiting stop). With the switch, while the view is short and the object that ends it is ego's OWN follower
+// (centre inside ego's current lanes, behind ego), the held lean may be taken as a PEEK: to the level that keeps the body <inside> m
+// inside the line (never more than the hug level), under the held lean's own guards (nothing beside / in the blind spot, no car
+// closing behind without a yield, which also gives it back smoothly). By the lidar geometry (top lidar at the robot's centre line, the
+// follower 1.74 m wide in line 6.8 m back) a lean of ~0.6 m opens the middle lane 50-60 m back. The approval still needs the full
+// sight need (no assumed speed is relaxed: the Fable review of NERO_LC_SIGHT_QUEUE, mainlc-26). Once the view is long enough the lean
+// goes to the hug level as before. Unset = the car.
+double nero_sight_peek_inside()
+{
+  static const double v = [] {
+    const char * e = std::getenv("NERO_LC_SIGHT_PEEK");
+    const double x = (e != nullptr && *e != '\0') ? std::atof(e) : -1.0;
+    if (x > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_SIGHT_PEEK] on: behind its own follower the held lean may peek with the body %.2f m inside the line (full sight "
+        "need for approval)", x);
+    }
+    return x;
+  }();
+  return v;
+}
 // NERO_LC_SIGHT_PROBE=<v_ret m/s>,<t_lat s>,<margin m>,<max_over m> (izlanechange 2026-11-23, Ahmed 12:14 "try to change the lane
 // in a way that guarantees the lane is free and its not blind ... it could be a more gradual change"): while the view is short the
 // lean may take the body over the line by e = v_ret * (view / (v_h - v_e) - t_lat) - margin (at most max_over): the robot can get
@@ -1592,10 +1620,12 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       // NERO_LC_WAIT_STEADY=2: the held lean overrides the hug / INCH_CLEAR / sight-lean command above
       bool held_lean = false;
       bool held_taken = false;  // the lean is held now (not given back / not yet taken)
+      double held_gap = inch_signal_gap;  // NERO_LC_SIGHT_PEEK: the body's margin inside the line while peeking
       if (wait_steady == 2) {
         struct HeldLean
         {
           bool taken{false};
+          bool peek{false};     // NERO_LC_SIGHT_PEEK: taken while the view was short (own follower)
           bool carried{false};  // NERO_LC_LEAN_CARRY: taken over from the previous instance at creation
           bool rewait{false};   // NERO_LC_LEAN_CARRY <s>,2: created within <s> s of a wait of the same direction (lean or not)
           std::chrono::steady_clock::time_point last{};
@@ -1659,6 +1689,9 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             now_h - held_dir_last < std::chrono::duration<double>(lean_carry_s)) {
             hl.taken = true;
             hl.carried = true;
+            // NERO_LC_SIGHT_PEEK: a carried lean starts at the peek level; the cycle the new instance sees the lane it goes to the hug
+            // level (a carried peek must not step 0.15 m deeper while the view is still short)
+            hl.peek = nero_sight_peek_inside() > 0.0;
             RCLCPP_INFO(
               logger_, "[NERO_LC_LEAN_CARRY] %s held lean carried into the re-created lane change (held %.2f s ago)%s",
               direction_ == Direction::LEFT ? "L" : "R",
@@ -1845,11 +1878,43 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               ego_lat);
           }
         }
-        if (!hl.taken && !kr_block && !view_short && beside_id.empty() && closing_id.empty() && !nero_busy_lamp_off()) {
+        // NERO_LC_SIGHT_PEEK: the view is short NOW and what ends it is ego's own follower (a fresh verdict)
+        const double peek_inside = nero_sight_peek_inside();
+        const bool peek_ok = peek_inside > 0.0 && sight_on && its != nero_sight_state().end() && its->second.lacking &&
+                             its->second.blocker_own && now_h - its->second.last <= std::chrono::milliseconds(300);
+        const double peek_level = std::min(signal, std::max(0.0, room - 0.5 * vi.vehicle_width_m - peek_inside));
+        if (
+          !hl.taken && !kr_block && (!view_short || peek_ok) && beside_id.empty() && closing_id.empty() &&
+          !nero_busy_lamp_off()) {
           hl.taken = true;
+          hl.peek = view_short;
+          if (hl.peek) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_SIGHT_PEEK] %s peek lean taken to %.2f m (body %.2f m inside the line): view %.1f m < need %.1f m, hidden by "
+              "ego's own follower %s",
+              direction_ == Direction::LEFT ? "L" : "R", peek_level, room - 0.5 * vi.vehicle_width_m - peek_level,
+              its->second.view, its->second.need, its->second.blocker.c_str());
+          } else {
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_WAIT_STEADY] %s lean taken to %.2f m (body %.2f m inside the line), held until the crossing",
+              direction_ == Direction::LEFT ? "L" : "R", signal, room - 0.5 * vi.vehicle_width_m - signal);
+          }
+        }
+        if (hl.taken && hl.peek && !view_short) {
+          hl.peek = false;  // the lane behind is seen: the held lean goes to the hug level
           RCLCPP_INFO(
-            logger_, "[NERO_LC_WAIT_STEADY] %s lean taken to %.2f m (body %.2f m inside the line), held until the crossing",
-            direction_ == Direction::LEFT ? "L" : "R", signal, room - 0.5 * vi.vehicle_width_m - signal);
+            logger_, "[NERO_LC_SIGHT_PEEK] %s the lane behind is seen (view %.1f m): the lean goes to the hug level %.2f m",
+            direction_ == Direction::LEFT ? "L" : "R", its != nero_sight_state().end() ? its->second.view : -1.0, signal);
+        }
+        if (!hl.taken) hl.peek = false;
+        if (hl.taken && hl.peek && nero_lc_debug_every("sight_peek", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_SIGHT_PEEK] %s peek held at %.2f m (ego at %.2f m): view %.1f m < need %.1f m%s%s",
+            direction_ == Direction::LEFT ? "L" : "R", peek_level, ego_lat,
+            its != nero_sight_state().end() ? its->second.view : -1.0, its != nero_sight_state().end() ? its->second.need : -1.0,
+            its != nero_sight_state().end() && !its->second.blocker.empty() ? ", hidden by " : "",
+            its != nero_sight_state().end() ? its->second.blocker.c_str() : "");
         }
         if (kr_lean) {
           auto & ks = nero_kr::state(this);
@@ -1869,7 +1934,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
                        : (!beside_id.empty() ? ("a car beside / in the blind spot: " + beside_id).c_str()
                                              : ("a car closing behind without a yield: " + closing_id).c_str()));
         }
-        cmd = hl.taken ? signal : 0.0;
+        cmd = hl.taken ? (hl.peek ? peek_level : signal) : 0.0;
+        if (hl.taken && hl.peek) held_gap = std::max(inch_signal_gap, peek_inside);
         pulling = false;
         sight_lean = false;
         held_lean = true;
@@ -1958,10 +2024,10 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         for (const auto & b : held_bounds) {
           r = std::min(r, static_cast<double>(boost::geometry::distance(lanelet::BasicPoint2d(q.x, q.y), b)));
         }
-        return std::max(0.0, r - 0.5 * vi.vehicle_width_m - inch_signal_gap);
+        return std::max(0.0, r - 0.5 * vi.vehicle_width_m - held_gap);
       };
       if (held_lean && ego_idx < path.points.size()) {
-        held_room_ego = held_cap(path.points.at(ego_idx).point.pose.position) + 0.5 * vi.vehicle_width_m + inch_signal_gap;
+        held_room_ego = held_cap(path.points.at(ego_idx).point.pose.position) + 0.5 * vi.vehicle_width_m + held_gap;
       }
       NeroRawPrev * own_raw = nullptr;  // NERO_LC_BUSY_OWN: the path as it came, and the own lean ahead
       // only while this change holds a TAKEN lean, or gave one back < 2 s ago: with no lean taken ("lane centre kept") the module writes
@@ -1993,11 +2059,11 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           // (up to the lean level): an earlier module's shift toward the target lane (static_obstacle_avoidance passing a parked object,
           // field 29 Nov 19:37:36 `7963 ... need 1.02`) is followed by the held lean, not by a return (sim S5b 1130-000922: 1.14 -> 0.56 -> 0.92)
           const double cap_i = held_cap(path.points.at(i).point.pose.position);
-          const double room_i = cap_i + 0.5 * vi.vehicle_width_m + inch_signal_gap;
+          const double room_i = cap_i + 0.5 * vi.vehicle_width_m + held_gap;
           const double ref_shift_i = room - room_i;                     // the reference path's own shift toward the target here
           const double ego_total = ego_lat + (room - held_room_ego);    // ego's offset from its lane's line-relative centre
           if (held_taken) {
-            const double keep_i = std::min(std::max(0.0, ego_total), signal) - ref_shift_i;
+            const double keep_i = std::min(std::max(0.0, ego_total), cmd) - ref_shift_i;
             off = std::max(off, keep_i);
           }
           off = std::min(off, std::max(cap_i, std::min(off, ego_lat)));
@@ -3261,8 +3327,10 @@ void NormalLaneChange::updateLaneChangeStatus()
         autoware_utils::Polygon2d poly;
         std::string id;
         double cx, cy, r;
+        bool own{false};  // NERO_LC_SIGHT_PEEK: ego's own follower
       };
       std::vector<Occ> occ;
+      const auto & sight_cur = common_data_ptr_->lanes_ptr->current;
       double covered_from = -1e9;  // ego-frame x of the nearest seen target-lane car behind ego (its front)
       for (const auto & o : planner_data_->dynamic_object->objects) {
         const auto & op = o.kinematics.initial_pose_with_covariance.pose;
@@ -3273,9 +3341,13 @@ void NormalLaneChange::updateLaneChangeStatus()
           continue;
         }
         if (o.shape.dimensions.z < 0.9) continue;
+        const bool own_f = nero_sight_peek_inside() > 0.0 && ox < 0.0 &&
+                           std::any_of(sight_cur.begin(), sight_cur.end(), [&](const auto & ll) {
+                             return lanelet::utils::isInLanelet(op, ll);
+                           });
         occ.push_back(
           {autoware_utils::to_polygon2d(op, o.shape), autoware_utils::to_hex_string(o.object_id).substr(0, 8), op.position.x,
-           op.position.y, 0.5 * std::hypot(o.shape.dimensions.x, o.shape.dimensions.y)});
+           op.position.y, 0.5 * std::hypot(o.shape.dimensions.x, o.shape.dimensions.y), own_f});
       }
       // lidars in base_link: top (0.43, 0) and the change side's (0.65, +-0.13)
       std::array<std::pair<double, double>, 2> lidars{
@@ -3317,10 +3389,12 @@ void NormalLaneChange::updateLaneChangeStatus()
       std::sort(smp.begin(), smp.end(), [](const auto & a, const auto & b) { return a.ex > b.ex; });
       double view = 60.0;
       std::string blocker;
+      bool blocker_own = false;
       for (const auto & q : smp) {
         if (q.ex < covered_from) break;  // behind a seen target-lane car: covered
         bool seen = false;
         std::string by;
+        bool by_own = false;
         for (size_t si = 0; si < S.size(); ++si) {
           const auto & s = S[si];
           // the side Airy never sees its 4 lowest channels: beyond ~30 m back the target lane is the top lidar's alone
@@ -3340,6 +3414,7 @@ void NormalLaneChange::updateLaneChangeStatus()
               if (boost::geometry::intersects(ray, oc.poly)) {
                 blocked = true;
                 by = oc.id;
+                by_own = oc.own;
                 break;
               }
             }
@@ -3353,6 +3428,7 @@ void NormalLaneChange::updateLaneChangeStatus()
         if (!seen) {
           view = std::max(0.0, -q.ex - vi.rear_overhang_m);
           blocker = by;
+          blocker_own = by_own;
           break;
         }
       }
@@ -3360,6 +3436,7 @@ void NormalLaneChange::updateLaneChangeStatus()
       ss.need = need;
       ss.v_h = v_h;
       ss.blocker = blocker;
+      ss.blocker_own = blocker_own;
       ss.lacking = view < need;
       nero_sight_hold = ss.lacking;
       // release hysteresis: after a short view the lane must stay seen 1.2 s before a change is approved. A car first seen this
@@ -10527,6 +10604,9 @@ bool NormalLaneChange::nero_queue_eval() const
     for (const auto & o : objs) {
       if (o.dist_from_ego < -40.0 || o.dist_from_ego > 30.0) continue;
       if (!utils::path_safety_checker::filter::is_vehicle(o.classification) || !in_target(o)) continue;
+      // NERO_LC_NEXT_LANE_SLOW: a slow car of the lane beyond (a line-hugger of the U-turn queue) is neither L nor F (twin s5d
+      // c_stand on s2 1209-113424: the left-lane hugger q03, 0.37 m over the line, was F `closing` for 10 s)
+      if (utils::lane_change::nero_next_lane_slow_skip(common_data_ptr_, o)) continue;
       cars.push_back(&o);
     }
   };

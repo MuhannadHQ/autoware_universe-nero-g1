@@ -411,6 +411,10 @@ bool has_overtaking_turn_lane_object(
  *
  * @return true if the object is classified as either leading or trailing, false otherwise.
  */
+// NERO_LC_NEXT_LANE_SLOW (mainlc-26): true = a slow vehicle of the lane beyond the target lane that is not a target-lane object
+// (utils.cpp). Unset switch = always false.
+bool nero_next_lane_slow_skip(const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object);
+
 bool filter_target_lane_objects(
   const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object,
   const double dist_ego_to_current_lanes_center, const bool ahead_of_ego,
