@@ -206,6 +206,44 @@ std::shared_ptr<NeroMapWarmUp> nero_map_warm_up(
 // <lead m> (4th, default 0): a straight the reverse starts with before its arc (the stop moves that much further past):
 // the MPC takes curvature from points 1.5 m either side, cut short at a trajectory's start, so a reverse that starts ON
 // its arc over-rotates (9 deg in the sim); with a lead straight the smoothing is even on both ends of the arc.
+// NERO_PARK_SPOT_OFFLANE=1 (nero, izpark-2 2026-12-11): a position inside a registered parking spot (a parking_space
+// linestring tagged nero_spot=<name>, added by tools/parking/add_parking_spot.py) counts as OFF the lanes, even where a
+// lanelet covers it. The car's lanelets e72 (12-09) widened the street at the Izdihar home spot to 6.9 m: lane 2185223 now
+// covers the spot pose (its edge 0.54 m behind base_link; e40 had it 1.75 m in front), so upstream took "in the spot"
+// and "goal = the spot" for lane positions: no PARKING scenario, no park and no pull-out. Only registered spots count;
+// nothing else changes. Unset = upstream.
+bool nero_park_spot_offlane_on()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_PARK_SPOT_OFFLANE");
+    return v && *v && std::string(v) != "0";
+  }();
+  return on;
+}
+bool nero_in_registered_spot(const lanelet::LaneletMapConstPtr & map, const double x, const double y)
+{
+  if (!nero_park_spot_offlane_on() || !map) return false;
+  static std::mutex mtx;
+  static const lanelet::LaneletMap * cached = nullptr;
+  static std::vector<lanelet::BasicPolygon2d> spots;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (cached != map.get()) {
+    cached = map.get();
+    spots.clear();
+    for (const auto & ls : lanelet::utils::query::getAllParkingSpaces(map)) {
+      if (!ls.hasAttribute("nero_spot")) continue;
+      lanelet::ConstPolygon3d poly;
+      if (!lanelet::utils::lineStringWithWidthToPolygon(ls, &poly)) continue;
+      spots.push_back(lanelet::utils::to2D(poly).basicPolygon());
+    }
+  }
+  const lanelet::BasicPoint2d p(x, y);
+  for (const auto & s : spots) {
+    if (boost::geometry::distance(s, p) < 1e-6) return true;
+  }
+  return false;
+}
+
 struct NeroParkPast
 {
   double r = 0.0, straight = 2.0, side = 0.8, lead = 0.0;
@@ -238,7 +276,11 @@ std::optional<LaneletRoute> nero_park_past_route(
   const double R = nero_park_past_r();
   if (R <= 0.0 || route.segments.empty() || !rh.getLaneletMapPtr()) return std::nullopt;
   const auto & goal = route.goal_pose;
-  if (!rh.getRoadLaneletsAtPose(goal).empty()) return std::nullopt;  // a lane goal
+  if (
+    !rh.getRoadLaneletsAtPose(goal).empty() &&
+    !nero_in_registered_spot(rh.getLaneletMapPtr(), goal.position.x, goal.position.y)) {
+    return std::nullopt;  // a lane goal (NERO_PARK_SPOT_OFFLANE: a registered spot is not one)
+  }
   const auto map = rh.getLaneletMapPtr();
   if (!map) return std::nullopt;
   const lanelet::BasicPoint2d g(goal.position.x, goal.position.y);

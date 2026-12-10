@@ -52,6 +52,7 @@
 #include <cstring>
 #include <iomanip>  // NERO_MISSION_DEADEND_START
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -1006,6 +1007,44 @@ bool DefaultPlanner::is_goal_valid(
 
 namespace
 {
+// NERO_PARK_SPOT_OFFLANE=1 (nero, izpark-2 2026-12-11): a position inside a registered parking spot (a parking_space
+// linestring tagged nero_spot=<name>, added by tools/parking/add_parking_spot.py) counts as OFF the lanes, even where a
+// lanelet covers it. The car's lanelets e72 (12-09) widened the street at the Izdihar home spot to 6.9 m: lane 2185223 now
+// covers the spot pose (its edge 0.54 m behind base_link; e40 had it 1.75 m in front), so upstream took "in the spot"
+// and "goal = the spot" for lane positions: no PARKING scenario, no park and no pull-out. Only registered spots count;
+// nothing else changes. Unset = upstream.
+bool nero_park_spot_offlane_on()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_PARK_SPOT_OFFLANE");
+    return v && *v && std::string(v) != "0";
+  }();
+  return on;
+}
+bool nero_in_registered_spot(const lanelet::LaneletMapConstPtr & map, const double x, const double y)
+{
+  if (!nero_park_spot_offlane_on() || !map) return false;
+  static std::mutex mtx;
+  static const lanelet::LaneletMap * cached = nullptr;
+  static std::vector<lanelet::BasicPolygon2d> spots;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (cached != map.get()) {
+    cached = map.get();
+    spots.clear();
+    for (const auto & ls : lanelet::utils::query::getAllParkingSpaces(map)) {
+      if (!ls.hasAttribute("nero_spot")) continue;
+      lanelet::ConstPolygon3d poly;
+      if (!lanelet::utils::lineStringWithWidthToPolygon(ls, &poly)) continue;
+      spots.push_back(lanelet::utils::to2D(poly).basicPolygon());
+    }
+  }
+  const lanelet::BasicPoint2d p(x, y);
+  for (const auto & s : spots) {
+    if (boost::geometry::distance(s, p) < 1e-6) return true;
+  }
+  return false;
+}
+
 // NERO_MISSION_PARKING_START_M=<m> (nero): a robot that starts inside a parking lot and on no road lanelet (parked
 // in its spot) may leave onto every road lanelet within <m> metres of the closest one: the route is planned from the
 // pose on each one's centre line (its driving direction) and the shortest route wins. Upstream takes only the closest
@@ -1029,7 +1068,13 @@ bool nero_plan_from_parking_lot(
   lanelet::ConstLanelets * path)
 {
   const auto margin = nero_parking_start_margin();
-  if (!margin || !route_handler.getRoadLaneletsAtPose(start).empty()) return false;
+  if (!margin) return false;
+  // NERO_PARK_SPOT_OFFLANE: a start in a registered parking spot counts as off the lanes
+  if (
+    !route_handler.getRoadLaneletsAtPose(start).empty() &&
+    !nero_in_registered_spot(route_handler.getLaneletMapPtr(), start.position.x, start.position.y)) {
+    return false;
+  }
   const auto map = route_handler.getLaneletMapPtr();
   const auto start_pt = lanelet::utils::conversion::toLaneletPoint(start.position);
   if (!is_in_parking_lot(lanelet::utils::query::getAllParkingLots(map), start_pt)) return false;
@@ -1330,7 +1375,13 @@ bool nero_plan_to_parking_goal(
   lanelet::ConstLanelets * path)
 {
   const auto margin = nero_park_approach_margin();
-  if (!margin || !route_handler.getRoadLaneletsAtPose(goal).empty()) return false;
+  if (!margin) return false;
+  // NERO_PARK_SPOT_OFFLANE: a goal in a registered parking spot counts as off the lanes
+  if (
+    !route_handler.getRoadLaneletsAtPose(goal).empty() &&
+    !nero_in_registered_spot(route_handler.getLaneletMapPtr(), goal.position.x, goal.position.y)) {
+    return false;
+  }
   const auto map = route_handler.getLaneletMapPtr();
   const lanelet::BasicPoint2d p(goal.position.x, goal.position.y);
   std::optional<lanelet::BasicPolygon2d> lot;

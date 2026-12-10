@@ -16,6 +16,7 @@
 
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
+#include <autoware_lanelet2_extension/utility/utilities.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 
 #include <lanelet2_core/geometry/BoundingBox.h>
@@ -33,6 +34,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,10 +58,57 @@ std::shared_ptr<lanelet::ConstPolygon3d> findNearestParkinglot(
   }
 }
 
+// NERO_PARK_SPOT_OFFLANE=1 (nero, izpark-2 2026-12-11): a position inside a registered parking spot (a parking_space
+// linestring tagged nero_spot=<name>, added by tools/parking/add_parking_spot.py) counts as OFF the lanes, even where a
+// lanelet covers it. The car's lanelets e72 (12-09) widened the street at the Izdihar home spot to 6.9 m: lane 2185223 now
+// covers the spot pose (its edge 0.54 m behind base_link; e40 had it 1.75 m in front), so upstream took "in the spot"
+// and "goal = the spot" for lane positions: no PARKING scenario, no park and no pull-out. Only registered spots count;
+// nothing else changes. Unset = upstream.
+bool nero_park_spot_offlane_on()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_PARK_SPOT_OFFLANE");
+    return v && *v && std::string(v) != "0";
+  }();
+  return on;
+}
+bool nero_in_registered_spot(const lanelet::LaneletMapConstPtr & map, const double x, const double y)
+{
+  if (!nero_park_spot_offlane_on() || !map) return false;
+  static std::mutex mtx;
+  static const lanelet::LaneletMap * cached = nullptr;
+  static std::vector<lanelet::BasicPolygon2d> spots;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (cached != map.get()) {
+    cached = map.get();
+    spots.clear();
+    for (const auto & ls : lanelet::utils::query::getAllParkingSpaces(map)) {
+      if (!ls.hasAttribute("nero_spot")) continue;
+      lanelet::ConstPolygon3d poly;
+      if (!lanelet::utils::lineStringWithWidthToPolygon(ls, &poly)) continue;
+      spots.push_back(lanelet::utils::to2D(poly).basicPolygon());
+    }
+  }
+  const lanelet::BasicPoint2d p(x, y);
+  for (const auto & s : spots) {
+    if (boost::geometry::distance(s, p) < 1e-6) return true;
+  }
+  return false;
+}
+
 bool isInLane(
   const std::shared_ptr<lanelet::LaneletMap> & lanelet_map_ptr,
   const geometry_msgs::msg::Point & current_pos)
 {
+  // NERO_PARK_SPOT_OFFLANE: a registered parking spot is not a lane position (parking in / pulling out of it)
+  if (nero_in_registered_spot(lanelet_map_ptr, current_pos.x, current_pos.y)) {
+    static rclcpp::Clock log_clock(RCL_STEADY_TIME);  // the throttle macro keeps a reference: never a temporary
+    RCLCPP_INFO_THROTTLE(
+      rclcpp::get_logger("scenario_selector"), log_clock, 5000,
+      "[NERO_PARK_SPOT_OFFLANE] (%.2f, %.2f) is in a registered parking spot: not a lane position", current_pos.x,
+      current_pos.y);
+    return false;
+  }
   const lanelet::BasicPoint2d search_point(current_pos.x, current_pos.y);
 
   std::vector<std::pair<double, lanelet::Lanelet>> nearest_lanelets =
