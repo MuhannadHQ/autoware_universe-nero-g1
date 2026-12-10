@@ -1074,6 +1074,41 @@ std::string & nero_preapprove_why()
   static thread_local std::string w;
   return w;
 }
+// NERO_LC_SHORT_WINDOW_VMIN=<v m/s> (mainlc-48, 2026-12-11, MAINLC group D = field P64 12-03 14:57:41): see update_transient_data.
+double nero_short_window_vmin()
+{
+  static const double v = [] {
+    const char * e = std::getenv("NERO_LC_SHORT_WINDOW_VMIN");
+    return e != nullptr ? std::atof(e) : -1.0;
+  }();
+  return v;
+}
+struct NeroSlowWindow
+{
+  bool on{false};
+  int dir{0};
+  double end_x{0.0};
+  double end_y{0.0};
+  double log_t{0.0};
+  double last_t{-1.0e9};  // steady time it was last applied: a latch not applied for 5 s has expired (see below)
+};
+// one latch per direction for all module instances (a scene module is created per change: the 2nd change of the window is a new one)
+NeroSlowWindow & nero_slow_window(const int dir)
+{
+  static NeroSlowWindow w[2];
+  return w[dir > 0 ? 1 : 0];
+}
+// the slow copy per stock parameter object (one per lane change manager), and back
+std::unordered_map<const void *, std::shared_ptr<LaneChangeParameters>> & nero_slow_of_stock()
+{
+  static std::unordered_map<const void *, std::shared_ptr<LaneChangeParameters>> m;
+  return m;
+}
+std::unordered_map<const void *, std::shared_ptr<LaneChangeParameters>> & nero_stock_of_slow()
+{
+  static std::unordered_map<const void *, std::shared_ptr<LaneChangeParameters>> m;
+  return m;
+}
 }  // namespace
 
 void NormalLaneChange::update_transient_data(const bool is_approved)
@@ -1084,6 +1119,111 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
     !common_data_ptr_ || !common_data_ptr_->is_data_available() ||
     !common_data_ptr_->is_lanes_available()) {
     return;
+  }
+
+  // NERO_LC_SHORT_WINDOW_VMIN=<v m/s> (mainlc-48, 2026-12-11, MAINLC group D = field P64 12-03 14:57:41, Ahmed took over at the
+  // turn-in). Right turn in 2128072 -> Hussain W, whose right / middle lanes dead-end 27.5 m on: two left changes are due in a
+  // 24.7 m window (target lane start -> end of ego's lanes), then U-turn 2123447 from the left lane only (Ahmed 12-09). At the
+  // stock min_lane_changing_velocity (2.0 m/s) one change is 9.4 m (4.7 s: lateral jerk 1.0 / accel 1.0 for 3.2 m) + the 2 m
+  // finish judge, so the two need >= 23 m; NERO_LC_SHORT_WINDOW's shortest buffer is 25.0 m: the terminal start lay 0.17 m before
+  // the target lane began, every prepare length was skipped, 0 candidates, the robot stood at the turn exit for good (sim mlc128
+  // 1210-234656). Trimming buffers cannot fix it: what is left (< 2 m) is less than one step of the 2.0 m path grid that the
+  // prepare segment's end snaps to (mlc129: finish judge 1.5 = need 24.0, still 0 candidates). A change's duration is set by the
+  // lateral jerk / accel, its LENGTH by the speed: with <v> (1.4: 6.6 m per change, the same 4.7 s, curvature ~0.42 1/m) the two
+  // need ~19 m. So where two or more changes are due in a window that cannot hold them at the stock speed (the same test as
+  // NERO_LC_GIVEUP_NOFIT, SHORT_WINDOW's buffer included) but can at <v>, this module plans with min_lane_changing_velocity = <v>
+  // (lengths, terminal, waiting stop, candidates, the give-up's fit test). Latched per direction while ego's lanes end within 5 m
+  // of the window's end (the 2nd change runs in a new module instance from the next lane), or while this change is approved.
+  // Every other parameter and every safety check is unchanged. Unset = the car.
+  if (nero_short_window_vmin() > 0.0) {
+    const auto stock_it = nero_stock_of_slow().find(lane_change_parameters_.get());
+    const bool was_slow = stock_it != nero_stock_of_slow().end();
+    const std::shared_ptr<LaneChangeParameters> stock = was_slow ? stock_it->second : lane_change_parameters_;
+    lane_change_parameters_ = stock;
+    common_data_ptr_->lc_param_ptr = stock;
+    const double v_slow = nero_short_window_vmin();
+    const int dir = direction_ == Direction::LEFT ? 1 : -1;
+    auto & latch = nero_slow_window(dir);
+    const auto & cur = get_current_lanes();
+    bool want = false;
+    if (
+      common_data_ptr_->lc_type == LaneChangeModuleType::NORMAL && !cur.empty() &&
+      !common_data_ptr_->lanes_ptr->target.empty() && v_slow < stock->trajectory.min_lane_changing_velocity &&
+      cur.back().centerline2d().size() >= 2) {
+      const auto end = cur.back().centerline2d().back();
+      const double d_end = std::hypot(end.x() - latch.end_x, end.y() - latch.end_y);
+      double window = 0.0;
+      double need = 0.0;
+      size_t n = 0;
+      std::string why;
+      // expiry: after the window (the U-turn) this direction's module has no lanes and returns before this block, so the latch
+      // is not released there; a later visit (e.g. two left changes along Hussain W toward the same U-turn, a long window, the
+      // middle lane ending at the latched point) must not inherit it
+      const double now_s = rclcpp::Clock(RCL_STEADY_TIME).now().seconds();
+      if (latch.on && now_s - latch.last_t > 5.0) {
+        latch.on = false;
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_SHORT_WINDOW_VMIN] %s latch expired (not applied for %.0f s): stock min lane changing velocity again",
+          dir > 0 ? "L" : "R", now_s - latch.last_t);
+      }
+      if (latch.on && (d_end < 5.0 || (is_approved && was_slow))) {
+        want = true;
+        why = is_approved && d_end >= 5.0 ? "approved under it" : "latched";
+      } else if (calculation::nero_changes_cannot_fit(common_data_ptr_, cur, window, need, n)) {
+        auto & slow = nero_slow_of_stock()[stock.get()];
+        if (!slow) {
+          slow = std::make_shared<LaneChangeParameters>(*stock);
+          nero_stock_of_slow()[slow.get()] = stock;
+        }
+        *slow = *stock;
+        slow->trajectory.min_lane_changing_velocity = v_slow;
+        common_data_ptr_->lc_param_ptr = slow;
+        double w2 = 0.0;
+        double need2 = 0.0;
+        size_t n2 = 0;
+        const bool cannot2 = calculation::nero_changes_cannot_fit(common_data_ptr_, cur, w2, need2, n2);
+        common_data_ptr_->lc_param_ptr = stock;
+        if (!cannot2) {
+          want = true;
+          char b[200];
+          std::snprintf(
+            b, sizeof(b), "%zu changes in a %.1f m window: need %.1f m at %.1f m/s, %.1f m at %.1f m/s", n, window, need,
+            stock->trajectory.min_lane_changing_velocity, need2, v_slow);
+          why = b;
+        }
+      }
+      if (want) {
+        latch.on = true;
+        latch.last_t = now_s;
+        latch.dir = dir;
+        latch.end_x = end.x();
+        latch.end_y = end.y();
+        const double now = rclcpp::Clock(RCL_STEADY_TIME).now().seconds();
+        if (now - latch.log_t > 1.0) {
+          latch.log_t = now;
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_SHORT_WINDOW_VMIN] %s lane %ld (end %.1f m off the window's): min lane changing velocity %.1f "
+            "-> %.1f m/s (%s)", dir > 0 ? "L" : "R", cur.back().id(), d_end, stock->trajectory.min_lane_changing_velocity,
+            v_slow, why.c_str());
+        }
+      } else if (latch.on && d_end >= 5.0) {
+        latch.on = false;
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_SHORT_WINDOW_VMIN] %s lane %ld ends %.1f m off the window's end: stock min lane changing velocity again",
+          dir > 0 ? "L" : "R", cur.back().id(), d_end);
+      }
+    }
+    if (want) {
+      auto & slow = nero_slow_of_stock()[stock.get()];
+      if (!slow) {
+        slow = std::make_shared<LaneChangeParameters>(*stock);
+        nero_stock_of_slow()[slow.get()] = stock;
+      }
+      *slow = *stock;  // live parameter updates land in the stock object
+      slow->trajectory.min_lane_changing_velocity = v_slow;
+      lane_change_parameters_ = slow;
+      common_data_ptr_->lc_param_ptr = slow;
+    }
   }
 
   auto & transient_data = common_data_ptr_->transient_data;
