@@ -45,6 +45,10 @@ namespace autoware::behavior_path_planner::nero_kr
 // it no longer can (struct Fit below), instead of being held into the stock "near regulatory element" cancel, which dropped it at
 // once (the gentle-cancel survey's "Dd": run 1209-203504, lean 0.81 m, path jump 0.76-0.91 m, command -3.09 m/s2). NERO_LC_KR_UTURN
 // switches the same test on inside its window.
+// 13th field <view hold s> (mainlc-38 KRVIEW-1210; unset / 0 = the car): a lean that is OUT, and its waiting change, are given back
+// for a rear view (meter) block only once that block has lasted this long (run 1210-151312: ONE cycle of 24.0 m between 32.0 m
+// readings gave the held lean back after a U-turn, the crossing then no longer fitted before the junction). A new lean, the request
+// and the crossing (nero_kr_hold_approval) still read the gate every cycle: a short dip delays the crossing, it never starts one.
 // NERO_LC_REAR_METER="<free max>,<occupied min>,<max grid age s>,<range m>,<cell m>,<edge m>,<markers 0|1>" (meter internals;
 // unset = the defaults below).
 struct Param
@@ -57,6 +61,7 @@ struct Param
   double steady_s{1.0};
   double req_margin{2.0};
   int fit{0};
+  double view_hold_s{0.0};  // 13th field (KRVIEW-1210)
   int free_max{5};
   int occ_min{65};
   double max_age{0.4};

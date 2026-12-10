@@ -225,6 +225,9 @@ public:
   // waits until the drift was held <lean s> at the line) and the waiting change's cancel once a given-back drift is back. Non-virtual.
   bool nero_kr_instance() const;
   std::string nero_kr_gate_why() const;
+  // KRVIEW-1210 (NERO_LC_KEEP_RIGHT_GATE 13th field): the gate's verdict for a lean that is out: "" while a rear view (meter) block is
+  // younger than <view hold s> (lean_out false or the field unset: the verdict itself)
+  std::string nero_kr_gate_why_lean(bool lean_out) const;
   bool nero_kr_hold_approval() const;
   bool nero_kr_cancel_ready() const;
   // KRUTURN-1209 (NERO_LC_KR_UTURN, utils/nero_kr.hpp): the window after a U-turn. nero_kru_tick: once per cycle, is the robot in a

@@ -56,10 +56,13 @@ const Param & param()
       int src = 0;
       double margin = r.margin, v_min = r.v_min, lean = r.lean_s, gap = r.gap_s, steady = r.steady_s, rq = r.req_margin;
       int fit = 0;  // KRUTURN ku4: the 12th field (unset = 0 = the car)
+      double vh = 0.0;  // KRVIEW-1210: the 13th field (unset = 0 = the car)
       const int n = std::sscanf(
-        e, "%lf,%lf,%lf,%lf,%d,%lf,%lf,%lf,%lf,%lf,%lf,%d", &a, &b, &c, &d, &src, &margin, &v_min, &lean, &gap, &steady, &rq, &fit);
+        e, "%lf,%lf,%lf,%lf,%d,%lf,%lf,%lf,%lf,%lf,%lf,%d,%lf", &a, &b, &c, &d, &src, &margin, &v_min, &lean, &gap, &steady, &rq, &fit,
+        &vh);
       if (n >= 5 && (src == 1 || src == 2)) {
         r.fit = (n >= 12 && src == 1 && fit > 0) ? 1 : 0;
+        r.view_hold_s = (n >= 13 && src == 1) ? std::clamp(vh, 0.0, 2.0) : 0.0;
         r.src = src;
         r.margin = std::max(0.0, margin);
         r.v_min = std::max(0.0, v_min);
@@ -89,6 +92,14 @@ const Param & param()
         rclcpp::get_logger("lane_change"),
         "[NERO_LC_KEEP_RIGHT_GATE] junction fit on (12th field): the drift is taken only while it can still become a crossing before "
         "the next junction / crosswalk / traffic light, and given back by its ramp (lamp off, then cancelled) when it no longer can");
+    }
+    if (r.view_hold_s > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_KEEP_RIGHT_GATE] view hold on (13th field, kv2): a lean that is out is given back for a rear view (meter) block "
+        "only once the meter blocked %.1f s in one episode (summed; an episode ends after the gate's steady time %.1f s of passes); "
+        "a new lean and the request read the gate every cycle; the crossing waits for the gate and for the steady time after a block",
+        r.view_hold_s, r.steady_s);
     }
     return r;
   }();

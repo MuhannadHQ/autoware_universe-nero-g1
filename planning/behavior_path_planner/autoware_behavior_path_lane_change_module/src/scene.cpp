@@ -1794,7 +1794,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           ks.kr = true;
           // this cycle's verdict refuses / releases the lean; the latch (returning) is set by nero_kr_cancel_ready, which only a
           // requested (candidate) instance is asked (this block also runs for the idle instance the manager keeps)
-          const auto gw = nero_kr_gate_why();
+          // KRVIEW-1210 (13th field): a lean that is out is not given back for a rear view (meter) block younger than <view hold s>
+          const auto gw = nero_kr_gate_why_lean(hl.taken);
           kr_block = ks.returning || !gw.empty();
           // KRUTURN-1209 (R3): in a lamp-first wait the lean is STARTED only after the full gate passed <steady s> (no junction
           // before the lean and the crossing, no slower car coming up; after a given-back lean also the request margin): the request
@@ -5598,6 +5599,28 @@ bool NormalLaneChange::nero_keep_right_discretionary() const
   return common_data_ptr_->transient_data.dist_to_terminal_end > g.min_end;
 }
 
+namespace
+{
+// KRVIEW-1210 (NERO_LC_KEEP_RIGHT_GATE 13th field <view hold s>): per instance, one rear view (meter) block EPISODE (odometry clock):
+// it starts at a cycle the meter rule alone holds the gate (since; < 0: no episode), sums the time the meter blocked (blocked: a
+// meter that flickers adds up, kv2), and ends only once the gate has passed <steady s> in a row (pass_since: the first pass after
+// the last block) or another rule holds the gate; seen = the last cycle recorded; logged: 0 none, 1 holding, 2 over
+struct NeroKrViewBlock
+{
+  double since{-1.0};
+  double last{-1.0};
+  double blocked{0.0};
+  double pass_since{-1.0};
+  double seen{-1.0};
+  int logged{0};
+};
+std::unordered_map<const void *, NeroKrViewBlock> & nero_kr_view_blocks()
+{
+  static std::unordered_map<const void *, NeroKrViewBlock> m;
+  return m;
+}
+}  // namespace
+
 bool NormalLaneChange::nero_keep_right_gate_blocks() const
 {
   return !nero_kr_gate_why().empty();
@@ -5748,6 +5771,7 @@ std::string NormalLaneChange::nero_kr_gate_why() const
   const bool kru_on = nero_kr::kru_param().on && kp.src == 1;
   const bool kru_w = kru_on && nero_kr::kru_open(now_o);
   int kru_kind = 0;
+  bool meter_rule = false;  // KRVIEW-1210: this cycle's hold is the rear view (meter) rule's
   // rule (a), see below: the first slower / standing car ahead in the target lane that holds the change
   const auto slower_ahead = [&](double & d_lead, double & v_lead) {
     const auto & lead = filtered_objects_.target_lane_leading;
@@ -5856,6 +5880,7 @@ std::string NormalLaneChange::nero_kr_gate_why() const
     // robot reliably tracks cars behind in the next lane only within ~17-25 m: keepright 29 Nov, seerange 12-01).
     const double view = kp.src == 1 ? mr.view : 40.0;
     if (view < need) {
+      meter_rule = kp.src == 1;
       block(
         kp.src == 1 ? "rear view (meter) m < S_crit m for an unseen car" : "rear view m < S_crit m for an unseen car", view,
         need);
@@ -5865,6 +5890,7 @@ std::string NormalLaneChange::nero_kr_gate_why() const
     // KRUTURN-1209 <slow>: below the minimum speed only with the request margin to spare (slow = more view needed: S_crit grows by
     // itself, 43.7 m at 2 m/s; the margin on top replaces the floor)
     if (kru_w && v_e < kp.v_min && view < need + kp.req_margin) {
+      meter_rule = true;
       block("below the keep-right minimum speed the rear view (meter) m < S_crit + the request margin m", view, need + kp.req_margin);
       if (passing_seen()) kru_kind = 4;
       return;
@@ -5983,11 +6009,81 @@ std::string NormalLaneChange::nero_kr_gate_why() const
     ks.view = kp.src == 1 ? mr.view : 40.0;
     ks.need = need_log;
   }
+  {
+    // KRVIEW-1210 (kv2): the rear view (meter) block episode of this instance: blocked time summed, ended by <steady s> of passes
+    auto & vb = nero_kr_view_blocks()[this];
+    if (vb.since >= 0.0 && (vb.seen < 0.0 || now_o < vb.seen || now_o - vb.seen > 1.0)) {
+      vb = NeroKrViewBlock{};  // not recorded for > 1 s (or the clock went back): a stale episode
+    }
+    const double dt = (vb.seen >= 0.0 && now_o > vb.seen) ? std::min(now_o - vb.seen, 0.2) : 0.1;
+    if (meter_rule && !why.empty()) {
+      if (vb.since < 0.0) {
+        vb = NeroKrViewBlock{};
+        vb.since = now_o;
+      } else {
+        vb.blocked += dt;
+      }
+      vb.last = now_o;
+      vb.pass_since = -1.0;
+    } else if (vb.since >= 0.0) {
+      if (why.empty() && vb.pass_since < 0.0) {
+        vb.pass_since = now_o;
+      }
+      if (!why.empty() || now_o - vb.pass_since >= nero_kr::param().steady_s) {
+        if (vb.logged == 1) {
+          const std::string end_why = why.empty() ? std::string("the gate passed its steady time, the lean stayed out")
+                                                  : "another rule holds the gate (" + why + "), no view hold for it";
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_KEEP_RIGHT_GATE] view hold: the rear view (meter) block episode ended after %.1f s (%.1f s blocked): %s",
+            vb.last - vb.since + 0.1, vb.blocked + 0.1, end_why.c_str());
+        }
+        vb = NeroKrViewBlock{};
+      }
+    }
+    vb.seen = now_o;
+  }
   auto & c = cache[this];
   c.sec = odom_stamp.sec;
   c.nsec = odom_stamp.nanosec;
   c.why = why;
   return why;
+}
+
+std::string NormalLaneChange::nero_kr_gate_why_lean(const bool lean_out) const
+{
+  const auto why = nero_kr_gate_why();
+  const double hold_s = nero_kr::param().view_hold_s;
+  if (why.empty() || hold_s <= 0.0 || !lean_out) {
+    return why;
+  }
+  auto & m = nero_kr_view_blocks();
+  const auto it = m.find(this);
+  if (it == m.end() || it->second.since < 0.0) {
+    return why;  // not the rear view (meter) rule alone: at once, as before
+  }
+  auto & vb = it->second;
+  const double age = vb.blocked;  // kv2: the blocked time summed over the episode (a flickering meter adds up)
+  if (age + 1e-3 >= hold_s) {  // kv3: 1 ms tolerance, the summed odometry steps (~0.0999 s) otherwise give back one cycle late
+    if (vb.logged == 1) {
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_KEEP_RIGHT_GATE] view hold over: the rear view (meter) blocked %.1f s >= %.1f s in this episode (%.1f s long), the "
+        "lean is given back",
+        age, hold_s, vb.last - vb.since);
+    }
+    vb.logged = 2;
+    return why;
+  }
+  if (vb.logged == 0) {
+    RCLCPP_INFO(
+      logger_,
+      "[NERO_LC_KEEP_RIGHT_GATE] view hold: the lean stays out through a rear view (meter) block (%s) for up to %.1f s; the "
+      "crossing waits for the gate",
+      why.c_str(), hold_s);
+    vb.logged = 1;
+  }
+  return "";
 }
 
 bool NormalLaneChange::nero_kr_hold_approval() const
@@ -6001,8 +6097,22 @@ bool NormalLaneChange::nero_kr_hold_approval() const
   const bool lean_active = now - ks.last < std::chrono::milliseconds(300);  // the held lean ran this cycle
   std::string hold;
   char b[200];
+  // KRVIEW-1210 (kv2): after a rear view (meter) block episode the crossing waits until the gate has passed <steady s> in a row again
+  // (a fresh look behind: what the block hid is tracked again), the same steady time a new lean needs; only with the 13th field set
+  const NeroKrViewBlock * vbs = nullptr;
+  if (nero_kr::param().view_hold_s > 0.0) {
+    const auto vit = nero_kr_view_blocks().find(this);
+    if (vit != nero_kr_view_blocks().end() && vit->second.since >= 0.0 && vit->second.pass_since >= 0.0) {
+      vbs = &vit->second;
+    }
+  }
   if (!why.empty()) {
     hold = "gate: " + why;
+  } else if (vbs) {
+    std::snprintf(
+      b, sizeof(b), "view hold: the rear view (meter) has passed %.1f s of %.1f s since the block", vbs->seen - vbs->pass_since,
+      nero_kr::param().steady_s);
+    hold = b;
   } else if (ks.returning) {
     hold = "the drift is being given back";
   } else if (lean_active && !ks.taken) {
@@ -6049,7 +6159,8 @@ bool NormalLaneChange::nero_kr_cancel_ready() const
   auto & ks = nero_kr::state(this);
   const auto now = std::chrono::steady_clock::now();
   const bool lean_active = now - ks.last < std::chrono::milliseconds(300);
-  const auto why = nero_kr_gate_why();
+  // KRVIEW-1210 (13th field): a waiting change whose lean is out does not end for a rear view (meter) block younger than <view hold s>
+  const auto why = nero_kr_gate_why_lean(lean_active && ks.taken);
   // KRUTURN-1209 (R2): a lamp-first request stands while the verdict is a waiting kind (rear view, speed, a seen car behind): lamp on,
   // lane centre, judged again next cycle.
   // ku4 (kruturn/DESIGN.md section 9): THE one place a standing wait ends, as one ordered sequence: (1) the reason is latched
