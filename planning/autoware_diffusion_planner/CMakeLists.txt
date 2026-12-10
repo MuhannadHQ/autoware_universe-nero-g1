@@ -135,11 +135,11 @@ if(TRT_AVAIL AND CUDA_AVAIL)
     endif()
   endif()
 
-  autoware_agnocast_wrapper_register_node(autoware_diffusion_planner_component
+  # backport 0.44.2: autoware_agnocast_wrapper does not exist there; plain rclcpp component
+  rclcpp_components_register_node(autoware_diffusion_planner_component
     PLUGIN "autoware::diffusion_planner::DiffusionPlanner"
     EXECUTABLE autoware_diffusion_planner_node
-    ROS2_EXECUTOR SingleThreadedExecutor
-    AGNOCAST_EXECUTOR CallbackIsolatedAgnocastExecutor
+    EXECUTOR SingleThreadedExecutor
   )
 
   if(BUILD_TESTING)

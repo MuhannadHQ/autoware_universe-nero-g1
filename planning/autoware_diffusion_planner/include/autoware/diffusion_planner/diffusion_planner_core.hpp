@@ -30,7 +30,6 @@
 #include <autoware/vehicle_info_utils/vehicle_info.hpp>
 #include <rclcpp/time.hpp>
 
-#include <autoware_internal_planning_msgs/msg/candidate_trajectories.hpp>
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 #include <autoware_perception_msgs/msg/tracked_objects.hpp>
 #include <autoware_perception_msgs/msg/traffic_light_group.hpp>
@@ -57,7 +56,6 @@ namespace autoware::diffusion_planner
 
 using autoware::diffusion_planner::AgentData;
 using autoware::vehicle_info_utils::VehicleInfo;
-using autoware_internal_planning_msgs::msg::CandidateTrajectories;
 using autoware_perception_msgs::msg::PredictedObjects;
 using autoware_perception_msgs::msg::TrackedObjects;
 using autoware_planning_msgs::msg::LaneletRoute;
@@ -93,7 +91,6 @@ struct VehicleSpec
 struct PlannerOutput
 {
   Trajectory trajectory;
-  CandidateTrajectories candidate_trajectories;
   PredictedObjects predicted_objects;
   TurnIndicatorsCommand turn_indicators_command;
   Float32MultiArray denoising_steps;

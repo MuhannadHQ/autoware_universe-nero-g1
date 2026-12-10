@@ -30,8 +30,6 @@
 #include "autoware/diffusion_planner/inference/onnxruntime_inference.hpp"
 #endif
 
-#include <autoware_internal_planning_msgs/msg/candidate_trajectory.hpp>
-#include <autoware_internal_planning_msgs/msg/generator_info.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -666,21 +664,9 @@ PlannerOutput DiffusionPlannerCore::create_planner_output(
       output.turn_indicators_command = turn_indicators_command;
     }
 
-    autoware_internal_planning_msgs::msg::CandidateTrajectory candidate_trajectory;
-    candidate_trajectory.header = trajectory.header;
-    candidate_trajectory.generator_id = generator_uuid;
-    candidate_trajectory.points = trajectory.points;
-    candidate_trajectory.turn_indicators_command = turn_indicators_command;
-
-    std_msgs::msg::String generator_name_msg;
-    generator_name_msg.data = std::string("DiffusionPlanner_batch_") + std::to_string(i);
-
-    autoware_internal_planning_msgs::msg::GeneratorInfo generator_info;
-    generator_info.generator_id = generator_uuid;
-    generator_info.generator_name = generator_name_msg;
-
-    output.candidate_trajectories.candidate_trajectories.push_back(candidate_trajectory);
-    output.candidate_trajectories.generator_info.push_back(generator_info);
+    // backport 0.44.2: CandidateTrajectories (autoware_internal_msgs > 1.10.0) dropped; only batch 0
+    // goes out, on ~/output/trajectory and the turn indicator topic.
+    (void)generator_uuid;
   }
 
   // PredictedObjects
