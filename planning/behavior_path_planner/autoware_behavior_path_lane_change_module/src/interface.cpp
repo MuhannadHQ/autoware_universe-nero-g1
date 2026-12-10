@@ -493,7 +493,14 @@ bool LaneChangeInterface::canTransitSuccessState()
     return true;
   }
 
-  if (module_type_->hasFinishedLaneChange()) {
+  // KRUTURN ku4 (run 1209-222837 30.34 s): a waiting lamp-first request has not finished a lane change. Stock's test reads the
+  // chosen path's end, and a waiting change with no valid path (in the junction after the U-turn) has none: with the robot shifted
+  // 1.4 m toward the target lane by static avoidance it read "finished" (RTC: "cannot transit from WAITING_FOR_EXECUTION to
+  // SUCCEEDED"), the wait was reset and a second lamp-first request followed 3 s later (a blinking lamp). Unset: false, stock.
+  const auto * nlc_kru_wait = dynamic_cast<const NormalLaneChange *>(module_type_.get());
+  const bool nero_kru_wait = isWaitingApproval() && nlc_kru_wait != nullptr && nlc_kru_wait->nero_kru_waiting();
+
+  if (!nero_kru_wait && module_type_->hasFinishedLaneChange()) {
     if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get())) {
       nlc->nero_note_finished();  // streamjoin: NERO_LC_SIGNALLED_PREPARE (the next change in this direction continues it)
     }
@@ -606,7 +613,14 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
 
   if (isWaitingApproval()) {
     if (module_type_->is_near_regulatory_element()) {
-      return {LaneChangeStates::Cancel, "CloseToRegElement"};
+      // KRUTURN-1209 (NERO_LC_KR_UTURN): a lamp-first keep-right request after a U-turn waits through the junction with its lamp on
+      // (the crossing is held there: NormalLaneChange::nero_kr_hold_approval; stock ends every candidate before the junction)
+      // ku4: also while a keep-right change under the junction test still has its lean out (nero_kr_cancel_ready below gives it
+      // back by its ramp first and cancels then: no drop of a held lean at once). Unset: false, the stock cancel.
+      const auto * nlc_kru = dynamic_cast<const NormalLaneChange *>(module_type_.get());
+      if (nlc_kru == nullptr || !nlc_kru->nero_kr_reg_cancel_waits()) {
+        return {LaneChangeStates::Cancel, "CloseToRegElement"};
+      }
     }
     // NERO_LC_GIVEUP: the held route change near the lane end is given up (ego carries on, the route is planned again)
     if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get()); nlc != nullptr && nlc->nero_lc_giveup()) {

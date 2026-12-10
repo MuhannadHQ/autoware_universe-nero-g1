@@ -55,9 +55,11 @@ const Param & param()
       double a, b, c, d;
       int src = 0;
       double margin = r.margin, v_min = r.v_min, lean = r.lean_s, gap = r.gap_s, steady = r.steady_s, rq = r.req_margin;
+      int fit = 0;  // KRUTURN ku4: the 12th field (unset = 0 = the car)
       const int n = std::sscanf(
-        e, "%lf,%lf,%lf,%lf,%d,%lf,%lf,%lf,%lf,%lf,%lf", &a, &b, &c, &d, &src, &margin, &v_min, &lean, &gap, &steady, &rq);
+        e, "%lf,%lf,%lf,%lf,%d,%lf,%lf,%lf,%lf,%lf,%lf,%d", &a, &b, &c, &d, &src, &margin, &v_min, &lean, &gap, &steady, &rq, &fit);
       if (n >= 5 && (src == 1 || src == 2)) {
+        r.fit = (n >= 12 && src == 1 && fit > 0) ? 1 : 0;
         r.src = src;
         r.margin = std::max(0.0, margin);
         r.v_min = std::max(0.0, v_min);
@@ -81,6 +83,12 @@ const Param & param()
         "edge %.2f m, markers %d",
         r.src == 1 ? "1 (the meter)" : "2 (meter logged only, the gate keeps 40 m)", r.margin, r.v_min, r.lean_s, r.gap_s,
         r.steady_s, r.req_margin, r.free_max, r.occ_min, r.max_age, r.range, r.cell, r.edge, r.markers);
+    }
+    if (r.fit > 0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_KEEP_RIGHT_GATE] junction fit on (12th field): the drift is taken only while it can still become a crossing before "
+        "the next junction / crosswalk / traffic light, and given back by its ramp (lamp off, then cancelled) when it no longer can");
     }
     return r;
   }();
@@ -443,6 +451,56 @@ void note_end()
 State & state(const void * inst)
 {
   static std::unordered_map<const void *, State> m;
+  return m[inst];
+}
+
+const KruParam & kru_param()
+{
+  static const KruParam p = [] {
+    KruParam r;
+    if (const char * e = std::getenv("NERO_LC_KR_UTURN"); e != nullptr && *e != '\0') {
+      int on = 0, slow = 1, far = 1;
+      double win = r.win_s, wait = r.wait_s, fit = r.fit_s;
+      std::sscanf(e, "%d,%lf,%lf,%d,%lf,%d", &on, &win, &wait, &slow, &fit, &far);
+      r.on = on > 0 && param().src == 1;
+      r.win_s = std::clamp(win, 0.0, 600.0);
+      r.wait_s = std::clamp(wait, 0.0, r.win_s);
+      r.slow = slow > 0;
+      r.fit_s = std::clamp(fit, -2.0, 10.0);
+      r.far = far > 0;
+      if (on > 0) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_KR_UTURN] %s: for %.0f s after a U-turn the keep-right change is requested lamp first (lane centre kept, the lean "
+          "after the gate passed %.1f s, the crossing on the gate every cycle), a wait ends after %.0f s; below %.1f m/s the gate %s; "
+          "ku5: a lean only while lean + crossing + %.1f s fit before the next junction, a wait ends in order (the lean back by its "
+          "ramp, then the lamp off), %.0f s end a wait only on an unseen-view hold (not on a seen car that is passing), one lamp-first "
+          "request per exit, a car behind the start of the target lanes %s",
+          r.on ? "on" : "OFF (needs NERO_LC_KEEP_RIGHT_GATE field 5 = 1, the meter)", r.win_s, param().steady_s, r.wait_s,
+          param().v_min, r.slow ? "passes only with the rear view >= S_crit + the request margin" : "holds as before", r.fit_s,
+          r.wait_s, r.far ? "is placed where it is (far 1)" : "reads at that start as on the car (far 0)");
+      }
+    }
+    return r;
+  }();
+  return p;
+}
+
+Kru & kru()
+{
+  static Kru k;
+  return k;
+}
+
+bool kru_open(const double now)
+{
+  const auto & k = kru();
+  return kru_param().on && k.t_exit >= 0.0 && now >= k.t_exit && now - k.t_exit <= kru_param().win_s;
+}
+
+KruInst & kru_inst(const void * inst)
+{
+  static std::unordered_map<const void *, KruInst> m;
   return m[inst];
 }
 

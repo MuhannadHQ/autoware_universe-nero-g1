@@ -1647,8 +1647,10 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         const int dir_i = direction_ == Direction::LEFT ? 0 : 1;
         const auto held_dir_last = nero_lean_held_last(dir_i);
         const auto wait_dir_last = nero_wait_last(dir_i);
+        bool hl_new = false;  // KRUTURN-1209 (ku3)
         if (now_h - hl.last > std::chrono::milliseconds(500)) {  // a new wait (module re-created / paused)
           hl = HeldLean{};
+          hl_new = true;
           // NERO_LC_LEAN_CARRY <s>,2: a re-creation of a wait of the same direction (lean or not)
           hl.rewait = lean_carry_wait && wait_dir_last.time_since_epoch().count() != 0 &&
                       now_h - wait_dir_last < std::chrono::duration<double>(lean_carry_s);
@@ -1673,6 +1675,30 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         const bool view_short =
           sight_on && (its == nero_sight_state().end() || its->second.lacking ||
                        now_h - its->second.last > std::chrono::milliseconds(300) || now_h - its->second.lack_last < std::chrono::seconds(2));
+        // KRUTURN ku5 (NERO_LC_KR_UTURN 6th field <far>, kruturn/DESIGN.md section 9; run 1209-222528 33.19 s): a lanelet arc
+        // coordinate clamps at the start of the target lanes, and after a junction those start at the junction's end, a few metres
+        // behind the robot: every listed car farther back read as standing at that start (a 40 km/h car 52 m behind, at the map's
+        // edge two lanes over, read 8 m behind: "closing ... within 3 s of ego", the lean of 31.29 s given back). In the window a
+        // car at that start is placed where the module's own distance along the robot's lanes has it. Unset / <far> 0: the arc
+        // coordinate as it is.
+        const bool kru_far = kr_lean && nero_kr::kru_param().on && nero_kr::kru_param().far && (nero_kru_waiting() || nero_kru_pending());
+        const auto arc_tgt = [&](const auto & obj) {
+          double so = lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).length;
+          if (kru_far && so < 0.5) {
+            const double so_far = s_ego_t + obj.dist_from_ego;
+            static auto last_log = std::chrono::steady_clock::time_point{};
+            if (so_far < so - 5.0 && now_h - last_log > std::chrono::seconds(1)) {
+              last_log = now_h;
+              RCLCPP_INFO(
+                logger_,
+                "[NERO_LC_KR_UTURN] far: %s is %.1f m behind the robot along its lanes, behind the start of the target lanes (%.1f m "
+                "behind the robot, where the arc coordinate has it): the held lean's beside / closing rules take %.1f m",
+                autoware_utils::to_hex_string(obj.uuid).substr(0, 8).c_str(), -obj.dist_from_ego, s_ego_t - so, -obj.dist_from_ego);
+            }
+            so = std::min(so, so_far);
+          }
+          return so;
+        };
         std::string beside_id;
         const double near_rear = s_ego_t - vi.rear_overhang_m - 8.0;
         // ahead too: a car up to 8 m ahead of the nose is (or soon is) beside a leaning robot (sim stress alongside 1129-231430: a slow
@@ -1680,7 +1706,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         const double near_front = s_ego_t + vi.max_longitudinal_offset_m + 8.0;
         const auto check_beside = [&](const auto & objs) {
           for (const auto & obj : objs) {
-            const double so = lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).length;
+            const double so = arc_tgt(obj);
             if (so + 0.5 * obj.shape.dimensions.x > near_rear && so - 0.5 * obj.shape.dimensions.x < near_front) {
               beside_id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
               return;
@@ -1696,6 +1722,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // from the leaning robot; the car's build: 1.32 m); not re-taken for 2 s
         std::string closing_id;
         bool closing_near = false;
+        const bool hl_taken_in = hl.taken;  // KRUTURN-1209 (ku3): the lean as this cycle found it
         for (const auto & obj : filtered_objects_.target_lane_trailing) {
           const double v = std::max(0.0, obj.initial_twist.linear.x);
           if (v < 1.0) continue;
@@ -1706,7 +1733,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           }
           const double v_rel = v - std::max(0.0, common_data_ptr_->get_ego_speed());
           if (v_rel < 0.3) continue;  // not closing: yielding or slower
-          const double so = lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).length;
+          const double so = arc_tgt(obj);
           const double gap = s_ego_t - vi.rear_overhang_m - (so + 0.5 * obj.shape.dimensions.x);
           // NERO_LC_BUSY_CLEAR 2nd field: in the busy extension's early part the window is <s> s (nero_busy_window_s)
           if (gap < v * std::max(3.0, nero_busy_window_s(this)) + 5.0) closing_id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
@@ -1723,6 +1750,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // keepright-3: the keep-right drift follows the rear view gate cycle by cycle (a block latches the give-back until the
         // waiting change is cancelled: nero_kr_cancel_ready)
         bool kr_block = false;
+        bool kru_wait = false;  // KRUTURN-1209: a lamp-first wait (lamp on, the lean after the gate's steady time)
+        bool kru_junction = false;  // ku4: the lean waits for the junction ahead (log)
         if (kr_lean) {
           auto & ks = nero_kr::state(this);
           if (now_h - ks.last > std::chrono::milliseconds(500)) {
@@ -1734,12 +1763,86 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           // requested (candidate) instance is asked (this block also runs for the idle instance the manager keeps)
           const auto gw = nero_kr_gate_why();
           kr_block = ks.returning || !gw.empty();
+          // KRUTURN-1209 (R3): in a lamp-first wait the lean is STARTED only after the full gate passed <steady s> (no junction
+          // before the lean and the crossing, no slower car coming up; after a given-back lean also the request margin): the request
+          // itself did not wait for that. A taken lean is kept / given back by this cycle's verdict as before; the lamp stays on.
+          // ku2: the same for the whole open window (nero_kru_pending), so the idle instance the manager keeps cannot hold a lean
+          // "taken" on a bare pass (ku1: it did, and the lamp-first request then leaned in its first cycle, junction or not).
+          const bool kru_stand = nero_kru_waiting();
+          kru_wait = kru_stand || nero_kru_pending();
+          // ku3: a re-created instance that goes on with a standing wait outputs its waiting path (the lamp) from its first (IDLE)
+          // cycle, as NERO_LC_LEAN_CARRY <s>,2 does for any re-created wait (needs NERO_LC_LEAN_CARRY's 2nd field >= 1: the car)
+          if (kru_stand && hl_new) hl.rewait = true;
+          if (kru_wait && !hl.taken) {
+            const auto & ki = nero_kr::kru_inst(this);
+            const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+            const double now_o = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+            // ku3: after a given-back lean of this wait (the gate's or the closing car's) the next one needs the gate passing
+            // <lean s> without a break, or the request margin now (ku1 / ku2: the margin only, set by the gate's give-back alone:
+            // with a 34 m view at 5.6 m/s, 32.0 < 30.6 + 2, one passing car ended the change for this U-turn)
+            const auto & kpa = nero_kr::param();
+            const bool again = nero_kr::kru().gave_back && ks.view < ks.need + kpa.req_margin;
+            // ku5: no wait stands and the next request comes with the lean (Kru::late): not before that request's own time (the idle
+            // instance the manager keeps logged "lean taken" 2 s before the request and its lamp)
+            const bool late_idle = !kru_stand && nero_kr::kru().late;
+            const double steady_need = (again || late_idle) ? std::max(kpa.steady_s, kpa.lean_s) : kpa.steady_s;
+            if (!(ki.last == now_o && ki.pass_since >= 0.0 && now_o - ki.pass_since >= steady_need)) kr_block = true;
+            // ku4: and no junction before the lean and the crossing, this cycle (keepright-4's reg_soon; the junction test below)
+            if (ks.reg_soon_d >= 0.0) kr_block = true;
+          }
+          // the wait's given-back lean (ku3) is the gate's or the closing car's, not the junction's / the wait's end (below)
+          if (kru_stand && hl_taken_in && (kr_block || !hl.taken)) nero_kr::kru().gave_back = true;
+          // ku4 (kruturn/DESIGN.md section 9; run 1209-221526: the 2nd lean taken 47 m before a junction, no candidate from 26 m,
+          // held on, dropped at once at 15.9 m: path jump 0.82 m, command -2.28): the junction test. A lean is started only while
+          // lean + crossing + <fit s> still fit before the next regulatory element (ks.fit_ok, this cycle's, nero_kr_gate_why), and
+          // a held lean is given back by its ramp the first cycle the rest of the lean + the shortest change the search can build
+          // + 0.5 s no longer fit. Unset (12th gate field 0, NERO_LC_KR_UTURN off): fit_on false.
+          const bool fit_on = nero_kr_fit_on();
+          std::string fit_why;
+          if (fit_on && !kr_block && hl.taken) {
+            const double keep_s = std::min(0.5, nero_kr::kru_param().fit_s);
+            const auto fit = nero_kr_fit(keep_s, false);
+            if (!fit.ok) {
+              char fb[200];
+              std::snprintf(
+                fb, sizeof(fb),
+                "no crossing can be built before the junction %.1f m ahead any more (lean %.1f + crossing %.1f + %.1f s = %.1f m)",
+                fit.to_reg, fit.lean, fit.cross, keep_s, fit.need);
+              fit_why = fb;
+              kr_block = true;
+            }
+          } else if (fit_on && !kr_block && !hl.taken && !ks.fit_ok) {
+            kr_block = true;  // no lean that cannot become a crossing before the junction (ks.fit_ok: this cycle's, nero_kr_gate_why)
+            kru_junction = true;
+          }
+          // kept while that lean is out (nero_kr_cancel_ready latches it: a returning drift). ku5: not past the robot's return to
+          // the lane centre (ku4 kept it until the next lean, also in the idle instance the manager keeps, whose lean the robot
+          // never drove: its later request was cancelled for it at once). Never set when the junction test is off.
+          if (!fit_why.empty()) {
+            ks.fit_why = fit_why;
+          } else if (!ks.fit_why.empty() && ego_lat < 0.1) {
+            ks.fit_why.clear();
+          }
+          // ku4: a wait that is ending (nero_kr_cancel_ready latched why) gives its lean back by the ramp, the lamp stays on
+          const bool kru_end = kru_stand && !nero_kr::kru().end_why.empty();
+          if (kru_end) kr_block = true;
+          // ku2: a lean is not carried into a junction. A standing lamp-first request is not cancelled near a regulatory element
+          // (interface.cpp), so its held lean is given back there (the held lean's own ramp, the lamp stays on); it does not count
+          // as the wait's given-back lean (that is the gate's). ku4: the junction test gives it back earlier; this stays behind it.
+          const bool kru_reg = kru_stand && hl.taken && !kr_block && is_near_regulatory_element();
+          if (kru_reg) kr_block = true;
           if (kr_block && hl.taken) {
             hl.taken = false;
             hl.carried = false;
             RCLCPP_INFO(
               logger_, "[NERO_LC_KEEP_RIGHT_GATE] R drift given back: %s; robot %.2f m toward the line",
-              gw.empty() ? "the change is being cancelled" : gw.c_str(), ego_lat);
+              !gw.empty() ? gw.c_str()
+                          : (!fit_why.empty()
+                               ? fit_why.c_str()
+                               : (kru_end ? ("KR_UTURN: the wait ends (" + nero_kr::kru().end_why + ")").c_str()
+                                          : (kru_reg ? "KR_UTURN: a junction / crosswalk / traffic light within the prepare length"
+                                                     : "the change is being cancelled"))),
+              ego_lat);
           }
         }
         if (!hl.taken && !kr_block && !view_short && beside_id.empty() && closing_id.empty() && !nero_busy_lamp_off()) {
@@ -1751,6 +1854,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         if (kr_lean) {
           auto & ks = nero_kr::state(this);
           if (hl.taken && !ks.taken) ks.taken_since = now_h;
+          if (hl.taken && !ks.fit_why.empty()) ks.fit_why.clear();  // ku4 (never set when the junction test is off)
           ks.taken = hl.taken;
           ks.ego_lat = ego_lat;
           ks.signal = signal;
@@ -1759,7 +1863,9 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         if (!hl.taken && nero_lc_debug_every("held_lean_wait", 1000)) {
           RCLCPP_INFO(
             logger_, "[NERO_LC_WAIT_STEADY] %s lane centre kept: %s", direction_ == Direction::LEFT ? "L" : "R",
-            kr_block ? "the keep-right drift is given back" : view_short ? "the lane behind is not seen far enough"
+            kr_block ? (kru_junction ? "the lean + the crossing do not fit before the junction ahead"
+                                     : kru_wait ? "KR_UTURN lamp first: the lean waits for the gate" : "the keep-right drift is given back")
+                     : view_short ? "the lane behind is not seen far enough"
                        : (!beside_id.empty() ? ("a car beside / in the blind spot: " + beside_id).c_str()
                                              : ("a car closing behind without a yield: " + closing_id).c_str()));
         }
@@ -4730,6 +4836,8 @@ bool NormalLaneChange::isLaneChangeRequired()
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
 
+  nero_kru_tick();  // NERO_LC_KR_UTURN: the U-turn window (nothing when unset)
+
   if (
     !common_data_ptr_ || !common_data_ptr_->is_data_available() ||
     !common_data_ptr_->is_lanes_available()) {
@@ -4767,7 +4875,13 @@ bool NormalLaneChange::isLaneChangeRequired()
     return false;
   }
 
-  if (is_near_regulatory_element()) {
+  // KRUTURN-1209 (NERO_LC_KR_UTURN, kruturn/DESIGN.md R1): in the window after a U-turn the keep-right change is requested lamp first:
+  // not held by the junction ahead (stock "near regulatory element", keepright-4's reg_soon), the rear view, the minimum speed or the
+  // request margin. Those hold the lean and the crossing instead (the held lean's block, nero_kr_hold_approval; stock ends every
+  // candidate path before the next regulatory element). Rule (a) and the time between two changes still refuse the request.
+  const bool nero_kru_first = nero_kru_lamp_first();
+
+  if (!nero_kru_first && is_near_regulatory_element()) {
     RCLCPP_DEBUG(logger_, "Ego is close to regulatory element, don't run LC module");
     nero_req_log("no: near regulatory element");
     return false;
@@ -4784,14 +4898,17 @@ bool NormalLaneChange::isLaneChangeRequired()
     };
     static std::unordered_map<const NormalLaneChange *, Streak> streaks;
     const bool blocks = nero_keep_right_gate_blocks();
-    if (nero_kr_instance()) {
+    if (nero_kru_first) {
+      // lamp first: the wait is judged cycle by cycle in nero_kr_cancel_ready / the held lean / nero_kr_hold_approval
+    } else if (nero_kr_instance()) {
       auto & st = streaks[this];
       const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
       const double now = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
       // keepright-4 (field 11 <request margin m>): only a pass with the view <request margin> beyond S_crit counts for the streak
       const auto & ks = nero_kr::state(this);
       const bool spare = ks.view >= ks.need + nero_kr::param().req_margin;
-      const bool good = !blocks && spare && !ks.lead_soon && ks.reg_soon_d < 0.0;
+      // ku4 (junction test; ks.fit_ok is true when it is off): not requested when the drift could not become a crossing before the junction
+      const bool good = !blocks && spare && !ks.lead_soon && ks.reg_soon_d < 0.0 && ks.fit_ok;
       if (!good || st.last < 0.0 || now - st.last > 0.3 || now < st.last) {
         st.pass_since = good ? now : -1.0;
       } else if (st.pass_since < 0.0) {
@@ -4814,6 +4931,11 @@ bool NormalLaneChange::isLaneChangeRequired()
               "[NERO_LC_KEEP_RIGHT_GATE] gate passes, but a slower car %.1f m ahead in the target lane would hold the crossing: "
               "keep-right change not requested",
               ks.lead_soon_d);
+          } else if (!ks.fit_ok) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_KEEP_RIGHT_GATE] gate passes, but the drift + the crossing do not fit before the next junction / crosswalk "
+              "(junction test): keep-right change not requested");
           } else if (!good) {
             RCLCPP_INFO(
               logger_,
@@ -4832,7 +4954,7 @@ bool NormalLaneChange::isLaneChangeRequired()
     } else if (auto it = streaks.find(this); it != streaks.end()) {
       it->second = Streak{};
     }
-    if (blocks) {
+    if (blocks && !nero_kru_first) {
       nero_req_log("no: keep-right gate");
       return false;
     }
@@ -5541,6 +5663,33 @@ std::string NormalLaneChange::nero_kr_gate_why() const
   const double v_phantom = (limit_kmh + 30.0) / 3.6;
   const double need = nero_scrit(v_e, v_phantom);
   need_log = need;
+  // KRUTURN-1209 (NERO_LC_KR_UTURN): in the window after a U-turn the "no lamp" reasons (the time between two changes, rule (a)) are
+  // judged before the speed, the verdict's kind is kept (1 = a waiting kind: the lamp stays on, 2 / 3 = no lamp) and below the
+  // minimum speed the gate may pass with the rear view >= S_crit + the request margin (<slow>). Unset: kru_on false, nothing changes.
+  nero_kru_tick();
+  const double now_o = static_cast<double>(odom_stamp.sec) + 1e-9 * static_cast<double>(odom_stamp.nanosec);
+  const bool kru_on = nero_kr::kru_param().on && kp.src == 1;
+  const bool kru_w = kru_on && nero_kr::kru_open(now_o);
+  int kru_kind = 0;
+  // rule (a), see below: the first slower / standing car ahead in the target lane that holds the change
+  const auto slower_ahead = [&](double & d_lead, double & v_lead) {
+    const auto & lead = filtered_objects_.target_lane_leading;
+    for (const auto * set : {&lead.moving, &lead.stopped, &lead.stopped_at_bound}) {
+      for (const auto & o : *set) {
+        const double v = speed(o);
+        if (v >= v_max - g.lead_dv) {
+          continue;
+        }
+        const bool reach = v >= 0.5 && o.dist_from_ego / std::max(v_max - v, 0.1) < g.lead_t;
+        if (o.dist_from_ego < g.lead_m || reach) {
+          d_lead = o.dist_from_ego;
+          v_lead = v;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   // keepright-4: rule (a) as it will stand at the crossing (run 1208-092419: a drift held 3 s next to the line was given back when
   // a standing car in the target lane came within lead_m 50.0 m): the request (not the drift) also holds for a slower car that
   // would trigger rule (a) after the request streak + the held drift + 2 s of ramp at today's closing speed
@@ -5581,29 +5730,49 @@ std::string NormalLaneChange::nero_kr_gate_why() const
   [&] {
     // keepright-3 (src 1): (c) no keep-right change below <v_min> (KEEPRIGHT_DESIGN: slow forward is harmful, the closing speed of
     // the unseen car rises: 0 m/s needs 53 m, 4.5 m/s 34 m); (e) <gap s> between two changes
-    if (kp.src == 1 && v_e < kp.v_min) {
+    if (kp.src == 1 && v_e < kp.v_min && !kru_w) {
       block("speed below the keep-right minimum: m/s", v_e, kp.v_min);
+      kru_kind = 1;
       return;
     }
     if (kp.src == 1 && nero_kr::since_last_end() < kp.gap_s) {
       block("a lane change ended s ago, minimum s", nero_kr::since_last_end(), kp.gap_s);
+      kru_kind = 2;
       return;
     }
     // (a) a slower or standing car ahead in the target lane: stay left and pass it first (a standing one within lead_m, a
     // moving one also when ego at its maximum would reach it within lead_t: merging behind it means following it)
-    const auto & lead = filtered_objects_.target_lane_leading;
-    for (const auto * set : {&lead.moving, &lead.stopped, &lead.stopped_at_bound}) {
-      for (const auto & o : *set) {
-        const double v = speed(o);
-        if (v >= v_max - g.lead_dv) {
-          continue;
-        }
-        const bool reach = v >= 0.5 && o.dist_from_ego / std::max(v_max - v, 0.1) < g.lead_t;
-        if (o.dist_from_ego < g.lead_m || reach) {
-          block("slower car ahead in the target lane: m / m/s", o.dist_from_ego, v);
-          return;
-        }
+    {
+      double d_lead = 0.0, v_lead = 0.0;
+      if (slower_ahead(d_lead, v_lead)) {
+        block("slower car ahead in the target lane: m / m/s", d_lead, v_lead);
+        kru_kind = 3;
+        return;
       }
+    }
+    kru_kind = 1;  // every hold from here on is a waiting kind (set back to 0 when the gate passes)
+    // ku5 (read only when NERO_LC_KR_UTURN is on; run 1209-222528 26.2 s, 1209-221526 36.3-38.5 s): a tracked car behind in the
+    // target lane hides the lane behind it ("shadow of ..."), so while it passes the verdict is the rear view's, not the seen-car
+    // rule's. Kind 4 = a seen car behind in the target lane (not the robot's own follower) is closing inside its S_crit: it is
+    // passing, the hold goes with it (a follower's shadow, an untracked return, the lidar's reach stay kind 1).
+    const auto passing_seen = [&]() {
+      if (!kru_on) return false;
+      const double rear_o = common_data_ptr_->bpp_param_ptr->vehicle_info.rear_overhang_m;
+      const auto & cur = common_data_ptr_->lanes_ptr->current;
+      for (const auto & o : filtered_objects_.target_lane_trailing) {
+        const double v = speed(o);
+        if (v < v_e + 0.3) continue;  // not closing
+        if (-o.dist_from_ego - rear_o - 0.5 * o.shape.dimensions.x >= nero_scrit(v_e, v)) continue;
+        if (std::any_of(cur.begin(), cur.end(), [&](const auto & ll) { return lanelet::utils::isInLanelet(o.initial_pose, ll); })) {
+          continue;  // the robot's own follower
+        }
+        return true;
+      }
+      return false;
+    };
+    if (kru_w && v_e < kp.v_min && !nero_kr::kru_param().slow) {
+      block("speed below the keep-right minimum: m/s", v_e, kp.v_min);
+      return;
     }
     // (b) never merge blind: the rear view of the target lane must cover S_crit for an unseen car at the limit + 30 km/h.
     // Source 0 / 2: 40 m (the 10-19/20 rule; a car following ego was taken not to shorten it). Source 1: the meter's view (the
@@ -5613,6 +5782,14 @@ std::string NormalLaneChange::nero_kr_gate_why() const
       block(
         kp.src == 1 ? "rear view (meter) m < S_crit m for an unseen car" : "rear view m < S_crit m for an unseen car", view,
         need);
+      if (passing_seen()) kru_kind = 4;
+      return;
+    }
+    // KRUTURN-1209 <slow>: below the minimum speed only with the request margin to spare (slow = more view needed: S_crit grows by
+    // itself, 43.7 m at 2 m/s; the margin on top replaces the floor)
+    if (kru_w && v_e < kp.v_min && view < need + kp.req_margin) {
+      block("below the keep-right minimum speed the rear view (meter) m < S_crit + the request margin m", view, need + kp.req_margin);
+      if (passing_seen()) kru_kind = 4;
       return;
     }
     // every seen car behind in the target lane needs S_crit
@@ -5621,10 +5798,90 @@ std::string NormalLaneChange::nero_kr_gate_why() const
       const double gap = -o.dist_from_ego - rear - 0.5 * o.shape.dimensions.x;
       if (gap < nero_scrit(v_e, speed(o))) {
         block("car behind in the target lane: gap m < S_crit m", gap, nero_scrit(v_e, speed(o)));
+        if (passing_seen()) kru_kind = 4;  // ku4 / ku5: a seen car that is passing (read only when NERO_LC_KR_UTURN is on)
         return;
       }
     }
+    kru_kind = 0;
   }();
+  // ku4 (kruturn/DESIGN.md section 9): the junction test of the lean + crossing, this cycle (off: fit.ok stays true, nothing reads it)
+  // ku5: of a NEW lean (as_new). State::fit_ok is read where a lean or a request starts; the idle instance the manager keeps can
+  // hold a lean "taken" that the robot never drove, and the shorter rest of a taken lean let a request start 4.3 m too late.
+  nero_kr::Fit fit;
+  if (kp.src == 1 && nero_kr_fit_on()) fit = nero_kr_fit(nero_kr::kru_param().fit_s, true);
+  nero_kr::state(this).fit_ok = fit.ok;
+  if (kru_on) {
+    // the steady counters of the lamp-first request (rule (a) and its look-ahead clear) and of the lean (the full gate passing, no
+    // junction before the lean and the crossing, the request margin after a given-back lean), counted from the approach on
+    auto & ki = nero_kr::kru_inst(this);
+    const auto & ks = nero_kr::state(this);
+    const bool fresh = ki.last >= 0.0 && now_o >= ki.last && now_o - ki.last <= 0.3;
+    double d_lead = 0.0, v_lead = 0.0;
+    const bool a_clear = !ks.lead_soon && !slower_ahead(d_lead, v_lead);
+    // ku4: the steady count is the gate's alone (ku3 counted the junction too: `reg_soon_d < 0`, which also reads "clear" inside a
+    // junction, where the distance is negative: run 1209-220859 51.18-53.67 s, the lean taken / given back every cycle there); the
+    // junction (reg_soon and the junction test) is judged the cycle the lean is taken, so the lean can start at the junction's end
+    const bool lean_good = why.empty() && !ks.lead_soon;
+    ki.a_since = !a_clear ? -1.0 : (fresh && ki.a_since >= 0.0 ? ki.a_since : now_o);
+    ki.pass_since = !lean_good ? -1.0 : (fresh && ki.pass_since >= 0.0 ? ki.pass_since : now_o);
+    ki.kind = why.empty() ? 0 : kru_kind;
+    ki.lead_soon = ks.lead_soon;
+    ki.last = now_o;
+    auto & kg = nero_kr::kru();
+    if (kru_w) {
+      static double last_log = -1.0;
+      if (now_o - last_log >= 1.0 || now_o < last_log) {
+        last_log = now_o;
+        char wbuf[160];
+        if (kg.spent) {
+          std::snprintf(wbuf, sizeof(wbuf), "the wait is spent: the normal rules");
+        } else if (kg.wait_since >= 0.0 && !kg.end_why.empty()) {
+          std::snprintf(
+            wbuf, sizeof(wbuf), "the wait is ending after %.1f s: the lean goes back by its ramp, lamp on, then cancelled",
+            now_o - kg.wait_since);
+        } else if (kg.wait_since >= 0.0) {
+          std::snprintf(wbuf, sizeof(wbuf), "lamp first, waited %.1f s of %.0f s", now_o - kg.wait_since, nero_kr::kru_param().wait_s);
+        } else if (kg.late) {
+          std::snprintf(wbuf, sizeof(wbuf), "no request (the next one comes with the lean: the gate passing %.1f s)",
+            std::max(kp.steady_s, kp.lean_s));
+        } else {
+          std::snprintf(wbuf, sizeof(wbuf), "no lamp-first request");
+        }
+        char jbuf[200];
+        // the junction test as it acts now: of the lean this instance holds (its rest), else of a new one
+        const bool held_now = ks.taken && std::chrono::steady_clock::now() - ks.last < std::chrono::milliseconds(300);
+        const double fit_s_log = held_now ? std::min(0.5, nero_kr::kru_param().fit_s) : nero_kr::kru_param().fit_s;
+        const auto fl = held_now ? nero_kr_fit(fit_s_log, false) : fit;
+        if (fl.reg) {
+          std::snprintf(
+            jbuf, sizeof(jbuf), "%s (%.1f m ahead; %s %.1f + crossing %.1f + %.1f s = %.1f m)",
+            held_now ? (fl.ok ? "clear for the held lean" : "before the held lean's crossing")
+                     : ((ks.reg_soon_d >= 0.0 || !fl.ok) ? "before the lean and the crossing" : "clear"),
+            fl.to_reg, held_now ? "the lean's rest" : "lean", fl.lean, fl.cross, fit_s_log, fl.need);
+        } else {
+          std::snprintf(jbuf, sizeof(jbuf), "%s", ks.reg_soon_d >= 0.0 ? "before the lean and the crossing" : "clear");
+        }
+        RCLCPP_INFO(
+          logger_,
+          "[NERO_LC_KR_UTURN] %.1f s of %.0f s after U-turn %ld: %s | gate: %s (%s) | view %.1f m, need %.1f m%s, v_e %.1f | no slower "
+          "car ahead %.1f s, gate steady %.1f s%s, junction %s",
+          now_o - kg.t_exit, nero_kr::kru_param().win_s, kg.uturn_id, wbuf, why.empty() ? "passes" : why.c_str(),
+          ki.kind == 0 ? "the lean / the crossing may go on"
+                       : ki.kind == 1 ? "waiting kind: lamp on, lane kept"
+                                      : ki.kind == 4 ? "a seen car behind is passing: lamp on, lane kept, the wait does not run out on it"
+                                                     : "no lamp",
+          mr.view, need, (v_e < kp.v_min && nero_kr::kru_param().slow) ? " + the request margin (below the minimum speed)" : "", v_e,
+          ki.a_since >= 0.0 ? now_o - ki.a_since : 0.0, ki.pass_since >= 0.0 ? now_o - ki.pass_since : 0.0,
+          kg.gave_back ? " (a lean was given back: the next one after the lean time of passing, or with the request margin)" : "",
+          jbuf);
+      }
+    } else if (kg.t_exit >= 0.0 && now_o - kg.t_exit > nero_kr::kru_param().win_s && !kg.close_logged) {
+      kg.close_logged = true;
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_KR_UTURN] the window of U-turn %ld is over (%.0f s): the keep-right change follows the normal rules",
+        kg.uturn_id, nero_kr::kru_param().win_s);
+    }
+  }
   if (metered) {
     static double last_log = 0.0;
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -5682,6 +5939,23 @@ bool NormalLaneChange::nero_kr_hold_approval() const
     std::snprintf(b, sizeof(b), "the robot is %.2f m toward the line of %.2f m", ks.ego_lat, ks.signal);
     hold = b;
   }
+  // KRUTURN-1209 (R4): a lamp-first request was not held back by the junction ahead or by the gate's steady time, so the crossing is:
+  // not while a regulatory element is within the prepare length (stock's request test), and only from a taken lean (without the held
+  // lean's block: only after the gate passed <steady s>)
+  if (hold.empty() && nero_kru_waiting()) {
+    const auto & ki = nero_kr::kru_inst(this);
+    const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+    const double now_o = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+    if (!nero_kr::kru().end_why.empty()) {
+      hold = "KR_UTURN: the wait is ending (" + nero_kr::kru().end_why + ")";  // ku4
+    } else if (is_near_regulatory_element()) {
+      hold = "KR_UTURN: a junction / crosswalk / traffic light within the prepare length";
+    } else if (lean_active && !ks.taken) {
+      hold = "KR_UTURN: the lean is not taken";
+    } else if (!lean_active && !(ki.last == now_o && ki.pass_since >= 0.0 && now_o - ki.pass_since >= nero_kr::param().steady_s)) {
+      hold = "KR_UTURN: the gate has not passed its steady time";
+    }
+  }
   static auto last_hold_log = std::chrono::steady_clock::time_point{};
   if (!hold.empty() && now - last_hold_log > std::chrono::seconds(1)) {
     last_hold_log = now;
@@ -5699,11 +5973,136 @@ bool NormalLaneChange::nero_kr_cancel_ready() const
   const auto now = std::chrono::steady_clock::now();
   const bool lean_active = now - ks.last < std::chrono::milliseconds(300);
   const auto why = nero_kr_gate_why();
-  if (!why.empty() && !ks.returning) {
+  // KRUTURN-1209 (R2): a lamp-first request stands while the verdict is a waiting kind (rear view, speed, a seen car behind): lamp on,
+  // lane centre, judged again next cycle.
+  // ku4 (kruturn/DESIGN.md section 9): THE one place a standing wait ends, as one ordered sequence: (1) the reason is latched
+  // (kru().end_why): rule (a) / the time between two changes; <wait s> over with the gate holding on an unseen-view kind; past
+  // <wait s> or the window with no lean + crossing that still fits before the next junction; (2) the lean goes back to the lane
+  // centre by its own ramp (the held lean's block reads end_why), the lamp stays on, the crossing is held; (3) with the robot
+  // within 0.1 m of the centre the lamp goes off and the change is cancelled (NeroKeepRightView). Never a held lean dropped at
+  // once: the stock "near regulatory element" cancel waits for this (nero_kr_reg_cancel_waits), a re-created instance goes on
+  // with the wait (nero_kru_lamp_first). Past <wait s> the wait goes on only while the crossing is still coming: the gate passes,
+  // or holds only for a SEEN car behind (kind 4: it is passing; run 1209-222528 39.89 s ended the wait 2.7 s before the car had
+  // passed), and lean + crossing fit before the junction; the window's end bounds it (a held lean with the gate passing may
+  // finish its crossing).
+  if (nero_kr::kru_param().on) {
+    auto & kg = nero_kr::kru();
+    const auto & ki = nero_kr::kru_inst(this);
+    const auto & kup = nero_kr::kru_param();
+    const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+    const double now_o = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+    if (nero_kru_waiting() && !ks.returning) {
+      kg.wait_seen = now_o;
+      if (lean_active && (ks.taken || ks.ego_lat >= 0.1)) kg.out_seen = now_o;
+      const double waited = now_o - kg.wait_since;
+      if (kg.end_why.empty()) {
+        const int kind = ki.last == now_o ? ki.kind : (why.empty() ? 0 : 1);
+        const bool win_over = !nero_kr::kru_open(now_o);
+        std::string end;
+        bool end_spent = false;
+        if (kind == 2 || kind == 3) {
+          end = why;  // rule (a) / the time between two changes: no lamp (as before; a later request comes with the lean)
+        } else if (waited > kup.wait_s || win_over) {
+          const bool taken = lean_active && ks.taken;
+          const double fit_s = taken ? std::min(0.5, kup.fit_s) : kup.fit_s;
+          const auto fit = nero_kr_fit(fit_s, !taken);
+          char eb[256];
+          if (!why.empty() && kind != 4) {
+            std::snprintf(
+              eb, sizeof(eb), "%s and the gate still holds: %s", win_over ? "the window is over" : "its time is over", why.c_str());
+            end = eb;
+            end_spent = true;
+          } else if (win_over && (!(taken && why.empty() && fit.ok) || now_o - kg.t_exit > kup.win_s + kup.wait_s)) {
+            // ku5: and a held lean whose crossing is not approved (gate passing, no safe path) ends <wait s> after the window
+            std::snprintf(eb, sizeof(eb), "the window is over (%.0f s)", kup.win_s);
+            end = eb;
+            end_spent = true;
+          } else if (!fit.ok) {
+            std::snprintf(
+              eb, sizeof(eb),
+              "%s and no lean + crossing fits before the junction %.1f m ahead (lean %.1f + crossing %.1f + %.1f s = %.1f m)",
+              win_over ? "the window is over" : "its time is over", fit.to_reg, fit.lean, fit.cross, fit_s, fit.need);
+            end = eb;
+          } else if (now_o - kg.over_log >= 1.0 || now_o < kg.over_log) {
+            kg.over_log = now_o;
+            char jb[96];
+            if (fit.reg) {
+              std::snprintf(jb, sizeof(jb), "the next junction (%.1f m ahead, needs %.1f m)", fit.to_reg, fit.need);
+            } else {
+              std::snprintf(jb, sizeof(jb), "any junction (none ahead)");
+            }
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_KR_UTURN] the wait goes on past %.0f s (waited %.1f s): %s, and a lean + crossing still fits before %s; the "
+              "window bounds it",
+              kup.wait_s, waited, why.empty() ? "the gate passes" : ("only a seen car holds it: " + why).c_str(), jb);
+          }
+        } else if (kg.late) {
+          // ku5: a request that came with the lean (after a wait of this exit ended without a change) has no lamp-first part:
+          // it ends, in the same order, the first cycle no lean + crossing fits before the next junction (its lean was given back
+          // for the junction, or by the gate with no room left for a new one): no lamp on into a junction with nothing behind it
+          const bool taken = lean_active && ks.taken;
+          const double fit_s = taken ? std::min(0.5, kup.fit_s) : kup.fit_s;
+          const auto fit = nero_kr_fit(fit_s, !taken);
+          if (!fit.ok) {
+            char eb[256];
+            std::snprintf(
+              eb, sizeof(eb),
+              "requested with the lean, and no lean + crossing fits before the junction %.1f m ahead any more (lean %.1f + crossing "
+              "%.1f + %.1f s = %.1f m)",
+              fit.to_reg, fit.lean, fit.cross, fit_s, fit.need);
+            end = eb;
+          }
+        }
+        if (!end.empty()) {
+          kg.end_why = end;
+          kg.end_spent = end_spent;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_KR_UTURN] the lamp-first wait ends after %.1f s (%s): %s",
+            waited, end.c_str(),
+            (lean_active && ks.ego_lat >= 0.1) ? "the lean goes back to the lane centre by its ramp with the lamp on, then lamp off"
+                                               : "the robot is at its lane centre");
+        } else {
+          static double last_log = -1.0;
+          if (!why.empty() && (now_o - last_log >= 1.0 || now_o < last_log)) {
+            last_log = now_o;
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_KR_UTURN] lamp on, the robot keeps its lane and checks again: %s (waited %.1f s of %.0f s)", why.c_str(),
+              waited, kup.wait_s);
+          }
+          return false;
+        }
+      }
+      if (lean_active && ks.ego_lat >= 0.1) {
+        return false;  // the lean is going back to the centre by its ramp, the lamp on
+      }
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_KR_UTURN] the lamp-first wait is over after %.1f s (%s): lamp off, change cancelled (NeroKeepRightView), robot "
+        "%.2f m off the centre; %s",
+        waited, kg.end_why.c_str(), lean_active ? ks.ego_lat : 0.0,
+        kg.end_spent ? "the normal rules until the next U-turn"
+                     : "a later request of this window comes with the lean (the gate passed its lean time, the junction test)");
+      if (kg.end_spent) kg.spent = true;
+      kg.late = true;
+      kg.wait_since = -1.0;
+      kg.gave_back = false;
+      kg.end_why.clear();
+      kg.end_spent = false;
+      nero_kr::note_end();
+      ks = nero_kr::State{};
+      return true;
+    }
+  }
+  // ku4 (junction test, the normal rules): a drift given back because no crossing fits before the junction any more is a
+  // returning drift (the lamp off, cancelled once it is back at the centre); ks.fit_why is never set when the test is off
+  const std::string & back_why = !why.empty() ? why : ks.fit_why;
+  if (!back_why.empty() && !ks.returning) {
     ks.returning = true;
     RCLCPP_INFO(
       logger_, "[NERO_LC_KEEP_RIGHT_GATE] waiting keep-right change: %s -> the drift is given back, the lamp off, then cancelled",
-      why.c_str());
+      back_why.c_str());
   }
   if (!ks.returning) {
     return false;
@@ -5716,7 +6115,316 @@ bool NormalLaneChange::nero_kr_cancel_ready() const
     lean_active ? ks.ego_lat : 0.0);
   nero_kr::note_end();
   ks = nero_kr::State{};
+  // KRUTURN-1209: this wait is over. ku5: a wait that ended here (no cycle of its waiting change for 0.5 s, then the gate's
+  // give-back) ended without a change too: a later request of this window comes with the lean (ku4 left it a new lamp-first one)
+  if (nero_kr::kru().wait_since >= 0.0) nero_kr::kru().late = true;
+  nero_kr::kru().wait_since = -1.0;
+  nero_kr::kru().gave_back = false;
+  nero_kr::kru().end_why.clear();
   return true;
+}
+
+// KRUTURN-1209 (NERO_LC_KR_UTURN, utils/nero_kr.hpp, kruturn/DESIGN.md)
+namespace
+{
+// a U-turn lanelet: a turn lanelet whose centre line turns by >= 120 deg (junction turns are ~90)
+bool nero_kru_is_uturn(const lanelet::ConstLanelet & ll)
+{
+  static std::unordered_map<lanelet::Id, bool> memo;
+  if (const auto it = memo.find(ll.id()); it != memo.end()) return it->second;
+  bool u = false;
+  const std::string td = ll.attributeOr("turn_direction", "else");
+  const auto cl = ll.centerline2d();
+  if ((td == "left" || td == "right") && cl.size() >= 2) {
+    const size_t n = cl.size();
+    const double y0 = std::atan2(cl[1].y() - cl[0].y(), cl[1].x() - cl[0].x());
+    const double y1 = std::atan2(cl[n - 1].y() - cl[n - 2].y(), cl[n - 1].x() - cl[n - 2].x());
+    u = std::abs(autoware_utils::normalize_radian(y1 - y0)) >= autoware_utils::deg2rad(120.0);
+  }
+  memo[ll.id()] = u;
+  return u;
+}
+}  // namespace
+
+void NormalLaneChange::nero_kru_tick() const
+{
+  if (
+    !nero_kr::kru_param().on || type_ != LaneChangeModuleType::NORMAL || direction_ != Direction::RIGHT || !common_data_ptr_ ||
+    !common_data_ptr_->is_data_available()) {
+    return;
+  }
+  auto & kg = nero_kr::kru();
+  const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+  const double now = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+  if (now == kg.t_tick) return;
+  if (now < kg.t_tick - 1.0) kg = nero_kr::Kru{};  // the clock went back (a new run)
+  kg.t_tick = now;
+  lanelet::ConstLanelet ll;
+  if (!common_data_ptr_->route_handler_ptr->getClosestLaneletWithinRoute(getEgoPose(), &ll)) return;
+  if (nero_kru_is_uturn(ll)) {
+    // the closest lanelet may read the same U-turn lanelet again at its end (a robot standing in a queue at the exit): the open
+    // window is kept, the same U-turn re-arms only after its window (ku2: was 10 s, a second window + wait for one U-turn)
+    if (kg.uturn_id == ll.id() && kg.t_exit >= 0.0 && now - kg.t_exit < std::max(10.0, nero_kr::kru_param().win_s)) return;
+    if (kg.t_exit >= 0.0 || kg.uturn_id != ll.id()) {
+      // a new U-turn re-arms the window
+      kg = nero_kr::Kru{};
+      kg.t_tick = now;
+      kg.uturn_id = ll.id();
+      RCLCPP_INFO(logger_, "[NERO_LC_KR_UTURN] in U-turn lanelet %ld: the window opens when the robot leaves it along its lane", ll.id());
+    }
+    kg.t_in = now;
+    return;
+  }
+  if (kg.t_in < 0.0 || kg.t_exit >= 0.0) return;
+  if (now - kg.t_in > 3.0) {
+    RCLCPP_INFO(logger_, "[NERO_LC_KR_UTURN] U-turn %ld left, the heading not along the lane within 3 s: no window", kg.uturn_id);
+    kg.t_in = -1.0;
+    return;
+  }
+  // "as the heading straightens": out of the U-turn lanelet with the heading within 20 deg of the lane it is on
+  const auto & ep = getEgoPose();
+  const auto & q = ep.orientation;
+  const double eyaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  const auto cp = lanelet::utils::getClosestCenterPose(ll, ep.position);
+  const auto & cq = cp.orientation;
+  const double lyaw = std::atan2(2.0 * (cq.w * cq.z + cq.x * cq.y), 1.0 - 2.0 * (cq.y * cq.y + cq.z * cq.z));
+  const double dev = std::abs(autoware_utils::normalize_radian(eyaw - lyaw));
+  if (dev > autoware_utils::deg2rad(20.0)) return;
+  kg.t_exit = now;
+  RCLCPP_INFO(
+    logger_,
+    "[NERO_LC_KR_UTURN] U-turn %ld done, on lanelet %ld, heading %.0f deg off the lane: window open for %.0f s (lamp first; the lean "
+    "after the gate passed %.1f s; the crossing on the gate every cycle)",
+    kg.uturn_id, ll.id(), autoware_utils::rad2deg(dev), nero_kr::kru_param().win_s, nero_kr::param().steady_s);
+}
+
+bool NormalLaneChange::nero_kru_lamp_first() const
+{
+  const auto & p = nero_kr::kru_param();
+  if (!p.on || !nero_kr_instance()) {
+    return false;
+  }
+  const auto why = nero_kr_gate_why();  // this cycle's verdict and counters (also ticks the window)
+  auto & kg = nero_kr::kru();
+  const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+  const double now = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+  if (kg.spent) {
+    return false;
+  }
+  // ku4: a wait kept by a waiting change within the last 0.5 s STANDS, whatever the clock says: its end (<wait s>, the window, rule
+  // (a), the junction) is taken in order by nero_kr_cancel_ready, never here (ku3 ended it here for the re-created instance: run
+  // 1209-221526 47.38 s, the held lean dropped at once). A wait nothing keeps any more is over with the clock.
+  const bool seen = kg.wait_seen >= 0.0 && now >= kg.wait_seen && now - kg.wait_seen <= 0.5;
+  const bool standing = kg.wait_since >= 0.0 && seen;
+  const bool open = nero_kr::kru_open(now);
+  if (!standing && kg.wait_since >= 0.0 && (!open || now - kg.wait_since > p.wait_s)) {
+    kg.spent = true;
+    kg.wait_since = -1.0;
+    kg.end_why.clear();
+    RCLCPP_INFO(
+      logger_,
+      "[NERO_LC_KR_UTURN] the lamp-first wait is over (%s) with no waiting change left: the normal rules until the next U-turn (gate "
+      "now: %s)",
+      open ? "its time" : "the window", why.empty() ? "passes" : why.c_str());
+    return false;
+  }
+  if (!open && !standing) {
+    return false;
+  }
+  const auto & ki = nero_kr::kru_inst(this);
+  // ku4: the standing wait's robot is out of its lane centre (the lean held, or coming back), or the wait is ending: the re-created
+  // instance goes on with it whatever its own verdict is, and nero_kr_cancel_ready ends it by the ramp
+  const bool out = standing &&
+                   (!kg.end_why.empty() || (kg.out_seen >= 0.0 && now >= kg.out_seen && now - kg.out_seen <= 0.5));
+  if (!out && (ki.last != now || ki.kind == 2 || ki.kind == 3 || ki.lead_soon)) {
+    return false;  // the time between two changes, a slower car ahead in the target lane (now or by the crossing): no lamp
+  }
+  // ku2: the steady time (rule (a) clear <steady s>) is counted per instance. The manager re-creates a waiting change when another
+  // module is approved (stock clearCandidateModules): the new instance goes on with a wait that stood within the last 0.5 s at once
+  // (ku1: its lamp went off for <steady s> and the held lean outlived NERO_LC_LEAN_CARRY's 1 s). Rule (a) / its look-ahead are this
+  // cycle's (above); at most 5 times per wait, then the steady time again.
+  const bool a_steady = ki.a_since >= 0.0 && now - ki.a_since >= nero_kr::param().steady_s;
+  if (!out && !a_steady && !(standing && kg.cont < 5)) {
+    return false;
+  }
+  if (kg.wait_since < 0.0) {
+    // ku4: ONE lamp-first request per U-turn exit (and per finished change). After a wait of this window ended without a change
+    // (rule (a), the junction) the next request comes with the lean: the full gate passing max(<steady s>, <lean s>) and the
+    // junction test (run 1209-222837: four lamp-first requests in 24 s, each ended by rule (a) or a false "finished")
+    const double late_need = std::max(nero_kr::param().steady_s, nero_kr::param().lean_s);
+    const auto & ks = nero_kr::state(this);
+    if (kg.late && !(ki.pass_since >= 0.0 && now - ki.pass_since >= late_need && ks.fit_ok && ks.reg_soon_d < 0.0)) {
+      return false;
+    }
+    kg.wait_since = now;
+    kg.gave_back = false;
+    kg.cont = 0;
+    kg.end_why.clear();
+    kg.end_spent = false;
+    kg.out_seen = -1.0;
+    if (kg.late) {
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_KR_UTURN] keep-right change requested with the lean %.1f s after U-turn %ld at %.1f m/s (the gate passed %.1f s, "
+        "a lean + crossing fits before the next junction); up to %.0f s",
+        now - kg.t_exit, kg.uturn_id, std::max(0.0, getEgoVelocity()), now - ki.pass_since, p.wait_s);
+    } else {
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_KR_UTURN] lamp first: keep-right change requested %.1f s after U-turn %ld at %.1f m/s (gate now: %s); the robot keeps "
+        "its lane with the lamp on, up to %.0f s",
+        now - kg.t_exit, kg.uturn_id, std::max(0.0, getEgoVelocity()), why.empty() ? "passes" : why.c_str(), p.wait_s);
+    }
+  } else if (!a_steady || !seen) {
+    if (!a_steady) ++kg.cont;
+    if (!seen) {
+      kg.end_why.clear();  // ku5: taken up again after its lamp was off: an end latched before that is not this one's
+      kg.end_spent = false;
+    }
+    RCLCPP_INFO(
+      logger_,
+      "[NERO_LC_KR_UTURN] the lamp-first wait goes on with a new lane change instance (%s%s; waited %.1f s of %.0f s; gate now: %s)",
+      !a_steady ? "re-created, at once" : "its lamp was off",
+      out ? (kg.end_why.empty() ? ", the robot is out of its lane centre" : ", the wait is ending") : "", now - kg.wait_since, p.wait_s,
+      why.empty() ? "passes" : why.c_str());
+  }
+  kg.wait_seen = now;
+  return true;
+}
+
+bool NormalLaneChange::nero_kru_waiting() const
+{
+  const auto & p = nero_kr::kru_param();
+  if (!p.on || !nero_kr_instance()) {
+    return false;
+  }
+  // ku4: a wait stands while a request / a waiting change kept it within the last 0.5 s (nero_kru_lamp_first,
+  // nero_kr_cancel_ready), until nero_kr_cancel_ready has ended it in order; <wait s> and the window are judged there (ku3: here,
+  // so past them the stock near-junction cancel and the request's refusals dropped a held lean at once)
+  const auto & kg = nero_kr::kru();
+  const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+  const double now = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+  return !kg.spent && kg.wait_since >= 0.0 && kg.wait_seen >= 0.0 && now >= kg.wait_seen && now - kg.wait_seen <= 0.5;
+}
+
+bool NormalLaneChange::nero_kru_pending() const
+{
+  if (!nero_kr::kru_param().on || !nero_kr_instance()) {
+    return false;
+  }
+  const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+  const double now = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+  return nero_kr::kru_open(now) && !nero_kr::kru().spent;
+}
+
+// KRUTURN ku4 (kruturn/DESIGN.md section 9): the junction test of the lean + crossing (utils/nero_kr.hpp struct Fit)
+bool NormalLaneChange::nero_kr_fit_on() const
+{
+  if (!nero_kr_instance()) {
+    return false;
+  }
+  if (nero_kr::param().fit > 0) {
+    return true;  // NERO_LC_KEEP_RIGHT_GATE 12th field: everywhere
+  }
+  if (!nero_kr::kru_param().on) {
+    return false;
+  }
+  const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+  const double now = static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec);
+  return nero_kr::kru_open(now) || nero_kru_waiting();  // NERO_LC_KR_UTURN: in its window, and while its wait stands
+}
+
+nero_kr::Fit NormalLaneChange::nero_kr_fit(const double margin_s, const bool as_new) const
+{
+  nero_kr::Fit f;
+  if (!common_data_ptr_ || !common_data_ptr_->is_data_available() || !common_data_ptr_->is_lanes_available()) {
+    return f;
+  }
+  const auto & td = common_data_ptr_->transient_data;
+  if (td.is_ego_near_current_terminal_start) {
+    return f;  // stock has no regulatory element test there (is_near_regulatory_element, the candidates' length limit)
+  }
+  const bool only_tl = getStopTime() >= lane_change_parameters_->th_stop_time;
+  const double to_reg = utils::lane_change::get_distance_to_next_regulatory_element(common_data_ptr_, only_tl, only_tl);
+  if (to_reg > 1.0e5) {
+    return f;  // none ahead
+  }
+  f.reg = true;
+  f.to_reg = to_reg;
+  const auto & ks = nero_kr::state(this);
+  const auto & kp = nero_kr::param();
+  const auto now = std::chrono::steady_clock::now();
+  const bool fresh = now - ks.last < std::chrono::milliseconds(300);  // the held lean's block wrote this instance's lean state
+  const double v = std::max(0.0, getEgoVelocity());
+  // the held lean's ramp angle (update_transient_data's NERO_LC_WAIT_STEADY_DEG, the same parse)
+  static const double tan_deg = [] {
+    const char * e = std::getenv("NERO_LC_WAIT_STEADY_DEG");
+    const double d = (e != nullptr && *e != '\0') ? std::atof(e) : 3.0;
+    return std::tan(std::clamp(d, 0.5, 10.0) * M_PI / 180.0);
+  }();
+  // the lean: what is left of it before the approval (nero_kr_hold_approval: held <lean s>, the robot within 0.15 m of the level).
+  // A new lean (as_new, or none taken): its ramp from where the robot is (path length max(8 m, 1.5 e / tan); 28.3 m for 0.99 m:
+  // kru_quiet 1209-220859 was within 0.16 m of the level 26.7 m after "lean taken to 0.99 m"), at least v x <lean s>.
+  // A taken one: the measured rest, less 0.6 s of way for the robot's response (ku5; kru_quiet: the robot was 6.4 m into the
+  // ramp before it moved, the measured rest + the way driven read 30.4 m against the 28.3 m its start was tested with: a lean
+  // started with less than 2.1 m to spare would be given back 6 m later; a lean that fitted when it started is not given back
+  // while it goes to plan). No lean state of this instance yet (its first cycle): the hold time alone.
+  double e = 0.0;
+  f.lean = v * kp.lean_s;
+  if (fresh) {
+    e = std::max(0.0, ks.signal - ks.ego_lat);
+    if (as_new || !ks.taken) {
+      f.lean = std::max(v * kp.lean_s, e > 0.15 ? std::max(8.0, 1.5 * e / tan_deg) : 0.0);
+    } else {
+      const double held = std::chrono::duration<double>(now - ks.taken_since).count();
+      f.lean = std::max(v * std::max(0.0, kp.lean_s - held), e > 0.15 ? std::max(0.0, 1.5 * (e - 0.15) / tan_deg - 0.6 * v) : 0.0);
+    }
+  }
+  // the crossing: the shortest change the candidate search can build at this speed, with the search's own functions
+  // (get_prepare_metrics' calc_prepare_phase_metrics, get_lane_changing_metrics' calc_shift_phase_metrics, the car's shape), from
+  // the lean level (candidates are built from the leaned path). Inside the stock prepare length the approval is held anyway.
+  const double v_now = getEgoVelocity();
+  const double max_path_velocity = td.current_path_velocity;
+  const auto & current_lanes = common_data_ptr_->lanes_ptr->current;
+  const auto & target_lanes = common_data_ptr_->lanes_ptr->target;
+  const double dist_to_target_start = calculation::calc_ego_dist_to_lanes_start(common_data_ptr_, current_lanes, target_lanes);
+  auto preps = calculation::calc_prepare_phase_metrics(
+    common_data_ptr_, v_now, max_path_velocity, dist_to_target_start, td.dist_to_terminal_start);
+  if (preps.empty()) {
+    // no prepare length in range now: the change from here with no prepare phase
+    const double v_lc = std::clamp(
+      v_now, lane_change_parameters_->trajectory.min_lane_changing_velocity, common_data_ptr_->bpp_param_ptr->max_vel);
+    preps.emplace_back(0.0, 0.0, v_lc, 0.0, 0.0, 0.0);
+  }
+  const double shift =
+    std::max(0.1, std::abs(lanelet::utils::getLateralDistanceToClosestLanelet(target_lanes, getEgoPose())) - e);
+  double best = std::numeric_limits<double>::max();
+  for (const auto & pm : preps) {
+    const auto lcs = calculation::calc_shift_phase_metrics(
+      common_data_ptr_, shift, pm.velocity, max_path_velocity, pm.sampled_lon_accel, std::numeric_limits<double>::max(), false);
+    for (const auto & lm : lcs) {
+      best = std::min(best, pm.length + lm.length);
+    }
+  }
+  f.cross = best < std::numeric_limits<double>::max() ? std::max(best, td.max_prepare_length) : td.max_prepare_length;
+  f.need = f.lean + f.cross + v * margin_s;
+  f.ok = to_reg >= f.need;
+  return f;
+}
+
+bool NormalLaneChange::nero_kr_reg_cancel_waits() const
+{
+  if (nero_kru_waiting()) {
+    return true;  // a lamp-first wait stands (ku1); ku4: until nero_kr_cancel_ready has ended it in order
+  }
+  if (!nero_kr_fit_on()) {
+    return false;
+  }
+  // the junction test: this keep-right change's lean is still out (held, or coming back): nero_kr_cancel_ready, asked right after
+  // this, makes it a returning drift (lamp off) and cancels once it is back at the lane centre
+  const auto & ks = nero_kr::state(this);
+  const bool lean_active = std::chrono::steady_clock::now() - ks.last < std::chrono::milliseconds(300);
+  return ks.kr && lean_active && (ks.taken || ks.ego_lat >= 0.1);
 }
 
 bool NormalLaneChange::is_near_regulatory_element() const
@@ -15872,6 +16580,12 @@ void NormalLaneChange::nero_note_finished() const
   if (nero_kr::param().src == 1 && type_ == LaneChangeModuleType::NORMAL) {
     nero_kr::note_end();
     nero_kr::state(this) = nero_kr::State{};
+    if (direction_ == Direction::RIGHT) {  // KRUTURN-1209: the next keep-right change in the window gets its own wait
+      nero_kr::kru().wait_since = -1.0;
+      nero_kr::kru().gave_back = false;
+      nero_kr::kru().end_why.clear();  // ku4: and its own lamp-first request
+      nero_kr::kru().late = false;
+    }
   }
   // only a change made from the waiting place with two or more changes due is continued by the next one
   if (nero_stand_start()) {

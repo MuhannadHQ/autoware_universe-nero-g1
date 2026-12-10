@@ -23,6 +23,11 @@
 #include <utility>
 #include <vector>
 
+namespace autoware::behavior_path_planner::nero_kr
+{
+struct Fit;  // utils/nero_kr.hpp (KRUTURN ku4: the junction test of the lean + crossing)
+}  // namespace autoware::behavior_path_planner::nero_kr
+
 namespace autoware::behavior_path_planner
 {
 using autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebug;
@@ -222,6 +227,23 @@ public:
   std::string nero_kr_gate_why() const;
   bool nero_kr_hold_approval() const;
   bool nero_kr_cancel_ready() const;
+  // KRUTURN-1209 (NERO_LC_KR_UTURN, utils/nero_kr.hpp): the window after a U-turn. nero_kru_tick: once per cycle, is the robot in a
+  // U-turn lanelet / has it left one (opens the window); nero_kru_lamp_first: this keep-right change may be requested lamp first now;
+  // nero_kru_waiting: a lamp-first request stands (lamp on, lane centre, the crossing on the gate); nero_kru_pending: the window is
+  // open and its wait not spent (a lean is started only after the gate's steady time, also by the idle instance). Non-virtual.
+  void nero_kru_tick() const;
+  bool nero_kru_lamp_first() const;
+  bool nero_kru_waiting() const;
+  bool nero_kru_pending() const;
+  // KRUTURN ku4 / ku5 (kruturn/DESIGN.md section 9). nero_kr_fit_on: the junction test acts for this keep-right change now
+  // (NERO_LC_KEEP_RIGHT_GATE 12th field, or NERO_LC_KR_UTURN inside its window / while its wait stands); nero_kr_fit: can the lean
+  // still become a crossing before the next regulatory element, with <margin s> of driving to spare (nero_kr::Fit; as_new: a lean
+  // started now from where the robot is, whatever this instance's lean state says); nero_kr_reg_cancel_waits: the stock cancel of
+  // a waiting change near a regulatory element waits (a lamp-first wait stands, or this change's lean is still out and
+  // nero_kr_cancel_ready is giving it back). Non-virtual.
+  bool nero_kr_fit_on() const;
+  nero_kr::Fit nero_kr_fit(double margin_s, bool as_new) const;
+  bool nero_kr_reg_cancel_waits() const;
 
   // NERO_LC_QUEUE (mainlane-19, LCQUEUE step 1, option A; scene.cpp): a change at the lane end beside a slow target-lane queue.
   // nero_queue_on: the switch is set (static); nero_queue_eval: the per-cycle evaluation (lead L, follower F, histories, phase) and
