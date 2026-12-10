@@ -585,6 +585,13 @@ std::unordered_map<const void *, SafeCount> & nero_safe_counts()
   static std::unordered_map<const void *, SafeCount> m;
   return m;
 }
+// NERO_LC_GIVEUP_COUNTING: per module instance, the last cycle where a found safe path was held only by NERO_LC_ROLL's passing hold
+// (a real target-lane car clearing ego's nose; the gap behind it is the safe path)
+std::unordered_map<const void *, std::chrono::steady_clock::time_point> & nero_passing_only_last()
+{
+  static std::unordered_map<const void *, std::chrono::steady_clock::time_point> m;
+  return m;
+}
 
 struct NeroUnsafeSeen
 {
@@ -3203,6 +3210,46 @@ double nero_abort_carry_speed(const PathWithLaneId & src_path, const geometry_ms
 }
 }  // namespace
 
+// NERO_LC_YIELD_LIKELY=<c> (mainlc-42, QUEUE MAINLC-H6): see updateLaneChangeStatus. The trailing car set of the approval holds that
+// read the raw target_lane_trailing list (NERO_LC_YIELD_SEEN, NERO_LC_REAR_ACCEL's young-car hold, NERO_LC_ROLL's passing hold) is cut
+// to the safety check's set under NERO_LC_TRAILING_LIKELY. Unset / 0 = the car.
+double nero_yield_likely_c()
+{
+  static const double c = [] {
+    const char * e = std::getenv("NERO_LC_YIELD_LIKELY");
+    const double v = e != nullptr ? std::atof(e) : 0.0;
+    if (v > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_YIELD_LIKELY] on: NERO_LC_YIELD_SEEN / the young-car hold / the passing hold judge a trailing car only when its "
+        "body is in the target lanes (or the lanes leading in) or a predicted path of confidence >= %.2f enters them",
+        v);
+    }
+    return v;
+  }();
+  return c;
+}
+// true = the safety check's NERO_LC_TRAILING_LIKELY set leaves this car out: body outside the target lanes and the lanes leading into
+// them, and no predicted path of confidence >= <c> enters the target lanes (c_in = its most confident path that does)
+bool nero_trailing_unlikely(const LanesPolygon & lp, const ExtendedPredictedObject & o, double & c_in)
+{
+  c_in = 0.0;
+  const double c = nero_yield_likely_c();
+  if (c <= 0.0 || lp.target.empty()) return false;
+  if (!boost::geometry::disjoint(o.initial_polygon, lp.target)) return false;
+  for (const auto & poly : lp.preceding_target) {
+    if (!boost::geometry::disjoint(o.initial_polygon, poly)) return false;
+  }
+  for (const auto & pp : o.predicted_paths) {
+    if (pp.confidence <= c_in) continue;
+    autoware_utils::LineString2d ls;
+    ls.reserve(pp.path.size());
+    for (const auto & pt : pp.path) ls.push_back(autoware_utils::from_msg(pt.pose.position).to_2d());
+    if (!boost::geometry::disjoint(ls, lp.target)) c_in = pp.confidence;
+  }
+  return c_in < c;
+}
+
 void NormalLaneChange::updateLaneChangeStatus()
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
@@ -3505,6 +3552,29 @@ void NormalLaneChange::updateLaneChangeStatus()
   // rejects). Unset = the car. 5th field <accel m/s2> (lcturn sim S5b 1130-011754: a queued car 20 m behind at 0.6 m/s accelerated to
   // 9.3 m/s right after the approval -> abort, peak 1.17 m): a car speeding up by >= <accel> over <history> s is judged on the speed it
   // reaches in <window> s (its rise capped at 3 m/s2) and never counts as yielding; 0 / absent = off.
+  // NERO_LC_YIELD_LIKELY=<c> (mainlc-42, QUEUE MAINLC-H6; sim h6yrnc 1210-191936 25.31 s): upstream puts a moving car into
+  // target_lane_trailing when ANY of its predicted paths touches the target lanes; map_based_prediction gives a car going straight in
+  // the lane BEYOND the target lane a change toward it at low confidence (35cb in the right lane: 0.029, its 10 lane-keeping / turning
+  // paths 0.097 each). NERO_LC_TRAILING_LIKELY already leaves such a car out of the change's safety check (unsafe 0), but
+  // NERO_LC_YIELD_SEEN and NERO_LC_REAR_ACCEL's young-car hold read the raw list: 35cb, two lanes over, was 'a closing target-lane car,
+  // gap 1.3 m' and held the only safe gap (behind d5e1) until the change gave up 0.8 s later (Ahmed merged there in the field). With
+  // <c> > 0 those holds (and NERO_LC_ROLL's passing hold, h3) judge the same set as the safety check: a trailing car counts when its body is in the target lanes or the
+  // lanes leading into them, or one of its predicted paths of confidence >= <c> enters the target lanes (a car really pulling over gets
+  // its change at ~0.77, and its body is in the target lane after ~0.5-0.75 m sideways). Only ever releases these two holds; the
+  // module's own checks still decide. Unset / 0 = the car.
+  const auto nero_yield_unlikely = [&](const ExtendedPredictedObject & o) -> bool {
+    if (nero_yield_likely_c() <= 0.0 || !common_data_ptr_ || !common_data_ptr_->lanes_polygon_ptr) return false;
+    double c_in = 0.0;
+    if (!nero_trailing_unlikely(*common_data_ptr_->lanes_polygon_ptr, o, c_in)) return false;
+    if (nero_lc_debug_every("yield_likely", 1000)) {
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_YIELD_LIKELY] %s left out of the yield / young-car holds: body outside the target lanes, its paths into them at "
+        "confidence %.3f < %.2f (= the safety check's set)",
+        autoware_utils::to_hex_string(o.uuid).substr(0, 8).c_str(), c_in, nero_yield_likely_c());
+    }
+    return true;
+  };
   bool nero_yield_hold = false;
   {
     struct NeroYieldSeen
@@ -3560,6 +3630,7 @@ void NormalLaneChange::updateLaneChangeStatus()
       for (const auto & obj : filtered_objects_.target_lane_trailing) {
         const double v = std::max(0.0, obj.initial_twist.linear.x);
         if (v < 1.0 && ys.accel <= 0.0) continue;
+        if (nero_yield_unlikely(obj)) continue;  // NERO_LC_YIELD_LIKELY (unset: nothing)
         bool follower = false;
         if (std::any_of(cl.begin(), cl.end(), [&](const auto & ll) { return lanelet::utils::isInLanelet(obj.initial_pose, ll); })) {
           if (!own_follower) continue;  // ego's own follower
@@ -3655,6 +3726,7 @@ void NormalLaneChange::updateLaneChangeStatus()
     for (const auto & obj : filtered_objects_.target_lane_trailing) {
       const double v = std::hypot(obj.initial_twist.linear.x, obj.initial_twist.linear.y);
       if (v < 1.0 || obj.dist_from_ego >= 0.0 || obj.dist_from_ego < -60.0) continue;
+      if (nero_yield_unlikely(obj)) continue;  // NERO_LC_YIELD_LIKELY (unset: nothing)
       if (std::any_of(cl.begin(), cl.end(), [&](const auto & ll) { return lanelet::utils::isInLanelet(obj.initial_pose, ll); })) {
         continue;
       }
@@ -3763,6 +3835,11 @@ void NormalLaneChange::updateLaneChangeStatus()
          !nero_busy_clear_hold)
           ? c.n + 1
           : 0;
+  if (
+    found_safe_path && nero_hold_for_passing && !nero_sight_hold && !nero_abort_settle && !nero_yield_hold && !nero_young_hold &&
+    !nero_busy_clear_hold && !nero_commit_wait) {
+    nero_passing_only_last()[this] = now;  // NERO_LC_GIVEUP_COUNTING (read only with the switch)
+  }
   if (nero_busy_search().hold && !nero_bs_skipped) {
     // NERO_LC_BUSY_SEARCH <hold>: a searched cycle that found a safe path but whose count a hold restarted
     nero_busy_rot()[this].held_reset = found_safe_path && c.n == 0;
@@ -4678,7 +4755,87 @@ bool NormalLaneChange::nero_lc_giveup()
           nofit ? 1 : 0, sl ? (sit->second.lacking ? "lacking" : "ok") : "-", sl ? sit->second.view : -1.0, sl ? sit->second.need : -1.0,
           fire ? "GIVE UP" : (to_ts <= go_at ? "in zone, held by a gate" : "before the zone"));
       }
-      if (due && !same && (to_ts <= go_at || nofit) && !status_.is_safe && fast_enough && rested && nero_c1_gate != 1) {
+      // NERO_LC_GIVEUP_COUNTING=<max s> (mainlc-42, QUEUE MAINLC-H6; sim h6yrnc 1210-193150): the give-up read "no safe gap" from
+      // !is_safe while a safe path found 0.3 s earlier was still being confirmed (NERO_LC_MIN_SAFE_CYCLES = 5; the gap behind d5e1 opened at
+      // 25.6 s, the give-up fired at 25.91 s with the count at 3 and re-routed the robot past its turn; Ahmed merged there in the field).
+      // With <max s> > 0 the give-up waits while the change's safe count is climbing (a safe path found and no hold this cycle, count
+      // 1 .. N-1) or the found safe path is held only by NERO_LC_ROLL's passing hold (a real target-lane car clearing ego's nose; h4,
+      // sim 1210-194911: d5e1 0.4 s later than in 193150, the give-up fired as it passed), at most <max s> per lane: the change is then approved on every check and the full count, or the count restarts and
+      // the give-up fires as before. Never approves anything; the waiting stop stays in the path. Unset / 0 = the car.
+      static const double count_max_s = [] {
+        const char * e = std::getenv("NERO_LC_GIVEUP_COUNTING");
+        const double m = e != nullptr ? std::atof(e) : 0.0;
+        if (m > 0.0) {
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_GIVEUP_COUNTING] on: a give-up waits while a found safe path is being confirmed (safe count climbing) or a real "
+            "target-lane car is clearing ego's nose (h5), at most %.1f s per lane and only with room to stop at the wait deceleration",
+            m);
+        }
+        return m;
+      }();
+      bool counting_wait = false;
+      if (
+        count_max_s > 0.0 && due && !same && (to_ts <= go_at || nofit) && !status_.is_safe && fast_enough && rested &&
+        nero_c1_gate != 1) {
+        static const int n_need = [] {
+          const char * v = std::getenv("NERO_LC_MIN_SAFE_CYCLES");
+          return v ? std::max(1, std::atoi(v)) : 1;
+        }();
+        const auto cit = nero_safe_counts().find(this);
+        const int n_now = cit != nero_safe_counts().end() ? cit->second.n : 0;
+        const auto pit = nero_passing_only_last().find(this);
+        const bool passing_only =
+          pit != nero_passing_only_last().end() && now_s - pit->second < std::chrono::milliseconds(300);
+        // h5 (mainlc-43; sims h6yrd10 1210-201355 / h6yr51cutxl15 202303 / h3 194911): with no safe path yet, the give-up came while a
+        // REAL target-lane car was still passing ego's nose (d5e1 beside it, braking a little for the lean, so the module's passer rule
+        // kept it in the RSS); the gap behind it opened ~1 s later (Ahmed merged there in the field). The give-up also waits while such a
+        // car (nero_passing_behind: faster than ego + 1.5 m/s, within 40 m behind, its rear past ego's nose within 8 s; NERO_LC_YIELD_LIKELY's
+        // set) is clearing ego's nose or cleared it < 1 s ago, same per-lane budget; and every wait needs room to stop at the waiting
+        // stop from ego's speed now at the wait deceleration + 1 s (never a harder stop than the car's).
+        static std::unordered_map<const void *, std::chrono::steady_clock::time_point> passer_seen;
+        const std::string passer = nero_passing_behind();
+        if (!passer.empty()) passer_seen[this] = now_s;
+        const auto psit = passer_seen.find(this);
+        const bool passer_clearing =
+          psit != passer_seen.end() && now_s - psit->second < std::chrono::milliseconds(1000);
+        // h6: the room is the stop itself (wait decel + 1 s), not d_go's margin (held mode: d_go = 54 m at 5.6 m/s; 1210-203006 ended
+        // the wait at 36 m with 21 m needed)
+        const bool room = to_ts >= v_e * v_e / (2.0 * b_wait) + v_e * 1.0;
+        const bool climbing = room && ((cit != nero_safe_counts().end() && n_now >= 1 && n_now < n_need &&
+                                        now_s - cit->second.last < std::chrono::milliseconds(300)) ||
+                                       passing_only || passer_clearing);
+        static std::unordered_map<const void *, std::pair<lanelet::Id, double>> spent;  // per instance: lane, seconds waited
+        static std::unordered_map<const void *, std::chrono::steady_clock::time_point> tick;
+        auto & sp = spent[this];
+        if (sp.first != cur.id()) sp = {cur.id(), 0.0};
+        const auto tk = tick.find(this);
+        const double dt = tk == tick.end()
+                            ? 0.1
+                            : std::clamp(std::chrono::duration<double>(now_s - tk->second).count(), 0.0, 0.2);
+        tick[this] = now_s;
+        if (climbing && sp.second < count_max_s) {
+          sp.second += dt;
+          counting_wait = true;
+          static double lc_log = 0.0;
+          const double now_c = std::chrono::duration<double>(now_s.time_since_epoch()).count();
+          if (now_c - lc_log > 0.3) {
+            lc_log = now_c;
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_GIVEUP_COUNTING] %s change into %ld: give-up waits, a safe path is being confirmed (count %d / %d%s%s%s), "
+              "waiting stop in %.0f m <= %.0f m, %.1f of %.1f s used on lane %ld",
+              direction_ == Direction::LEFT ? "left" : "right", target_lanes.front().id(), n_now, n_need,
+              passing_only ? ", held only for a target-lane car clearing ego's nose" : "",
+              (!passing_only && passer_clearing) ? ", a target-lane car clearing ego's nose: " : "",
+              (!passing_only && passer_clearing) ? (passer.empty() ? "(just cleared)" : passer.c_str()) : "", to_ts, go_at,
+              sp.second, count_max_s, cur.id());
+          }
+        }
+      }
+      if (
+        due && !same && (to_ts <= go_at || nofit) && !status_.is_safe && fast_enough && rested && nero_c1_gate != 1 &&
+        !counting_wait) {
         // NERO_LC_GIVEUP_NOFIT also arms the 20 s rest only when a change is really given up: a lane with no lane after it
         // (nothing given up, the change waits as before) must not hold the next give-up (stops e16 U-turn: the left change
         // into 2097020 at 14 s held the cannot-fit give-up until 34 s, after its waiting stop had slowed the robot to 0.4 m/s)
@@ -16868,6 +17025,19 @@ std::string NormalLaneChange::nero_passing_behind() const
     for (const auto & o : objs) {
       const double v = o.initial_twist.linear.x;
       if (v < v_ego + 1.5 || o.dist_from_ego < -40.0) continue;
+      if (nero_yield_likely_c() > 0.0 && common_data_ptr_->lanes_polygon_ptr) {  // NERO_LC_YIELD_LIKELY (unset: nothing)
+        double c_in = 0.0;
+        if (nero_trailing_unlikely(*common_data_ptr_->lanes_polygon_ptr, o, c_in)) {
+          if (nero_lc_debug_every("yield_likely_roll", 1000)) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_YIELD_LIKELY] %s left out of the passing hold: body outside the target lanes, its paths into them at "
+              "confidence %.3f < %.2f",
+              autoware_utils::to_hex_string(o.uuid).substr(0, 8).c_str(), c_in, nero_yield_likely_c());
+          }
+          continue;
+        }
+      }
       // its rear still has to pass ego's nose: only a car that does so within 8 s at the speed difference (sim c28
       // follower_35: c519ee 30 m back at 4.1 m/s held a crawling robot into a stand)
       const double to_pass = front - (o.dist_from_ego - 0.5 * o.shape.dimensions.x);
