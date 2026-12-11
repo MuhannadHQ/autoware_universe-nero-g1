@@ -606,6 +606,7 @@ void MapBasedPredictionNode::mapCallback(const LaneletMapBin::ConstSharedPtr msg
   RCLCPP_DEBUG(get_logger(), "[Map Based Prediction]: Map is loaded");
 
   predictor_vru_->setLaneletMap(lanelet_map_ptr_);
+  utils::nero_prepare_nearest_grid(lanelet_map_ptr_);
 }
 
 void MapBasedPredictionNode::trafficSignalsCallback(

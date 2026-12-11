@@ -394,11 +394,12 @@ private:
 
 // The 2D polygon of a lanelet, built once per lanelet and map (lanelet2 builds and copies it for every candidate of every
 // query); the same points lanelet.polygon2d().basicPolygon() gives.
-const lanelet::BasicPolygon2d & nero_cached_polygon(const lanelet::LaneletMapPtr & map, const lanelet::Lanelet & prim)
+const lanelet::BasicPolygon2d & nero_cached_polygon(
+  const lanelet::LaneletMapPtr & map, const lanelet::Lanelet & prim, const bool reset = false)
 {
   static const lanelet::LaneletMap * cached_map = nullptr;
   static std::unordered_map<lanelet::Id, std::pair<bool, lanelet::BasicPolygon2d>> polys;
-  if (cached_map != map.get()) {
+  if (reset || cached_map != map.get()) {
     polys.clear();
     cached_map = map.get();
   }
@@ -430,14 +431,15 @@ std::vector<std::pair<double, lanelet::Lanelet>> nero_find_nearest(
 // nearest(pt, <all lanelets>): with that count nothing is pruned, every leaf visited pushes its values and re-sorts the
 // whole neighbour list, and a value at distance 0 is returned only when no unexplored node box is strictly closer. Where
 // many node boxes overlap a lane (e72 around 74020-74140 / 42040-42220) one query opens a large part of the tree:
-// 2.2-2.9 ms per object on NeroStation (0.01-0.02 ms 100 m away), so ~15 parked cars = 30-60 ms (x10 on the Orin).
-// Here: the same answer from a uniform grid of lanelet bounding boxes. Lanelets are taken ring by ring around the point
-// with the SAME exact distance (boost distance to the same cached polygon); it stops when the 11th smallest distance is
-// below the distance to the unsearched area. lanelet2's result is the `count` smallest exact distances; only the order
-// among EQUAL distances (and who stays at a tie on the cut) depends on its visiting order. So when a tie touches a
-// lanelet that can reach getCurrentLanelets' result (itself or one of its opposite lanelets within the search threshold),
-// the lanelet2 query is used instead. Result: the identical getCurrentLanelets output. Unset / 0 = the query as before.
-// 2 = both, and every difference in getCurrentLanelets' result is counted and logged (check mode, for replays).
+// 2.2-2.9 ms per object on NeroStation (0.01-0.02 ms 100 m away), so ~15 parked cars = 30-60 ms (x3 on the Orin).
+// Here the same 10 nearest come from a uniform grid of lanelet bounding boxes, with the SAME exact distances (boost
+// distance to the same cached polygon as NERO_MBP_LANELET_FAST, which it needs). What lanelet2 returns is fixed except
+// for ties: every lanelet strictly nearer than the 10th distance, sorted, the members of an equal-distance group in an
+// order of the R-tree's choosing, and at the cut some of the lanelets equal to the 10th. A tie group whose lanelets
+// cannot reach getCurrentLanelets' result (not within the search threshold, no opposite lanelet within it) changes
+// nothing. For the others every possible order (and choice at the cut) is evaluated; when they all give the same
+// result, that is lanelet2's result. Otherwise (or > 48 evaluations, or no grid answer) the lanelet2 query is used.
+// Unset / 0 = the query as before. 2 = check mode for replays: both, every difference counted and logged.
 int nero_nearest_grid()
 {
   static const int mode = [] {
@@ -460,10 +462,10 @@ struct NeroLaneletGrid
   bool usable = true;  // false: a lanelet without a polygon (lanelet2 measures it, the grid could not place it)
   static int64_t key(int64_t ix, int64_t iy) { return (ix << 32) ^ (iy & 0xffffffffLL); }
 };
-NeroLaneletGrid & nero_grid(const lanelet::LaneletMapPtr & map)
+NeroLaneletGrid & nero_grid(const lanelet::LaneletMapPtr & map, const bool rebuild = false)
 {
   static NeroLaneletGrid g;
-  if (g.map != map.get()) {
+  if (rebuild || g.map != map.get()) {
     g = NeroLaneletGrid{};
     g.map = map.get();
     for (const auto & ll : map->laneletLayer) {
@@ -490,14 +492,13 @@ NeroLaneletGrid & nero_grid(const lanelet::LaneletMapPtr & map)
 }
 }  // namespace
 
-// The `count` nearest lanelets as lanelet2's search gives them, or nullopt when a tie could make the order matter
-// (the caller then uses nero_find_nearest). relevant(lanelet, distance) = the lanelet can reach the caller's result.
+// The `count` nearest lanelets, sorted by exact distance, followed by every further lanelet whose distance equals the
+// count-th (a tie at the cut); nullopt = no answer from the grid (the caller uses the lanelet2 query).
 std::optional<std::vector<std::pair<double, lanelet::Lanelet>>> nero_find_nearest_grid(
-  const lanelet::LaneletMapPtr & map, const lanelet::BasicPoint2d & pt, unsigned count,
-  const std::function<bool(const lanelet::Lanelet &, double)> & relevant)
+  const lanelet::LaneletMapPtr & map, const lanelet::BasicPoint2d & pt, unsigned count)
 {
   auto & g = nero_grid(map);
-  if (!g.usable || g.lanelets.size() <= count) return std::nullopt;
+  if (!g.usable || g.lanelets.size() <= count || count == 0) return std::nullopt;
   if (++g.query == 0) {  // wrap: clear the marks
     std::fill(g.seen.begin(), g.seen.end(), 0);
     g.query = 1;
@@ -505,6 +506,7 @@ std::optional<std::vector<std::pair<double, lanelet::Lanelet>>> nero_find_neares
   const int64_t cx = static_cast<int64_t>(std::floor(pt.x() / g.cell));
   const int64_t cy = static_cast<int64_t>(std::floor(pt.y() / g.cell));
   std::vector<std::pair<double, uint32_t>> cand;
+  const auto by_distance = [](const auto & a, const auto & b) { return a.first < b.first; };
   constexpr int64_t max_ring = 400;  // 20 km: farther = the lanelet2 query
   for (int64_t r = 0; r <= max_ring; r++) {
     for (int64_t ix = cx - r; ix <= cx + r; ix++) {
@@ -522,32 +524,28 @@ std::optional<std::vector<std::pair<double, lanelet::Lanelet>>> nero_find_neares
       }
     }
     if (cand.size() <= count) continue;
-    // every lanelet not taken yet lies wholly outside the searched square: at least this far
+    // a lanelet not taken yet lies wholly outside the searched square: at least `reach` away
     const double reach = std::min(
       {pt.x() - static_cast<double>(cx - r) * g.cell, static_cast<double>(cx + r + 1) * g.cell - pt.x(),
        pt.y() - static_cast<double>(cy - r) * g.cell, static_cast<double>(cy + r + 1) * g.cell - pt.y()});
-    std::nth_element(cand.begin(), cand.begin() + count, cand.end(),
-                     [](const auto & a, const auto & b) { return a.first < b.first; });
-    if (!(cand[count].first < reach)) continue;
-    // the count + 1 smallest are final; sort them (and keep every candidate equal to the cut for the tie test)
-    std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
-    // a run of equal distances that is longer than one, or that straddles the cut, has an order of lanelet2's choosing
-    for (size_t i = 0; i < count;) {
-      size_t j = i + 1;
-      while (j < cand.size() && cand[j].first == cand[i].first) j++;
-      if (j - i > 1) {
-        for (size_t k = i; k < j; k++) {
-          if (relevant(g.lanelets[cand[k].second], cand[k].first)) return std::nullopt;
-        }
-      }
-      i = j;
-    }
+    std::nth_element(cand.begin(), cand.begin() + count, cand.end(), by_distance);
+    if (!(cand[count].first < reach - 1e-6)) continue;  // the count + 1 nearest are final once below reach
+    std::sort(cand.begin(), cand.end(), by_distance);
+    size_t n = count;
+    while (n < cand.size() && cand[n].first == cand[count - 1].first) n++;
     std::vector<std::pair<double, lanelet::Lanelet>> out;
-    out.reserve(count);
-    for (size_t i = 0; i < count; i++) out.emplace_back(cand[i].first, g.lanelets[cand[i].second]);
+    out.reserve(n);
+    for (size_t i = 0; i < n; i++) out.emplace_back(cand[i].first, g.lanelets[cand[i].second]);
     return out;
   }
   return std::nullopt;
+}
+
+void nero_prepare_nearest_grid(const lanelet::LaneletMapPtr & map)
+{
+  if (nero_nearest_grid() <= 0 || !nero_lanelet_fast() || !map || map->laneletLayer.empty()) return;
+  nero_cached_polygon(map, *map->laneletLayer.begin(), true);  // a new map: drop the old polygons even at the same address
+  nero_grid(map, true);
 }
 
 bool checkCloseLaneletCondition(
@@ -650,6 +648,84 @@ LaneletsData nero_current_lanelets_from(
   const double sigma_yaw_angle_deg, const lanelet::BasicPoint2d & search_point,
   const std::vector<std::pair<double, lanelet::Lanelet>> & surrounding_lanelets);
 
+bool nero_same_lanelets(const LaneletsData & a, const LaneletsData & b)
+{
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    if (a[i].lanelet.id() != b[i].lanelet.id() || a[i].lanelet.inverted() != b[i].lanelet.inverted() ||
+        a[i].probability != b[i].probability) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// NERO_MBP_NEAREST_GRID: getCurrentLanelets' result from the grid's nearest lanelets, or nullopt when it cannot be shown
+// to equal the result from lanelet2's own list (see the note at nero_nearest_grid).
+std::optional<LaneletsData> nero_grid_current_lanelets(
+  const lanelet::LaneletMapPtr & map, const lanelet::BasicPoint2d & pt, const double thr,
+  const std::function<LaneletsData(const std::vector<std::pair<double, lanelet::Lanelet>> &)> & from)
+{
+  constexpr size_t count = 10;
+  auto ext = nero_find_nearest_grid(map, pt, count);
+  if (!ext) return std::nullopt;
+  // a lanelet reaches the result only within the threshold, itself (step 1) or by an opposite lanelet (step 2)
+  const auto relevant = [&](const lanelet::Lanelet & ll, const double d) {
+    if (!(thr < d)) return true;
+    for (const auto & o : getLeftOppositeLanelets(map, ll)) {
+      if (!(thr < lanelet::geometry::distance2d(o, pt))) return true;
+    }
+    for (const auto & o : getRightOppositeLanelets(map, ll)) {
+      if (!(thr < lanelet::geometry::distance2d(o, pt))) return true;
+    }
+    return false;
+  };
+  // tie groups [begin, end) whose order (or, at the cut, choice) is the R-tree's and can reach the result
+  std::vector<std::pair<size_t, size_t>> groups;
+  size_t combos = 1;
+  for (size_t i = 0; i < count;) {
+    size_t j = i + 1;
+    while (j < ext->size() && (*ext)[j].first == (*ext)[i].first) j++;
+    if (j - i > 1) {
+      bool rel = false;
+      for (size_t k = i; k < j && !rel; k++) rel = relevant((*ext)[k].second, (*ext)[k].first);
+      if (rel) {
+        if (j - i > 6) return std::nullopt;
+        size_t f = 1;
+        for (size_t k = 2; k <= j - i; k++) f *= k;
+        combos *= f;
+        if (combos > 48) return std::nullopt;
+        groups.emplace_back(i, j);
+      }
+    }
+    i = j;
+  }
+  const auto first = std::vector<std::pair<double, lanelet::Lanelet>>(ext->begin(), ext->begin() + count);
+  LaneletsData result = from(first);
+  if (groups.empty()) return result;
+  // every arrangement: each group's members in every order (at the cut the first ones fill the remaining places)
+  std::vector<std::vector<size_t>> perm(groups.size());
+  for (size_t g = 0; g < groups.size(); g++) {
+    for (size_t k = groups[g].first; k < groups[g].second; k++) perm[g].push_back(k);
+  }
+  std::vector<std::pair<double, lanelet::Lanelet>> list = first;
+  while (true) {
+    // next arrangement (odometer over the groups' permutations); the first one = `first`, already done
+    size_t g = 0;
+    for (; g < groups.size(); g++) {
+      if (std::next_permutation(perm[g].begin(), perm[g].end())) break;  // wraps to sorted when it returns false
+    }
+    if (g == groups.size()) break;
+    for (size_t h = 0; h < groups.size(); h++) {
+      for (size_t k = groups[h].first; k < groups[h].second && k < count; k++) {
+        list[k] = (*ext)[perm[h][k - groups[h].first]];
+      }
+    }
+    if (!nero_same_lanelets(from(list), result)) return std::nullopt;
+  }
+  return result;
+}
+
 LaneletsData getCurrentLanelets(
   const TrackedObject & object, lanelet::LaneletMapPtr lanelet_map_ptr,
   const std::unordered_map<std::string, std::deque<ObjectData>> & road_users_history,
@@ -667,61 +743,35 @@ LaneletsData getCurrentLanelets(
     return nero_lanelet_fast() ? nero_find_nearest(lanelet_map_ptr, search_point, 10)
                                : lanelet::geometry::findNearest(lanelet_map_ptr->laneletLayer, search_point, 10);
   };
-  if (nero_nearest_grid() > 0) {
-    // NERO_MBP_NEAREST_GRID: a lanelet reaches this function's result only within the search threshold, itself (step 1)
-    // or through one of its opposite lanelets (step 2)
-    const auto relevant = [&](const lanelet::Lanelet & ll, const double d) {
-      if (!(dist_threshold_for_searching_lanelet < d)) return true;
-      for (const auto & o : getLeftOppositeLanelets(lanelet_map_ptr, ll)) {
-        if (!(dist_threshold_for_searching_lanelet < lanelet::geometry::distance2d(o, search_point))) return true;
-      }
-      for (const auto & o : getRightOppositeLanelets(lanelet_map_ptr, ll)) {
-        if (!(dist_threshold_for_searching_lanelet < lanelet::geometry::distance2d(o, search_point))) return true;
-      }
-      return false;
-    };
-    auto grid = nero_find_nearest_grid(lanelet_map_ptr, search_point, 10, relevant);
+  const auto from = [&](const std::vector<std::pair<double, lanelet::Lanelet>> & nearest) {
+    return nero_current_lanelets_from(
+      object, lanelet_map_ptr, road_users_history, dist_threshold_for_searching_lanelet,
+      delta_yaw_threshold_for_searching_lanelet, sigma_lateral_offset, sigma_yaw_angle_deg, search_point, nearest);
+  };
+  if (nero_nearest_grid() > 0 && nero_lanelet_fast()) {
+    const auto grid = nero_grid_current_lanelets(
+      lanelet_map_ptr, search_point, dist_threshold_for_searching_lanelet, from);
     if (nero_nearest_grid() == 2) {
       static long n_query = 0, n_grid = 0, n_diff = 0;
       n_query++;
+      const auto ref = from(rtree_nearest());
       if (grid) {
         n_grid++;
-        const auto a = nero_current_lanelets_from(
-          object, lanelet_map_ptr, road_users_history, dist_threshold_for_searching_lanelet,
-          delta_yaw_threshold_for_searching_lanelet, sigma_lateral_offset, sigma_yaw_angle_deg, search_point, *grid);
-        const auto b = nero_current_lanelets_from(
-          object, lanelet_map_ptr, road_users_history, dist_threshold_for_searching_lanelet,
-          delta_yaw_threshold_for_searching_lanelet, sigma_lateral_offset, sigma_yaw_angle_deg, search_point,
-          rtree_nearest());
-        bool same = a.size() == b.size();
-        for (size_t i = 0; same && i < a.size(); i++) {
-          same = a[i].lanelet.id() == b[i].lanelet.id() && a[i].probability == b[i].probability;
-        }
-        if (!same) {
+        if (!nero_same_lanelets(*grid, ref)) {
           n_diff++;
           std::fprintf(stderr, "[NERO_MBP_NEAREST_GRID] DIFF at %.3f %.3f: grid %zu vs rtree %zu lanelets\n",
-                       search_point.x(), search_point.y(), a.size(), b.size());
+                       search_point.x(), search_point.y(), grid->size(), ref.size());
         }
       }
       if (n_query % 2000 == 0) {
         std::fprintf(stderr, "[NERO_MBP_NEAREST_GRID] check: %ld queries, %ld by the grid, %ld different\n",
                      n_query, n_grid, n_diff);
       }
-      return nero_current_lanelets_from(
-        object, lanelet_map_ptr, road_users_history, dist_threshold_for_searching_lanelet,
-        delta_yaw_threshold_for_searching_lanelet, sigma_lateral_offset, sigma_yaw_angle_deg, search_point,
-        rtree_nearest());
+      return ref;
     }
-    if (grid) {
-      return nero_current_lanelets_from(
-        object, lanelet_map_ptr, road_users_history, dist_threshold_for_searching_lanelet,
-        delta_yaw_threshold_for_searching_lanelet, sigma_lateral_offset, sigma_yaw_angle_deg, search_point, *grid);
-    }
+    if (grid) return *grid;
   }
-  return nero_current_lanelets_from(
-    object, lanelet_map_ptr, road_users_history, dist_threshold_for_searching_lanelet,
-    delta_yaw_threshold_for_searching_lanelet, sigma_lateral_offset, sigma_yaw_angle_deg, search_point,
-    rtree_nearest());
+  return from(rtree_nearest());
 }
 
 // getCurrentLanelets after the nearest-lanelet search (unchanged code, split out for NERO_MBP_NEAREST_GRID)
