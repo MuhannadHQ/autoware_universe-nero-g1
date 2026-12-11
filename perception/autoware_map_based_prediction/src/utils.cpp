@@ -26,6 +26,7 @@
 #include <lanelet2_core/LaneletMap.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -456,6 +457,7 @@ struct NeroLaneletGrid
   const lanelet::LaneletMap * map = nullptr;
   double cell = 50.0;
   std::vector<lanelet::Lanelet> lanelets;
+  std::vector<std::array<double, 4>> boxes;  // x0, y0, x1, y1 of each lanelet's polygon
   std::unordered_map<int64_t, std::vector<uint32_t>> cells;
   std::vector<uint32_t> seen;  // query number that last took each lanelet
   uint32_t query = 0;
@@ -480,6 +482,7 @@ NeroLaneletGrid & nero_grid(const lanelet::LaneletMapPtr & map, const bool rebui
       }
       const auto idx = static_cast<uint32_t>(g.lanelets.size());
       g.lanelets.push_back(ll);
+      g.boxes.push_back({x0, y0, x1, y1});
       for (int64_t ix = static_cast<int64_t>(std::floor(x0 / g.cell)); ix <= static_cast<int64_t>(std::floor(x1 / g.cell)); ix++) {
         for (int64_t iy = static_cast<int64_t>(std::floor(y0 / g.cell)); iy <= static_cast<int64_t>(std::floor(y1 / g.cell)); iy++) {
           g.cells[NeroLaneletGrid::key(ix, iy)].push_back(idx);
@@ -505,8 +508,19 @@ std::optional<std::vector<std::pair<double, lanelet::Lanelet>>> nero_find_neares
   }
   const int64_t cx = static_cast<int64_t>(std::floor(pt.x() / g.cell));
   const int64_t cy = static_cast<int64_t>(std::floor(pt.y() / g.cell));
-  std::vector<std::pair<double, uint32_t>> cand;
+  // Exact distances are computed lazily, nearest box first: a lanelet whose box is farther than the current
+  // (count + 1)-th exact distance (+ 1e-6 m) is strictly farther than it (exact >= box), now and later (that distance only
+  // falls), so it can be neither among the count nearest nor tied with the count-th. The computed ones are therefore
+  // the same lanelets with the same distances as computing them all (grid2).
+  std::vector<std::pair<double, uint32_t>> exact;    // sorted by distance
+  std::vector<std::pair<double, uint32_t>> pending;  // (box distance, lanelet) not measured yet
   const auto by_distance = [](const auto & a, const auto & b) { return a.first < b.first; };
+  const auto box_distance = [&](const uint32_t idx) {
+    const auto & bb = g.boxes[idx];
+    const double dx = std::max({bb[0] - pt.x(), 0.0, pt.x() - bb[2]});
+    const double dy = std::max({bb[1] - pt.y(), 0.0, pt.y() - bb[3]});
+    return std::sqrt(dx * dx + dy * dy);
+  };
   constexpr int64_t max_ring = 400;  // 20 km: farther = the lanelet2 query
   for (int64_t r = 0; r <= max_ring; r++) {
     for (int64_t ix = cx - r; ix <= cx + r; ix++) {
@@ -517,25 +531,32 @@ std::optional<std::vector<std::pair<double, lanelet::Lanelet>>> nero_find_neares
           for (const auto idx : it->second) {
             if (g.seen[idx] == g.query) continue;
             g.seen[idx] = g.query;
-            cand.emplace_back(lanelet::geometry::distance(nero_cached_polygon(map, g.lanelets[idx]), pt), idx);
+            pending.emplace_back(box_distance(idx), idx);
           }
         }
         if (r == 0) break;
       }
     }
-    if (cand.size() <= count) continue;
+    std::sort(pending.begin(), pending.end(), by_distance);
+    size_t used = 0;
+    for (; used < pending.size(); used++) {
+      if (exact.size() > count && pending[used].first > exact[count].first + 1e-6) break;
+      const auto idx = pending[used].second;
+      const std::pair<double, uint32_t> e{lanelet::geometry::distance(nero_cached_polygon(map, g.lanelets[idx]), pt), idx};
+      exact.insert(std::upper_bound(exact.begin(), exact.end(), e, by_distance), e);
+    }
+    pending.clear();  // measured, or beyond the (count + 1)-th exact distance for good
+    if (exact.size() <= count) continue;
     // a lanelet not taken yet lies wholly outside the searched square: at least `reach` away
     const double reach = std::min(
       {pt.x() - static_cast<double>(cx - r) * g.cell, static_cast<double>(cx + r + 1) * g.cell - pt.x(),
        pt.y() - static_cast<double>(cy - r) * g.cell, static_cast<double>(cy + r + 1) * g.cell - pt.y()});
-    std::nth_element(cand.begin(), cand.begin() + count, cand.end(), by_distance);
-    if (!(cand[count].first < reach - 1e-6)) continue;  // the count + 1 nearest are final once below reach
-    std::sort(cand.begin(), cand.end(), by_distance);
+    if (!(exact[count].first < reach - 1e-6)) continue;  // the count + 1 nearest are final once below reach
     size_t n = count;
-    while (n < cand.size() && cand[n].first == cand[count - 1].first) n++;
+    while (n < exact.size() && exact[n].first == exact[count - 1].first) n++;
     std::vector<std::pair<double, lanelet::Lanelet>> out;
     out.reserve(n);
-    for (size_t i = 0; i < n; i++) out.emplace_back(cand[i].first, g.lanelets[cand[i].second]);
+    for (size_t i = 0; i < n; i++) out.emplace_back(exact[i].first, g.lanelets[exact[i].second]);
     return out;
   }
   return std::nullopt;
