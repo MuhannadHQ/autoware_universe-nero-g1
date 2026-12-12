@@ -236,6 +236,13 @@ private:
   // NERO_MBP_REF_TRIM (lcearly 2026-11-24): the same conversion without copying cached paths, and each reference path cut
   // to the part the predicted path can reach (see map_based_prediction_node.cpp). Unset = upstream.
   std::pair<PosePath, double> computeLaneletPathToPosePath(const lanelet::routing::LaneletPath & path) const;
+  // NERO_MBP_TURN_COMMIT (src/nero_turn_commit.hpp): a vehicle that steers into the turn branch of a fork keeps only the
+  // reference paths through that branch for this frame
+  void neroTurnCommit(
+    const std_msgs::msg::Header & header, const TrackedObject & object,
+    const LaneletsData & current_lanelets,
+    const std::vector<LaneletPathWithPathInfo> & lanelet_ref_paths,
+    std::vector<PredictedRefPath> & ref_paths);
   std::shared_ptr<const std::pair<PosePath, double>> neroConvertCached(
     const lanelet::routing::LaneletPath & path) const;
   mutable autoware_utils::LRUCache<

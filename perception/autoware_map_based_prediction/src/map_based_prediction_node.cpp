@@ -14,6 +14,8 @@
 
 #include "map_based_prediction/map_based_prediction_node.hpp"
 
+#include "nero_turn_commit.hpp"
+
 #include "map_based_prediction/utils.hpp"
 
 #include <autoware/interpolation/linear_interpolation.hpp>
@@ -603,6 +605,14 @@ void MapBasedPredictionNode::mapCallback(const LaneletMapBin::ConstSharedPtr msg
   lanelet::utils::conversion::fromBinMsg(
     *msg, lanelet_map_ptr_, &traffic_rules_ptr_, &routing_graph_ptr_);
   lru_cache_of_convert_path_type_.clear();  // clear cache
+  nero_turn_commit::judgeInstance().reset();  // NERO_MBP_TURN_COMMIT: the forks of the old map
+  if (const auto & d = nero_turn_commit::dials(); d.enabled) {
+    RCLCPP_INFO(
+      get_logger(),
+      "[NERO_MBP_TURN_COMMIT] on: v_max %.1f m/s, heading %.1f deg (keep %.1f), offset %.2f m (keep %.2f), zone %.1f m "
+      "before to %.1f m past the fork point, speed gain %.2f m/s in 0.5 s",
+      d.v_max, d.yaw_on_deg, d.yaw_keep_deg, d.lat_on_m, d.lat_keep_m, d.before_m, d.after_m, d.gain_mps);
+  }
   RCLCPP_DEBUG(get_logger(), "[Map Based Prediction]: Map is loaded");
 
   predictor_vru_->setLaneletMap(lanelet_map_ptr_);
@@ -1634,6 +1644,12 @@ std::optional<PredictedObject> MapBasedPredictionNode::getPredictionForVehicleOb
   // Update object yaw and velocity
   updateObjectData(object);
 
+  // NERO_MBP_TURN_COMMIT: the track's first frame (its speed is not judged while it settles)
+  if (nero_turn_commit::dials().enabled) {
+    nero_turn_commit::judgeInstance().track(
+      autoware_utils::to_hex_string(object.object_id), rclcpp::Time(header.stamp).seconds());
+  }
+
   // Get Closest Lanelet
   const auto current_lanelets = utils::getCurrentLanelets(
     object, lanelet_map_ptr_, road_users_history_, dist_threshold_for_searching_lanelet_,
@@ -1677,7 +1693,11 @@ std::optional<PredictedObject> MapBasedPredictionNode::getPredictionForVehicleOb
   // return: <probability, paths>
   const auto lanelet_ref_paths = getPredictedReferencePath(
     object, current_lanelets, objects_detected_time, prediction_time_horizon_.vehicle);
-  const auto ref_paths = convertPredictedReferencePath(object, lanelet_ref_paths);
+  auto ref_paths = convertPredictedReferencePath(object, lanelet_ref_paths);
+  // NERO_MBP_TURN_COMMIT: steering into the turn branch of a fork = only the paths through that branch this frame
+  if (nero_turn_commit::dials().enabled) {
+    neroTurnCommit(header, object, current_lanelets, lanelet_ref_paths, ref_paths);
+  }
 
   // If predicted reference path is empty, assume this object is out of the lane
   if (ref_paths.empty()) {
@@ -1779,6 +1799,170 @@ std::optional<PredictedObject> MapBasedPredictionNode::getPredictionForVehicleOb
     predicted_object.kinematics.predicted_paths.push_back(predicted_path);
   }
   return predicted_object;
+}
+
+void MapBasedPredictionNode::neroTurnCommit(
+  const std_msgs::msg::Header & header, const TrackedObject & object,
+  const LaneletsData & current_lanelets,
+  const std::vector<LaneletPathWithPathInfo> & lanelet_ref_paths,
+  std::vector<PredictedRefPath> & ref_paths)
+{
+  namespace ntc = nero_turn_commit;
+  const auto & kin = object.kinematics;
+  const auto & tw = kin.twist_with_covariance.twist.linear;
+  const double v = std::hypot(tw.x, tw.y);
+  const double t = rclcpp::Time(header.stamp).seconds();
+  const std::string id = autoware_utils::to_hex_string(object.object_id);
+  auto & judge = ntc::judgeInstance();
+  auto & track = judge.track(id, t);
+  const double gain = ntc::Judge::recordSpeed(track, t, v);
+
+  const auto revoke = [&](const char * why, const ntc::Verdict * r) {
+    if (track.applied) {
+      if (r != nullptr) {
+        RCLCPP_INFO(
+          get_logger(),
+          "[NERO_MBP_TURN_COMMIT] %.8s revoked (%s): fork %ld %s, %.1f m past it, %.2f m and %.1f deg toward the "
+          "turn, v %.2f (+%.2f in 0.5 s): every lane path again (%zu)",
+          id.c_str(), why, r->fork, r->side > 0 ? "left" : "right", r->s, r->lat, r->yaw_deg, v, gain,
+          ref_paths.size());
+      } else {
+        RCLCPP_INFO(
+          get_logger(), "[NERO_MBP_TURN_COMMIT] %.8s revoked (%s): v %.2f (+%.2f in 0.5 s): every lane path again (%zu)",
+          id.c_str(), why, v, gain, ref_paths.size());
+      }
+    }
+    track.held = false;
+    track.applied = false;
+  };
+
+  // a vehicle whose heading is not measured, or that moves backward, shows no turn
+  if (
+    kin.orientation_availability == autoware_perception_msgs::msg::TrackedObjectKinematics::UNAVAILABLE ||
+    tw.x < 0.0 || !routing_graph_ptr_ || !lanelet_map_ptr_ || !traffic_rules_ptr_) {
+    revoke("no heading", nullptr);
+    return;
+  }
+
+  lanelet::ConstLanelets current;
+  current.reserve(current_lanelets.size());
+  for (const auto & c : current_lanelets) current.push_back(c.lanelet);
+  const auto & pose = kin.pose_with_covariance.pose;
+  const auto verdict = judge.judge(
+    *routing_graph_ptr_, current, pose.position.x, pose.position.y, tf2::getYaw(pose.orientation), v, gain,
+    track, t);
+  if (!verdict || !verdict->commit) {
+    if (verdict) {
+      revoke(verdict->why_not, &*verdict);
+    } else {
+      revoke("no longer at the fork", nullptr);
+    }
+    return;
+  }
+  track.held = true;
+  track.t_held = t;
+  track.fork = verdict->fork;
+  track.side = verdict->side;
+
+  // the reference paths through a turn branch of the committed side
+  const auto through_turn = [&](const lanelet::routing::LaneletPath & path) {
+    for (const auto & ll : path) {
+      if (std::find(verdict->branches.begin(), verdict->branches.end(), ll.id()) != verdict->branches.end()) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<LaneletPathWithPathInfo> turn_paths;
+  for (const auto & p : lanelet_ref_paths) {
+    if (through_turn(p.first)) turn_paths.push_back(p);
+  }
+  const char * how = "its own";
+  if (turn_paths.empty()) {
+    // past the fork point the car is matched to the straight branch only: the lane paths that start on the turn
+    // branch, as far as the car gets in the horizon (built here: getPredictedReferencePath would write this second
+    // set into the car's maneuver history)
+    for (const auto branch_id : verdict->branches) {
+      if (!lanelet_map_ptr_->laneletLayer.exists(branch_id)) continue;
+      const lanelet::ConstLanelet branch = lanelet_map_ptr_->laneletLayer.get(branch_id);
+      lanelet::routing::PossiblePathsParams params{0, {}, 0, false, true};
+      params.routingCostLimit =
+        v * prediction_time_horizon_.vehicle + lanelet::utils::getLaneletLength3d(branch);
+      PredictedRefPath info;
+      info.probability = 1.0;
+      info.maneuver = Maneuver::LANE_FOLLOW;
+      info.speed_limit =
+        static_cast<double>(traffic_rules_ptr_->speedLimit(branch).speedLimit.value()) * speed_limit_multiplier_;
+      for (const auto & path : routing_graph_ptr_->possiblePaths(branch, params)) {
+        turn_paths.emplace_back(path, info);
+      }
+    }
+    how = "from the turn lanelet";
+  }
+  size_t n_other = lanelet_ref_paths.size();  // the upstream lane paths that do not pass through the turn
+  for (const auto & p : lanelet_ref_paths) {
+    if (through_turn(p.first)) --n_other;
+  }
+  auto kept = convertPredictedReferencePath(object, turn_paths);
+  if (kept.empty()) {
+    // no pose of the turn's centre line passes upstream's "reached smoothly" test (drivers turn later and wider than
+    // the lanelet): the path from the centre-line pose nearest to the car, cut to what the car can reach
+    const auto & op = pose.position;
+    for (const auto & p : turn_paths) {
+      const auto conv = neroConvertCached(p.first);
+      const PosePath & full = conv->first;
+      if (full.size() < 2) continue;
+      size_t i0 = 0;
+      double best = std::numeric_limits<double>::max();
+      for (size_t i = 0; i < full.size(); ++i) {
+        const double dist = std::hypot(full.at(i).position.x - op.x, full.at(i).position.y - op.y);
+        if (dist < best) {
+          best = dist;
+          i0 = i;
+        }
+      }
+      i0 = std::min(i0, full.size() - 2);
+      const double reach = best + v * prediction_time_horizon_.vehicle * 1.001 + 5.0;
+      size_t i1 = i0 + 1;
+      double s = 0.0;
+      while (i1 < full.size() && s <= reach) {
+        s += autoware_utils::calc_distance2d(full.at(i1 - 1), full.at(i1));
+        ++i1;
+      }
+      i1 = std::min(full.size(), i1 + 1);
+      PredictedRefPath ref_path;
+      ref_path.probability = p.second.probability;
+      ref_path.width = conv->second;
+      ref_path.maneuver = p.second.maneuver;
+      ref_path.speed_limit = p.second.speed_limit;
+      ref_path.path.assign(
+        full.begin() + static_cast<std::ptrdiff_t>(i0), full.begin() + static_cast<std::ptrdiff_t>(i1));
+      kept.push_back(std::move(ref_path));
+    }
+    how = "from the turn lanelet's nearest point";
+  }
+  if (kept.empty()) {
+    // no path through the turn can be built: nothing is dropped
+    if (track.applied) {
+      RCLCPP_INFO(
+        get_logger(), "[NERO_MBP_TURN_COMMIT] %.8s: no path through the turn at fork %ld: every lane path again (%zu)",
+        id.c_str(), verdict->fork, ref_paths.size());
+    }
+    track.applied = false;
+    return;
+  }
+  if (!track.applied) {
+    RCLCPP_INFO(
+      get_logger(),
+      "[NERO_MBP_TURN_COMMIT] %.8s commits to the %s turn at fork %ld (lanelet %ld%s): %.1f m past the fork point, "
+      "%.2f m and %.1f deg toward the turn, v %.2f (+%.2f in 0.5 s) at (%.1f, %.1f): %zu path(s) through the turn "
+      "kept (%s), %zu other dropped",
+      id.c_str(), verdict->side > 0 ? "left" : "right", verdict->fork, verdict->branches.front(),
+      verdict->branches.size() > 1 ? " ..." : "", verdict->s, verdict->lat, verdict->yaw_deg, v, gain,
+      pose.position.x, pose.position.y, kept.size(), how, n_other);
+  }
+  track.applied = true;
+  ref_paths = std::move(kept);
 }
 
 std::optional<size_t> MapBasedPredictionNode::searchProperStartingRefPathIndex(
