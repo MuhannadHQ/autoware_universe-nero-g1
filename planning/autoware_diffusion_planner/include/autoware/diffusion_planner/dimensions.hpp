@@ -23,12 +23,12 @@
 
 namespace autoware::diffusion_planner
 {
-inline constexpr int64_t NUM_SEGMENTS_IN_LANE = 140;
+inline constexpr int64_t NUM_SEGMENTS_IN_LANE = 128;  // Nero: capped export c17_v51ns_cap96 (was 140)
 inline constexpr int64_t NUM_SEGMENTS_IN_ROUTE = 25;
 inline constexpr int64_t NUM_POLYGONS = 10;
 inline constexpr int64_t NUM_LINE_STRINGS = 60;
 inline constexpr int64_t NUM_STATIC_OBJECTS = 5;
-inline constexpr int64_t MAX_NUM_NEIGHBORS = 320;
+inline constexpr int64_t MAX_NUM_NEIGHBORS = 96;  // Nero: capped export c17_v51ns_cap96 (was 320)
 inline constexpr int64_t MAX_NUM_AGENTS = MAX_NUM_NEIGHBORS + 1;  // Including ego
 inline constexpr int64_t HIDDEN_DIM = 256;
 inline constexpr int64_t ENCODING_TOKEN_NUM =
