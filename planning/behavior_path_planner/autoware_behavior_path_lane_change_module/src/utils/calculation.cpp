@@ -289,8 +289,40 @@ double calc_distance_buffer(const LCParamPtr & lc_param_ptr, const std::vector<d
 double nero_change_window(const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes)
 {
   const auto & target_neighbor = common_data_ptr->lanes_ptr->target_neighbor;
-  const auto & first =
-    target_neighbor.empty() ? common_data_ptr->lanes_ptr->target.front() : target_neighbor.front();
+  // NERO_LC_WINDOW_TAIL=1 (ixyield 2026-12-13, QUEUE IXYIELD-NOFACTOR-1932): the window starts at the first lanelet of the
+  // run of not-preferred lanelets that ends at the back of the current lanes (the changes still due), not at the first
+  // not-preferred lanelet anywhere in them. getCurrentLanesFromPath extends the current lanes one lanelet further back
+  // while ego is < backward_path_length + 1 + rear_overhang into its lanelet (upstream #12039); at the 12-10 19:32 U-turn
+  // apex that pulled in 2096553 (not preferred: keep right) before 2096556 / 2118542 (preferred): window 677 m instead of
+  // 27.0 m, NERO_LC_SHORT_WINDOW off, full buffer 32.8 m -> lane_change's waiting stop 0.8 m ahead after the intersection
+  // released the robot (no planning factor, Ahmed pressed go). Only changes the window where a preferred lanelet lies
+  // between target_neighbor.front() and the back; a run that covers the whole list is the same lanelet as before.
+  // Unset = the car.
+  static const bool window_tail = [] {
+    const char * v = std::getenv("NERO_LC_WINDOW_TAIL");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  size_t tail = lanes.size();
+  if (window_tail && common_data_ptr->route_handler_ptr && !target_neighbor.empty()) {
+    const auto & rh = *common_data_ptr->route_handler_ptr;
+    while (tail > 0 && rh.getNumLaneToPreferredLane(lanes.at(tail - 1)) != 0) {
+      --tail;
+    }
+  }
+  const bool use_tail = tail < lanes.size() && lanes.at(tail).id() != target_neighbor.front().id();
+  if (use_tail && std::getenv("NERO_LC_DEBUG") != nullptr) {
+    static double last_tail_log = 0.0;
+    const double now = rclcpp::Clock(RCL_STEADY_TIME).now().seconds();
+    if (now - last_tail_log > 1.0) {
+      last_tail_log = now;
+      RCLCPP_INFO(
+        get_logger(), "[NERO_LC_WINDOW_TAIL] window from %ld (the changes still due) instead of %ld (a not-preferred lanelet behind them)",
+        static_cast<long>(lanes.at(tail).id()), static_cast<long>(target_neighbor.front().id()));
+    }
+  }
+  const auto & first = use_tail ? lanes.at(tail)
+                       : target_neighbor.empty() ? common_data_ptr->lanes_ptr->target.front()
+                                                 : target_neighbor.front();
   if (first.centerline2d().size() < 2) {
     return std::numeric_limits<double>::max();
   }
