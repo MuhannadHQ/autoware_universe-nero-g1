@@ -20,6 +20,7 @@
 #include "intersection_lanelets.hpp"
 #include "intersection_stoplines.hpp"
 #include "nero_yield_intent.hpp"  // NERO_IX_YIELD_INTENT (Was)
+#include "nero_sliver.hpp"  // NERO_IX_SLIVER (Lanes)
 #include "object_manager.hpp"
 #include "result.hpp"
 
@@ -662,6 +663,14 @@ private:
   //! cycle (uuidKey()): their predicted paths that stay in ego's lane and leave it through ego's exit are not crossing
   //! conflicts (read by the collision check)
   std::set<std::string> nero_adj_own_;
+
+  //! NERO_IX_SLIVER (ixyield, 2026-12-12): the attention lanelets that are attention lanes only through a drawing sliver
+  //! (their chain overlaps ego's assigned lanelet by < a_max m2), built once per attention set (nero_sliver.hpp)
+  nero_sliver::Lanes nero_sliver_;
+  //! NERO_IX_SLIVER: this cycle's objects whose attention lanelet is a sliver lane, uuidKey() -> that lanelet's id
+  std::map<std::string, lanelet::Id> nero_sliver_objs_;
+  //! NERO_IX_SLIVER: the last logged verdict per object, uuidKey() -> (verdict code, steady time last seen)
+  std::map<std::string, std::pair<int, double>> nero_sliver_verdict_;
 
   //! Nero c3 (wrong_way_watch): uuidKey() of attention objects that drive against ego's exit lane
   //! (or, once flagged, against the assigned lanelet). Rebuilt every cycle.

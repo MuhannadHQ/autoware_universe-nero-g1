@@ -15,6 +15,7 @@
 #include "scene_intersection.hpp"
 #include "nero_yield_intent.hpp"
 #include "nero_yield_revoke.hpp"  // NERO_IX_YIELD_REVOKE
+#include "nero_sliver.hpp"  // NERO_IX_SLIVER
 
 #include <chrono>
 #include <cstdio>
@@ -2226,6 +2227,30 @@ void IntersectionModule::updateObjectInfoManagerArea()
   const auto & assigned_lanelet = lanelet_map_ptr->laneletLayer.get(lane_id_);
   const auto intersection_area = util::getIntersectionArea(assigned_lanelet, lanelet_map_ptr);
 
+  // NERO_IX_SLIVER: which attention lanelets are attention lanes only through a drawing sliver (once per attention set),
+  // and this cycle's objects in them
+  if (nero_sliver::param().on) {
+    const auto & sp = nero_sliver::param();
+    nero_sliver_objs_.clear();
+    if (!nero_sliver_.built || nero_sliver_.key != nero_sliver::set_key(intersection_lanelets.attention_)) {
+      nero_sliver::build(
+        &nero_sliver_, assigned_lanelet, intersection_lanelets.attention_,
+        *planner_data_->route_handler_->getRoutingGraphPtr(), sp);
+      if (sp.log) {
+        std::string name = logger_.get_name();  // the node's logger: a module's child logger never reaches /rosout
+        const auto dot = name.rfind('.');
+        if (dot != std::string::npos) name = name.substr(0, dot);
+        RCLCPP_INFO(
+          rclcpp::get_logger(name), "[NERO_IX_SLIVER] lane %ld start (a_max %.2f m2, inset %.2f m, ratio %.2f): %s",
+          lane_id_, sp.a_max, sp.inset, sp.ratio, nero_sliver_.text.c_str());
+      }
+    }
+    const double now = nero_steady_now();
+    for (auto it = nero_sliver_verdict_.begin(); it != nero_sliver_verdict_.end();) {
+      it = (now - it->second.second > 5.0) ? nero_sliver_verdict_.erase(it) : std::next(it);
+    }
+  }
+
   // Nero c3 (unknown_filter): keep the per-object speed streaks up to date
   updateUnknownSpeedHistory();
   nero_ready_cands_.clear();  // NERO_IX_PRIORITY_READY: this cycle's candidates
@@ -2425,6 +2450,12 @@ void IntersectionModule::updateObjectInfoManagerArea()
       const auto idx = belong_attention_lanelet_id.value();
       attention_lanelet = attention_lanelets.at(idx);
       stopline = attention_lanelet_stoplines.at(idx);
+    }
+    // NERO_IX_SLIVER: its attention lanelet is an attention lane only through a drawing sliver
+    if (
+      nero_sliver::param().on && attention_lanelet && !is_wrong_way_on_ego_lane &&
+      nero_sliver_.is_sliver(attention_lanelet->id())) {
+      nero_sliver_objs_[uuidKey(predicted_object.object_id)] = attention_lanelet->id();
     }
     // Nero c3 (wrong_way_watch): a wrong-way vehicle on ego's own lane ahead is an attention object
     const bool belong_attention_area =
@@ -3050,6 +3081,36 @@ void IntersectionModule::updateObjectInfoManagerCollision(
     // leaves the polygon into ego's next lanelet (or ends inside it)
     const bool nero_adj_own =
       !is_wrong_way_on_ego_lane && nero_adj_own_.count(uuidKey(predicted_object.object_id)) > 0;
+    // NERO_IX_SLIVER (nero_sliver.hpp): an object in a lane that is an attention lane only through a drawing sliver. Its
+    // paths that prediction rates as standing alternatives (<= ratio x its best path: MBP's 0.3 lane-change alternative of
+    // a lane-following car) are left out while its box keeps >= inset from ego's lanelet and the real conflict lanes.
+    // Every other path with a passage is judged as stock, on the stock interval.
+    const auto nero_sl_it = (nero_sliver::param().on && !is_wrong_way_on_ego_lane)
+                              ? nero_sliver_objs_.find(uuidKey(predicted_object.object_id))
+                              : nero_sliver_objs_.end();
+    const bool nero_sl_obj = nero_sl_it != nero_sliver_objs_.end();
+    double nero_sl_best = 0.0;  // its most confident predicted path
+    if (nero_sl_obj) {
+      for (const auto & pp : predicted_object.kinematics.predicted_paths) {
+        nero_sl_best = std::max(nero_sl_best, static_cast<double>(pp.confidence));
+      }
+    }
+    bool nero_sl_clear_done = false;
+    nero_sliver::Clear nero_sl_clear{};
+    const auto nero_sl_is_clear = [&]() {  // once per object, when a path first needs it
+      if (!nero_sl_clear_done) {
+        nero_sl_clear_done = true;
+        const auto & op = predicted_object.kinematics.initial_pose_with_covariance.pose;
+        const auto box = autoware_utils::to_polygon2d(op, predicted_object.shape);
+        nero_sl_clear =
+          nero_sliver::clearance(nero_sliver_, box, autoware_utils::Point2d{op.position.x, op.position.y});
+      }
+      return nero_sl_clear.box >= nero_sliver::param().inset &&
+             nero_sl_clear.centre > planner_param_.common.attention_area_margin;
+    };
+    int nero_sl_skipped = 0, nero_sl_stock = 0, nero_sl_why = 0;
+    double nero_sl_conf = 0.0, nero_sl_stock_conf = 0.0;
+    std::pair<double, double> nero_sl_in{0.0, 0.0}, nero_sl_stock_in{0.0, 0.0};
     int nero_fp_skipped = 0;  // NERO_IX_FOLLOWER_PATH
     double nero_fp_dyaw = 0.0, nero_fp_conf = 0.0;
     std::pair<double, double> nero_fp_in{0.0, 0.0};
@@ -3232,6 +3293,37 @@ void IntersectionModule::updateObjectInfoManagerCollision(
       const auto object_enter_exit_time = object_passage_interval.interval_time;
       const auto object_enter_time = std::get<0>(object_enter_exit_time);
       const auto object_exit_time = std::get<1>(object_enter_exit_time);
+      if (nero_sl_obj) {
+        // NERO_IX_SLIVER: 0 = left out; else why it is judged as stock (1 a NERO model path, 2 its most likely path, 3 a
+        // path prediction rates likely = a detected manoeuvre, 4 its box is not clear of ego's lane / a real conflict lane)
+        const bool own =
+          predicted_path_ptr >= predicted_object.kinematics.predicted_paths.data() &&
+          predicted_path_ptr <
+            predicted_object.kinematics.predicted_paths.data() + predicted_object.kinematics.predicted_paths.size();
+        const double conf = predicted_path_ptr->confidence;
+        int why = 0;
+        if (!own) {
+          why = 1;
+        } else if (conf >= nero_sl_best - 1e-6) {
+          why = 2;
+        } else if (conf > nero_sliver::param().ratio * nero_sl_best) {
+          why = 3;
+        } else if (!nero_sl_is_clear()) {
+          why = 4;
+        }
+        if (why == 0) {
+          if (nero_sl_skipped++ == 0) {
+            nero_sl_conf = conf;
+            nero_sl_in = {object_enter_time, object_exit_time};
+          }
+          continue;  // as "no chance of geometric collision": it keeps its lane
+        }
+        if (nero_sl_stock++ == 0) {
+          nero_sl_why = why;
+          nero_sl_stock_conf = conf;
+          nero_sl_stock_in = {object_enter_time, object_exit_time};
+        }
+      }
       if (nero_fp_behind && !is_wrong_way_on_ego_lane) {
         // NERO_IX_FOLLOWER_PATH: the path reaches ego's lane only through its entry, heading along it (follows ego in)
         const auto & pp = object_passage_interval.path;
@@ -3638,6 +3730,57 @@ void IntersectionModule::updateObjectInfoManagerCollision(
         // ==========================================================================================
         safe_interval = object_passage_interval;
         object_debug_info = get_object_info();
+      }
+    }
+    if (nero_sl_obj && (nero_sl_skipped > 0 || nero_sl_stock > 0)) {
+      // NERO_IX_SLIVER: one line per object and change of verdict (the node's logger: /rosout). A cycle with no passage at
+      // all is no verdict (the alternative path stops reaching ego's strip ~2 s before the merge)
+      const int code = nero_sl_stock > 0 ? 10 + nero_sl_why : 1;
+      auto & last = nero_sliver_verdict_[uuidKey(predicted_object.object_id)];
+      const bool changed = last.first != code;
+      last = {code, nero_steady_now()};
+      if (changed && nero_sliver::param().log) {
+        std::string name = logger_.get_name();
+        const auto dot = name.rfind('.');
+        if (dot != std::string::npos) name = name.substr(0, dot);
+        const auto & op = predicted_object.kinematics.initial_pose_with_covariance.pose.position;
+        const double v = std::hypot(
+          predicted_object.kinematics.initial_twist_with_covariance.twist.linear.x,
+          predicted_object.kinematics.initial_twist_with_covariance.twist.linear.y);
+        const auto area_it = nero_sliver_.area.find(nero_sl_it->second);
+        const double area = area_it != nero_sliver_.area.end() ? area_it->second : -1.0;
+        nero_sl_is_clear();  // (the numbers for the line)
+        std::string verdict;
+        if (code == 1) {
+          verdict = fmt::format(
+            "{} alternative path(s) into ego's way left out (conf {:.2f} of its best {:.2f}, in it {:.1f}-{:.1f} s); box "
+            "{:.2f} m clear (nearest lane {}): keeps its lane: not a conflict",
+            nero_sl_skipped, nero_sl_conf, nero_sl_best, nero_sl_in.first, nero_sl_in.second, nero_sl_clear.box,
+            nero_sl_clear.box_id);
+        } else {
+          const std::string why =
+            nero_sl_why == 1
+              ? std::string("a NERO model path")
+              : nero_sl_why == 2
+                  ? std::string("its most likely path")
+                  : nero_sl_why == 3
+                      ? fmt::format("prediction rates the path likely, > {:.2f} x its best", nero_sliver::param().ratio)
+                      : fmt::format(
+                          "its box is {:.2f} m from lane {}, its centre {:.2f} m from a real conflict lane (inset {:.2f}, "
+                          "margin {:.2f})",
+                          nero_sl_clear.box, nero_sl_clear.box_id, nero_sl_clear.centre, nero_sliver::param().inset,
+                          planner_param_.common.attention_area_margin);
+          verdict = fmt::format(
+            "enters: judged as stock ({}; conf {:.2f} of its best {:.2f}, in ego's way {:.1f}-{:.1f} s; {} other "
+            "alternative path(s) left out) -> {}",
+            why, nero_sl_stock_conf, nero_sl_best, nero_sl_stock_in.first, nero_sl_stock_in.second, nero_sl_skipped,
+            unsafe_interval ? "UNSAFE" : "safe");
+        }
+        RCLCPP_INFO(
+          rclcpp::get_logger(name),
+          "[NERO_IX_SLIVER] lane %ld obj %s %s at (%.1f, %.1f) v %.1f in sliver lane %ld (%.3f m2 with ego's lanelet): %s",
+          lane_id_, nero_hex_id(predicted_object).c_str(), nero_interp_label(predicted_object), op.x, op.y, v,
+          nero_sl_it->second, area, verdict.c_str());
       }
     }
     if (nero_fp_skipped > 0 && nero_follower_path().log) {  // NERO_IX_FOLLOWER_PATH: one line per object and cycle
