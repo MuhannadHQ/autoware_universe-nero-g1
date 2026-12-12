@@ -39,7 +39,8 @@ float log_add_exp(float a, float b)
 }
 }  // namespace
 
-DpmSolver::DpmSolver(int steps) : steps_(steps)
+DpmSolver::DpmSolver(int steps, bool lower_order_final)
+: steps_(steps), lower_order_final_(lower_order_final)
 {
   if (steps_ < k_dpm_solver_order) {
     throw std::invalid_argument("DpmSolver steps must be greater than or equal to solver order.");
@@ -212,7 +213,11 @@ DpmSolver::SampleResult DpmSolver::sample(
 
   for (int step = k_dpm_solver_order; step <= steps_; ++step) {
     const float t = timesteps[step];
-    x = second_update(x, model_prev_list, t_prev_list, t);
+    if (lower_order_final_ && step == steps_ && steps_ < 10) {
+      x = first_update(x, model_prev_list.back(), t_prev_list.back(), t);
+    } else {
+      x = second_update(x, model_prev_list, t_prev_list, t);
+    }
     correcting_fn(x);
     result.denoising_steps.push_back(x);
     result.denoising_timesteps.push_back(t);

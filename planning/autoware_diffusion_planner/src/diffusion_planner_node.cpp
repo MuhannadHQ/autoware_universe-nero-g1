@@ -183,6 +183,8 @@ void DiffusionPlanner::set_up_params()
     "diffusion_planner_turn_indicator.onnx");
   params_.dpm_solver_steps =
     this->declare_parameter<int>("model.multi_step_model.dpm_solver_steps", 10);
+  params_.dpm_lower_order_final =
+    this->declare_parameter<bool>("model.multi_step_model.dpm_lower_order_final", false);
   params_.backend = this->declare_parameter<std::string>("model.backend", "tensorrt");
   params_.trt_precision = this->declare_parameter<std::string>("model.precision", "fp32");
   params_.use_cuda_graph = this->declare_parameter<bool>("model.use_cuda_graph", true);
@@ -340,6 +342,7 @@ SetParametersResult DiffusionPlanner::on_parameter(
     const auto previous_turn_indicator_model_filename = params_.turn_indicator_model_filename;
     const auto previous_batch_size = params_.batch_size;
     const auto previous_dpm_solver_steps = params_.dpm_solver_steps;
+    const auto previous_dpm_lower_order_final = params_.dpm_lower_order_final;
     const auto previous_backend = params_.backend;
     const auto previous_trt_precision = params_.trt_precision;
     const auto previous_use_cuda_graph = params_.use_cuda_graph;
@@ -362,6 +365,9 @@ SetParametersResult DiffusionPlanner::on_parameter(
       temp_params.turn_indicator_model_filename);
     update_param<int>(
       parameters, "model.multi_step_model.dpm_solver_steps", temp_params.dpm_solver_steps);
+    update_param<bool>(
+      parameters, "model.multi_step_model.dpm_lower_order_final",
+      temp_params.dpm_lower_order_final);
     update_param<std::string>(parameters, "model.backend", temp_params.backend);
     update_param<std::string>(parameters, "model.precision", temp_params.trt_precision);
     update_param<bool>(parameters, "model.use_cuda_graph", temp_params.use_cuda_graph);
@@ -443,7 +449,9 @@ SetParametersResult DiffusionPlanner::on_parameter(
       temp_params.decoder_model_filename != previous_decoder_model_filename ||
       temp_params.turn_indicator_model_filename != previous_turn_indicator_model_filename;
     const bool batch_size_changed = temp_params.batch_size != previous_batch_size;
-    const bool dpm_solver_steps_changed = temp_params.dpm_solver_steps != previous_dpm_solver_steps;
+    const bool dpm_solver_steps_changed =
+      temp_params.dpm_solver_steps != previous_dpm_solver_steps ||
+      temp_params.dpm_lower_order_final != previous_dpm_lower_order_final;
     const bool backend_changed = temp_params.backend != previous_backend;
     const bool trt_config_changed = temp_params.trt_precision != previous_trt_precision ||
                                     temp_params.use_cuda_graph != previous_use_cuda_graph;

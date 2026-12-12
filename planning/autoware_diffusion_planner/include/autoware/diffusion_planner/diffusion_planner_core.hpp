@@ -172,6 +172,7 @@ struct DiffusionPlannerParams
   HistoryResamplingParams object_motion_resampling;
   EgoSnapParams ego_snap_to_prev_trajectory;
   int dpm_solver_steps;
+  bool dpm_lower_order_final{false};
   double start_guidance_reference_distance_m;
   double start_guidance_max_scale;
   double stop_guidance_stop_acceleration_mps2;

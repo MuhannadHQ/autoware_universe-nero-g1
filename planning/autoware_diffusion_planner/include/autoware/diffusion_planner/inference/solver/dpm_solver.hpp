@@ -42,7 +42,9 @@ public:
   using CorrectingFunction = std::function<void(std::vector<float> & x)>;
   using GuidanceMap = std::unordered_map<std::string, std::shared_ptr<Guidance>>;
 
-  explicit DpmSolver(int steps = 10);
+  // lower_order_final: take the last solver step first-order, as the training code's
+  // DPM-Solver does (lower_order_final, used only below 10 steps). Off = the plain 2nd-order loop.
+  explicit DpmSolver(int steps = 10, bool lower_order_final = false);
 
   SampleResult sample(
     const std::vector<float> & initial_x, const ModelFunction & model_fn,
@@ -50,6 +52,7 @@ public:
 
 private:
   int steps_{10};
+  bool lower_order_final_{false};
 
   static float marginal_log_mean_coeff(float t);
   static float marginal_alpha(float t);

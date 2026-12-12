@@ -372,9 +372,10 @@ OnnxruntimeMultiStepInference::OnnxruntimeMultiStepInference(
   const std::string & encoder_model_path, const std::string & decoder_model_path,
   const std::string & turn_indicator_model_path, const std::string & execution_provider,
   const std::string & plugins_path, const int batch_size, const int dpm_solver_steps,
-  std::unordered_map<std::string, std::shared_ptr<Guidance>> guidances)
+  const bool dpm_lower_order_final, std::unordered_map<std::string, std::shared_ptr<Guidance>> guidances)
 : batch_size_(batch_size),
   dpm_solver_steps_(dpm_solver_steps),
+  dpm_lower_order_final_(dpm_lower_order_final),
   guidances_(std::move(guidances)),
   encoder_model_(encoder_model_path, parse_execution_provider(execution_provider), plugins_path),
   decoder_model_(decoder_model_path, parse_execution_provider(execution_provider), plugins_path),
@@ -454,7 +455,7 @@ DpmSolver::SampleResult OnnxruntimeMultiStepInference::run_dpm_solver(
     apply_prefix_constraint(x, current_states);
   };
 
-  const DpmSolver solver(dpm_solver_steps_);
+  const DpmSolver solver(dpm_solver_steps_, dpm_lower_order_final_);
   return solver.sample(
     input_data_map.at("sampled_trajectories"), model_fn, correcting_fn, guidances_);
 }

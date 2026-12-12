@@ -81,6 +81,11 @@
                   "default": 10,
                   "minimum": 2,
                   "description": "Number of DPM-Solver denoising steps. The final denoise-to-zero step is added separately."
+                },
+                "dpm_lower_order_final": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Take the last DPM-Solver step first-order (the training code's lower_order_final; applied only below 10 steps). false = plain second-order loop."
                 }
               },
               "required": [
