@@ -1111,6 +1111,8 @@ IntersectionLanelets IntersectionModule::generateObjectiveLanelets(
 
   IntersectionLanelets result;
   result.attention_ = std::move(attention_lanelets);
+  // NERO_IX_SLIVER: the map lanelets of the attention set (the merged ones above have no id)
+  if (nero_sliver::param().on) result.nero_attention_originals_ = original_attention_lanelet_sequences;
   for (const auto & original_attention_lanelet_seq : original_attention_lanelet_sequences) {
     // NOTE: in mergeLaneletsByTopologicalSort(), sub_ids are empty checked, so it is ensured that
     // back() exists.

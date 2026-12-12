@@ -40,9 +40,19 @@
 //     <a_max> m2. The chain = the lanelet and the attention lanelets that follow it (routing graph); the LARGEST overlap
 //     on it counts, so a feeder of a real conflict lane is real. Computed once per module (again only if the attention
 //     set changes). An overlap that cannot be computed (invalid polygon) or is 0 = not a sliver = stock.
+//     "Attention lanelet" here = a MAP lanelet of the attention set. The module's own attention lanelets
+//     (IntersectionLanelets::attention_) are MERGED lanelets, one per way into a conflicting lanelet
+//     (util::mergeLaneletsByTopologicalSort -> combineLaneletsShape), all with lanelet::InvalId (0) and unknown to the
+//     routing graph: the first build (903b4a8aa) keyed its tables by their id, so every lane read the overlap of the last
+//     one and no chain was walked ("none; judged as stock: 0 (23.67) x 11"). The rule works on the map lanelets the
+//     merged ones are made of (IntersectionLanelets::nero_attention_originals_, kept only with the switch on).
 //   - A predicted path of an object is left out, the way stock leaves out "no chance of geometric collision", only when
 //     ALL hold (re-judged every cycle, per path):
-//       a. the object's attention lanelet (as this module assigned it) is a sliver lane, it is not a wrong-way object;
+//       a. the object is an attention object of this module (on one of its attention lanes, heading its way), its centre
+//          is on a sliver lane (within attention_area_margin, as the module's own test; the nearest one is named in the
+//          log), and it is not a wrong-way object. (Which MERGED lanelet the module assigned it says nothing: it is the
+//          first that holds the object, and a feeder is part of several.) An object that is also on a real conflict
+//          lane fails c.;
 //       b. the path is one of prediction's own paths (never NERO's pull-away / no-exit model paths) and its confidence
 //          is <= <ratio> x the object's most confident path: a standing alternative (0.3), not the lane-follow path and
 //          not a detected manoeuvre (>= 0.9);
@@ -75,6 +85,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,14 +148,22 @@ inline double overlap_m2(const Polygon2d & a, const Polygon2d & b)
   }
 }
 
+struct SliverLane
+{
+  lanelet::Id id{0};  //!< the map lanelet
+  Polygon2d poly;
+  double minx{0.0}, miny{0.0}, maxx{0.0}, maxy{0.0};  //!< its box
+};
+
 struct Lanes
 {
   bool built{false};
-  lanelet::Id key{0};                         //!< the attention set it was built for (count + sum of ids)
+  lanelet::Id key{0};                         //!< the attention set it was built for (set_key)
   bool ego_ok{false};
-  std::map<lanelet::Id, double> area;         //!< attention lanelet -> its chain's largest overlap with ego's [m2], < 0 unknown
-  std::map<lanelet::Id, bool> sliver;         //!< attention lanelet -> sliver lane
-  std::vector<std::pair<lanelet::Id, Polygon2d>> keep_clear;  //!< ego's lanelet + the attention lanelets that are no sliver lanes
+  std::map<lanelet::Id, double> area;         //!< attention MAP lanelet -> its chain's largest overlap with ego's [m2], < 0 unknown
+  std::map<lanelet::Id, bool> sliver;         //!< attention MAP lanelet -> sliver lane
+  std::vector<SliverLane> sliver_lanes;       //!< the sliver lanes' polygons (where an object is)
+  std::vector<std::pair<lanelet::Id, Polygon2d>> keep_clear;  //!< ego's lanelet + the attention map lanelets that are no sliver lanes
   size_t n_real{0};                           //!< keep_clear[1 .. n_real] are attention lanelets (0 = ego's)
   std::string text;                           //!< the start line
 
@@ -155,34 +174,57 @@ struct Lanes
   }
 };
 
-inline lanelet::Id set_key(const lanelet::ConstLanelets & attention)
+// the attention set as map lanelets: per merged attention lanelet the lanelets it is made of
+inline lanelet::Id set_key(const std::vector<lanelet::ConstLanelets> & originals)
 {
-  lanelet::Id k = static_cast<lanelet::Id>(attention.size());
-  for (const auto & ll : attention) k = k * 31 + ll.id();
+  lanelet::Id k = static_cast<lanelet::Id>(originals.size());
+  for (const auto & seq : originals) {
+    k = k * 31 + static_cast<lanelet::Id>(seq.size());
+    for (const auto & ll : seq) k = k * 31 + ll.id();
+  }
   return k;
 }
 
-// once per module (again if the attention set changes)
+// once per module (again if the attention set changes). <originals> = the MAP lanelets of the attention set, per merged
+// attention lanelet (a merged lanelet has no id and the routing graph does not know it: never passed here)
 inline void build(
-  Lanes * lanes, const lanelet::ConstLanelet & ego, const lanelet::ConstLanelets & attention,
+  Lanes * lanes, const lanelet::ConstLanelet & ego, const std::vector<lanelet::ConstLanelets> & originals,
   const lanelet::routing::RoutingGraph & graph, const Param & p)
 {
   lanes->built = true;
-  lanes->key = set_key(attention);
+  lanes->key = set_key(originals);
   lanes->area.clear();
   lanes->sliver.clear();
+  lanes->sliver_lanes.clear();
   lanes->keep_clear.clear();
   lanes->n_real = 0;
   lanes->text.clear();
 
+  // each map lanelet once (a feeder is part of several merged lanelets). One without an id cannot be told apart from
+  // the others (the tables are by id) or walked in the routing graph: then no lane of this module is a sliver lane
+  lanelet::ConstLanelets attention;
+  std::set<lanelet::Id> seen;
+  bool ids_ok = true;
+  for (const auto & seq : originals) {
+    for (const auto & ll : seq) {
+      if (ll.id() == lanelet::InvalId) {
+        ids_ok = false;
+      } else if (seen.insert(ll.id()).second) {
+        attention.push_back(ll);
+      }
+    }
+  }
+
   Polygon2d ego_poly;
   lanes->ego_ok = to_polygon(ego, &ego_poly);
+  const bool usable = lanes->ego_ok && ids_ok;
   std::map<lanelet::Id, Polygon2d> polys;
   for (const auto & ll : attention) {
     Polygon2d q;
     const bool ok = to_polygon(ll, &q);
     // its own overlap; unknown (-1) when a polygon is not usable
-    lanes->area[ll.id()] = (lanes->ego_ok && ok) ? overlap_m2(q, ego_poly) : -1.0;
+    lanes->area[ll.id()] = (usable && ok) ? overlap_m2(q, ego_poly) : -1.0;
+    if (!ok) q.outer().clear();  // (clearance(): as if every box were on it)
     polys[ll.id()] = q;
   }
   // the chain: a lanelet takes the largest overlap of the attention lanelets that follow it; unknown stays unknown and
@@ -210,10 +252,18 @@ inline void build(
   for (const auto & ll : attention) {
     const double a = lanes->area[ll.id()];
     constexpr double a_min = 1e-4;  // an overlap of 0 is not this drawing pattern: stock
-    const bool s = lanes->ego_ok && a > a_min && a < p.a_max;
+    const bool s = usable && a > a_min && a < p.a_max;
     lanes->sliver[ll.id()] = s;
     if (s) {
       slivers += fmt::format("{}{} ({:.3f} m2)", slivers.empty() ? "" : ", ", ll.id(), a);
+      SliverLane sl;
+      sl.id = ll.id();
+      sl.poly = polys[ll.id()];
+      boost::geometry::model::box<Point2d> bx;
+      boost::geometry::envelope(sl.poly, bx);
+      sl.minx = bx.min_corner().x(), sl.miny = bx.min_corner().y();
+      sl.maxx = bx.max_corner().x(), sl.maxy = bx.max_corner().y();
+      lanes->sliver_lanes.push_back(std::move(sl));
     } else {
       lanes->keep_clear.emplace_back(ll.id(), polys[ll.id()]);
       ++lanes->n_real;
@@ -222,9 +272,37 @@ inline void build(
     }
   }
   lanes->text = fmt::format(
-    "sliver attention lanes (chain overlap with ego's lanelet 0 < a < {:.2f} m2): {}; judged as stock: {}{}",
-    p.a_max, slivers.empty() ? "none" : slivers.c_str(), reals.empty() ? "none" : reals.c_str(),
-    lanes->ego_ok ? "" : " [ego's lanelet polygon is not usable: the rule is off for this module]");
+    "{} attention lanelets in {} merged lanes; sliver attention lanes (chain overlap with ego's lanelet 0 < a < {:.2f} "
+    "m2): {}; judged as stock: {}{}{}",
+    attention.size(), originals.size(), p.a_max, slivers.empty() ? "none" : slivers.c_str(),
+    reals.empty() ? "none" : reals.c_str(),
+    lanes->ego_ok ? "" : " [ego's lanelet polygon is not usable: the rule is off for this module]",
+    ids_ok ? "" : " [an attention lanelet has no id: the rule is off for this module]");
+}
+
+// the sliver lane the object's centre is on (within <margin>, the module's attention_area_margin; the nearest of
+// several), lanelet::InvalId = on none. An object that is on a real conflict lane as well is stopped by clearance()
+inline lanelet::Id sliver_lane_at(const Lanes & lanes, const Point2d & centre, const double margin)
+{
+  lanelet::Id best = lanelet::InvalId;
+  double best_d = std::numeric_limits<double>::max();
+  try {
+    for (const auto & l : lanes.sliver_lanes) {
+      if (
+        centre.x() < l.minx - margin || centre.x() > l.maxx + margin || centre.y() < l.miny - margin ||
+        centre.y() > l.maxy + margin) {
+        continue;
+      }
+      const double d = boost::geometry::distance(centre, l.poly);
+      if (d <= margin && d < best_d) {
+        best_d = d;
+        best = l.id;
+      }
+    }
+  } catch (const std::exception &) {
+    return lanelet::InvalId;  // cannot tell = stock
+  }
+  return best;
 }
 
 struct Clear

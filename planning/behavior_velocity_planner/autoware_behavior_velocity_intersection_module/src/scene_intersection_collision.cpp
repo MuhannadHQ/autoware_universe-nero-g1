@@ -2232,10 +2232,11 @@ void IntersectionModule::updateObjectInfoManagerArea()
   if (nero_sliver::param().on) {
     const auto & sp = nero_sliver::param();
     nero_sliver_objs_.clear();
-    if (!nero_sliver_.built || nero_sliver_.key != nero_sliver::set_key(intersection_lanelets.attention_)) {
+    // (on the MAP lanelets of the attention set: attention_ holds merged lanelets, all with lanelet::InvalId)
+    const auto & sl_originals = intersection_lanelets.nero_attention_originals_;
+    if (!nero_sliver_.built || nero_sliver_.key != nero_sliver::set_key(sl_originals)) {
       nero_sliver::build(
-        &nero_sliver_, assigned_lanelet, intersection_lanelets.attention_,
-        *planner_data_->route_handler_->getRoutingGraphPtr(), sp);
+        &nero_sliver_, assigned_lanelet, sl_originals, *planner_data_->route_handler_->getRoutingGraphPtr(), sp);
       if (sp.log) {
         std::string name = logger_.get_name();  // the node's logger: a module's child logger never reaches /rosout
         const auto dot = name.rfind('.');
@@ -2451,11 +2452,12 @@ void IntersectionModule::updateObjectInfoManagerArea()
       attention_lanelet = attention_lanelets.at(idx);
       stopline = attention_lanelet_stoplines.at(idx);
     }
-    // NERO_IX_SLIVER: its attention lanelet is an attention lane only through a drawing sliver
-    if (
-      nero_sliver::param().on && attention_lanelet && !is_wrong_way_on_ego_lane &&
-      nero_sliver_.is_sliver(attention_lanelet->id())) {
-      nero_sliver_objs_[uuidKey(predicted_object.object_id)] = attention_lanelet->id();
+    // NERO_IX_SLIVER: it is on a lane that is an attention lane only through a drawing sliver (the map lanelet its
+    // centre is on: attention_lanelet is a merged lanelet without an id, the first of several that hold the object)
+    if (nero_sliver::param().on && attention_lanelet && !is_wrong_way_on_ego_lane) {
+      const auto sl_id = nero_sliver::sliver_lane_at(
+        nero_sliver_, autoware_utils::Point2d{obj_pos.x, obj_pos.y}, planner_param_.common.attention_area_margin);
+      if (sl_id != lanelet::InvalId) nero_sliver_objs_[uuidKey(predicted_object.object_id)] = sl_id;
     }
     // Nero c3 (wrong_way_watch): a wrong-way vehicle on ego's own lane ahead is an attention object
     const bool belong_attention_area =

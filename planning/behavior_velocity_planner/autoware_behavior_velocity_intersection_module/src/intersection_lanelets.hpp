@@ -107,6 +107,13 @@ public:
   std::vector<lanelet::CompoundPolygon3d> attention_area_;
 
   /**
+   * NERO_IX_SLIVER (ixyield, 2026-12-13; filled only with the switch on, else empty): the map lanelets each merged
+   * attention_ lanelet is made of, in attention_'s order, first to last along the lane. A merged lanelet has no id
+   * (lanelet::InvalId) and the routing graph does not know it
+   */
+  std::vector<lanelet::ConstLanelets> nero_attention_originals_;
+
+  /**
    * the stop lines for each attention_lanelets associated with traffic lights. At intersection
    * without traffic lights, each value is null
    */
