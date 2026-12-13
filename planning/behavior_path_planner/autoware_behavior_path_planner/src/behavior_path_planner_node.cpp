@@ -260,7 +260,7 @@ double nero_bpp_exit_run_m()
     const char * v = std::getenv("NERO_BPP_EXIT_RUN");
     if (!v || !*v) return 0.0;
     const double x = std::atof(v);
-    return (x >= 1.5 && x <= 20.0) ? x : 0.0;
+    return (x >= 1.1 && x <= 20.0) ? x : 0.0;  // > start_planner th_arrived_distance 1.0
   }();
   return d;
 }
