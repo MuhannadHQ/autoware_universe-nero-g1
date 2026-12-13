@@ -16,6 +16,7 @@
 
 #include "autoware/behavior_path_planner_common/utils/path_utils.hpp"
 #include "autoware/motion_utils/trajectory/conversion.hpp"
+#include "autoware/motion_utils/trajectory/trajectory.hpp"  // NERO_PARK_HAZARD
 
 // NERO_BPP_PARK_PAST (izpark 2026-11-29)
 #include <autoware_lanelet2_extension/utility/query.hpp>
@@ -291,6 +292,162 @@ const NeroParkPast & nero_park_past()
 }
 double nero_park_past_r() { return nero_park_past().r; }
 
+// NERO_PARK_SWING=<R m>,<end straight m>,<gap s>,<km/h> (nero, izpark-6 2026-12-13; Ahmed ~17:00: "coming from north to
+// south it should go into the opposite a little past the parking spot then back up into it"): with NERO_BPP_PARK_PAST, a
+// spot that lies across the OPPOSITE lane (the route's last lane's left opposite neighbour sits between it and the spot:
+// at Izdihar home coming from the north on 2185222, the spot at 2185223's far kerb) is parked like a human driver does
+// it: lane driving stops BEFORE the spot in its own lane (S0), the parking planner swings forward across into the
+// opposite lane to P = the stop the spot's own lane would get from NERO_BPP_PARK_PAST, mirrored (a little past the spot,
+// swung away from it, heading the robot's way), and reverses into the spot from there: the reverse never crosses a lane.
+// S0 = where a symmetric S of two arcs of radius <R> plus <end straight> ends exactly on P, on the last lane's centre line.
+// <gap s> and <km/h> are the parking planner's (freespace_planner: the crossing's gap rule and the swing's speed). The
+// spot on the road's own side (from the south) is unchanged. Unset = NERO_BPP_PARK_PAST's stop past the spot in the
+// route's last lane (izpark_1213).
+struct NeroParkSwing
+{
+  bool on = false;
+  double r = 4.0, end = 1.0, gap = 12.0, kmh = 5.4;
+};
+const NeroParkSwing & nero_park_swing()
+{
+  static const NeroParkSwing p = [] {
+    NeroParkSwing q;
+    const char * v = std::getenv("NERO_PARK_SWING");
+    if (!v || !*v || std::string(v) == "0") return q;
+    double a[4] = {4.0, 1.0, 12.0, 5.4};
+    const int n = std::sscanf(v, "%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3]);
+    if (n < 1 || a[0] < 2.0 || a[0] > 10.0 || a[1] < 0.0 || a[1] > 5.0) return q;
+    q.on = true;
+    q.r = a[0];
+    q.end = a[1];
+    q.gap = a[2];
+    q.kmh = a[3];
+    return q;
+  }();
+  return p;
+}
+
+// NERO_BPP_PARK_PAST's stop on `lane` for a robot travelling along it (`reversed`: against its centre line's direction)
+struct NeroPullPast
+{
+  double x = 0.0, y = 0.0, yaw = 0.0, past = 0.0, off = 0.0, turn = 0.0, u = 0.0;
+};
+std::optional<NeroPullPast> nero_pull_past(
+  const lanelet::ConstLanelet & lane, const bool reversed, const geometry_msgs::msg::Pose & goal)
+{
+  const auto & pp = nero_park_past();
+  const auto cl = lane.centerline2d();
+  const lanelet::BasicPoint2d g(goal.position.x, goal.position.y);
+  const double yg = tf2::getYaw(goal.orientation);
+  double best_d = 1e9;
+  double best_u = 0.0;
+  for (double u = 0.0; u <= 20.0; u += 0.05) {
+    const lanelet::BasicPoint2d p(g.x() + u * std::cos(yg), g.y() + u * std::sin(yg));
+    const double d = lanelet::geometry::distance2d(cl, p);
+    if (d < best_d) {
+      best_d = d;
+      best_u = u;
+    }
+  }
+  if (best_d > 0.3) return std::nullopt;
+  const lanelet::BasicPoint2d I(g.x() + best_u * std::cos(yg), g.y() + best_u * std::sin(yg));
+  const double s_i = lanelet::geometry::toArcCoordinates(cl, I).length;
+  geometry_msgs::msg::Point ip;
+  ip.x = I.x();
+  ip.y = I.y();
+  const double lane_yaw = lanelet::utils::getLaneletAngle(lane, ip) + (reversed ? M_PI : 0.0);
+  const double turn = std::abs(autoware_utils::normalize_radian(yg - lane_yaw));
+  if (turn < 0.35 || turn > 2.8) return std::nullopt;
+  const double t = pp.r * std::tan(turn / 2.0);
+  const double dx = std::cos(lane_yaw), dy = std::sin(lane_yaw);
+  const double fx = std::cos(yg), fy = std::sin(yg);
+  const double nlx = -dy, nly = dx;
+  const double spot_left = (g.x() - I.x()) * nlx + (g.y() - I.y()) * nly;
+  const double ax = spot_left > 0.0 ? -nlx : nlx, ay = spot_left > 0.0 ? -nly : nly;
+  const double off = std::clamp(pp.straight - (best_u - t), 0.0, pp.side);
+  const double cross_df = dx * fy - dy * fx;
+  const double lam = std::abs(cross_df) > 1e-3 ? off * (fx * ay - fy * ax) / cross_df : 0.0;
+  const double past = lam + t + pp.lead;
+  const double s_q = s_i + (reversed ? -past : past);
+  if (s_q < 0.3 || s_q > lanelet::geometry::length(cl) - 0.3) return std::nullopt;
+  const auto q0 = lanelet::geometry::interpolatedPointAtDistance(cl, s_q);
+  geometry_msgs::msg::Point qp;
+  qp.x = q0.x();
+  qp.y = q0.y();
+  NeroPullPast r;
+  r.x = q0.x() + off * ax;
+  r.y = q0.y() + off * ay;
+  r.yaw = autoware_utils::normalize_radian(lanelet::utils::getLaneletAngle(lane, qp) + (reversed ? M_PI : 0.0));
+  r.past = past;
+  r.off = off;
+  r.turn = turn;
+  r.u = best_u;
+  return r;
+}
+
+// NERO_PARK_SWING: lane driving's stop BEFORE a spot across the opposite lane (see the switch)
+std::optional<LaneletRoute> nero_park_swing_route(
+  const LaneletRoute & route, const route_handler::RouteHandler & rh, const lanelet::ConstLanelet & last,
+  const rclcpp::Logger & logger)
+{
+  const auto & sw = nero_park_swing();
+  const auto & goal = route.goal_pose;
+  const lanelet::BasicPoint2d g(goal.position.x, goal.position.y);
+  const double yg = tf2::getYaw(goal.orientation);
+  // how far along the spot's axis the last lane's centre line is (the opposite lane must come first)
+  double u_last = 1e9;
+  {
+    const auto cl = last.centerline2d();
+    double best_d = 1e9;
+    for (double u = 0.0; u <= 25.0; u += 0.05) {
+      const lanelet::BasicPoint2d p(g.x() + u * std::cos(yg), g.y() + u * std::sin(yg));
+      const double d = lanelet::geometry::distance2d(cl, p);
+      if (d < best_d) {
+        best_d = d;
+        u_last = u;
+      }
+    }
+    if (best_d > 0.3) u_last = 1e9;
+  }
+  for (const auto & opp : rh.getLeftOppositeLanelets(last)) {
+    const auto P = nero_pull_past(opp, true, goal);
+    if (!P || P->u >= u_last) continue;
+    const auto clL = last.centerline2d();
+    const auto ac = lanelet::geometry::toArcCoordinates(clL, lanelet::BasicPoint2d(P->x, P->y));
+    const double d_lat = std::abs(ac.distance);
+    const double th = d_lat >= 2.0 * sw.r ? M_PI / 2.0 : std::acos(1.0 - d_lat / (2.0 * sw.r));
+    const double along = 2.0 * sw.r * std::sin(th) + sw.end;
+    const double s0 = ac.length - along;
+    if (s0 < 0.5) {
+      RCLCPP_INFO(
+        logger,
+        "[NERO_PARK_SWING] lanelet %ld starts %.1f m before the swing's end (needs %.1f m): the stop past the spot in "
+        "it instead",
+        last.id(), ac.length, along + 0.5);
+      return std::nullopt;
+    }
+    const auto q = lanelet::geometry::interpolatedPointAtDistance(clL, s0);
+    geometry_msgs::msg::Point qp;
+    qp.x = q.x();
+    qp.y = q.y();
+    const double qyaw = lanelet::utils::getLaneletAngle(last, qp);
+    LaneletRoute out = route;
+    out.goal_pose.position.x = q.x();
+    out.goal_pose.position.y = q.y();
+    out.goal_pose.orientation = autoware_utils::create_quaternion_from_yaw(qyaw);
+    RCLCPP_INFO(
+      logger,
+      "[NERO_PARK_SWING] the spot (%.2f, %.2f) lies across the opposite lanelet %ld: lane driving stops BEFORE it at "
+      "(%.2f, %.2f) on lanelet %ld; the parking planner swings forward into lanelet %ld to (%.2f, %.2f, %.1f deg), "
+      "%.2f m past the spot's axis and %.2f m across from its centre line (S of R %.1f m over %.0f deg, %.2f m along, "
+      "%.2f m across), then reverses into the spot (turn %.0f deg)",
+      goal.position.x, goal.position.y, opp.id(), q.x(), q.y(), last.id(), opp.id(), P->x, P->y,
+      P->yaw * 180.0 / M_PI, P->past, P->off, sw.r, th * 180.0 / M_PI, along, d_lat, P->turn * 180.0 / M_PI);
+    return out;
+  }
+  return std::nullopt;
+}
+
 std::optional<LaneletRoute> nero_park_past_route(
   const LaneletRoute & route, const route_handler::RouteHandler & rh, const rclcpp::Logger & logger)
 {
@@ -314,6 +471,9 @@ std::optional<LaneletRoute> nero_park_past_route(
   }
   if (!in_lot) return std::nullopt;
   const auto last = map->laneletLayer.get(route.segments.back().preferred_primitive.id);
+  if (nero_park_swing().on) {
+    if (auto sw = nero_park_swing_route(route, rh, last, logger)) return sw;
+  }
   const auto cl = last.centerline2d();
   const double yg = tf2::getYaw(goal.orientation);
   // where the spot's axis crosses the last lane's centre line (ahead of the spot's nose = the spot faces the street)
@@ -886,7 +1046,46 @@ void BehaviorPathPlannerNode::computeTurnSignal(
   TurnIndicatorsCommand turn_signal;
   TurnSignalDebugData debug_data;
   HazardLightsCommand hazard_signal;
-  if (output.turn_signal_info.hazard_signal.command == HazardLightsCommand::ENABLE) {
+  // NERO_PARK_HAZARD=<on_m> (nero, izpark-6 2026-12-13; Ahmed: "i want the flashing indicators both of them at al times
+  // while parking"): on a route that ends in a registered parking spot (NERO_PARK_SPOT_OFFLANE's nero_spot; the start not
+  // in one: a pull-out keeps its own signals), the hazard lights go on once lane driving's stop before the park move
+  // (NERO_BPP_PARK_PAST / NERO_PARK_SWING: this node's route goal) is <= <on_m> ahead along the path, and win over the
+  // turn signal (as upstream's own hazard does). In the Parking scenario the parking planner keeps them on until parked.
+  // Unset = upstream.
+  const bool nero_hazard = [&]() {
+    static const double on_m = [] {
+      const char * v = std::getenv("NERO_PARK_HAZARD");
+      const double x = v ? std::atof(v) : 0.0;
+      return (x > 0.0 && x <= 200.0) ? x : 0.0;
+    }();
+    static std::string logged_on;
+    if (on_m <= 0.0 || !route_ptr_ || !planner_data->route_handler->isHandlerReady() || path.points.size() < 2) {
+      return false;
+    }
+    const auto map = planner_data->route_handler->getLaneletMapPtr();
+    const auto & rg = route_ptr_->goal_pose.position;
+    const auto & rs = route_ptr_->start_pose.position;
+    if (!map || !nero_in_registered_spot(map, rg.x, rg.y) || nero_in_registered_spot(map, rs.x, rs.y)) return false;
+    const auto & ego = planner_data->self_odometry->pose.pose.position;
+    const auto stop = planner_data->route_handler->getGoalPose().position;  // lane driving's stop before the park move
+    if (std::hypot(stop.x - ego.x, stop.y - ego.y) > on_m + 5.0) return false;
+    const double d = autoware::motion_utils::calcSignedArcLength(path.points, ego, stop);
+    if (d > on_m) return false;
+    const std::string uuid(route_ptr_->uuid.uuid.begin(), route_ptr_->uuid.uuid.end());
+    if (logged_on != uuid) {
+      logged_on = uuid;
+      RCLCPP_INFO(
+        get_logger(),
+        "[NERO_PARK_HAZARD] hazard lights on: %.1f m before lane driving's stop (%.2f, %.2f) for the parking spot "
+        "(%.2f, %.2f), at %.2f m/s",
+        d, stop.x, stop.y, rg.x, rg.y, planner_data->self_odometry->twist.twist.linear.x);
+    }
+    return true;
+  }();
+  if (nero_hazard) {
+    turn_signal.command = TurnIndicatorsCommand::DISABLE;
+    hazard_signal.command = HazardLightsCommand::ENABLE;
+  } else if (output.turn_signal_info.hazard_signal.command == HazardLightsCommand::ENABLE) {
     turn_signal.command = TurnIndicatorsCommand::DISABLE;
     hazard_signal.command = output.turn_signal_info.hazard_signal.command;
   } else {

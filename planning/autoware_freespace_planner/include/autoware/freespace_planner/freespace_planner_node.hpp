@@ -46,6 +46,7 @@
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 #include <autoware_planning_msgs/msg/lanelet_route.hpp>
 #include <autoware_planning_msgs/msg/trajectory.hpp>
+#include <autoware_vehicle_msgs/msg/hazard_lights_command.hpp>  // NERO_PARK_HAZARD
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -236,7 +237,21 @@ private:
   // NERO_FREESPACE_ONE_MOVE (izpark 2026-11-29): straight + arc + straight in one direction of travel
   bool neroOneMove(
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
+    autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, const bool back_only = false);
+  // NERO_PARK_SWING (izpark-6 2026-12-13): a spot across the opposite lane: a forward swing into it past the spot, then
+  // the one reverse into the spot, as one plan (one gear change)
+  bool neroSwing(
+    const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why);
+  bool nero_swing_plan_ = false;      // the current trajectory is a swing + reverse
+  size_t nero_swing_fwd_end_ = 0;     // index of the swing's last (forward) point in trajectory_
+  bool nero_swing_waiting_ = false;   // logging: waiting for a gap before the swing
+  // NERO_PARK_HAZARD (izpark-6 2026-12-13): hazard lights while parking into a registered spot, off once parked
+  rclcpp::Publisher<autoware_vehicle_msgs::msg::HazardLightsCommand>::SharedPtr nero_hazard_pub_;
+  int nero_hazard_state_ = 0;  // logging: 0 none, 1 on, 2 off (parked)
+  std::vector<lanelet::BasicPolygon2d> nero_spots_;  // registered spots (parking_space tagged nero_spot), map frame
+  bool neroInRegisteredSpot(const double x, const double y) const;
+  void neroPublishHazard();
   // NERO_FREESPACE_STALL_S / NERO_FREESPACE_START_ESCAPE: a straight move from `start` the vehicle can start (forward
   // or reverse) whose swept area beyond the current footprint and end pose are free; false = none
   bool neroLeadIn(
