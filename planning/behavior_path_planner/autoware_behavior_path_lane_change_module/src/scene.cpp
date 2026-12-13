@@ -6009,6 +6009,26 @@ bool nero_kr_log_tick()
 }
 }  // namespace
 
+namespace
+{
+// NERO_LC_KEEP_RIGHT_NEEDED=1 (lcperfect-4 2026-12-13, fix D of RC-ROUTE cause C2): a right change the ROUTE needs is not a
+// keep-right change at any distance. Needed = ego's lane sequence leaves the route before the goal's section (the lane end the
+// give-up and the terminal use) and the preferred lane at that end lies to the right. Before: every right change with the lane
+// end > NERO_LC_KEEP_RIGHT_GATE's first field (120 m) away was held by the keep-right gate (4.5 m/s minimum, rear view for an
+// unseen car at 60 km/h, junction fit, lamp first after a U-turn) and only the last 120 m were a needed change: 12-09 G01 had
+// 49 m (120 -> 71 m, the give-up) for two right changes; in the sim (lcp06, fix A's 750 m for 2 changes) the gate held the
+// second change from 733 m to 132 m on the meter alone (passing platoon shadows), then the give-up. A keep-right change whose
+// lane carries on in the route (kr_uturn, kru_flow: leaves_route 0) is untouched. Unset / 0 = the car.
+bool nero_kr_needed_on()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_KEEP_RIGHT_NEEDED");
+    return e != nullptr && std::atoi(e) > 0;
+  }();
+  return on;
+}
+}  // namespace
+
 bool NormalLaneChange::nero_keep_right_discretionary() const
 {
   const auto & g = nero_keep_right_gate();
@@ -6017,7 +6037,42 @@ bool NormalLaneChange::nero_keep_right_discretionary() const
     !common_data_ptr_->is_data_available() || !common_data_ptr_->is_lanes_available()) {
     return false;
   }
-  return common_data_ptr_->transient_data.dist_to_terminal_end > g.min_end;
+  if (common_data_ptr_->transient_data.dist_to_terminal_end <= g.min_end) {
+    return false;
+  }
+  if (nero_kr_needed_on()) {
+    const auto & current_lanes = common_data_ptr_->lanes_ptr->current;
+    const auto & target_lanes = common_data_ptr_->lanes_ptr->target;
+    if (!current_lanes.empty()) {
+      const auto & rh = common_data_ptr_->route_handler_ptr;
+      const auto & last = current_lanes.back();
+      lanelet::ConstLanelet next;
+      const bool leaves_route = !rh->isInGoalRouteSection(last) && !rh->getNextLaneletWithinRoute(last, &next);
+      const int to_pref = leaves_route ? rh->getNumLaneToPreferredLane(last, Direction::RIGHT) : 0;
+      if (leaves_route && to_pref < 0) {
+        // one line per (instance, lane end, target) while it lasts
+        struct Seen
+        {
+          lanelet::Id last{lanelet::InvalId};
+          lanelet::Id target{lanelet::InvalId};
+        };
+        static std::unordered_map<const void *, Seen> seen;
+        auto & s = seen[this];
+        const lanelet::Id tgt = target_lanes.empty() ? lanelet::InvalId : target_lanes.front().id();
+        if (s.last != last.id() || s.target != tgt) {
+          s.last = last.id();
+          s.target = tgt;
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_KEEP_RIGHT_NEEDED] right change into %ld is a route change, not a keep-right change: lane %ld leaves the "
+            "route in %.0f m (> %.0f m), the preferred lane is %d to the right: the keep-right gate does not hold it",
+            tgt, last.id(), common_data_ptr_->transient_data.dist_to_terminal_end, g.min_end, -to_pref);
+        }
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 namespace
