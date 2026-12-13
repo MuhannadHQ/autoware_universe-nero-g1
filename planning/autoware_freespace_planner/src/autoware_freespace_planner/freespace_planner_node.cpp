@@ -982,6 +982,21 @@ void FreespacePlannerNode::updateTargetIndex()
                 odom_->twist.twist.linear.x);
     return;
   }
+  // NERO_PARK_SWING: the reverse takes over while the robot still rolls into the swing's end (as NERO_FREESPACE_ROLL_IN
+  // does at lane driving's stop): its path goes out at 0 m/s until the robot stands, so the wheels turn to it on the move
+  // (n1 12-13: the standstill switch stood 3.0 s: 1.0 s stopped, then the wheels from -0.16 to +0.35 rad at standstill)
+  if (
+    nero_swing_plan_ && target_index_ == nero_swing_fwd_end_ && target_index_ + 1 < trajectory_.points.size() &&
+    odom_ && odom_->twist.twist.linear.x > -0.01 && odom_->twist.twist.linear.x < 0.45 &&
+    autoware_utils::calc_distance2d(trajectory_.points.at(target_index_).pose, current_pose_.pose) < 0.35) {
+    prev_target_index_ = target_index_;
+    target_index_ = utils::get_next_target_index(trajectory_.points.size(), reversing_indices_, target_index_);
+    nero_roll_in_hold_ = true;
+    RCLCPP_INFO(
+      get_logger(), "[NERO_PARK_SWING] the reverse takes over while the robot rolls into the swing's end (%.2f m/s)",
+      odom_->twist.twist.linear.x);
+    return;
+  }
   if (!utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps)) {
     return;
   }
@@ -1637,6 +1652,13 @@ void FreespacePlannerNode::onTimer()
       // Plan new trajectory
       planTrajectory();
       reset_in_progress_ = false;
+      // NERO_PARK_SWING: the swing goes the way the robot rolls: it rolls on into it with no stop at lane driving's stop
+      // (the 0 m/s hold is for a first move in reverse); the swing's gap rule can still stop it there
+      if (nero_roll_in_hold_ && nero_swing_plan_) {
+        nero_roll_in_hold_ = false;
+        RCLCPP_INFO(
+          get_logger(), "[NERO_PARK_SWING] rolling on into the swing from lane driving's stop (%.2f m/s)", v_now);
+      }
       if (is_completed_) {  // NERO_FREESPACE_PARKED_BOX: already parked at the goal
         trajectory_pub_->publish(utils::create_stop_trajectory(partial_trajectory_));
         return;
@@ -1763,6 +1785,13 @@ void FreespacePlannerNode::onTimer()
   auto out = (nero_ext && nero_one_move_plan_ && partial_trajectory_.points.size() > 1)
                ? neroExtendForMpc(partial_trajectory_, target_index_ + 1 >= trajectory_.points.size())
                : partial_trajectory_;
+  // NERO_PARK_SWING: the swing's published copy runs on 2 m straight past its end at 0 m/s, so the controller unwinds the
+  // wheel into the end straight (n1 12-13: cut short at its end it kept turning, 11 deg past the planned heading)
+  if (
+    !nero_ext && nero_swing_plan_ && prev_target_index_ == 0 && target_index_ == nero_swing_fwd_end_ &&
+    partial_trajectory_.points.size() > 1) {
+    out = neroExtendForMpc(partial_trajectory_, true);
+  }
   // NERO_FREESPACE_ROLL_IN: a plan made while the robot still rolls goes out at 0 m/s until it stands. Upstream plans only
   // at a standstill; given a reverse target while rolling forward, the longitudinal controller leaves STOPPING for the
   // far stop point at once and the gear flips on the move (sim 12-13: REVERSE at +0.09 m/s). The path is out already,
