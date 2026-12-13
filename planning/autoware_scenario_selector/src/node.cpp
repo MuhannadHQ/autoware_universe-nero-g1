@@ -271,6 +271,7 @@ std::string ScenarioSelectorNode::selectScenarioByPosition()
 
   if (current_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING) {
     if (is_parking_completed_ && is_in_lane) {
+      if (neroExitWait()) return current_scenario_;  // NERO_SCSEL_EXIT_WAIT
       is_parking_completed_ = false;
       return autoware_internal_planning_msgs::msg::Scenario::LANEDRIVING;
     }
@@ -329,6 +330,7 @@ void ScenarioSelectorNode::updateCurrentScenario()
   if (current_scenario_ != prev_scenario) {
     lane_driving_stop_time_ = {};
     empty_parking_trajectory_time_ = {};
+    nero_exit_waiting_ = false;  // NERO_SCSEL_EXIT_WAIT
     RCLCPP_DEBUG_STREAM(
       this->get_logger(), "scenario changed: " << prev_scenario << " -> " << current_scenario_);
   }
@@ -370,7 +372,58 @@ bool ScenarioSelectorNode::isSwitchToLaneDriving()
 
   const auto duration = (this->now() - empty_parking_trajectory_time_.get()).seconds();
 
-  return duration > empty_parking_trajectory_timeout_s;
+  return duration > empty_parking_trajectory_timeout_s && !neroExitWait();  // NERO_SCSEL_EXIT_WAIT
+}
+
+// NERO_SCSEL_EXIT_WAIT=<max_s> (nero, izpark-9 2026-12-13): on the route out of a parking spot (start in a parking lot,
+// goal outside every lot) the parking move ends with lane driving's first plan still being built when the core
+// velocity planners build their route handlers late (QUEUE PLANWARM-1213: behavior_velocity_planner + motion_velocity_
+// planner 4.5 + 4.9 s in the sim, 9.2 + 9.5 s in izpark-8's e80 trip, slower on the Orin). Upstream switches to
+// LaneDriving at the move's end anyway; with no lane trajectory (and the chain's first one dropped as "delayed": it
+// carries the first path's stamp) nothing is published, topic_state_monitor times the trajectory out after ~1 s and the
+// MRM emergency stop fires (izpark-8 t3, 2026-12-13 20:21:50). Here the robot stays in Parking on the parking planner's
+// stop trajectory until lane driving publishes a plan fresh enough to be passed on (<= th_max_message_delay_sec), then
+// switches; after <max_s> it switches as upstream so a lane chain that never plans still raises the MRM. Unset =
+// upstream.
+bool ScenarioSelectorNode::neroExitWait()
+{
+  if (nero_roll_.exit_wait_s <= 0.0) return false;
+  if (!route_ || !route_handler_ || !route_handler_->isHandlerReady()) return false;
+  const auto map = route_handler_->getLaneletMapPtr();
+  if (!isInParkingLot(map, route_->start_pose) || isInParkingLot(map, route_->goal_pose)) return false;
+  const auto now = this->now();
+  const auto & lt = lane_driving_trajectory_;
+  const double age = lt ? (now - rclcpp::Time(lt->header.stamp)).seconds() : -1.0;
+  if (lt && lt->points.size() >= 2 && age <= th_max_message_delay_sec_) {
+    if (nero_exit_waiting_) {
+      RCLCPP_INFO(
+        get_logger(), "[NERO_SCSEL_EXIT_WAIT] lane plan ready after %.1f s: Parking -> LaneDriving",
+        (now - nero_exit_wait_since_).seconds());
+      nero_exit_waiting_ = false;
+    }
+    return false;
+  }
+  if (!nero_exit_waiting_) {
+    nero_exit_waiting_ = true;
+    nero_exit_wait_since_ = now;
+    RCLCPP_INFO(
+      get_logger(),
+      "[NERO_SCSEL_EXIT_WAIT] the parking move is done, lane driving has no plan to pass on yet (%s, %.1f s old): "
+      "the robot stays on the parking stop for up to %.1f s",
+      lt ? "stale" : "none", age, nero_roll_.exit_wait_s);
+  }
+  const double waited = (now - nero_exit_wait_since_).seconds();
+  if (waited > nero_roll_.exit_wait_s) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "[NERO_SCSEL_EXIT_WAIT] still no lane plan after %.1f s (> %.1f): Parking -> LaneDriving as upstream", waited,
+      nero_roll_.exit_wait_s);
+    return false;
+  }
+  RCLCPP_INFO_THROTTLE(
+    get_logger(), *get_clock(), 1000, "[NERO_SCSEL_EXIT_WAIT] waiting %.1f s for lane driving's plan (%s, %.1f s old)",
+    waited, lt ? "stale" : "none", age);
+  return true;
 }
 
 // NERO_SCSEL_EXIT_ROLL=<end_m>,<yaw_deg>,<lat_m>,<v_plan> (nero, izpark-4 2026-12-13; Ahmed 11-29 / 12-13: the pull-out
@@ -501,6 +554,7 @@ void ScenarioSelectorNode::onRoute(
   // Otherwise, reset the scenario.
   if (!route_handler_ || route_handler_->getRouteUuid() != msg->uuid) {
     current_scenario_ = autoware_internal_planning_msgs::msg::Scenario::EMPTY;
+    nero_exit_waiting_ = false;  // NERO_SCSEL_EXIT_WAIT
   }
 
   route_ = msg;
@@ -858,6 +912,18 @@ ScenarioSelectorNode::ScenarioSelectorNode(const rclcpp::NodeOptions & node_opti
     RCLCPP_INFO(
       get_logger(), "[NERO_SCSEL_EXIT_ROLL] %s: end %.2f m, yaw %.1f deg, lat %.2f m, lane plan >= %.2f m/s",
       r.exit_on ? "on" : "off (bad value)", r.exit_end_m, r.exit_yaw_deg, r.exit_lat_m, r.exit_v_plan);
+  }
+  // [nero izpark-9] NERO_SCSEL_EXIT_WAIT=<max_s>
+  if (const char * e = std::getenv("NERO_SCSEL_EXIT_WAIT"); e && *e && std::string(e) != "0") {
+    double w = 0.0;
+    std::sscanf(e, "%lf", &w);
+    const bool ok = w > 0.0 && w <= 120.0;
+    nero_roll_.exit_wait_s = ok ? w : 0.0;
+    RCLCPP_INFO(
+      get_logger(),
+      "[NERO_SCSEL_EXIT_WAIT] %s: on the route out of a parking spot, Parking is held up to %.1f s after the move "
+      "for lane driving's first plan",
+      ok ? "on" : "off (bad value)", w);
   }
   if (const char * e = std::getenv("NERO_SCSEL_PARK_ROLL"); e && *e && std::string(e) != "0") {
     auto & r = nero_roll_;

@@ -179,9 +179,14 @@ private:
     bool park_on{false};
     double park_end_m{0.25};  // the lane-driving stop (its trajectory's end) within this distance
     double park_v_max{0.45};  // rolling forward at most this [m/s]
+    double exit_wait_s{0.0};  // NERO_SCSEL_EXIT_WAIT: Parking held at most this long for lane driving's plan (0 off)
   } nero_roll_;
   bool neroExitHandover(std::string & why);
   bool neroParkRollIn(std::string & why);
+  // [nero izpark-9 2026-12-13] NERO_SCSEL_EXIT_WAIT (node.cpp): true = stay in Parking (on its stop trajectory)
+  bool neroExitWait();
+  bool nero_exit_waiting_{false};
+  rclcpp::Time nero_exit_wait_since_{0, 0, RCL_ROS_TIME};
 };
 }  // namespace autoware::scenario_selector
 #endif  // AUTOWARE__SCENARIO_SELECTOR__NODE_HPP_
