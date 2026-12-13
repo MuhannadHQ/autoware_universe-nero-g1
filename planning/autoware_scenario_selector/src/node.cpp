@@ -383,8 +383,8 @@ bool ScenarioSelectorNode::isSwitchToLaneDriving()
 // carries the first path's stamp) nothing is published, topic_state_monitor times the trajectory out after ~1 s and the
 // MRM emergency stop fires (izpark-8 t3, 2026-12-13 20:21:50). Here the robot stays in Parking on the parking planner's
 // stop trajectory until lane driving publishes a plan fresh enough to be passed on (<= th_max_message_delay_sec), then
-// switches; after <max_s> it switches as upstream so a lane chain that never plans still raises the MRM. Unset =
-// upstream.
+// switches; after <max_s> it switches as upstream so a lane chain that never plans still raises the MRM. Acts only with
+// NERO_BPP_EXIT_RUN on (lane driving plans during the move). Unset = upstream.
 bool ScenarioSelectorNode::neroExitWait()
 {
   if (nero_roll_.exit_wait_s <= 0.0) return false;
@@ -917,13 +917,18 @@ ScenarioSelectorNode::ScenarioSelectorNode(const rclcpp::NodeOptions & node_opti
   if (const char * e = std::getenv("NERO_SCSEL_EXIT_WAIT"); e && *e && std::string(e) != "0") {
     double w = 0.0;
     std::sscanf(e, "%lf", &w);
-    const bool ok = w > 0.0 && w <= 120.0;
+    // only with NERO_BPP_EXIT_RUN (behavior_path_planner's rule: 1.1-20 m): without it lane driving does not plan
+    // during the move, starts only on the switch, and a wait here would never see a plan
+    const char * er = std::getenv("NERO_BPP_EXIT_RUN");
+    const double er_m = (er && *er) ? std::atof(er) : 0.0;
+    const bool exit_run = er_m >= 1.1 && er_m <= 20.0;
+    const bool ok = w > 0.0 && w <= 120.0 && exit_run;
     nero_roll_.exit_wait_s = ok ? w : 0.0;
     RCLCPP_INFO(
       get_logger(),
       "[NERO_SCSEL_EXIT_WAIT] %s: on the route out of a parking spot, Parking is held up to %.1f s after the move "
       "for lane driving's first plan",
-      ok ? "on" : "off (bad value)", w);
+      ok ? "on" : (exit_run ? "off (bad value)" : "off (needs NERO_BPP_EXIT_RUN)"), w);
   }
   if (const char * e = std::getenv("NERO_SCSEL_PARK_ROLL"); e && *e && std::string(e) != "0") {
     auto & r = nero_roll_;
