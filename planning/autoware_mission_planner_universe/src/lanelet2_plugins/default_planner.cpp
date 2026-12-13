@@ -1061,6 +1061,17 @@ std::optional<double> nero_parking_start_margin()
   return m;
 }
 
+// NERO_MISSION_SPOT_EXIT=<search_m> (izpark-4 2026-12-13): see nero_plan_from_parking_lot
+std::optional<double> nero_spot_exit_m()
+{
+  const char * v = std::getenv("NERO_MISSION_SPOT_EXIT");
+  if (!v || !*v) return std::nullopt;
+  char * end = nullptr;
+  const double m = std::strtod(v, &end);
+  if (end == v || !std::isfinite(m) || m < 3.0 || m > 40.0) return std::nullopt;
+  return m;
+}
+
 // false = not a start in a parking lot off the lanes, or no route from any lane next to it (the caller plans as upstream)
 bool nero_plan_from_parking_lot(
   const route_handler::RouteHandler & route_handler, const geometry_msgs::msg::Pose & start,
@@ -1091,6 +1102,85 @@ bool nero_plan_from_parking_lot(
     }
   }
   if (near.empty()) return false;
+
+  // NERO_MISSION_SPOT_EXIT=<search_m> (izpark-4 2026-12-13): a robot in a registered spot (nose to the street) leaves
+  // onto the lanes its forward axis crosses within <search_m>: per traffic side (to its right / to its left, 90 +- 35
+  // deg) the nearest one, planned from the crossing; the shorter route wins (the bridge's pullout.choose_side, now in
+  // Autoware: ONE route from the spot to the destination). <m> above takes only lanes within <m> of the closest, and
+  // e72's lane 2185223 covers the Izdihar spot, so the far lane (6.4 m) was never a way out. Unset = the rule above.
+  if (const auto se = nero_spot_exit_m();
+      se && nero_in_registered_spot(map, start.position.x, start.position.y)) {
+    const double yaw = tf2::getYaw(start.orientation);
+    const double ux = std::cos(yaw), uy = std::sin(yaw);
+    struct Cross
+    {
+      double t{std::numeric_limits<double>::max()};
+      lanelet::ConstLanelet llt;
+      geometry_msgs::msg::Pose pose;
+      bool ok{false};
+    } side[2];  // 0: traffic to the robot's right, 1: to its left
+    const lanelet::BoundingBox2d sbox(
+      lanelet::BasicPoint2d(p.x() - *se, p.y() - *se), lanelet::BasicPoint2d(p.x() + *se, p.y() + *se));
+    for (const auto & llt : std::as_const(*map).laneletLayer.search(sbox)) {
+      if (!route_handler.isRoadLanelet(llt)) continue;
+      const auto c = lanelet::utils::to2D(llt.centerline());
+      for (size_t i = 0; i + 1 < c.size(); ++i) {
+        const double ax = c[i].x(), ay = c[i].y();
+        const double ex = c[i + 1].x() - ax, ey = c[i + 1].y() - ay;
+        const double den = ux * ey - uy * ex;
+        if (std::abs(den) < 1e-9) continue;
+        const double wx = ax - p.x(), wy = ay - p.y();
+        const double t = (wx * ey - wy * ex) / den;
+        const double w = (wx * uy - wy * ux) / den;
+        if (t < 0.0 || t > *se || w < 0.0 || w > 1.0) continue;
+        const double lane_yaw = std::atan2(ey, ex);
+        const double rel = autoware_utils::normalize_radian(lane_yaw - yaw);
+        if (std::abs(std::abs(rel) - M_PI_2) > autoware_utils::deg2rad(35.0)) continue;
+        auto & s = side[rel < 0.0 ? 0 : 1];
+        if (t >= s.t) continue;
+        s.t = t;
+        s.llt = llt;
+        s.pose.position.x = ax + w * ex;
+        s.pose.position.y = ay + w * ey;
+        s.pose.position.z = start.position.z;
+        s.pose.orientation = autoware_utils::create_quaternion_from_yaw(lane_yaw);
+        s.ok = true;
+      }
+    }
+    double best_exit_m = std::numeric_limits<double>::max();
+    for (int k = 0; k < 2; ++k) {
+      const auto & s = side[k];
+      if (!s.ok) continue;
+      lanelet::ConstLanelets candidate;
+      if (
+        !route_handler.planPathLaneletsBetweenCheckpoints(s.pose, goal, &candidate, consider_no_drivable_lanes) ||
+        candidate.empty()) {
+        RCLCPP_INFO(
+          logger, "[NERO_MISSION_SPOT_EXIT] way out to the %s onto lanelet %ld (%.1f m ahead): no route", k ? "left" : "right",
+          s.llt.id(), s.t);
+        continue;
+      }
+      const double length_m = lanelet::utils::getLaneletLength2d(candidate) -
+                               lanelet::utils::getArcCoordinates({candidate.front()}, s.pose).length -
+                               lanelet::utils::getLaneletLength2d(candidate.back()) +
+                               lanelet::utils::getArcCoordinates({candidate.back()}, goal).length;
+      RCLCPP_INFO(
+        logger, "[NERO_MISSION_SPOT_EXIT] way out to the %s onto lanelet %ld (%.1f m ahead): route %.1f m",
+        k ? "left" : "right", candidate.front().id(), s.t, length_m);
+      if (length_m < best_exit_m) {
+        best_exit_m = length_m;
+        *path = candidate;
+      }
+    }
+    if (best_exit_m < std::numeric_limits<double>::max()) {
+      RCLCPP_INFO(
+        logger, "[NERO_MISSION_SPOT_EXIT] start in the registered spot: leaving onto lanelet %ld (route %.1f m)",
+        path->front().id(), best_exit_m);
+      return true;
+    }
+    RCLCPP_INFO(logger, "[NERO_MISSION_SPOT_EXIT] no way out along the robot's axis: the lanes next to it as before");
+  }
+
   const double closest =
     std::min_element(near.begin(), near.end(), [](const auto & a, const auto & b) { return a.first < b.first; })
       ->first;

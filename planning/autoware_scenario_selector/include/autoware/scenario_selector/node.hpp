@@ -165,6 +165,23 @@ private:
   autoware_planning_msgs::msg::Trajectory::ConstSharedPtr far_stop_plan_;
   autoware_planning_msgs::msg::Trajectory::ConstSharedPtr shapeFarStop(
     const autoware_planning_msgs::msg::Trajectory::ConstSharedPtr & msg);
+
+  // [nero izpark-4 2026-12-13] rolling scenario switches at a parking spot (node.cpp): NERO_SCSEL_EXIT_ROLL (out of
+  // the spot, lane driving takes over while the parking move still rolls) and NERO_SCSEL_PARK_ROLL (into the spot, the
+  // parking move is handed the robot during its last centimetres to the lane-driving stop). Unset = upstream.
+  struct NeroRoll
+  {
+    bool exit_on{false};
+    double exit_end_m{4.5};    // the parking move's end within this distance
+    double exit_yaw_deg{15.0};  // the robot (and the lane plan at it) within this of the route lane's direction
+    double exit_lat_m{1.5};     // the robot within this of the route lane's centre line
+    double exit_v_plan{0.3};    // the lane plan at the robot moves on at least this [m/s] (no stop there)
+    bool park_on{false};
+    double park_end_m{0.25};  // the lane-driving stop (its trajectory's end) within this distance
+    double park_v_max{0.45};  // rolling forward at most this [m/s]
+  } nero_roll_;
+  bool neroExitHandover(std::string & why);
+  bool neroParkRollIn(std::string & why);
 };
 }  // namespace autoware::scenario_selector
 #endif  // AUTOWARE__SCENARIO_SELECTOR__NODE_HPP_

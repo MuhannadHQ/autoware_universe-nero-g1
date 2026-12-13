@@ -18,6 +18,7 @@
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
+#include <autoware_utils/math/normalization.hpp>  // NERO_SCSEL_EXIT_ROLL
 
 #include <lanelet2_core/geometry/BoundingBox.h>
 #include <lanelet2_core/geometry/Lanelet.h>
@@ -304,6 +305,27 @@ void ScenarioSelectorNode::updateCurrentScenario()
     }
   }
 
+  // [nero izpark-4] rolling switches at a parking spot (NERO_SCSEL_EXIT_ROLL / NERO_SCSEL_PARK_ROLL)
+  if (current_scenario_ == prev_scenario) {
+    std::string why;
+    const bool exit_ok = nero_roll_.exit_on && isCurrentParking() && neroExitHandover(why);
+    if (!exit_ok && !why.empty()) {
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000, "[NERO_SCSEL_EXIT_ROLL] not yet: %s", why.c_str());
+      why.clear();
+    }
+    if (exit_ok) {
+      is_parking_completed_ = false;
+      current_scenario_ = autoware_internal_planning_msgs::msg::Scenario::LANEDRIVING;
+      RCLCPP_INFO(
+        get_logger(), "[NERO_SCSEL_EXIT_ROLL] Parking -> LaneDriving while rolling: %s", why.c_str());
+    } else if (nero_roll_.park_on && isCurrentLaneDriving() && neroParkRollIn(why)) {
+      current_scenario_ = autoware_internal_planning_msgs::msg::Scenario::PARKING;
+      RCLCPP_INFO(
+        get_logger(), "[NERO_SCSEL_PARK_ROLL] LaneDriving -> Parking while rolling to the stop: %s",
+        why.c_str());
+    }
+  }
+
   if (current_scenario_ != prev_scenario) {
     lane_driving_stop_time_ = {};
     empty_parking_trajectory_time_ = {};
@@ -349,6 +371,107 @@ bool ScenarioSelectorNode::isSwitchToLaneDriving()
   const auto duration = (this->now() - empty_parking_trajectory_time_.get()).seconds();
 
   return duration > empty_parking_trajectory_timeout_s;
+}
+
+// NERO_SCSEL_EXIT_ROLL=<end_m>,<yaw_deg>,<lat_m>,<v_plan> (nero, izpark-4 2026-12-13; Ahmed 11-29 / 12-13: the pull-out
+// "was slow and dumb"): a route that starts in a parking lot and ends outside every lot is ONE route out of the spot:
+// the parking planner drives the robot onto the route's first lane and lane driving takes over WHILE THE ROBOT STILL
+// ROLLS, as soon as it is on a route lane (within <lat_m> of its centre line, heading within <yaw_deg>), the parking
+// move's end is within <end_m>, and the lane plan at the robot is fresh, matches it (1.0 m, <yaw_deg>) and moves on
+// (>= <v_plan> m/s). Upstream switches only after a full stop at the parking move's end (1.0 s still) and lane driving
+// starts again from rest. Unset = upstream.
+bool ScenarioSelectorNode::neroExitHandover(std::string & why)
+{
+  if (!route_ || !current_pose_ || !route_handler_ || !route_handler_->isHandlerReady()) return false;
+  const auto map = route_handler_->getLaneletMapPtr();
+  const auto & ego = current_pose_->pose.pose;
+  if (!isInParkingLot(map, route_->start_pose) || isInParkingLot(map, route_->goal_pose)) return false;
+  if (!isInLane(map, ego.position)) return false;
+  lanelet::ConstLanelet ll;
+  if (!route_handler_->getClosestLaneletWithinRoute(ego, &ll)) return false;
+  const double lat = lanelet::utils::getArcCoordinates({ll}, ego).distance;
+  char nb[200];
+  const auto no = [&](const char * fmt, double a, double b) {
+    std::snprintf(nb, sizeof(nb), fmt, a, b);
+    why = nb;
+    return false;
+  };
+  if (std::abs(lat) > nero_roll_.exit_lat_m) return no("%.2f m off the lane centre (> %.2f)", lat, nero_roll_.exit_lat_m);
+  const double ego_yaw = tf2::getYaw(ego.orientation);
+  const double lane_yaw = lanelet::utils::getLaneletAngle(ll, ego.position);
+  const double yaw_lim = nero_roll_.exit_yaw_deg * M_PI / 180.0;
+  const double dyaw = std::abs(autoware_utils::normalize_radian(ego_yaw - lane_yaw));
+  if (dyaw > yaw_lim) return no("%.1f deg off the lane (> %.1f)", dyaw * 180.0 / M_PI, nero_roll_.exit_yaw_deg);
+  double d_end = 0.0;
+  if (parking_trajectory_ && parking_trajectory_->points.size() > 1) {
+    d_end = autoware_utils::calc_distance2d(parking_trajectory_->points.back(), ego);
+    if (d_end > nero_roll_.exit_end_m) {
+      return no("%.2f m before the parking move's end (> %.2f)", d_end, nero_roll_.exit_end_m);
+    }
+  }
+  const auto & lt = lane_driving_trajectory_;
+  if (!lt || lt->points.size() < 2) return no("no lane plan", 0.0, 0.0);  // extra arguments are ignored
+  const double lt_age = (this->now() - rclcpp::Time(lt->header.stamp)).seconds();
+  if (lt_age > 0.5) return no("the lane plan is %.1f s old (> %.1f)", lt_age, 0.5);
+  size_t best = 0;
+  double best_d = std::numeric_limits<double>::max();
+  for (size_t i = 0; i < lt->points.size(); ++i) {
+    const double d = autoware_utils::calc_distance2d(lt->points.at(i), ego);
+    if (d < best_d) {
+      best_d = d;
+      best = i;
+    }
+  }
+  const auto & p = lt->points.at(best);
+  const double plan_dyaw =
+    std::abs(autoware_utils::normalize_radian(tf2::getYaw(p.pose.orientation) - ego_yaw));
+  if (best_d > 1.0) return no("the lane plan is %.2f m away (> %.2f)", best_d, 1.0);
+  if (plan_dyaw > yaw_lim) {
+    return no("the lane plan is %.1f deg off (> %.1f)", plan_dyaw * 180.0 / M_PI, nero_roll_.exit_yaw_deg);
+  }
+  if (p.longitudinal_velocity_mps < nero_roll_.exit_v_plan) {
+    return no("the lane plan here is %.2f m/s (< %.2f)", p.longitudinal_velocity_mps, nero_roll_.exit_v_plan);
+  }
+  const double v = twist_buffer_.empty() ? 0.0 : twist_buffer_.back()->twist.linear.x;
+  char buf[320];
+  std::snprintf(
+    buf, sizeof(buf),
+    "on route lanelet %ld (%.2f m from its centre, %.1f deg), %.2f m before the parking move's end, at %.2f m/s; "
+    "the lane plan here %.2f m away, %.1f deg, %.2f m/s",
+    ll.id(), lat, dyaw * 180.0 / M_PI, d_end, v, best_d, plan_dyaw * 180.0 / M_PI, p.longitudinal_velocity_mps);
+  why = buf;
+  return true;
+}
+
+// NERO_SCSEL_PARK_ROLL=<end_m>,<v_max> (nero, izpark-4 2026-12-13): when lane driving brings the robot to its stop past
+// a parking spot (the route's goal off the lanes in a parking lot, the robot in that lot, the lane plan ending with a
+// stop within <end_m>, the robot rolling forward at <= <v_max> m/s), the Parking scenario takes over for the last
+// centimetres. The parking planner plans its move at once (NERO_FREESPACE_ROLL_IN), so the wheels turn and the
+// controller takes the new plan while the robot still rolls to its stop; upstream waits for 1.0 s of standstill here,
+// the parking planner for its own 1.0 s, and the controller then holds 1.0 s more for the new trajectory (the 2.8-3.5 s
+// stand at the gear change). Unset = upstream.
+bool ScenarioSelectorNode::neroParkRollIn(std::string & why)
+{
+  if (!route_ || !current_pose_ || !route_handler_ || !route_handler_->isHandlerReady()) return false;
+  if (twist_buffer_.empty()) return false;
+  const auto map = route_handler_->getLaneletMapPtr();
+  const auto & ego = current_pose_->pose.pose;
+  if (isInLane(map, route_->goal_pose.position) || !isInParkingLot(map, route_->goal_pose)) return false;
+  if (!isInParkingLot(map, ego)) return false;
+  const double v = twist_buffer_.back()->twist.linear.x;
+  if (v < -th_stopped_velocity_mps_ || v > nero_roll_.park_v_max) return false;
+  const auto & lt = lane_driving_trajectory_;
+  if (!lt || lt->points.size() < 2) return false;
+  if ((this->now() - rclcpp::Time(lt->header.stamp)).seconds() > 0.5) return false;
+  if (std::abs(lt->points.back().longitudinal_velocity_mps) > 1e-3) return false;
+  const double d_end = autoware_utils::calc_distance2d(lt->points.back(), ego);
+  if (d_end > nero_roll_.park_end_m) return false;
+  char buf[200];
+  std::snprintf(
+    buf, sizeof(buf), "%.2f m before the lane plan's stop at %.2f m/s, the goal a spot in the parking lot", d_end,
+    v);
+  why = buf;
+  return true;
 }
 
 bool ScenarioSelectorNode::isAutonomous() const
@@ -724,6 +847,25 @@ ScenarioSelectorNode::ScenarioSelectorNode(const rclcpp::NodeOptions & node_opti
       "n_hand %.2f a_close %.2f",
       f.on ? "on" : "off (bad value)", f.a_c, f.a_max, f.v_taper, f.a_end, f.j_ramp, f.v_ref, f.k_need, f.n_hand,
       f.a_close);
+  }
+
+  // [nero izpark-4] NERO_SCSEL_EXIT_ROLL=<end_m>,<yaw_deg>,<lat_m>,<v_plan> / NERO_SCSEL_PARK_ROLL=<end_m>,<v_max>
+  if (const char * e = std::getenv("NERO_SCSEL_EXIT_ROLL"); e && *e && std::string(e) != "0") {
+    auto & r = nero_roll_;
+    std::sscanf(e, "%lf,%lf,%lf,%lf", &r.exit_end_m, &r.exit_yaw_deg, &r.exit_lat_m, &r.exit_v_plan);
+    r.exit_on = r.exit_end_m > 0.0 && r.exit_yaw_deg > 0.0 && r.exit_yaw_deg <= 45.0 && r.exit_lat_m > 0.0 &&
+                r.exit_v_plan >= 0.0;
+    RCLCPP_INFO(
+      get_logger(), "[NERO_SCSEL_EXIT_ROLL] %s: end %.2f m, yaw %.1f deg, lat %.2f m, lane plan >= %.2f m/s",
+      r.exit_on ? "on" : "off (bad value)", r.exit_end_m, r.exit_yaw_deg, r.exit_lat_m, r.exit_v_plan);
+  }
+  if (const char * e = std::getenv("NERO_SCSEL_PARK_ROLL"); e && *e && std::string(e) != "0") {
+    auto & r = nero_roll_;
+    std::sscanf(e, "%lf,%lf", &r.park_end_m, &r.park_v_max);
+    r.park_on = r.park_end_m > 0.0 && r.park_end_m <= 1.0 && r.park_v_max > 0.0 && r.park_v_max <= 1.0;
+    RCLCPP_INFO(
+      get_logger(), "[NERO_SCSEL_PARK_ROLL] %s: within %.2f m of the lane plan's stop at <= %.2f m/s",
+      r.park_on ? "on" : "off (bad value)", r.park_end_m, r.park_v_max);
   }
 
   // Input

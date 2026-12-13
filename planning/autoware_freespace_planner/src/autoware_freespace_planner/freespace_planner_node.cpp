@@ -39,6 +39,13 @@
 #include <autoware_utils/math/normalization.hpp>  // NERO_FREESPACE_ONE_MOVE
 #include <autoware_utils/math/unit_conversion.hpp>  // NERO_FREESPACE_ONE_MOVE
 #include <autoware_utils/system/stop_watch.hpp>
+#include <autoware_lanelet2_extension/utility/message_conversion.hpp>  // NERO_FREESPACE_EXIT
+#include <autoware_lanelet2_extension/utility/query.hpp>               // NERO_FREESPACE_EXIT
+#include <autoware_lanelet2_extension/utility/utilities.hpp>           // NERO_FREESPACE_EXIT
+#include <boost/geometry/algorithms/within.hpp>                        // NERO_FREESPACE_EXIT
+#include <lanelet2_core/geometry/Lanelet.h>                            // NERO_FREESPACE_EXIT
+#include <lanelet2_core/geometry/LaneletMap.h>                         // NERO_FREESPACE_EXIT
+#include <lanelet2_core/geometry/Polygon.h>                            // NERO_FREESPACE_EXIT
 
 #include <tf2/utils.h>
 
@@ -454,6 +461,155 @@ const NeroCreep & nero_one_move_creep()
   }();
   return p;
 }
+
+// NERO_FREESPACE_EXIT=<offset_m>[,<min_out_m>[,<margin_m>[,<search_m>]]] (nero, izpark-4 2026-12-13; Ahmed: the
+// pull-out "was slow and dumb"): ONE route out of the spot. A route that starts in a parking lot (in a registered spot,
+// or on no lanelet) and ends outside every lot is driven by this planner only to the route's first lane: its goal is
+// the pose on that lane's centre line <offset_m> along the route from where the robot's forward axis crosses it (the
+// bridge's pullout.stepout_pose: the same pose its two-leg pull-out used as leg 1's goal), swung up to <min_out_m> -
+// <axis crossing> further out across the lane when the crossing is that close (the vehicle + <margin_m> kept inside the
+// lanelet), looked for <search_m> along the axis. Lane driving takes over on the lane (NERO_SCSEL_EXIT_ROLL: while
+// rolling), so the bridge sends the destination at once, no leg swap. Needs /map/vector_map. Unset = upstream (the
+// planner plans to the route's goal).
+struct NeroExit
+{
+  bool on = false;
+  double offset = 8.0, min_out = 0.0, margin = 0.2, search = 20.0;
+};
+const NeroExit & nero_exit()
+{
+  static const NeroExit p = [] {
+    NeroExit q;
+    const char * v = std::getenv("NERO_FREESPACE_EXIT");
+    if (!v || !*v || std::string(v) == "0") return q;
+    double a[4] = {8.0, 0.0, 0.2, 20.0};
+    const int n = std::sscanf(v, "%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3]);
+    if (n < 1 || a[0] < 1.0 || a[0] > 15.0 || a[1] < 0.0 || a[1] > 8.0 || a[2] < 0.0 || a[2] > 1.0 || a[3] < 3.0 ||
+        a[3] > 40.0) {
+      return q;
+    }
+    q.on = true;
+    q.offset = a[0];
+    q.min_out = a[1];
+    q.margin = a[2];
+    q.search = a[3];
+    return q;
+  }();
+  return p;
+}
+
+// NERO_FREESPACE_ROLL_IN=<v_max>[,<a_pred>] (nero, izpark-4 2026-12-13): the first plan after the Parking scenario took
+// over (NERO_SCSEL_PARK_ROLL: during the robot's last centimetres to the lane-driving stop) is made at once while the
+// robot still rolls forward at <= <v_max> m/s, from where it will stop (v^2 / (2 <a_pred>) ahead), instead of after
+// 1.0 s of standstill (th_stopped_time_sec): the wheels turn and the controller takes the new plan before the stop.
+// Every later plan waits for a stop as upstream. Unset = upstream.
+struct NeroRollIn
+{
+  bool on = false;
+  double v_max = 0.45, a = 0.3;
+};
+const NeroRollIn & nero_roll_in()
+{
+  static const NeroRollIn p = [] {
+    NeroRollIn q;
+    const char * v = std::getenv("NERO_FREESPACE_ROLL_IN");
+    if (!v || !*v || std::string(v) == "0") return q;
+    double a[2] = {0.45, 0.3};
+    const int n = std::sscanf(v, "%lf,%lf", &a[0], &a[1]);
+    if (n < 1 || a[0] <= 0.0 || a[0] > 1.0 || a[1] < 0.1 || a[1] > 2.0) return q;
+    q.on = true;
+    q.v_max = a[0];
+    q.a = a[1];
+    return q;
+  }();
+  return p;
+}
+
+// NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER=<deg>,<lat_m> (nero, izpark-4 2026-12-13; DELIVERY 12-11 open item 3, a safety
+// trade-off: OFF on the car, DECISIONS.md D4): NERO_FREESPACE_PREDICTED_HOLD_S stops the vehicle for any road user whose
+// predicted path crosses the next move, including a car BEHIND it going its way (S11: a car tailgating 2-3 m behind made
+// the robot stop 7 times in front of it while it pulled out). With the switch, a road user whose centre is behind the
+// vehicle's tail on a FORWARD move, within <lat_m> of its track and moving within <deg> of the vehicle's heading is a
+// follower, not a crosser: no hold for it (stopping in front of it helps nothing). Everything else as before: a road user
+// ahead, crossing or beside, every road user while the vehicle turns more than <deg> across it, and every reverse move.
+struct NeroFollower
+{
+  bool on = false;
+  double deg = 30.0, lat = 1.5;
+};
+const NeroFollower & nero_predicted_hold_follower()
+{
+  static const NeroFollower p = [] {
+    NeroFollower q;
+    const char * v = std::getenv("NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER");
+    if (!v || !*v || std::string(v) == "0") return q;
+    double a[2] = {30.0, 1.5};
+    const int n = std::sscanf(v, "%lf,%lf", &a[0], &a[1]);
+    if (n < 1 || a[0] <= 0.0 || a[0] > 60.0 || a[1] < 0.0 || a[1] > 3.0) return q;
+    q.on = true;
+    q.deg = a[0];
+    q.lat = a[1];
+    return q;
+  }();
+  return p;
+}
+
+// a ray from (x, y) along the unit vector (ux, uy) and a polyline: the nearest crossing at 0 <= t <= max_t -> t and the
+// arc length s of the crossing along the polyline
+bool nero_ray_cross(
+  const lanelet::ConstLineString2d & ls, const double x, const double y, const double ux, const double uy,
+  const double max_t, double & t_out, double & s_out)
+{
+  bool found = false;
+  double s_acc = 0.0;
+  t_out = max_t;
+  for (size_t i = 0; i + 1 < ls.size(); ++i) {
+    const double ax = ls[i].x(), ay = ls[i].y();
+    const double ex = ls[i + 1].x() - ax, ey = ls[i + 1].y() - ay;
+    const double seg = std::hypot(ex, ey);
+    const double den = ux * ey - uy * ex;
+    if (std::abs(den) > 1e-9 && seg > 1e-9) {
+      const double wx = ax - x, wy = ay - y;
+      const double t = (wx * ey - wy * ex) / den;
+      const double w = (wx * uy - wy * ux) / den;
+      if (t >= 0.0 && t <= t_out && w >= 0.0 && w <= 1.0) {
+        t_out = t;
+        s_out = s_acc + w * seg;
+        found = true;
+      }
+    }
+    s_acc += seg;
+  }
+  return found;
+}
+
+double nero_polyline_length(const lanelet::ConstLineString2d & ls)
+{
+  double s = 0.0;
+  for (size_t i = 0; i + 1 < ls.size(); ++i) s += std::hypot(ls[i + 1].x() - ls[i].x(), ls[i + 1].y() - ls[i].y());
+  return s;
+}
+
+// the point and heading at arc length s along a polyline (clamped to its ends)
+void nero_polyline_at(const lanelet::ConstLineString2d & ls, double s, double & x, double & y, double & yaw)
+{
+  x = ls.front().x();
+  y = ls.front().y();
+  yaw = ls.size() > 1 ? std::atan2(ls[1].y() - ls[0].y(), ls[1].x() - ls[0].x()) : 0.0;
+  for (size_t i = 0; i + 1 < ls.size(); ++i) {
+    const double ex = ls[i + 1].x() - ls[i].x(), ey = ls[i + 1].y() - ls[i].y();
+    const double seg = std::hypot(ex, ey);
+    if (seg < 1e-9) continue;
+    yaw = std::atan2(ey, ex);
+    if (s <= seg || i + 2 == ls.size()) {
+      const double w = std::clamp(s / seg, 0.0, 1.0);
+      x = ls[i].x() + w * ex;
+      y = ls[i].y() + w * ey;
+      return;
+    }
+    s -= seg;
+  }
+}
 }  // namespace
 
 FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_options)
@@ -510,6 +666,29 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
   route_sub_ = create_subscription<LaneletRoute>(
     "~/input/route", rclcpp::QoS{1}.transient_local(),
     std::bind(&FreespacePlannerNode::onRoute, this, _1));
+  if (nero_exit().on) {
+    // NERO_FREESPACE_EXIT: the lanes, to find the route's first lane from the spot
+    nero_map_sub_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
+      "/map/vector_map", rclcpp::QoS{1}.transient_local(),
+      [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
+        auto map = std::make_shared<lanelet::LaneletMap>();
+        lanelet::utils::conversion::fromBinMsg(*msg, map);
+        nero_map_ = map;
+        RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_EXIT] lanelet map received");
+        if (route_ && !nero_exit_active_) {
+          neroApplyExit();
+          if (nero_exit_active_) reset();
+        }
+      });
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_EXIT] on: %.1f m along the route's first lane, swing to %.2f m, margin %.2f m, "
+      "search %.0f m", nero_exit().offset, nero_exit().min_out, nero_exit().margin, nero_exit().search);
+  }
+  if (nero_roll_in().on) {
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_ROLL_IN] on: the first plan in Parking at <= %.2f m/s rolling forward, from "
+      "v^2/(2 x %.2f) ahead", nero_roll_in().v_max, nero_roll_in().a);
+  }
 
   // Publishers
   {
@@ -740,6 +919,31 @@ bool FreespacePlannerNode::neroPredictedHold()
     const double v = std::hypot(
       k.initial_twist_with_covariance.twist.linear.x, k.initial_twist_with_covariance.twist.linear.y);
     if (v < 0.5) continue;  // standing / creeping: the costmap check handles it
+    if (const auto & fo = nero_predicted_hold_follower();
+        fo.on && partial_trajectory_.points.at(nearest).longitudinal_velocity_mps >= 0.0) {
+      // NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER, forward moves only (a reverse keeps every hold: the 10-24 must-keep):
+      // behind the vehicle's tail, in its track, going its way
+      const double hyaw = tf2::getYaw(current_pose_.pose.orientation);
+      const double ux = std::cos(hyaw), uy = std::sin(hyaw);
+      const auto & op = k.initial_pose_with_covariance.pose;
+      const double dx = op.position.x - current_pose_.pose.position.x;
+      const double dy = op.position.y - current_pose_.pose.position.y;
+      const double lon = ux * dx + uy * dy;
+      const double lat = -uy * dx + ux * dy;
+      const double trail = rear;
+      const double oyaw = tf2::getYaw(op.orientation) + std::atan2(
+                                                         k.initial_twist_with_covariance.twist.linear.y,
+                                                         k.initial_twist_with_covariance.twist.linear.x);
+      const double dir = std::abs(autoware_utils::normalize_radian(oyaw - hyaw));
+      if (lon < -trail && std::abs(lat) <= fo.lat && dir <= fo.deg * M_PI / 180.0) {
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 1000,
+          "[NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER] a road user %.1f m behind (%.1f m aside, %.1f m/s, %.0f deg off "
+          "the vehicle's way): following it, not crossing: no hold for it",
+          -lon - trail, lat, v, dir * 180.0 / M_PI);
+        continue;
+      }
+    }
     const double ol = o.shape.dimensions.x / 2.0 + 0.3;
     const double ow = o.shape.dimensions.y / 2.0 + 0.3;
     std::vector<std::pair<double, geometry_msgs::msg::Pose>> poses{
@@ -1001,7 +1205,139 @@ void FreespacePlannerNode::onRoute(const LaneletRoute::ConstSharedPtr msg)
   nero_unstartable_replans_ = 0;
   nero_lead_in_now_ = false;
 
+  // NERO_FREESPACE_EXIT: a route out of the spot to a destination on the road: the goal here is its first lane
+  nero_exit_active_ = false;
+  if (nero_exit().on) neroApplyExit();
+
   reset();
+}
+
+// NERO_FREESPACE_EXIT: set goal_pose_ to the exit pose when the route (and the map) say this is a route out of a spot
+void FreespacePlannerNode::neroApplyExit()
+{
+  if (!route_ || !nero_map_) return;
+  geometry_msgs::msg::Pose exit_pose;
+  std::string why;
+  if (neroExitGoal(*route_, exit_pose, why)) {
+    goal_pose_.pose = exit_pose;
+    nero_exit_active_ = true;
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_EXIT] a route out of the spot: %s; lane driving takes over there", why.c_str());
+  } else if (!why.empty()) {
+    RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_EXIT] %s: the route's goal as upstream", why.c_str());
+  }
+}
+
+bool FreespacePlannerNode::neroExitGoal(
+  const LaneletRoute & route, geometry_msgs::msg::Pose & out, std::string & why)
+{
+  const auto & ex = nero_exit();
+  why.clear();
+  if (!nero_map_ || route.segments.empty()) return false;
+  const auto & st = route.start_pose;
+  const lanelet::BasicPoint2d sp(st.position.x, st.position.y);
+  const lanelet::BasicPoint2d gp(route.goal_pose.position.x, route.goal_pose.position.y);
+  bool start_in_lot = false;
+  bool goal_in_lot = false;
+  for (const auto & lot : lanelet::utils::query::getAllParkingLots(nero_map_)) {
+    const auto poly = lanelet::utils::to2D(lot).basicPolygon();
+    start_in_lot = start_in_lot || boost::geometry::within(sp, poly);
+    goal_in_lot = goal_in_lot || boost::geometry::within(gp, poly);
+  }
+  if (!start_in_lot || goal_in_lot) return false;  // not a route out of a parking lot: nothing to say
+  // in a registered spot (NERO_PARK_SPOT_OFFLANE's nero_spot) or on no lanelet: a robot parked off the lanes
+  bool in_spot = false;
+  for (const auto & ls : lanelet::utils::query::getAllParkingSpaces(nero_map_)) {
+    if (!ls.hasAttribute("nero_spot")) continue;
+    lanelet::ConstPolygon3d poly;
+    if (!lanelet::utils::lineStringWithWidthToPolygon(ls, &poly)) continue;
+    if (boost::geometry::within(sp, lanelet::utils::to2D(poly).basicPolygon())) {
+      in_spot = true;
+      break;
+    }
+  }
+  if (!in_spot && !lanelet::geometry::findWithin2d(nero_map_->laneletLayer, sp, 0.0).empty()) {
+    why = "the route starts on a lanelet in the parking lot, not in a spot";
+    return false;
+  }
+  const auto first_id = route.segments.front().preferred_primitive.id;
+  if (!nero_map_->laneletLayer.exists(first_id)) {
+    why = "the route's first lanelet " + std::to_string(first_id) + " is not in the map";
+    return false;
+  }
+  const lanelet::ConstLanelet first = nero_map_->laneletLayer.get(first_id);
+  const double syaw = tf2::getYaw(st.orientation);
+  const double ux = std::cos(syaw), uy = std::sin(syaw);
+  double t = 0.0, s = 0.0;
+  if (!nero_ray_cross(lanelet::utils::to2D(first.centerline()), sp.x(), sp.y(), ux, uy, ex.search, t, s)) {
+    char b[160];
+    std::snprintf(
+      b, sizeof(b), "the robot's forward axis does not cross the route's first lanelet %ld within %.0f m", first_id,
+      ex.search);
+    why = b;
+    return false;
+  }
+  // along the route from the crossing
+  size_t k = 0;
+  lanelet::ConstLanelet cur = first;
+  double s_at = s + ex.offset;
+  while (true) {
+    const double len = nero_polyline_length(lanelet::utils::to2D(cur.centerline()));
+    if (s_at <= len) break;
+    if (k + 1 >= route.segments.size() ||
+        !nero_map_->laneletLayer.exists(route.segments.at(k + 1).preferred_primitive.id)) {
+      s_at = len;
+      break;
+    }
+    s_at -= len;
+    ++k;
+    cur = nero_map_->laneletLayer.get(route.segments.at(k).preferred_primitive.id);
+  }
+  double gx = 0.0, gy = 0.0, gyaw = 0.0;
+  nero_polyline_at(lanelet::utils::to2D(cur.centerline()), s_at, gx, gy, gyaw);
+  // swing out across the lane when the lane's centre line is close to the spot
+  double got = 0.0;
+  const double want = ex.min_out > 0.0 ? ex.min_out - t : 0.0;
+  if (want > 0.05) {
+    double nx = -std::sin(gyaw), ny = std::cos(gyaw);
+    if (nx * ux + ny * uy < 0.0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    const double front = vehicle_shape_.length - vehicle_shape_.base2back;
+    const double rear = vehicle_shape_.base2back;
+    const double hw = 0.5 * vehicle_shape_.width + ex.margin;
+    const double c = std::cos(gyaw), sn = std::sin(gyaw);
+    for (double d = want; d > 0.05; d -= 0.1) {
+      const double bx = gx + nx * d, by = gy + ny * d;
+      bool inside = true;
+      for (const double lon : {front, -rear}) {
+        for (const double lat : {hw, -hw}) {
+          const lanelet::BasicPoint2d q(bx + c * lon - sn * lat, by + sn * lon + c * lat);
+          inside = inside && lanelet::geometry::inside(cur, q);
+        }
+      }
+      if (inside) {
+        got = d;
+        break;
+      }
+    }
+    gx += nx * got;
+    gy += ny * got;
+  }
+  out.position.x = gx;
+  out.position.y = gy;
+  out.position.z = st.position.z;
+  out.orientation = autoware_utils::create_quaternion_from_yaw(gyaw);
+  char b[360];
+  std::snprintf(
+    b, sizeof(b),
+    "leaving %s onto lanelet %ld (the robot's axis crosses its centre line %.2f m ahead); the parking planner's goal = "
+    "(%.2f, %.2f, %.1f deg) on lanelet %ld, %.1f m along the route, swung %.2f m out (wanted %.2f)",
+    in_spot ? "the registered spot" : "the parking lot", first_id, t, gx, gy, gyaw * 180.0 / M_PI, cur.id(),
+    ex.offset, got, std::max(0.0, want));
+  why = b;
+  return true;
 }
 
 void FreespacePlannerNode::onOdometry(const Odometry::ConstSharedPtr msg)
@@ -1064,6 +1400,8 @@ void FreespacePlannerNode::onTimer()
   scenario_ = scenario_sub_.take_data();
   if (!utils::is_active(scenario_)) {
     reset();
+    nero_first_plan_ = true;  // NERO_FREESPACE_ROLL_IN: the next activation's first plan
+    nero_roll_in_hold_ = false;
     return;
   }
 
@@ -1110,7 +1448,22 @@ void FreespacePlannerNode::onTimer()
   if (reset_in_progress_) {
     const auto is_ego_stopped =
       utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps);
-    if (is_ego_stopped) {
+    // NERO_FREESPACE_ROLL_IN: the activation's first plan while still rolling forward slowly, from the stop ahead
+    const double v_now = odom_->twist.twist.linear.x;
+    const bool roll_in = !is_ego_stopped && nero_roll_in().on && nero_first_plan_ && v_now >= 0.0 &&
+                         v_now <= nero_roll_in().v_max;
+    if (is_ego_stopped || roll_in) {
+      if (roll_in) {
+        const double d = v_now * v_now / (2.0 * nero_roll_in().a);
+        const double yaw = tf2::getYaw(current_pose_.pose.orientation);
+        current_pose_.pose.position.x += d * std::cos(yaw);
+        current_pose_.pose.position.y += d * std::sin(yaw);
+        RCLCPP_INFO(
+          get_logger(),
+          "[NERO_FREESPACE_ROLL_IN] planning now at %.2f m/s, from where the robot stops (%.2f m ahead)", v_now, d);
+      }
+      nero_first_plan_ = false;
+      nero_roll_in_hold_ = roll_in;
       // Plan new trajectory
       planTrajectory();
       reset_in_progress_ = false;
@@ -1237,12 +1590,27 @@ void FreespacePlannerNode::onTimer()
     const char * v = std::getenv("NERO_FREESPACE_ONE_MOVE_EXT");  // research only (planning_validator relative angle)
     return v && std::atoi(v) == 1;
   }();
-  if (nero_ext && nero_one_move_plan_ && partial_trajectory_.points.size() > 1) {
-    trajectory_pub_->publish(
-      neroExtendForMpc(partial_trajectory_, target_index_ + 1 >= trajectory_.points.size()));
-  } else {
-    trajectory_pub_->publish(partial_trajectory_);
+  auto out = (nero_ext && nero_one_move_plan_ && partial_trajectory_.points.size() > 1)
+               ? neroExtendForMpc(partial_trajectory_, target_index_ + 1 >= trajectory_.points.size())
+               : partial_trajectory_;
+  // NERO_FREESPACE_ROLL_IN: a plan made while the robot still rolls goes out at 0 m/s until it stands. Upstream plans only
+  // at a standstill; given a reverse target while rolling forward, the longitudinal controller leaves STOPPING for the
+  // far stop point at once and the gear flips on the move (sim 12-13: REVERSE at +0.09 m/s). The path is out already,
+  // so the wheels turn to it while the robot rolls to its stop.
+  if (nero_roll_in_hold_) {
+    const double v = odom_->twist.twist.linear.x;
+    if (std::abs(v) > node_param_.th_stopped_velocity_mps) {
+      for (auto & pt : out.points) {
+        pt.longitudinal_velocity_mps = 0.0;
+        pt.acceleration_mps2 = 0.0;
+      }
+    } else {
+      nero_roll_in_hold_ = false;
+      RCLCPP_INFO(
+        get_logger(), "[NERO_FREESPACE_ROLL_IN] standing (%.3f m/s): the plan's speeds go out", v);
+    }
   }
+  trajectory_pub_->publish(out);
   debug_pose_array_pub_->publish(utils::trajectory_to_pose_array(trajectory_));
   debug_partial_pose_array_pub_->publish(utils::trajectory_to_pose_array(partial_trajectory_));
 

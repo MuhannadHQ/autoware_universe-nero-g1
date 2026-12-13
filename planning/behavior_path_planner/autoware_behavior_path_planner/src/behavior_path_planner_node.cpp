@@ -244,6 +244,27 @@ bool nero_in_registered_spot(const lanelet::LaneletMapConstPtr & map, const doub
   return false;
 }
 
+// NERO_BPP_EXIT_RUN=<m> (nero, izpark-4 2026-12-13; DELIVERY 12-11 open item 1): upstream runs this planner only in the
+// LANE DRIVING scenario. A robot that leaves a parking spot after an Autoware start (the car sits in its home spot, in
+// PARKING) therefore runs lane driving for the first time only once the parking move is over: behavior_velocity_planner
+// and motion_velocity_planner build their route handlers on their first cycle (4.3 s + 4.4 s in the sim, ~2x on the
+// car's Orin), so the robot stood 7.8-10.6 s at the end of the move with no trajectory (and an MRM for the timeout). With
+// the switch it also runs in PARKING on a route out of a registered spot (start inside it, goal not; needs
+// NERO_PARK_SPOT_OFFLANE=1) once the robot is farther than <m> from the route's start (> start_planner's th_arrived_distance
+// 1.0 m, so start_planner is never requested from the spot): lane driving warms up during the move and its plan is there
+// for the scenario selector's take-over (NERO_SCSEL_EXIT_ROLL). Its output is not used while the selector stays in PARKING.
+// Unset / 0 = upstream.
+double nero_bpp_exit_run_m()
+{
+  static const double d = [] {
+    const char * v = std::getenv("NERO_BPP_EXIT_RUN");
+    if (!v || !*v) return 0.0;
+    const double x = std::atof(v);
+    return (x >= 1.5 && x <= 20.0) ? x : 0.0;
+  }();
+  return d;
+}
+
 struct NeroParkPast
 {
   double r = 0.0, straight = 2.0, side = 0.8, lead = 0.0;
@@ -685,7 +706,41 @@ void BehaviorPathPlannerNode::run()
   RCLCPP_DEBUG(get_logger(), "----- BehaviorPathPlannerNode start -----");
 
   // behavior_path_planner runs only in LANE DRIVING scenario.
-  if (current_scenario_->current_scenario != Scenario::LANEDRIVING) {
+  // (NERO_BPP_EXIT_RUN: also in PARKING on a route out of a registered spot, away from its start)
+  const auto nero_exit_run = [this]() {
+    const double d = nero_bpp_exit_run_m();
+    if (d <= 0.0 || current_scenario_->current_scenario != Scenario::PARKING || !route_ptr_) return false;
+    const auto & ego = planner_data_->self_odometry->pose.pose.position;
+    const auto & s = route_ptr_->start_pose.position;
+    const auto & g = route_ptr_->goal_pose.position;
+    const double from_start = std::hypot(ego.x - s.x, ego.y - s.y);
+    if (from_start <= d) return false;
+    if (has_received_map_ && map_ptr_) {
+      // nothing planned since the start: the lane map is taken here (as below) to look up the spot
+      std::lock_guard<std::mutex> lk(mutex_pd_);
+      const auto warm = nero_take_warm(nero_warm_, *map_ptr_, get_logger());
+      if (warm) {
+        *planner_data_->route_handler = *warm;
+      } else {
+        planner_data_->route_handler->setMap(*map_ptr_);
+      }
+      has_received_map_ = false;
+    }
+    const auto map = planner_data_->route_handler->getLaneletMapPtr();
+    if (!map || !nero_in_registered_spot(map, s.x, s.y) || nero_in_registered_spot(map, g.x, g.y)) return false;
+    static std::string logged;
+    const std::string uuid(route_ptr_->uuid.uuid.begin(), route_ptr_->uuid.uuid.end());
+    if (logged != uuid) {
+      logged = uuid;
+      RCLCPP_INFO(
+        get_logger(),
+        "[NERO_BPP_EXIT_RUN] planning in PARKING on the route out of the spot (%.1f m from its start, > %.1f m): lane "
+        "driving warms up and plans the take-over",
+        from_start, d);
+    }
+    return true;
+  };
+  if (current_scenario_->current_scenario != Scenario::LANEDRIVING && !nero_exit_run()) {
     return;
   }
 

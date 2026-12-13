@@ -58,6 +58,8 @@
 #endif
 
 #include <autoware/route_handler/route_handler.hpp>
+#include <autoware_map_msgs/msg/lanelet_map_bin.hpp>  // NERO_FREESPACE_EXIT
+#include <lanelet2_core/LaneletMap.h>               // NERO_FREESPACE_EXIT
 
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -243,6 +245,15 @@ private:
   // NERO_FREESPACE_STALL_S: standing with a plan that says move -> recover (parked: done; else a lead-in plan);
   // true = recovered now (the caller publishes a stop this cycle)
   bool neroStallGuard();
+  // NERO_FREESPACE_EXIT (izpark-4 2026-12-13): a route out of a spot: the goal is the route's first lane
+  rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr nero_map_sub_;
+  lanelet::LaneletMapPtr nero_map_;
+  bool nero_exit_active_ = false;
+  void neroApplyExit();
+  bool neroExitGoal(const LaneletRoute & route, geometry_msgs::msg::Pose & out, std::string & why);
+  // NERO_FREESPACE_ROLL_IN (izpark-4 2026-12-13): the next plan is the first since the scenario became active
+  bool nero_first_plan_ = true;
+  bool nero_roll_in_hold_ = false;  // NERO_FREESPACE_ROLL_IN: 0 m/s out until the robot stands
 
   /**
    * @brief Checks if current trajectory is colliding with an object.
