@@ -1829,7 +1829,15 @@ void FreespacePlannerNode::onTimer()
     if (len < (fwd ? kNeroStartFwdM : kNeroStartRevM)) {
       const bool last = target_index_ + 1 >= trajectory_.points.size();
       std::string why;
-      if (last && nero_parked_box().on && neroParkedEnough(current_pose_.pose, trajectory_.points.back().pose, why)) {
+      // NERO_FREESPACE_FINISH_SHORT: the last straight reverse, stopped short of the goal: run it on behind its end
+      // (before PARKED_BOX: the plan ends 0.25 m past the goal, so the box measured from its end accepts ~0.35 m short)
+      const bool nero_finish =
+        last && !fwd && nero_finish_short_m() > 0.0 && !nero_finish_extended_ && neroFinishShort(len);
+      if (nero_finish) {
+        partial_trajectory_ =
+          utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
+      } else if (
+        last && nero_parked_box().on && neroParkedEnough(current_pose_.pose, trajectory_.points.back().pose, why)) {
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_MIN_SEGMENT] the last %s segment is %.2f m from here, too short to start; %s: parked",
           fwd ? "forward" : "reversing", len, why.c_str());
@@ -1840,11 +1848,7 @@ void FreespacePlannerNode::onTimer()
         trajectory_pub_->publish(utils::create_stop_trajectory(partial_trajectory_));
         return;
       }
-      // NERO_FREESPACE_FINISH_SHORT: the last straight reverse, stopped short of the goal: run it on behind its end
-      if (last && !fwd && nero_finish_short_m() > 0.0 && !nero_finish_extended_ && neroFinishShort(len)) {
-        partial_trajectory_ =
-          utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
-      } else {
+      if (!nero_finish) {
         ++nero_unstartable_replans_;
         // the 1st time a plain re-plan (A*'s first segment can be started), then with a straight move first
         nero_lead_in_now_ = nero_unstartable_replans_ > 1;
