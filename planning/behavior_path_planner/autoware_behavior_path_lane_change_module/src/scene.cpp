@@ -667,6 +667,42 @@ struct NeroSightState
 // follower 1.74 m wide in line 6.8 m back) a lean of ~0.6 m opens the middle lane 50-60 m back. The approval still needs the full
 // sight need (no assumed speed is relaxed: the Fable review of NERO_LC_SIGHT_QUEUE, mainlc-26). Once the view is long enough the lean
 // goes to the hug level as before. Unset = the car.
+// NERO_LC_LEAN_ANCHOR=1 (lcperfect-8 2026-12-13, RC-REARVIEW): NERO_LC_WAIT_STEADY=2's held lean (and NERO_LC_SIGHT_PEEK's peek) is
+// drawn every cycle as a smoothstep from ego's own lateral place over max(8 m, 1.5 x the distance / tan(NERO_LC_WAIT_STEADY_DEG)) AHEAD
+// OF EGO: re-anchored at the robot each cycle, the ramp's flat start sits under the robot for ever, so the path ahead barely leaves the
+// robot's line and the lean creeps toward its level far flatter than the 3 deg it is meant to take. Sim (lcperfect, the car's line):
+// trip_home_grid 1213-170417 peek taken at 3.1 m/s, `peek held at 0.80 m (ego at 0.00-0.01 m)` for 3.7 s until the stand; at 5.6 m/s
+// 0.47 of 0.80 m after 5 s (28 m); g17 1213-194516 lean 0.99 m taken at 2 m/s, ego 0.04-0.07 m 2 s later. A peek that never happens
+// keeps the view behind the robot's own follower short (24.8 m < 50 m) and the change held until the give-up. With the switch the
+// outward lean is ONE ramp anchored where it was taken (from ego's place then to the level, over that length at that steepness), so
+// the robot follows a real 3 deg S onto the lean level; a new level (peek -> hug) starts a new anchored ramp from where ego is; when
+// the robot lags the ramp by more than 0.3 m (a stand) the anchor moves up to the robot (no step in the path). The give-back (the
+// lean released) is the old gentle re-anchored return, unchanged. Unset = the car.
+bool nero_lean_anchor()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_LEAN_ANCHOR");
+    const bool b = e != nullptr && std::atoi(e) > 0;
+    if (b) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_LEAN_ANCHOR] on: the held lean / peek is one ramp anchored where it was taken (not re-drawn from the robot each "
+        "cycle)");
+    }
+    return b;
+  }();
+  return on;
+}
+double nero_held_lean_deg()
+{
+  static const double d = [] {
+    const char * e = std::getenv("NERO_LC_WAIT_STEADY_DEG");
+    const double x = (e != nullptr && *e != '\0') ? std::atof(e) : 3.0;
+    return std::clamp(x, 0.5, 10.0);
+  }();
+  return d;
+}
+
 double nero_sight_peek_inside()
 {
   static const double v = [] {
@@ -1767,6 +1803,9 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       // NERO_LC_WAIT_STEADY=2: the held lean overrides the hug / INCH_CLEAR / sight-lean command above
       bool held_lean = false;
       bool held_taken = false;  // the lean is held now (not given back / not yet taken)
+      // NERO_LC_LEAN_ANCHOR: the outward ramp as anchored (arc from ego to its start along the path, <= 0; its length; from / to)
+      bool anc_on = false;
+      double anc_s0 = 0.0, anc_len = 8.0, anc_lat0 = 0.0, anc_cmd = 0.0;
       double held_gap = inch_signal_gap;  // NERO_LC_SIGHT_PEEK: the body's margin inside the line while peeking
       if (wait_steady == 2) {
         struct HeldLean
@@ -1777,6 +1816,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           bool rewait{false};   // NERO_LC_LEAN_CARRY <s>,2: created within <s> s of a wait of the same direction (lean or not)
           std::chrono::steady_clock::time_point last{};
           std::chrono::steady_clock::time_point release_until{};
+          bool anc{false};  // NERO_LC_LEAN_ANCHOR: the ramp's start (map point), ego's lateral place there, its level and length
+          double anc_x{0.0}, anc_y{0.0}, anc_lat0{0.0}, anc_cmd{0.0}, anc_len{8.0};
         };
         static std::unordered_map<const NormalLaneChange *, HeldLean> held_leans;
         auto & hl = held_leans[this];
@@ -2083,6 +2124,61 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
                                              : ("a car closing behind without a yield: " + closing_id).c_str()));
         }
         cmd = hl.taken ? (hl.peek ? peek_level : signal) : 0.0;
+        // NERO_LC_LEAN_ANCHOR: one outward ramp anchored where the lean (or its new level) was taken
+        if (nero_lean_anchor() && hl.taken && cmd > ego_lat + 0.02) {
+          const auto ramp_len = [&](const double from) {
+            return std::max(8.0, 1.5 * std::abs(cmd - from) / std::tan(nero_held_lean_deg() * M_PI / 180.0));
+          };
+          const auto profile = [&](const double s, const double lat0, const double c, const double len) {
+            const double x = std::clamp(s / len, 0.0, 1.0);
+            return lat0 + (c - lat0) * x * x * (3.0 - 2.0 * x);
+          };
+          const char * why = nullptr;
+          double s_ego_in = 0.0;  // ego's arc from the anchor along the path
+          if (!hl.anc) {
+            why = "taken";
+          } else if (std::abs(cmd - hl.anc_cmd) > 0.05) {
+            why = "new level";
+          } else {
+            geometry_msgs::msg::Point ap;
+            ap.x = hl.anc_x;
+            ap.y = hl.anc_y;
+            s_ego_in = -autoware::motion_utils::calcSignedArcLength(path.points, ego_pose.position, ap);
+            if (s_ego_in < -0.5 || s_ego_in > hl.anc_len + 50.0) {
+              why = "off the path";
+            } else if (profile(s_ego_in, hl.anc_lat0, hl.anc_cmd, hl.anc_len) - ego_lat > 0.3) {
+              why = "robot behind the ramp";
+            }
+          }
+          if (why != nullptr) {
+            hl.anc = true;
+            hl.anc_x = ego_pose.position.x;
+            hl.anc_y = ego_pose.position.y;
+            hl.anc_lat0 = ego_lat;
+            hl.anc_cmd = cmd;
+            hl.anc_len = ramp_len(ego_lat);
+            s_ego_in = 0.0;
+            if (nero_lc_debug_every(std::string("lean_anchor_") + why, 1000)) {
+              RCLCPP_INFO(
+                logger_, "[NERO_LC_LEAN_ANCHOR] %s ramp anchored (%s): %.2f -> %.2f m over %.1f m (%.1f deg), v %.2f m/s",
+                direction_ == Direction::LEFT ? "L" : "R", why, ego_lat, cmd, hl.anc_len, nero_held_lean_deg(),
+                std::abs(common_data_ptr_->get_ego_speed()));
+            }
+          }
+          anc_on = true;
+          anc_s0 = -s_ego_in;
+          anc_len = hl.anc_len;
+          anc_lat0 = hl.anc_lat0;
+          anc_cmd = hl.anc_cmd;
+          if (nero_lc_debug_every("lean_anchor", 1000)) {
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_LEAN_ANCHOR] %s on the ramp %.1f of %.1f m: path at the robot %.2f m, ego at %.2f m -> %.2f m",
+              direction_ == Direction::LEFT ? "L" : "R", s_ego_in, anc_len, profile(s_ego_in, anc_lat0, anc_cmd, anc_len), ego_lat,
+              anc_cmd);
+          }
+        } else if (nero_lean_anchor() && hl.anc && (!hl.taken || cmd <= ego_lat + 0.02)) {
+          hl.anc = false;  // given back, or the lean is there: the anchor ends
+        }
         if (hl.taken && hl.peek) held_gap = std::max(inch_signal_gap, peek_inside);
         pulling = false;
         sight_lean = false;
@@ -2201,6 +2297,11 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         if (!back_stand && i > ego_idx && arc > s_a) {
           const double x = std::clamp((arc - s_a) / (s_b - s_a), 0.0, 1.0);
           off = ego_lat + (cmd - ego_lat) * x * x * (3.0 - 2.0 * x);
+        }
+        if (anc_on && held_lean && held_taken && !back_stand && i > ego_idx) {
+          // NERO_LC_LEAN_ANCHOR: the anchored ramp (never behind ego's own place: the robot ahead of the ramp keeps its offset)
+          const double x = std::clamp((arc - anc_s0) / anc_len, 0.0, 1.0);
+          off = std::max(std::min(ego_lat, anc_cmd), anc_lat0 + (anc_cmd - anc_lat0) * x * x * (3.0 - 2.0 * x));
         }
         if (held_lean && i >= ego_idx) {
           // keep the body at the line's margin (the cap), and while the lean is held never plan the robot back below where it already is
