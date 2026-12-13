@@ -693,6 +693,67 @@ bool nero_lean_anchor()
   }();
   return on;
 }
+// NERO_LC_SIGHT_PEEK_ROOM=<room m>[,<deg>] (lcperfect-8 2026-12-13, RC-REARVIEW; needs NERO_LC_LEAN_ANCHOR + NERO_LC_SIGHT_PEEK): the
+// peek past ego's own follower needs metres to happen (the robot only moves sideways while it rolls), but a robot whose lean was
+// blocked by passing cars (closing / beside) rolls on to its waiting stop and stands there with no room left: the peek ordered at the
+// stand never happens (g17 1213-194516: lean given back at 137.6 s for a passing platoon, stand 143.2 s centred, `peek lean taken to
+// 0.84 m` at 148.8 s, ego at 0.02 m until the give-up; the target lane was empty within 60 m from ~149 s to ~157 s, and a 0.84 m peek
+// puts the side lidar outside the follower's edge). With the switch, while the view behind is short and ended by ego's own follower
+// (within the last 10 s) and the lean is neither taken nor there, the waiting stop is kept <room> m earlier (only when the robot can
+// still stop there at 0.8 m/s2); once the lean is taken the stop goes back and the robot creeps the room with the lean, a slow robot
+// (< 1.5 m/s) taking it at up to <deg> (default 8) deg instead of NERO_LC_WAIT_STEADY_DEG so the lean fits the room. Once released (or
+// with no room left to keep) it is not kept again by the same change. The approval still needs the full sight need. Unset = the car.
+struct NeroPeekRoomParam
+{
+  double room{-1.0};
+  double deg{8.0};
+};
+const NeroPeekRoomParam & nero_peek_room_param()
+{
+  static const NeroPeekRoomParam p = [] {
+    NeroPeekRoomParam r;
+    if (const char * e = std::getenv("NERO_LC_SIGHT_PEEK_ROOM")) {
+      std::sscanf(e, "%lf,%lf", &r.room, &r.deg);
+      r.deg = std::clamp(r.deg, 1.0, 15.0);
+      if (r.room > 0.0) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_SIGHT_PEEK_ROOM] on: while the own follower hides the target lane and the lean cannot be taken, the waiting stop "
+          "is kept %.1f m earlier; a slow lean takes up to %.1f deg",
+          r.room, r.deg);
+      }
+    }
+    return r;
+  }();
+  return p;
+}
+struct NeroPeekRoom
+{
+  bool want{false};     // the room is kept now
+  bool entered{false};  // released (or none left to keep): not kept again by this change
+  std::chrono::steady_clock::time_point last{};
+  std::chrono::steady_clock::time_point short_last{};  // the view was short with ego's own follower ending it
+};
+std::unordered_map<const void *, NeroPeekRoom> & nero_peek_room_map()
+{
+  static std::unordered_map<const void *, NeroPeekRoom> m;
+  return m;
+}
+bool nero_sight_peek_behind()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_SIGHT_PEEK_BEHIND");
+    const bool b = e != nullptr && std::atoi(e) > 0;
+    if (b) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_SIGHT_PEEK_BEHIND] on: a follower in line behind ego on the route lanelets before its current lanes is its own "
+        "follower for NERO_LC_SIGHT_PEEK");
+    }
+    return b;
+  }();
+  return on;
+}
 double nero_held_lean_deg()
 {
   static const double d = [] {
@@ -2127,7 +2188,10 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // NERO_LC_LEAN_ANCHOR: one outward ramp anchored where the lean (or its new level) was taken
         if (nero_lean_anchor() && hl.taken && cmd > ego_lat + 0.02) {
           const auto ramp_len = [&](const double from) {
-            return std::max(8.0, 1.5 * std::abs(cmd - from) / std::tan(nero_held_lean_deg() * M_PI / 180.0));
+            // NERO_LC_SIGHT_PEEK_ROOM: a slow robot takes its lean at up to <deg> so it fits the kept room
+            const bool slow_pr = nero_peek_room_param().room > 0.0 && std::abs(common_data_ptr_->get_ego_speed()) < 1.5;
+            const double deg = slow_pr ? std::max(nero_held_lean_deg(), nero_peek_room_param().deg) : nero_held_lean_deg();
+            return std::max(slow_pr ? 3.0 : 8.0, 1.5 * std::abs(cmd - from) / std::tan(deg * M_PI / 180.0));
           };
           const auto profile = [&](const double s, const double lat0, const double c, const double len) {
             const double x = std::clamp(s / len, 0.0, 1.0);
@@ -2178,6 +2242,44 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           }
         } else if (nero_lean_anchor() && hl.anc && (!hl.taken || cmd <= ego_lat + 0.02)) {
           hl.anc = false;  // given back, or the lean is there: the anchor ends
+        }
+        // NERO_LC_SIGHT_PEEK_ROOM: keep the room the peek needs before the waiting stop while the lean cannot be taken
+        if (nero_peek_room_param().room > 0.0 && nero_lean_anchor() && peek_inside > 0.0) {
+          auto & pr = nero_peek_room_map()[this];
+          if (pr.last.time_since_epoch().count() != 0 && now_h - pr.last > std::chrono::seconds(1)) pr = NeroPeekRoom{};  // a new wait
+          const double rm = nero_peek_room_param().room;
+          const double v_now = std::abs(common_data_ptr_->get_ego_speed());
+          if (peek_ok) pr.short_last = now_h;
+          const bool short_recent = pr.short_last.time_since_epoch().count() != 0 && now_h - pr.short_last < std::chrono::seconds(10);
+          const bool lean_there = ego_lat >= peek_level - 0.15;
+          const bool want = short_recent && !hl.taken && !lean_there && !pr.entered;
+          if (want && !pr.want) {
+            if (s_stop - rm > 0.5 * v_now * v_now / 0.8 + 0.5) {
+              pr.want = true;
+              RCLCPP_INFO(
+                logger_,
+                "[NERO_LC_SIGHT_PEEK_ROOM] %s the waiting stop is kept %.1f m earlier (%.1f m ahead -> %.1f m) for the peek: the lean "
+                "is not there (ego at %.2f of %.2f m: %s), the own follower %s hides the target lane",
+                direction_ == Direction::LEFT ? "L" : "R", rm, s_stop, s_stop - rm, ego_lat, peek_level,
+                !beside_id.empty() ? ("a car beside " + beside_id).c_str()
+                                   : (!closing_id.empty() ? ("a car closing " + closing_id).c_str() : "not taken yet"),
+                its != nero_sight_state().end() ? its->second.blocker.c_str() : "?");
+            } else {
+              pr.entered = true;
+              RCLCPP_INFO(
+                logger_, "[NERO_LC_SIGHT_PEEK_ROOM] %s no room left to keep: waiting stop %.1f m ahead at %.2f m/s",
+                direction_ == Direction::LEFT ? "L" : "R", s_stop, v_now);
+            }
+          } else if (!want && pr.want) {
+            pr.want = false;
+            pr.entered = true;
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_SIGHT_PEEK_ROOM] %s released (%s): the waiting stop goes back to %.1f m ahead",
+              direction_ == Direction::LEFT ? "L" : "R",
+              hl.taken ? (hl.peek ? "the peek is taken" : "the lean is taken") : (lean_there ? "the lean is there" : "the view is seen"),
+              s_stop);
+          }
+          pr.last = now_h;
         }
         if (hl.taken && hl.peek) held_gap = std::max(inch_signal_gap, peek_inside);
         pulling = false;
@@ -3620,6 +3722,25 @@ void NormalLaneChange::updateLaneChangeStatus()
       };
       std::vector<Occ> occ;
       const auto & sight_cur = common_data_ptr_->lanes_ptr->current;
+      lanelet::ConstLanelets sight_behind;  // NERO_LC_SIGHT_PEEK_BEHIND: route lanelets up to two before the current lanes
+      if (nero_sight_peek_inside() > 0.0 && nero_sight_peek_behind() && !sight_cur.empty()) {
+        lanelet::ConstLanelets lvl{sight_cur.front()};
+        for (int k = 0; k < 2; ++k) {
+          lanelet::ConstLanelets nxt;
+          for (const auto & ll : lvl) {
+            lanelet::ConstLanelets prevs;
+            if (common_data_ptr_->route_handler_ptr->getPreviousLaneletsWithinRoute(ll, &prevs)) {
+              for (const auto & pl : prevs) {
+                if (std::none_of(sight_cur.begin(), sight_cur.end(), [&](const auto & c) { return c.id() == pl.id(); })) {
+                  sight_behind.push_back(pl);
+                  nxt.push_back(pl);
+                }
+              }
+            }
+          }
+          lvl = nxt;
+        }
+      }
       double covered_from = -1e9;  // ego-frame x of the nearest seen target-lane car behind ego (its front)
       for (const auto & o : planner_data_->dynamic_object->objects) {
         const auto & op = o.kinematics.initial_pose_with_covariance.pose;
@@ -3630,10 +3751,24 @@ void NormalLaneChange::updateLaneChangeStatus()
           continue;
         }
         if (o.shape.dimensions.z < 0.9) continue;
-        const bool own_f = nero_sight_peek_inside() > 0.0 && ox < 0.0 &&
-                           std::any_of(sight_cur.begin(), sight_cur.end(), [&](const auto & ll) {
-                             return lanelet::utils::isInLanelet(op, ll);
-                           });
+        bool own_f = nero_sight_peek_inside() > 0.0 && ox < 0.0 &&
+                     std::any_of(sight_cur.begin(), sight_cur.end(), [&](const auto & ll) {
+                       return lanelet::utils::isInLanelet(op, ll);
+                     });
+        // NERO_LC_SIGHT_PEEK_BEHIND=1 (lcperfect-8 2026-12-13, RC-REARVIEW): ego's current lanes begin at (about) ego's own lanelet, so
+        // a follower in line behind ego on the route lanelet before it was not "own" and NERO_LC_SIGHT_PEEK never acted for it (sim
+        // g01 1213-163032 270-298 s: wl002 11.3 m straight behind at 5.6 m/s, `R view behind 30.3-31.3 m < need 31.4 m ... safe path
+        // held` 8 s with `lane centre kept: the lane behind is not seen far enough`, then the give-up; the nine 1213-195442: the
+        // follower still in U-turn 2129653 behind the robot). With the switch the route lanelets up to two before the current lanes
+        // count too (the follower within 30 m behind). Unset = the car.
+        if (!own_f && nero_sight_peek_inside() > 0.0 && nero_sight_peek_behind() && ox < 0.0 && ox > -30.0) {
+          for (const auto & ll : sight_behind) {
+            if (lanelet::utils::isInLanelet(op, ll)) {
+              own_f = true;
+              break;
+            }
+          }
+        }
         occ.push_back(
           {autoware_utils::to_polygon2d(op, o.shape), autoware_utils::to_hex_string(o.object_id).substr(0, 8), op.position.x,
            op.position.y, 0.5 * std::hypot(o.shape.dimensions.x, o.shape.dimensions.y), own_f});
@@ -8313,8 +8448,27 @@ void NormalLaneChange::insert_stop_point_on_current_lanes(
       logger_, "[NERO_LC_STOP_COMFORT] reach from the true terminal start: %.1f m ahead (this cycle's borrow %.2f m taken out)",
       arc_reach - s_e, nero_borrow_now);
   }
+  // NERO_LC_SIGHT_PEEK_ROOM: the room the peek needs is kept before the waiting stop (decided in the held lean, last cycle)
+  double placed_pr = dist_to_terminal_stop_placed;
+  if (nero_peek_room_param().room > 0.0) {
+    const auto it = nero_peek_room_map().find(this);
+    if (
+      it != nero_peek_room_map().end() && it->second.want &&
+      std::chrono::steady_clock::now() - it->second.last < std::chrono::milliseconds(300)) {
+      const double v = std::abs(common_data_ptr_->get_ego_speed());
+      const double s_new = dist_to_terminal_stop_placed - nero_peek_room_param().room;
+      if (s_new - dist_from_path_front > 0.5 * v * v / 0.8) {
+        placed_pr = s_new;
+        if (nero_lc_debug_every("peek_room_stop", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_SIGHT_PEEK_ROOM] waiting stop held %.1f m ahead (the change's own stop %.1f m ahead)",
+            s_new - dist_from_path_front, dist_to_terminal_stop_placed - dist_from_path_front);
+        }
+      }
+    }
+  }
   const auto dist_to_terminal_stop = nero_comfort_stop_arc(
-    dist_to_terminal_stop_placed, path,
+    placed_pr, path,
     dist_from_path_front + transient_data.dist_to_terminal_end - bpp_param_ptr->base_link2front, true, arc_reach);
   if (
     filtered_objects_.current_lane.empty() ||
