@@ -53,6 +53,7 @@ public:
   LaneletRoute plan(const RoutePoints & points) override;
   void updateRoute(const PlannerPlugin::LaneletRoute & route) override;
   void clearRoute() override;
+  bool nero_stock_routing(const bool on) override;  // NERO_MISSION_LC_ROOM
   [[nodiscard]] MarkerArray visualize(const LaneletRoute & route) const override;
   [[nodiscard]] static MarkerArray visualize_debug_footprint(
     autoware_utils::LinearRing2d goal_footprint);
@@ -67,6 +68,10 @@ protected:
   DefaultPlannerParameters param_;
 
   rclcpp::Node * node_;
+  // NERO_MISSION_LC_ROOM: the routing graph whose lane changes are priced by their room (null = switch unset); the stock
+  // search for the next plans while nero_room_stock_ is set (a re-route refused with the room-priced one)
+  lanelet::routing::RoutingGraphPtr nero_room_graph_;
+  bool nero_room_stock_{false};
   rclcpp::Subscription<LaneletMapBin>::SharedPtr map_subscriber_;
   rclcpp::Publisher<MarkerArray>::SharedPtr pub_goal_footprint_marker_;
 

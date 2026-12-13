@@ -39,10 +39,12 @@
 #include <lanelet2_core/geometry/BoundingBox.h>
 #include <lanelet2_core/geometry/Lanelet.h>
 #include <lanelet2_core/geometry/Polygon.h>
+#include <lanelet2_routing/RoutingCost.h>  // NERO_MISSION_LC_ROOM
 #include <lanelet2_routing/RoutingGraph.h>  // NERO_MISSION_UTURN_INNER
 #include <tf2/utils.h>
 
 #include <algorithm>
+#include <chrono>  // NERO_MISSION_LC_ROOM
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -149,6 +151,109 @@ std::string nero_turn(const lanelet::ConstLanelet & ll)
 {
   const std::string t = ll.attributeOr("turn_direction", "straight");
   return t.empty() ? std::string("straight") : t;
+}
+
+// NERO_MISSION_LC_ROOM=<A m>,<H m>[,<log 0|1>] (lcperfect-3 2026-12-13, RC-ROUTE; Ahmed 12-13 "make lane changes perfect prioritize
+// lane changes"; the 12-09 drive on e72: 24 lane change give-ups, 16 re-routes that chained, "it makes us do loops"). lanelet2's
+// route search (RoutingCostDistance(10): every lane change costs 10 m) is blind to the room a change has, so the shortest route asks
+// for changes in 19-50 m of lane where a route a few metres longer has hundreds of metres (12-09: 44 of 109 requests had a lane end
+// with < 40 m per change due). With the switch every leg of the mission plan is searched again on a second routing graph whose lane
+// change costs 10 + A * 2^(-room / H) m, room = the lane run ahead along which the change stays possible (lanelet2 hands it to the
+// cost as the change's `from` chain; 2096665 -> 2096664: 438 m -> +14 m; a 44 m chain: +231 m with 300,100). The start and goal
+// lanelets stay the stock search's; keep right, the U-turn from the leftmost lane and every later step run on the new path as
+// before. A give-up re-route the room-priced search makes "not straight on" is planned once more with the stock search
+// (mission_planner.cpp, nero_stock_routing). Unset / A <= 0 = the car.
+struct NeroRoom
+{
+  double a{0.0};
+  double h{100.0};
+  bool log{true};
+};
+const NeroRoom & nero_room()
+{
+  static const NeroRoom r = [] {
+    NeroRoom x;
+    const char * v = std::getenv("NERO_MISSION_LC_ROOM");
+    if (v == nullptr || *v == '\0') return x;
+    std::vector<double> f;
+    std::stringstream ss(v);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+      try {
+        f.push_back(std::stod(tok));
+      } catch (...) {
+        f.push_back(0.0);
+      }
+    }
+    if (!f.empty()) x.a = f[0];
+    if (f.size() >= 2 && f[1] > 1.0) x.h = f[1];
+    if (f.size() >= 3) x.log = f[2] > 0.0;
+    return x;
+  }();
+  return r;
+}
+class NeroRoomCost : public lanelet::routing::RoutingCostDistance
+{
+public:
+  NeroRoomCost(const double a, const double h) : lanelet::routing::RoutingCostDistance(10.0, 0.0), a_(a), h_(h) {}
+  double getCostLaneChange(
+    const lanelet::traffic_rules::TrafficRules & /*rules*/, const lanelet::ConstLanelets & from,
+    const lanelet::ConstLanelets & /*to*/) const noexcept override
+  {
+    double room = 0.0;
+    for (const auto & ll : from) room += lanelet::geometry::approximatedLength2d(ll);
+    return 10.0 + a_ * std::pow(2.0, -room / h_);
+  }
+
+private:
+  double a_;
+  double h_;
+};
+// the lane run ahead along which the change a -> b stays possible (for the log; the graph's own chain is what prices it)
+double nero_change_room(
+  const lanelet::routing::RoutingGraphConstPtr & rg, const lanelet::ConstLanelet & a, const lanelet::ConstLanelet & b,
+  const bool right)
+{
+  double room = lanelet::geometry::approximatedLength2d(a);
+  lanelet::ConstLanelet x = a;
+  lanelet::ConstLanelet y = b;
+  for (int i = 0; i < 64; ++i) {
+    const auto fx = rg->following(x, false);
+    const auto fy = rg->following(y, false);
+    if (fx.size() != 1 || fy.size() != 1) break;
+    const auto n = right ? rg->right(fx.front()) : rg->left(fx.front());
+    if (!n || n->id() != fy.front().id()) break;
+    x = fx.front();
+    y = fy.front();
+    room += lanelet::geometry::approximatedLength2d(x);
+  }
+  return room;
+}
+// "<length> m, <n> changes (r96 l351 ...)": the path's length along its lanes and every change with its room
+std::string nero_path_changes(const lanelet::routing::RoutingGraphConstPtr & rg, const lanelet::ConstLanelets & p)
+{
+  double len = 0.0;
+  int n = 0;
+  std::stringstream ch;
+  for (size_t k = 0; k < p.size(); ++k) {
+    if (k + 1 < p.size()) {
+      const auto r = rg->right(p[k]);
+      const auto l = rg->left(p[k]);
+      const bool to_r = r && r->id() == p[k + 1].id();
+      const bool to_l = l && l->id() == p[k + 1].id();
+      if (to_r || to_l) {
+        ++n;
+        ch << " " << (to_r ? "r" : "l") << std::fixed << std::setprecision(0)
+           << nero_change_room(rg, p[k], p[k + 1], to_r) << "@" << p[k].id();
+        continue;  // a change: the lanelet it leaves is not driven to its end
+      }
+    }
+    len += lanelet::geometry::approximatedLength2d(p[k]);
+  }
+  std::stringstream ss;
+  ss << std::fixed << std::setprecision(0) << len << " m, " << n << " changes" << (n > 0 ? " (" : "")
+     << (n > 0 ? ch.str().substr(1) : "") << (n > 0 ? ")" : "");
+  return ss.str();
 }
 }  // namespace
 
@@ -655,7 +760,28 @@ bool DefaultPlanner::ready() const
 void DefaultPlanner::map_callback(const LaneletMapBin::ConstSharedPtr msg)
 {
   route_handler_.setMap(*msg);
+  // NERO_MISSION_LC_ROOM: a second routing graph, lane changes priced by their room (the stock graph is untouched)
+  nero_room_graph_.reset();
+  if (nero_room().a > 0.0) {
+    const auto t0 = std::chrono::steady_clock::now();
+    nero_room_graph_ = lanelet::routing::RoutingGraph::build(
+      *route_handler_.getLaneletMapPtr(), *route_handler_.getTrafficRulesPtr(),
+      lanelet::routing::RoutingCostPtrs{std::make_shared<NeroRoomCost>(nero_room().a, nero_room().h)});
+    RCLCPP_INFO(
+      node_->get_logger(),
+      "[NERO_MISSION_LC_ROOM] routing graph with room-priced lane changes built in %.2f s: a change costs 10 + %.0f * 2^(-room / "
+      "%.0f) m",
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), nero_room().a, nero_room().h);
+  }
   is_graph_ready_ = true;
+}
+
+// NERO_MISSION_LC_ROOM: the stock route search for the next plans (a give-up re-route refused with the room-priced one)
+bool DefaultPlanner::nero_stock_routing(const bool on)
+{
+  if (!nero_room_graph_) return false;
+  nero_room_stock_ = on;
+  return true;
 }
 
 PlannerPlugin::MarkerArray DefaultPlanner::visualize(const LaneletRoute & route) const
@@ -1197,7 +1323,7 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
 
   // NERO_MISSION_PARKING_START_M: a start in a parking lot may leave onto any lane next to it
   // NERO_MISSION_DEADEND_START: from the route's first checkpoint only, after the stock plan failed: a lane beside the car
-  const auto plan_between = [&](const Pose & a, const Pose & b, lanelet::ConstLanelets * path, const bool from_start) {
+  const auto plan_stock = [&](const Pose & a, const Pose & b, lanelet::ConstLanelets * path, const bool from_start) {
     if (
       nero_plan_from_parking_lot(route_handler_, a, b, param_.consider_no_drivable_lanes, logger, path) ||
       route_handler_.planPathLaneletsBetweenCheckpoints(a, b, path, param_.consider_no_drivable_lanes)) {
@@ -1206,6 +1332,63 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
     if (!from_start) return false;
     path->clear();
     return nero_plan_from_deadend(route_handler_, a, b, param_.consider_no_drivable_lanes, logger, path);
+  };
+  // NERO_MISSION_LC_ROOM: the stock search picks the start and goal lanelets (and the parking / dead-end starts); the path between
+  // them is then the room-priced graph's shortest one
+  const bool room_on = nero_room_graph_ != nullptr && !nero_room_stock_;
+  const lanelet::routing::RoutingGraphConstPtr room_rg = nero_room_graph_;
+  const auto plan_between = [&](const Pose & a, const Pose & b, lanelet::ConstLanelets * path, const bool from_start) {
+    if (!plan_stock(a, b, path, from_start)) return false;
+    if (!room_on || path->size() < 2) return true;
+    const auto sp = room_rg->shortestPath(path->front(), path->back(), 0, true);
+    if (!sp || sp->empty()) {
+      RCLCPP_WARN(
+        logger, "[NERO_MISSION_LC_ROOM] no room-priced path from %ld to %ld: the stock path kept", path->front().id(),
+        path->back().id());
+      return true;
+    }
+    const bool no_drivable = std::any_of(sp->begin(), sp->end(), [](const auto & ll) {
+      return std::string(ll.attributeOr("no_drivable_lane", "no")) == "yes";  // = RouteHandler::isNoDrivableLane
+    });
+    if (param_.consider_no_drivable_lanes && no_drivable) {
+      RCLCPP_WARN(
+        logger, "[NERO_MISSION_LC_ROOM] the room-priced path from %ld to %ld crosses a no-drivable lane: the stock path kept",
+        path->front().id(), path->back().id());
+      return true;
+    }
+    lanelet::ConstLanelets np(sp->begin(), sp->end());
+    // the room-priced search picks the road (every turn it takes, and from which lane); the lanes between two turns, straight
+    // crossings included, are left to the stock search through the room-priced path's turn pieces, so NERO_KEEP_RIGHT_EARLY(_FB) /
+    // _LANES see the changes where they see them on the car (panel kr_uturn, e40: two right changes moved from a 19 m piece before
+    // a straight crossing to the chains after it made EARLY_FB keep the inner lane only to there, 246 -> 93 m per change)
+    {
+      const auto stock_rg = route_handler_.getRoutingGraphPtr();
+      lanelet::ConstLanelets vias;
+      for (size_t i = 1; i + 1 < np.size(); ++i) {
+        const auto turn = nero_turn(np[i]);
+        if (turn == "left" || turn == "right") vias.push_back(np[i]);
+      }
+      const auto sv = vias.empty() ? stock_rg->shortestPath(np.front(), np.back(), 0, true)
+                                   : stock_rg->shortestPathVia(np.front(), vias, np.back(), 0, true);
+      if (sv && !sv->empty() && sv->front().id() == np.front().id() && sv->back().id() == np.back().id()) {
+        np = lanelet::ConstLanelets(sv->begin(), sv->end());
+      } else {
+        RCLCPP_WARN(
+          logger, "[NERO_MISSION_LC_ROOM] no stock path through the room-priced road's %zu turn pieces: room-priced path as is",
+          vias.size());
+      }
+    }
+    const bool same = np.size() == path->size() && std::equal(np.begin(), np.end(), path->begin(), [](const auto & x, const auto & y) {
+                        return x.id() == y.id();
+                      });
+    if (nero_room().log) {
+      RCLCPP_INFO(
+        logger, "[NERO_MISSION_LC_ROOM] leg %ld -> %ld: stock %s | room-priced %s%s", path->front().id(), path->back().id(),
+        nero_path_changes(room_rg, *path).c_str(), same ? "the same" : nero_path_changes(room_rg, np).c_str(),
+        same ? "" : " (taken)");
+    }
+    if (!same) *path = np;
+    return true;
   };
 
   // NERO_KEEP_RIGHT: plan to the rightmost lane of the goal's road; the operator's goal if that fails
@@ -1248,7 +1431,7 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
       return route_msg;
     }
     if (nero_uturn_inner_enabled()) {
-      nero_uturn_inner(route_handler_.getRoutingGraphPtr(), path_lanelets, logger);  // NERO_MISSION_UTURN_INNER
+      nero_uturn_inner(room_on ? room_rg : route_handler_.getRoutingGraphPtr(), path_lanelets, logger);  // NERO_MISSION_UTURN_INNER
     }
     if (early_wp && i >= 2 && i + 1 == checkpoints.size() && !path_lanelets.empty()) {
       nero_barrier = path_lanelets.front().id();

@@ -43,6 +43,9 @@ public:
   virtual MarkerArray visualize(const LaneletRoute & route) const = 0;
   virtual void updateRoute(const LaneletRoute & route) = 0;
   virtual void clearRoute() = 0;
+  // NERO_MISSION_LC_ROOM: true = the next plans use the stock route search (false = back to the room-priced one). Returns whether
+  // the planner has a room-priced search at all (false: nothing to switch, the default for every other planner).
+  virtual bool nero_stock_routing(const bool /*on*/) { return false; }
 };
 
 }  // namespace autoware::mission_planner_universe

@@ -300,7 +300,7 @@ void MissionPlanner::on_nero_lc_giveup(const geometry_msgs::msg::PoseArray::Cons
   // that sweeps over the junction holds the straight-on waypoint (lcg2 c07 fol3: the old route came back). cancel_route()
   // restores the planner's route when the new one is refused.
   planner_->clearRoute();
-  const auto route = create_route(
+  auto route = create_route(
     header, std::vector<Pose>{msg->poses[1]}, msg->poses[0], leg_goal, current_route_->uuid,
     two_legs ? false : current_route_->allow_modification);
   const auto holds = [&](const LaneletSegment & seg, const Pose & p) {
@@ -314,7 +314,23 @@ void MissionPlanner::on_nero_lc_giveup(const geometry_msgs::msg::PoseArray::Cons
   for (size_t k = 1; k < std::min<size_t>(route.segments.size(), 5); ++k) {
     wp_near = wp_near || holds(route.segments.at(k), msg->poses[1]);
   }
-  const bool straight_on = route.segments.size() >= 2 && holds(route.segments.at(0), msg->poses[0]) && wp_near;
+  bool straight_on = route.segments.size() >= 2 && holds(route.segments.at(0), msg->poses[0]) && wp_near;
+  // NERO_MISSION_LC_ROOM: a re-route the room-priced search does not take straight on is planned once more with the stock search
+  if (!straight_on && planner_->nero_stock_routing(true)) {
+    planner_->clearRoute();
+    route = create_route(
+      header, std::vector<Pose>{msg->poses[1]}, msg->poses[0], leg_goal, current_route_->uuid,
+      two_legs ? false : current_route_->allow_modification);
+    planner_->nero_stock_routing(false);
+    wp_near = false;
+    for (size_t k = 1; k < std::min<size_t>(route.segments.size(), 5); ++k) {
+      wp_near = wp_near || holds(route.segments.at(k), msg->poses[1]);
+    }
+    straight_on = route.segments.size() >= 2 && holds(route.segments.at(0), msg->poses[0]) && wp_near;
+    RCLCPP_WARN(
+      get_logger(), "[NERO_MISSION_LC_ROOM] the re-route was not straight on with the room-priced search: stock search, %s",
+      straight_on ? "straight on" : "still not straight on");
+  }
   if (!straight_on) {
     cancel_route();
     change_state(RouteState::SET);
