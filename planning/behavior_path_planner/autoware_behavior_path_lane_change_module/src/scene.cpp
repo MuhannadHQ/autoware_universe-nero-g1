@@ -2255,7 +2255,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           const double v_now = std::abs(common_data_ptr_->get_ego_speed());
           const bool fresh = its != nero_sight_state().end() && now_h - its->second.last <= std::chrono::milliseconds(300);
           const double own_d = fresh ? its->second.own_behind : -1.0;
-          if (own_d > 0.0 && own_d < 30.0) pr.short_last = now_h;  // (here: an own follower within 30 m)
+          if (own_d > 0.0 && own_d < (pr.want ? 35.0 : 30.0)) pr.short_last = now_h;  // an own follower within 30 m (kept to 35 m)
           const bool own_recent = pr.short_last.time_since_epoch().count() != 0 && now_h - pr.short_last < std::chrono::seconds(2);
           const bool lean_there = ego_lat >= peek_level - 0.15;
           // the robot stands at the kept stop with the lean (or peek) taken: release, it creeps the room with the lean
@@ -2280,13 +2280,13 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             }
           } else if (!want && pr.want) {
             pr.want = false;
-            pr.entered = true;
+            pr.entered = at_kept;  // after the creep it is not kept again by this wait; otherwise it may come back
             if (at_kept && nero_lean_anchor()) hl.anc = false;  // the creep re-anchors the ramp at the slow angle from here
             RCLCPP_INFO(
               logger_, "[NERO_LC_SIGHT_PEEK_ROOM] %s released (%s): the waiting stop goes back to %.1f m ahead",
               direction_ == Direction::LEFT ? "L" : "R",
               at_kept ? (hl.peek ? "standing at the kept stop, the peek is taken" : "standing at the kept stop, the lean is taken")
-                      : (lean_there ? "the lean is there" : "no own follower within 30 m"),
+                      : (lean_there ? "the lean is there" : "no own follower within 35 m"),
               s_stop);
           }
           pr.last = now_h;
