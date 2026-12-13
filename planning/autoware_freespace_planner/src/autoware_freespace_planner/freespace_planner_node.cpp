@@ -1046,9 +1046,10 @@ bool FreespacePlannerNode::neroPredictedHold()
   if (!nero_objects_ || partial_trajectory_.points.size() < 2) return release();
   // only before a partial trajectory starts (standing); once moving the vehicle finishes it
   // (NERO_FREESPACE_PREDICTED_HOLD_MOVING: also while moving)
-  if (
-    !nero_predicted_hold_moving() &&
-    !utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps)) {
+  // (NERO_PARK_SWING: the swing's start is judged rolling too, below)
+  const bool nero_rolling_skip =
+    !nero_predicted_hold_moving() && !utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps);
+  if (nero_rolling_skip && !(nero_swing_plan_ && prev_target_index_ == 0)) {
     return release();
   }
   if (nero_objects_->header.frame_id != partial_trajectory_.header.frame_id) return release();
@@ -1065,13 +1066,13 @@ bool FreespacePlannerNode::neroPredictedHold()
   for (size_t i = nearest; i < partial_trajectory_.points.size(); ++i) {
     path_fp.push_back(nero_quad(partial_trajectory_.points.at(i).pose, front, rear, half_w));
   }
-  // NERO_PARK_SWING: standing at the swing's start (< 0.5 m into it), the crossing is judged whole: every footprint of the
-  // swing AND of the reverse after it, against <gap s> of each road user's predicted path (it never starts across the
-  // far lane in front of a car that would reach it before the robot is back in the spot)
+  // NERO_PARK_SWING: at the swing's start (< 0.5 m into it, standing or still rolling in from lane driving: with
+  // NERO_SCSEL_PARK_ROLL + NERO_FREESPACE_ROLL_IN the robot can roll straight into the swing), the crossing is judged
+  // whole: every footprint of the swing AND of the reverse after it, against <gap s> of each road user's predicted path
+  // (it never starts across the far lane in front of a car that would reach it before the robot is back in the spot)
   bool swing_gap = false;
   if (
     nero_swing_plan_ && prev_target_index_ == 0 && target_index_ == nero_swing_fwd_end_ &&
-    utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps) &&
     std::abs(autoware::motion_utils::calcSignedArcLength(partial_trajectory_.points, 0, nearest)) < 0.5) {
     swing_gap = true;
     horizon = std::max(horizon, nero_swing().gap);
@@ -1079,6 +1080,7 @@ bool FreespacePlannerNode::neroPredictedHold()
       path_fp.push_back(nero_quad(trajectory_.points.at(i).pose, front, rear, half_w));
     }
   }
+  if (nero_rolling_skip && !swing_gap) return release();
 
   for (const auto & o : nero_objects_->objects) {
     const auto & k = o.kinematics;
