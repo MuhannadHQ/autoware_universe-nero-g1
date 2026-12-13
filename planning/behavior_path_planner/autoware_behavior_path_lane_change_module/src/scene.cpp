@@ -5893,7 +5893,23 @@ bool NormalLaneChange::nero_commit_zone_holds(const char * where)
       bl.to_end = to_end;
       if (busy) {
         bl.last_busy = now_bl;
-        if (to_end <= zone + cz[2]) bl.armed = true;
+        // NERO_LC_BUSY_ARM=1 (lcperfect-4 2026-12-13, RC-ROUTE C2 left): a busy sighting up to one hold time of ego's travel
+        // before the longer zone arms the latch too. Sim g01_1209 dense (1213-161157): busy from 578 to 368 m (zone 330 m), free
+        // at 332 m (a platoon gap) -> never armed -> zone 180 m, the change held through the gap, asked at 222 m into the next
+        // platoon, every cycle unsafe, given up 71 m before the lane end -> a 3.2 km detour. Unset = the car (armed inside only).
+        static const bool busy_arm = [] {
+          const char * e = std::getenv("NERO_LC_BUSY_ARM");
+          return e != nullptr && std::atoi(e) > 0;
+        }();
+        const double arm_m = busy_arm ? std::max(getEgoVelocity(), 2.0) * busy_hold_s : 0.0;
+        if (to_end <= zone + cz[2] + arm_m) {
+          if (!bl.armed && busy_arm && to_end > zone + cz[2]) {
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_BUSY_ARM] (%s) target lane busy %.0f m before the lane end, %.0f m before the busy zone (%.0f m, "
+              "arm reach %.0f m): the busy hold is armed", where, to_end, to_end - zone - cz[2], zone + cz[2], arm_m);
+          }
+          bl.armed = true;
+        }
       } else if (
         bl.armed && to_end > zone &&
         std::chrono::duration<double>(now_bl - bl.last_busy).count() < busy_hold_s) {
