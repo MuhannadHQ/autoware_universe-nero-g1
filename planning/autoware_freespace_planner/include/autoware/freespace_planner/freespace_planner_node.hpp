@@ -135,6 +135,10 @@ private:
   rclcpp::Subscription<autoware_perception_msgs::msg::PredictedObjects>::SharedPtr nero_objects_sub_;
   autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr nero_objects_;
   bool nero_holding_ = false;
+  // NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S / NERO_PARK_SWING / NERO_FREESPACE_FINISH_SHORT (izpark-8 2026-12-13)
+  double nero_hold_last_t_ = -1.0e9;  // the last cycle a road user held the vehicle
+  bool nero_hold_swing_ = false;      // the hold is the swing's gap rule: it judges the swing whole until it clears
+  bool nero_finish_extended_ = false; // the last straight was run on once to finish after a hold
   // NERO_FREESPACE_STRAIGHT_IN_WAIT_S / NERO_FREESPACE_REPARK_DEG (nero, 2026-10-24)
   double nero_straight_wait_since_ = -1.0;
   double nero_straight_wait_try_ = -1.0;
@@ -240,6 +244,8 @@ private:
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, const bool back_only = false);
   // NERO_PARK_SWING (izpark-6 2026-12-13): a spot across the opposite lane: a forward swing into it past the spot, then
   // the one reverse into the spot, as one plan (one gear change)
+  // NERO_FREESPACE_FINISH_SHORT (izpark-8 2026-12-13): the last straight reverse runs on behind its end to be startable
+  bool neroFinishShort(const double len);
   bool neroSwing(
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why);

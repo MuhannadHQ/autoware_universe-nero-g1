@@ -184,6 +184,35 @@ bool nero_predicted_hold_moving()
   return on;
 }
 
+// NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S=<s> (izpark-8 2026-12-13, with NERO_FREESPACE_PREDICTED_HOLD_S): a hold for a
+// road user ends only after <s> seconds in a row with no road user holding the vehicle. Without it the hold flickered
+// (n2 12-13: holding / clear 8 times in 13 s as a car came up the far lane at 8 m/s, 35 -> 0 m: the robot crept on in
+// 0.3-0.5 m pulses, its nose sweeping into that car's lane; n3: the swing started, stopped, started, stopped). Only
+// ever holds longer. Unset = released the cycle the check clears.
+double nero_predicted_hold_release_s()
+{
+  static const double s = [] {
+    const char * v = std::getenv("NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S");
+    return v ? std::clamp(std::atof(v), 0.0, 5.0) : 0.0;
+  }();
+  return s;
+}
+
+// NERO_FREESPACE_FINISH_SHORT=<m> (izpark-8 2026-12-13, with NERO_FREESPACE_MIN_SEGMENT): a hold stopped the vehicle in
+// its LAST move, a straight reverse into the goal, with the rest too short for the controller to start (< 0.6 m) while
+// the vehicle is still more than <m> short of the goal: the straight runs on behind its end (its swept area free on
+// the costmap) to 0.75 m from the vehicle, once, so the controller starts it and stops at the goal (the plan already
+// ends 0.25 m past the goal for its short stop). n2 12-13: held 0.6 m before the end for a car passing the nose, then
+// "too short to start" -> planned again -> PARKED_BOX accepted 0.33 m short. Unset = planned again from there.
+double nero_finish_short_m()
+{
+  static const double m = [] {
+    const char * v = std::getenv("NERO_FREESPACE_FINISH_SHORT");
+    return v ? std::clamp(std::atof(v), 0.0, 1.0) : 0.0;
+  }();
+  return m;
+}
+
 using NeroQuad = std::array<std::array<double, 2>, 4>;
 
 NeroQuad nero_quad(
@@ -1052,10 +1081,17 @@ void FreespacePlannerNode::updateTargetIndex()
 bool FreespacePlannerNode::neroPredictedHold()
 {
   const auto release = [this]() {
+    // NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S: clear for <s> in a row before going on
+    if (
+      nero_holding_ && nero_predicted_hold_release_s() > 0.0 &&
+      get_clock()->now().seconds() - nero_hold_last_t_ < nero_predicted_hold_release_s()) {
+      return true;
+    }
     if (nero_holding_) {
       RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_PREDICTED_HOLD_S] clear: going on");
     }
     nero_holding_ = false;
+    nero_hold_swing_ = false;
     return false;
   };
   if (!nero_objects_ || partial_trajectory_.points.size() < 2) return release();
@@ -1088,7 +1124,10 @@ bool FreespacePlannerNode::neroPredictedHold()
   bool swing_gap = false;
   if (
     nero_swing_plan_ && prev_target_index_ == 0 && target_index_ == nero_swing_fwd_end_ &&
-    std::abs(autoware::motion_utils::calcSignedArcLength(partial_trajectory_.points, 0, nearest)) < 0.5) {
+    (std::abs(autoware::motion_utils::calcSignedArcLength(partial_trajectory_.points, 0, nearest)) < 0.5 ||
+     (nero_holding_ && nero_hold_swing_))) {
+    // (izpark-8: once the gap rule holds, it judges the swing whole until it clears, also when the robot rolled on past
+    // 0.5 m while stopping for it; n3 12-13: the rule lapsed at 0.5 m, the 8 s check let it go on, then stopped it)
     swing_gap = true;
     horizon = std::max(horizon, nero_swing().gap);
     for (size_t i = partial_trajectory_.points.size(); i < trajectory_.points.size(); ++i) {
@@ -1200,10 +1239,70 @@ bool FreespacePlannerNode::neroPredictedHold()
           t_hit, swing_gap ? " [NERO_PARK_SWING] (the swing + the reverse, waiting for a gap)" : "");
       }
       nero_holding_ = true;
+      nero_hold_last_t_ = get_clock()->now().seconds();
+      if (swing_gap) nero_hold_swing_ = true;
       return true;
     }
   }
   return release();
+}
+
+// NERO_FREESPACE_FINISH_SHORT: true = trajectory_ now runs on straight behind its end (target_index_ moved to it)
+bool FreespacePlannerNode::neroFinishShort(const double len)
+{
+  if (trajectory_.points.size() < 2 || target_index_ + 1 < trajectory_.points.size()) return false;
+  const auto & end = trajectory_.points.back();
+  if (end.longitudinal_velocity_mps > 0.0) return false;
+  const double eyaw = tf2::getYaw(end.pose.orientation);
+  // a straight: the rest of the move within 3 deg of its end heading
+  const size_t i0 =
+    autoware::motion_utils::findNearestIndex(partial_trajectory_.points, current_pose_.pose.position);
+  for (size_t i = i0; i < partial_trajectory_.points.size(); ++i) {
+    const double d = autoware_utils::normalize_radian(
+      tf2::getYaw(partial_trajectory_.points.at(i).pose.orientation) - eyaw);
+    if (std::abs(d) > 3.0 * M_PI / 180.0) return false;
+  }
+  // still short of the goal (it lies behind the vehicle along the reverse)
+  const double c = std::cos(eyaw);
+  const double sn = std::sin(eyaw);
+  const auto & g = goal_pose_.pose.position;
+  const auto & p = current_pose_.pose.position;
+  const double short_m = -((g.x - p.x) * c + (g.y - p.y) * sn);
+  if (short_m <= nero_finish_short_m()) return false;
+  const double need = kNeroStartRevM + 0.15 - len;
+  if (need <= 0.0) return false;
+  double v = 0.0;
+  for (const auto & q : trajectory_.points) v = std::min(v, static_cast<double>(q.longitudinal_velocity_mps));
+  if (v >= 0.0) return false;
+  Trajectory run_on;
+  run_on.header = trajectory_.header;
+  const int n = static_cast<int>(std::ceil(need / 0.1));
+  for (int k = 1; k <= n; ++k) {
+    auto q = end;
+    const double d = std::min(need, 0.1 * k);
+    q.pose.position.x -= d * c;
+    q.pose.position.y -= d * sn;
+    run_on.points.push_back(q);
+  }
+  if (algo_->hasObstacleOnTrajectory(utils::trajectory_to_pose_array(run_on))) {
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_FINISH_SHORT] %.2f m short of the goal, the run-on behind it is not free: planning again",
+      short_m);
+    return false;
+  }
+  trajectory_.points.back().longitudinal_velocity_mps = v;
+  for (size_t k = 0; k < run_on.points.size(); ++k) {
+    run_on.points.at(k).longitudinal_velocity_mps = (k + 1 == run_on.points.size()) ? 0.0 : v;
+    trajectory_.points.push_back(run_on.points.at(k));
+  }
+  target_index_ = trajectory_.points.size() - 1;
+  nero_finish_extended_ = true;
+  RCLCPP_INFO(
+    get_logger(),
+    "[NERO_FREESPACE_FINISH_SHORT] stopped %.2f m short of the goal with %.2f m of the last straight left (too short to "
+    "start): it runs on %.2f m behind its end (free), once",
+    short_m, len, need);
+  return true;
 }
 
 bool FreespacePlannerNode::neroParkedEnough(
@@ -1741,19 +1840,25 @@ void FreespacePlannerNode::onTimer()
         trajectory_pub_->publish(utils::create_stop_trajectory(partial_trajectory_));
         return;
       }
-      ++nero_unstartable_replans_;
-      // the 1st time a plain re-plan (A*'s first segment can be started), then with a straight move first
-      nero_lead_in_now_ = nero_unstartable_replans_ > 1;
-      RCLCPP_INFO(
-        get_logger(),
-        "[NERO_FREESPACE_MIN_SEGMENT] the next %s segment is %.2f m from here, too short to start: planning again from "
-        "here%s (%d)",
-        fwd ? "forward" : "reversing", len, nero_lead_in_now_ ? ", a straight move first" : "",
-        nero_unstartable_replans_);
-      trajectory_pub_->publish(utils::create_stop_trajectory(partial_trajectory_));
-      reset();
-      reset_in_progress_ = true;
-      return;
+      // NERO_FREESPACE_FINISH_SHORT: the last straight reverse, stopped short of the goal: run it on behind its end
+      if (last && !fwd && nero_finish_short_m() > 0.0 && !nero_finish_extended_ && neroFinishShort(len)) {
+        partial_trajectory_ =
+          utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
+      } else {
+        ++nero_unstartable_replans_;
+        // the 1st time a plain re-plan (A*'s first segment can be started), then with a straight move first
+        nero_lead_in_now_ = nero_unstartable_replans_ > 1;
+        RCLCPP_INFO(
+          get_logger(),
+          "[NERO_FREESPACE_MIN_SEGMENT] the next %s segment is %.2f m from here, too short to start: planning again from "
+          "here%s (%d)",
+          fwd ? "forward" : "reversing", len, nero_lead_in_now_ ? ", a straight move first" : "",
+          nero_unstartable_replans_);
+        trajectory_pub_->publish(utils::create_stop_trajectory(partial_trajectory_));
+        reset();
+        reset_in_progress_ = true;
+        return;
+      }
     }
   }
 
@@ -2345,6 +2450,7 @@ void FreespacePlannerNode::planTrajectory()
 
   // NERO_PARK_SWING: a spot across the opposite lane: the forward swing into it + the one reverse, as one plan
   nero_swing_plan_ = false;
+  nero_finish_extended_ = false;  // NERO_FREESPACE_FINISH_SHORT: once per plan
   if (nero_swing().on && nero_one_move().on && nero_lead.empty() && !nero_repark_now_) {
     autoware::freespace_planning_algorithms::PlannerWaypoints om;
     std::string why;
