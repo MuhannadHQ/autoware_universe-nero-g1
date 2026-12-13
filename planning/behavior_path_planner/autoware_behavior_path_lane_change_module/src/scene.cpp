@@ -2248,7 +2248,9 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // NERO_LC_SIGHT_PEEK_ROOM: keep the room the peek needs before the waiting stop while ego's own follower is close behind
         // and the lean is not there yet. The view only turns short once the follower has closed up behind a slowing robot, i.e. at
         // its stop (g17 1213-194516: first short at 141.1 s, v 0.4 m/s, stop 0.5 m ahead), so the trigger is the follower itself.
-        if (nero_peek_room_param().room > 0.0 && nero_lean_anchor() && peek_inside > 0.0 && sight_on) {
+        if (
+          nero_peek_room_param().room > 0.0 && nero_lean_anchor() && peek_inside > 0.0 && sight_on && std::isfinite(s_stop) &&
+          std::abs(s_stop) < 1.0e6) {  // a change with a waiting stop ahead (none = -DBL_MAX)
           auto & pr = nero_peek_room_map()[this];
           if (pr.last.time_since_epoch().count() != 0 && now_h - pr.last > std::chrono::seconds(1)) pr = NeroPeekRoom{};  // a new wait
           const double rm = nero_peek_room_param().room;
