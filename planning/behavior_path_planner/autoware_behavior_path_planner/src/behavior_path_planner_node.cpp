@@ -1046,19 +1046,25 @@ void BehaviorPathPlannerNode::computeTurnSignal(
   TurnIndicatorsCommand turn_signal;
   TurnSignalDebugData debug_data;
   HazardLightsCommand hazard_signal;
-  // NERO_PARK_HAZARD=<on_m> (nero, izpark-6 2026-12-13; Ahmed: "i want the flashing indicators both of them at al times
+  // NERO_PARK_HAZARD=<on_m>[,<a_ref>] (nero, izpark-6 2026-12-13; Ahmed: "i want the flashing indicators both of them at al times
   // while parking"): on a route that ends in a registered parking spot (NERO_PARK_SPOT_OFFLANE's nero_spot; the start not
   // in one: a pull-out keeps its own signals), the hazard lights go on once lane driving's stop before the park move
   // (NERO_BPP_PARK_PAST / NERO_PARK_SWING: this node's route goal) is <= <on_m> ahead along the path, and win over the
   // turn signal (as upstream's own hazard does). In the Parking scenario the parking planner keeps them on until parked.
   // Unset = upstream.
+  // The start is <on_m> or, faster, the distance to stop from the current speed at <a_ref> m/s2 (default 0.5, gentler than
+  // lane driving's own slowing: at 18.7 km/h it starts slowing 22 m before its stop, sim 12-13), whichever is longer;
+  // once on it stays on for this route (no flicker while the speed drops) until the Parking scenario takes over.
   const bool nero_hazard = [&]() {
-    static const double on_m = [] {
+    static const std::pair<double, double> cfg = [] {
       const char * v = std::getenv("NERO_PARK_HAZARD");
-      const double x = v ? std::atof(v) : 0.0;
-      return (x > 0.0 && x <= 200.0) ? x : 0.0;
+      double a[2] = {0.0, 0.5};
+      if (v && *v) std::sscanf(v, "%lf,%lf", &a[0], &a[1]);
+      const bool ok = a[0] > 0.0 && a[0] <= 200.0 && a[1] >= 0.2 && a[1] <= 3.0;
+      return ok ? std::make_pair(a[0], a[1]) : std::make_pair(0.0, 0.5);
     }();
-    static std::string logged_on;
+    const double on_m = cfg.first, a_ref = cfg.second;
+    static std::string latched;  // the route whose hazard is on
     if (on_m <= 0.0 || !route_ptr_ || !planner_data->route_handler->isHandlerReady() || path.points.size() < 2) {
       return false;
     }
@@ -1066,20 +1072,22 @@ void BehaviorPathPlannerNode::computeTurnSignal(
     const auto & rg = route_ptr_->goal_pose.position;
     const auto & rs = route_ptr_->start_pose.position;
     if (!map || !nero_in_registered_spot(map, rg.x, rg.y) || nero_in_registered_spot(map, rs.x, rs.y)) return false;
+    const std::string uuid(route_ptr_->uuid.uuid.begin(), route_ptr_->uuid.uuid.end());
     const auto & ego = planner_data->self_odometry->pose.pose.position;
     const auto stop = planner_data->route_handler->getGoalPose().position;  // lane driving's stop before the park move
-    if (std::hypot(stop.x - ego.x, stop.y - ego.y) > on_m + 5.0) return false;
+    const double straight = std::hypot(stop.x - ego.x, stop.y - ego.y);
+    if (latched == uuid) return straight <= 150.0;
+    const double v = std::max(0.0, planner_data->self_odometry->twist.twist.linear.x);
+    const double start_m = std::max(on_m, v * v / (2.0 * a_ref));
+    if (straight > start_m + 5.0) return false;
     const double d = autoware::motion_utils::calcSignedArcLength(path.points, ego, stop);
-    if (d > on_m) return false;
-    const std::string uuid(route_ptr_->uuid.uuid.begin(), route_ptr_->uuid.uuid.end());
-    if (logged_on != uuid) {
-      logged_on = uuid;
-      RCLCPP_INFO(
-        get_logger(),
-        "[NERO_PARK_HAZARD] hazard lights on: %.1f m before lane driving's stop (%.2f, %.2f) for the parking spot "
-        "(%.2f, %.2f), at %.2f m/s",
-        d, stop.x, stop.y, rg.x, rg.y, planner_data->self_odometry->twist.twist.linear.x);
-    }
+    if (d > start_m) return false;
+    latched = uuid;
+    RCLCPP_INFO(
+      get_logger(),
+      "[NERO_PARK_HAZARD] hazard lights on: %.1f m before lane driving's stop (%.2f, %.2f) for the parking spot "
+      "(%.2f, %.2f), at %.2f m/s (start %.1f m = max(%.0f m, v^2 / (2 x %.2f)))",
+      d, stop.x, stop.y, rg.x, rg.y, v, start_m, on_m, a_ref);
     return true;
   }();
   if (nero_hazard) {
