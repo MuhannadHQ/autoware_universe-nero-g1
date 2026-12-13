@@ -5089,9 +5089,53 @@ bool NormalLaneChange::nero_lc_giveup()
           }
         }
       }
+      // NERO_LC_GIVEUP_FRESH=<s> (lcperfect-6 2026-12-13, QUEUE GIVEUP-FRESH-1213): the second of two changes was given up on its FIRST
+      // cycle, before a single gap check, whenever the first change finished inside the second's give-up zone: "no safe gap" was only
+      // the fresh change's is_safe = false. The car's build at G01 (12-09 11:19, sim 1213-155155: right 1 done at 262 s, right 2 into
+      // 2096648 given up the same cycle, 31 m left -> re-route) and fix A's route at block 2097049 (g17 1213-181709: left 2 into
+      // 2097047 given up the cycle left 1 ended, 35 m left -> +420 m loop; the same change took a gap at 22 m in 1213-180548). With
+      // <s> > 0 the give-up waits while the change's target lane has been the module's for less than <s> s, only with room to stop at
+      // the waiting stop at the wait deceleration + 1 s (never a harder stop than the car's) and never for a change that cannot fit
+      // (NOFIT). Never approves anything; the waiting stop stays in the path; after <s> s the give-up fires as before. Unset / 0 = the car.
+      static const double fresh_s = [] {
+        const char * e = std::getenv("NERO_LC_GIVEUP_FRESH");
+        const double v = e != nullptr ? std::max(0.0, std::atof(e)) : 0.0;
+        if (v > 0.0) {
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_GIVEUP_FRESH] on: a change is not given up before its target lane has been checked for %.1f s (room to stop at "
+            "the wait deceleration + 1 s; never for a change that cannot fit)",
+            v);
+        }
+        return v;
+      }();
+      bool fresh_wait = false;
+      if (fresh_s > 0.0) {
+        static std::unordered_map<const void *, std::pair<lanelet::Id, std::chrono::steady_clock::time_point>> fresh_seen;
+        auto & fs = fresh_seen[this];
+        const lanelet::Id fresh_tgt = target_lanes.front().id();
+        if (fs.first != fresh_tgt) fs = {fresh_tgt, now_s};
+        const double age = std::chrono::duration<double>(now_s - fs.second).count();
+        const double need = v_e * v_e / (2.0 * b_wait) + v_e * 1.0;
+        if (
+          due && !same && to_ts <= go_at && !nofit && !status_.is_safe && fast_enough && rested && nero_c1_gate != 1 &&
+          !counting_wait && age < fresh_s && to_ts >= need) {
+          fresh_wait = true;
+          static double fresh_log = 0.0;
+          const double now_c = std::chrono::duration<double>(now_s.time_since_epoch()).count();
+          if (now_c - fresh_log > 0.3) {
+            fresh_log = now_c;
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_GIVEUP_FRESH] %s change into %ld: give-up waits, its target lane checked %.1f of %.1f s, waiting stop in "
+              "%.0f m <= %.0f m (a stop needs %.0f m at %.2f m/s), lane %ld",
+              direction_ == Direction::LEFT ? "left" : "right", fresh_tgt, age, fresh_s, to_ts, go_at, need, v_e, cur.id());
+          }
+        }
+      }
       if (
         due && !same && (to_ts <= go_at || nofit) && !status_.is_safe && fast_enough && rested && nero_c1_gate != 1 &&
-        !counting_wait) {
+        !counting_wait && !fresh_wait) {
         // NERO_LC_GIVEUP_NOFIT also arms the 20 s rest only when a change is really given up: a lane with no lane after it
         // (nothing given up, the change waits as before) must not hold the next give-up (stops e16 U-turn: the left change
         // into 2097020 at 14 s held the cannot-fit give-up until 34 s, after its waiting stop had slowed the robot to 0.4 m/s)
