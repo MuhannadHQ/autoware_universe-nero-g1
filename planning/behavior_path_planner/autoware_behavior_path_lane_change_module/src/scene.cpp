@@ -5095,20 +5095,30 @@ bool NormalLaneChange::nero_lc_giveup()
       // 2096648 given up the same cycle, 31 m left -> re-route) and fix A's route at block 2097049 (g17 1213-181709: left 2 into
       // 2097047 given up the cycle left 1 ended, 35 m left -> +420 m loop; the same change took a gap at 22 m in 1213-180548). With
       // <s> > 0 the give-up waits while the change's target lane has been the module's for less than <s> s, only with room to stop at
-      // the waiting stop at the wait deceleration + 1 s (never a harder stop than the car's) and never for a change that cannot fit
+      // the waiting stop at <b> + 1 s (a gentle stop, never harder than the car's lane-change stop) and never for a change that cannot fit
       // (NOFIT). Never approves anything; the waiting stop stays in the path; after <s> s the give-up fires as before. Unset / 0 = the car.
-      static const double fresh_s = [] {
-        const char * e = std::getenv("NERO_LC_GIVEUP_FRESH");
-        const double v = e != nullptr ? std::max(0.0, std::atof(e)) : 0.0;
-        if (v > 0.0) {
+      // <b> (default 0.6 m/s2): the room check's deceleration. The car's NERO_LC_WAIT_DECEL (0.4) + 1 s refused both field cases (G01:
+      // 24 m needed at 4.0 m/s with 23 m left; g17: 27 m at 4.3 m/s) although their stop needs only 0.42 / 0.49 m/s2, half the car's
+      // own comfortable lane-change stop (NERO_LC_STOP_COMFORT 1.0).
+      static const std::pair<double, double> fresh_cfg = [] {
+        std::pair<double, double> c{0.0, 0.6};
+        if (const char * e = std::getenv("NERO_LC_GIVEUP_FRESH")) {
+          c.first = std::max(0.0, std::atof(e));
+          if (const char * k = std::strchr(e, ',')) {
+            const double b = std::atof(k + 1);
+            if (b > 0.05) c.second = b;
+          }
+        }
+        if (c.first > 0.0) {
           RCLCPP_INFO(
             rclcpp::get_logger("lane_change"),
             "[NERO_LC_GIVEUP_FRESH] on: a change is not given up before its target lane has been checked for %.1f s (room to stop at "
-            "the wait deceleration + 1 s; never for a change that cannot fit)",
-            v);
+            "%.2f m/s2 + 1 s; never for a change that cannot fit)",
+            c.first, c.second);
         }
-        return v;
+        return c;
       }();
+      const double fresh_s = fresh_cfg.first;
       bool fresh_wait = false;
       if (fresh_s > 0.0) {
         static std::unordered_map<const void *, std::pair<lanelet::Id, std::chrono::steady_clock::time_point>> fresh_seen;
@@ -5116,7 +5126,7 @@ bool NormalLaneChange::nero_lc_giveup()
         const lanelet::Id fresh_tgt = target_lanes.front().id();
         if (fs.first != fresh_tgt) fs = {fresh_tgt, now_s};
         const double age = std::chrono::duration<double>(now_s - fs.second).count();
-        const double need = v_e * v_e / (2.0 * b_wait) + v_e * 1.0;
+        const double need = v_e * v_e / (2.0 * fresh_cfg.second) + v_e * 1.0;
         if (
           due && !same && to_ts <= go_at && !nofit && !status_.is_safe && fast_enough && rested && nero_c1_gate != 1 &&
           !counting_wait && age < fresh_s && to_ts >= need) {
