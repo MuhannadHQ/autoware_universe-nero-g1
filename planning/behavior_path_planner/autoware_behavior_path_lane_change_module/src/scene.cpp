@@ -10945,6 +10945,7 @@ struct NeroQueuePaceCfg
   double fb{0.0};  // qp3: FALL_BACK's braking (0 = off)
   double vd{0.0};  // qp3: the car's own check approves only behind a car this much faster than the robot (0 = off)
   double ra{0.0};  // qp4: the car's own check waits while the car behind gained more than this over ~1 s (0 = off)
+  double pu{0.0};  // qp5 (lcperfect-12): PASS_UP, at most this long per car (s); 0 = off
   bool on() const { return zone > 0.0 && nero_queue_cfg().v_q > 0.0; }
 };
 const NeroQueuePaceCfg & nero_queue_pace_cfg()
@@ -10954,8 +10955,8 @@ const NeroQueuePaceCfg & nero_queue_pace_cfg()
     if (const char * e = std::getenv("NERO_LC_QUEUE_PACE")) {
       double soft = 1.0;
       std::sscanf(
-        e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.zone, &r.dv, &r.floor, &r.ease, &r.keep, &soft, &r.os, &r.fa, &r.fb, &r.vd,
-        &r.ra);
+        e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", &r.zone, &r.dv, &r.floor, &r.ease, &r.keep, &soft, &r.os, &r.fa, &r.fb,
+        &r.vd, &r.ra, &r.pu);
       r.soft = soft > 0.5 ? 1 : 0;
       r.dv = std::clamp(r.dv, 0.2, 2.0);
       r.floor = std::clamp(r.floor, 0.0, 1.5);
@@ -10966,6 +10967,7 @@ const NeroQueuePaceCfg & nero_queue_pace_cfg()
       r.fb = std::clamp(r.fb, 0.0, 1.0);
       r.vd = std::clamp(r.vd, 0.0, 5.0);
       r.ra = std::clamp(r.ra, 0.0, 5.0);
+      r.pu = std::clamp(r.pu, 0.0, 30.0);
       if (r.on()) {
         RCLCPP_INFO(
           rclcpp::get_logger("lane_change"),
@@ -10975,6 +10977,13 @@ const NeroQueuePaceCfg & nero_queue_pace_cfg()
           "%.2f m/s faster and not while the car behind gains %.2f m/s2 [0 = off]): a speed cap and more holds in the zone, the queue "
           "rule decides as before",
           r.zone, r.dv, r.floor, r.ease, r.keep, r.soft, r.os, r.fa, r.fb, r.vd, r.ra);
+        if (r.pu > 0.0) {
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_QUEUE_PACE] on: qp5 PASS_UP %.0f s - the car ahead stands with >= %.0f m free ahead of it (it yields): the robot "
+            "drives past it at the pace speed to the slot it holds, at most %.0f s per car",
+            r.pu, 13.0, r.pu);
+        }
       } else if (r.zone > 0.0) {
         RCLCPP_WARN(rclcpp::get_logger("lane_change"), "[NERO_LC_QUEUE_PACE] set but NERO_LC_QUEUE is not: off");
       }
@@ -11182,6 +11191,8 @@ struct NeroQueuePaceState
   double last_idle_log{-1e9};
   std::string fb_uid;   // qp3: the car FALL_BACK lets go ahead, and since when
   double fb_t0{-1e9};
+  std::string pu_uid;   // qp5: the standing yielder PASS_UP drives past, and since when
+  double pu_t0{-1e9};
   double fb_stop_x{0.0}, fb_stop_y{0.0};  // qp3: FALL_BACK's stand: its stop point, fixed on the road while the stand lasts
   double fb_stop_t{-1e9};
 };
@@ -11846,6 +11857,39 @@ bool NormalLaneChange::nero_queue_eval() const
             P.cap = cap_fb;
             P.fb = true;
             std::snprintf(pw, sizeof(pw), "%s", fw);
+          }
+        }
+      }
+      // qp5 <pu> (lcperfect-12, uq02 beside_polite 1214-023823): PASS_UP = the car ahead (L*) stands with the room ahead of it open
+      // (>= kNeroPaceYieldRoom from its front to the next target-lane car, or none within 30 m): it is holding the slot AHEAD of it for
+      // the robot (a courteous stop; a jam car has <= 10 m). qp2 would cap the robot at 0 beside it ("F stands, waiting for it to
+      // open", the slot behind it that its follower closes), which crept at 0.6 m/s for 8 s. PASS_UP caps at the KEEP speed (and
+      // behind the next car at v_follow) so the robot drives past the yielder; the slot ahead of it is then the queue rule's / the
+      // car's own check's as before. Never loosens a check; only while the robot can still be g_rear past the yielder's front
+      // before the terminal start; at most <pu> s per car, then qp2's law. <pu> unset = 0: nothing here runs.
+      if (pc.pu > 0.0 && P.engaged && !P.fb && l_near && ls != nullptr && L.span >= 0.9 && L.v_max1 < v_move) {
+        const Seen * l2s = nullptr;
+        for (const auto & s : seen) {
+          if (s.uid == L.uid || s.o->dist_from_ego <= ls->o->dist_from_ego || !in_slot_lane(s)) continue;
+          if (l2s == nullptr || s.o->dist_from_ego < l2s->o->dist_from_ego) l2s = &s;
+        }
+        NeroQueuePaceCar l2;
+        if (l2s != nullptr) fill(*l2s, l2);
+        const double room = l2.found ? l2.gf - L.gf - L.len : 1e9;  // L's front -> the next car's rear (none seen: open)
+        const bool same = ps.pu_uid == L.uid;
+        const double pass = L.gf + L.len + cfg.g_rear + (nose - tail);  // the nose's way until the tail is g_rear past L's front
+        if (room >= kNeroPaceYieldRoom - (same ? 3.0 : 0.0) && pass <= td.dist_to_terminal_start) {
+          if (!same) {
+            ps.pu_uid = L.uid;
+            ps.pu_t0 = now;
+          }
+          if (now - ps.pu_t0 <= pc.pu) {
+            P.phase = "PASS_UP";
+            P.cap = hold_v - 0.1;
+            if (l2.found) P.cap = std::min(P.cap, std::max(0.3, nero_queue_v_follow(l2.gf, l2.v)));
+            std::snprintf(
+              pw, sizeof(pw), "L stands with %.1f m open ahead of it (%s): passing it to that slot, %.1f m to go", std::min(room, 99.9),
+              l2.found ? l2.id.c_str() : "none", std::max(0.0, pass));
           }
         }
       }
