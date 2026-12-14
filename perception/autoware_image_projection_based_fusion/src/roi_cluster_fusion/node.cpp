@@ -363,6 +363,22 @@ void RoiClusterFusionNode::postprocess(
 
   output_msg = processing_msg;
 
+  // [nero 2026-12-14 camveh] NERO_RCF_VEHICLE on: a cluster the camera labelled anything but PEDESTRIAN leaves with existence 0, as an
+  // UNKNOWN cluster does today. The detection merger (priority_mode Confidence) then keeps CenterPoint's box on every matched pair
+  // (v5 replay 18:48:44-49: the camera hull, YOLOX 0.7-0.85, beat CenterPoint's CAR box, 0.39-0.48, so a car CenterPoint saw became a
+  // camera-only track), and the label only names a cluster CenterPoint has no box for. The tracker reads existence 0 as "not given"
+  // (types.cpp: the default). PEDESTRIAN labels (the car's camera path) are untouched.
+  if (nero_veh_frac_ > 0.0) {
+    for (auto & feature_object : output_msg.feature_objects) {
+      const auto l = feature_object.object.classification.front().label;
+      if (
+        l != autoware_perception_msgs::msg::ObjectClassification::UNKNOWN &&
+        l != autoware_perception_msgs::msg::ObjectClassification::PEDESTRIAN) {
+        feature_object.object.existence_probability = 0.0;
+      }
+    }
+  }
+
   if (remove_unknown_) {
     // filter by object classification and existence probability
     output_msg.feature_objects.clear();
