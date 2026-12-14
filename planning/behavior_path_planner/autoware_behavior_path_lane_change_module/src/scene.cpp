@@ -11897,6 +11897,22 @@ bool NormalLaneChange::nero_queue_eval() const
       pace_zone = P.engaged || st.appr_active || clock_.now().seconds() - st.appr_t < 0.5;
     }
   }
+  // qp5 <pu> stage 2 (lcperfect-13, uq03 beside_polite 1214-025052): PASS_UP drove the robot past the standing yielder, which is now
+  // the slot's F (behind the robot's body centre) holding the slot ahead of it; L (the next queue car) was 20-22 m ahead: > 15 m, so
+  // the queue rule stayed inactive for the candidates and field 10 refused the car's own check ("L is not pulling away") -> every
+  // candidate unsafe with no object for 8.5 s, approval 16.8 s. While F is that yielder (within 2 x <pu> s of the pass's start) the
+  // candidates are judged under the queue rule with L up to keep_gf (NERO_LC_QUEUE 8th field), as an approved change already is: a
+  // longer gap to L only gives the front rule more room; every rule of the queue check still applies (F judged from its own
+  // motion). <pu> unset = 0: the limit is the car's.
+  double nero_lead_lim = (st.appr_active || clock_.now().seconds() - st.appr_t < 0.5) ? cfg.keep_gf : 15.0;
+  bool nero_pu_slot = false;
+  if (const auto & pc = nero_queue_pace_cfg(); pc.on() && pc.pu > 0.0 && e.pace.in_zone && cfg.keep_gf > nero_lead_lim) {
+    const auto & ps = nero_queue_pace_states()[this];
+    if (!ps.pu_uid.empty() && e.pace.fol.found && e.pace.fol.uid == ps.pu_uid && now - ps.pu_t0 <= 2.0 * pc.pu) {
+      nero_lead_lim = cfg.keep_gf;
+      nero_pu_slot = true;
+    }
+  }
   // ACTIVE
   char why[200] = "";
   if (type_ != LaneChangeModuleType::NORMAL) {
@@ -11909,14 +11925,13 @@ bool NormalLaneChange::nero_queue_eval() const
     std::snprintf(why, sizeof(why), "ego v %.2f > %.2f", v_e, hold_v);
   } else if (lead == nullptr) {
     std::snprintf(why, sizeof(why), "no target-lane car ahead in the robot's line");
-  } else if (lead->gf > ((st.appr_active || clock_.now().seconds() - st.appr_t < 0.5) ? cfg.keep_gf : 15.0)) {
+  } else if (lead->gf > nero_lead_lim) {
     // NERO_LC_QUEUE 8th field <keep_gf> (lcuturnl 2026-11-30, QUEUE LCUTURNL-1130): an APPROVED change judged under the queue rule
     // in the last 0.5 s stays under it while L is within keep_gf m (default 15 = the car). Sim left qw 1130-173704: F stopped for
     // the waiting robot (HOLDING), SAFE + approved 54.4 s, the robot needed ~2 s to start, L drove on at 2.5 m/s and passed 15 m at
     // 56.72 s -> inactive -> the stock strict check (it cannot see F holding) held the approved change, the robot stood for good.
     // A longer gap to L only gives the front rule more room; every rule of the queue check still applies.
-    std::snprintf(why, sizeof(why), "L %s g_f %.1f > %.0f m", e.lead.id.c_str(), lead->gf,
-      (st.appr_active || clock_.now().seconds() - st.appr_t < 0.5) ? cfg.keep_gf : 15.0);
+    std::snprintf(why, sizeof(why), "L %s g_f %.1f > %.0f m", e.lead.id.c_str(), lead->gf, nero_lead_lim);
   } else if (lead_span < 0.9) {
     std::snprintf(why, sizeof(why), "L %s history %.1f s < 1 s", e.lead.id.c_str(), lead_span);
   } else if (lead_vmax > cfg.v_q) {
@@ -11924,6 +11939,11 @@ bool NormalLaneChange::nero_queue_eval() const
   } else {
     e.active = true;
     e.zone_only = !td.is_ego_near_current_terminal_start;
+    if (nero_pu_slot && lead->gf > 15.0 && nero_lc_debug_every("qp5_pu_slot", 1000)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_QUEUE_PACE] PU_SLOT: F %s is the yielder passed: the queue rule judges with L %s at g_f %.1f (<= %.0f m)",
+        e.pace.fol.id.c_str(), e.lead.id.c_str(), lead->gf, nero_lead_lim);
+    }
   }
   e.why = why;
   ev = e;
