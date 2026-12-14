@@ -65,7 +65,9 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
+#include <atomic>
 #include <deque>
+#include <mutex>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -130,6 +132,20 @@ private:
     odom_sub_{this, "~/input/odometry", rclcpp::QoS{100}};
 
   rclcpp::TimerBase::SharedPtr timer_;
+
+  // NERO_FREESPACE_SEARCH_HOLD (izpark-11 2026-12-14): a second timer in its own callback group publishes the stop
+  // trajectory while planTrajectory() (A* up to time_limit, the straight-in tries) blocks the planner's own timer
+  rclcpp::CallbackGroup::SharedPtr nero_hold_cbg_;
+  rclcpp::TimerBase::SharedPtr nero_hold_timer_;
+  std::mutex nero_hold_mtx_;
+  Trajectory nero_hold_traj_;                    // the stop trajectory to repeat during the search (under the mutex)
+  std::atomic<bool> nero_searching_{false};
+  std::atomic<int64_t> nero_search_t0_ns_{0};    // steady-clock start of the running search
+  std::atomic<int64_t> nero_hold_last_ns_{0};    // steady-clock time of the last repeated stop trajectory
+  std::atomic<int> nero_hold_count_{0};          // stop trajectories repeated during the running search
+  int nero_search_forced_ = 0;                   // research: NERO_FREESPACE_SEARCH_HOLD_TEST forced failures so far
+  void neroHoldTick();
+  void neroPlanWithHold();
 
   // NERO_FREESPACE_PREDICTED_HOLD_S (nero, 2026-10-24): created only with the switch set
   rclcpp::Subscription<autoware_perception_msgs::msg::PredictedObjects>::SharedPtr nero_objects_sub_;

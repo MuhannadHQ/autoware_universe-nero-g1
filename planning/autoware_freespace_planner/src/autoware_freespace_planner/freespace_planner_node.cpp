@@ -51,6 +51,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>  // NERO_FREESPACE_SEARCH_HOLD
 #include <cmath>
 #include <cstdio>  // NERO_FREESPACE_ONE_MOVE
 #include <cstdlib>
@@ -313,6 +314,35 @@ nav_msgs::msg::OccupancyGrid nero_half_cell_grid(const nav_msgs::msg::OccupancyG
   out.info.origin.position.x += h * std::cos(yaw) - h * std::sin(yaw);
   out.info.origin.position.y += h * std::sin(yaw) + h * std::cos(yaw);
   return out;
+}
+
+// NERO_FREESPACE_SEARCH_HOLD=<s> (nero, izpark-11 2026-12-14): a parking search (A* up to time_limit, then the straight-in
+// tries up to their 0.4 s budget) runs inside the planner's 10 Hz timer, and nothing goes out on the trajectory topic until
+// it returns. On the car 12-14 14:45:53-14:46:11 each failed HA* search took its whole 500 ms: ~0.5 s with no trajectory
+// every 1-2 s -> topic_state_monitor_scenario_planning_trajectory rate WARN -> 3 MRM emergency stops while standing. With
+// the switch a second timer in its own callback group (the parking container is multi-threaded) publishes the STOP
+// trajectory of the moment the search began (the pose the robot holds, or with NERO_FREESPACE_ROLL_IN the stop ahead) every
+// 0.1 s once a search has run <s> s, until it returns. A stop is all it ever sends. Unset = upstream (silent during a search).
+double nero_search_hold_s()
+{
+  static const double s = [] {
+    const char * v = std::getenv("NERO_FREESPACE_SEARCH_HOLD");
+    if (!v || !*v) return 0.0;
+    const double x = std::atof(v);
+    return (x > 0.0 && x <= 1.0) ? x : 0.0;
+  }();
+  return s;
+}
+// NERO_FREESPACE_SEARCH_HOLD_TEST=<n> (research only, izpark-11): the first <n> searches are forced to fail after waiting
+// time_limit (a failing HA* search on the car), with or without the hold, so it can be tested in the planning sim. Never
+// on the car.
+int nero_search_hold_test_n()
+{
+  static const int n = [] {
+    const char * v = std::getenv("NERO_FREESPACE_SEARCH_HOLD_TEST");
+    return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+  }();
+  return n;
 }
 
 // NERO_FREESPACE_GOAL_SLIDE_M=<m> (nero, 2026-10-24): when the goal itself is blocked (A* would
@@ -895,6 +925,21 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
     timer_ = rclcpp::create_timer(
       this, get_clock(), period_ns, std::bind(&FreespacePlannerNode::onTimer, this));
   }
+  // NERO_FREESPACE_SEARCH_HOLD: the stop trajectory goes on out while a search blocks the timer above
+  if (nero_search_hold_s() > 0.0) {
+    nero_hold_cbg_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    nero_hold_timer_ = rclcpp::create_timer(
+      this, get_clock(), rclcpp::Duration::from_seconds(0.1), std::bind(&FreespacePlannerNode::neroHoldTick, this),
+      nero_hold_cbg_);
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_SEARCH_HOLD] on: a search running > %.2f s -> the stop trajectory every 0.1 s until it "
+      "returns", nero_search_hold_s());
+  }
+  if (nero_search_hold_test_n() > 0) {
+    RCLCPP_WARN(
+      get_logger(), "[NERO_FREESPACE_SEARCH_HOLD_TEST] RESEARCH: the first %d searches are forced to fail after time_limit",
+      nero_search_hold_test_n());
+  }
 
   logger_configure_ = std::make_unique<autoware_utils::LoggerLevelConfigure>(this);
 }
@@ -1059,7 +1104,7 @@ void FreespacePlannerNode::updateTargetIndex()
           get_logger(), "[NERO_FREESPACE_REPARK_DEG] %.1f deg off the planned heading: parking once more",
           dyaw * 180.0 / M_PI);
         nero_repark_now_ = true;
-        planTrajectory();
+        neroPlanWithHold();  // NERO_FREESPACE_SEARCH_HOLD
         nero_repark_now_ = false;
         if (trajectory_.points.size() > 1) return;
         RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_REPARK_DEG] no plan: staying");
@@ -1748,8 +1793,8 @@ void FreespacePlannerNode::onTimer()
       }
       nero_first_plan_ = false;
       nero_roll_in_hold_ = roll_in;
-      // Plan new trajectory
-      planTrajectory();
+      // Plan new trajectory (NERO_FREESPACE_SEARCH_HOLD: with the stop trajectory going out meanwhile)
+      neroPlanWithHold();
       reset_in_progress_ = false;
       // NERO_PARK_SWING: the swing goes the way the robot rolls: it rolls on into it with no stop at lane driving's stop
       // (the 0 m/s hold is for a first move in reverse); the swing's gap rule can still stop it there
@@ -2317,6 +2362,60 @@ int FreespacePlannerNode::neroViewBlockers(const geometry_msgs::msg::Pose & star
     }
   }
   return n;
+}
+
+// NERO_FREESPACE_SEARCH_HOLD: see the switch
+void FreespacePlannerNode::neroPlanWithHold()
+{
+  if (nero_search_hold_s() <= 0.0 && nero_search_hold_test_n() <= 0) {
+    planTrajectory();
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(nero_hold_mtx_);
+    nero_hold_traj_ = utils::create_stop_trajectory(current_pose_, get_clock());
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  nero_hold_count_ = 0;
+  nero_search_t0_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count();
+  nero_searching_ = true;
+  if (nero_search_forced_ < nero_search_hold_test_n()) {
+    // research: a search that fails after its whole time limit (the car's HA* 12-14)
+    ++nero_search_forced_;
+    rclcpp::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(get_parameter("time_limit").as_double())));
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_SEARCH_HOLD_TEST] search %d/%d forced to fail after %.0f ms (research)",
+      nero_search_forced_, nero_search_hold_test_n(), get_parameter("time_limit").as_double());
+    reset();
+  } else {
+    planTrajectory();
+  }
+  {
+    std::lock_guard<std::mutex> lk(nero_hold_mtx_);  // no repeated stop goes out after this point
+    nero_searching_ = false;
+  }
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  if (nero_hold_count_ > 0) {
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_SEARCH_HOLD] the search took %.2f s: the stop trajectory went out %d times meanwhile",
+      took, nero_hold_count_.load());
+  }
+}
+
+void FreespacePlannerNode::neroHoldTick()
+{
+  if (!nero_searching_) return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now - nero_search_t0_ns_ < static_cast<int64_t>(nero_search_hold_s() * 1e9)) return;
+  if (now - nero_hold_last_ns_ < 80000000) return;  // at most every 0.08 s
+  std::lock_guard<std::mutex> lk(nero_hold_mtx_);
+  if (!nero_searching_ || nero_hold_traj_.points.empty()) return;  // the search returned: its own output goes out
+  Trajectory hold = nero_hold_traj_;
+  hold.header.stamp = get_clock()->now();
+  trajectory_pub_->publish(hold);
+  nero_hold_last_ns_ = now;
+  ++nero_hold_count_;
 }
 
 void FreespacePlannerNode::planTrajectory()
