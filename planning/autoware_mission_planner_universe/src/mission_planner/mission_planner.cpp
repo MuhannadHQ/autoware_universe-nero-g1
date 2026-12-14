@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -194,7 +195,92 @@ void MissionPlanner::on_odometry(const Odometry::ConstSharedPtr msg)
     } else if (std::hypot(nero_leg_wp_.position.x - p.x, nero_leg_wp_.position.y - p.y) < 8.0) {
       nero_leg_wp_reached_ = true;
     }
-    if (nero_leg_wp_reached_ && d < 150.0 && (now() - nero_leg_last_try_).seconds() > 1.0) {
+    // NERO_MISSION_LEG_ON_LANE=1[,<min m>[,<lag s>]] settle gate (legfix2 2026-12-14, sims ls_uturn e72 1214-100910 / 105419 /
+    // 105727 / 110039). The waypoint is put half way along the lane after the given-up lane (8.0 m into the 16.0 m lanelet
+    // 2171284), so the 8 m test and the section test above both turn true on the first odometry sample past the lanelet boundary
+    // (+-0.1 m in all four runs). The behavior path planner had not run a cycle there yet: its root lanelet was still the
+    // given-up lane 2096963. A two-leg re-route is one whose way on comes back into the given-up road, so 2096963 is a lanelet of
+    // the second leg too (the section of 2096962, 349 m on): no "out of route" reset; and the route handler never offers the
+    // route's start lanelet (2171284) as a next lanelet (autoware_route_handler getNextLaneletsWithinRoute, start_lane_id). The
+    // root could never leave 2096963, the reference path ended at its end behind the robot ('cur 1511378 tgt 2096962', to_end
+    // 0.0) -> 'planning trajectory forward length is not enough' -> EMERGENCY_STOP. The 18 runs of 26 Nov - 8 Dec whose second
+    // leg was set 11.9 / 16.5 m along a lanelet had none of this. With the switch the second leg is set only while the robot is
+    // >= max(<min m> 3.0, <lag s> 0.6 x speed) along every first-leg lanelet that holds its pose (the nearest one when none
+    // does): the behavior planner has had >= 0.6 s, several cycles, to move its root onto the lanelet the second leg starts
+    // on. This holds at every lanelet boundary, not only the waypoint's (the 150 m test can turn true at any of them). On the
+    // first leg's last section the gate is dropped: a robot must not arrive at the first leg's goal. Unset = the car.
+    struct NeroLegSettle
+    {
+      double min_m{3.0};
+      double lag_s{0.6};
+    };
+    static const NeroLegSettle nero_leg_settle = [] {
+      NeroLegSettle c;
+      double * field[] = {nullptr, &c.min_m, &c.lag_s};
+      const char * e = std::getenv("NERO_MISSION_LEG_ON_LANE");
+      for (size_t i = 0; e != nullptr && *e != '\0' && i < 3; ++i) {
+        char * end = nullptr;
+        const double v = std::strtod(e, &end);
+        if (end == e) {
+          break;
+        }
+        if (field[i] != nullptr) {
+          *field[i] = v;
+        }
+        if (*end != ',') {
+          break;
+        }
+        e = end + 1;
+      }
+      return c;
+    }();
+    bool nero_leg_settled = true;
+    double nero_leg_in = -1.0;
+    double nero_leg_need = 0.0;
+    lanelet::Id nero_leg_on = lanelet::InvalId;
+    if (nero_leg_on_lane && nero_leg_wp_reached_ && lanelet_map_ptr_ && d < 150.0) {
+      const auto & pose = odometry_->pose.pose;
+      const auto & tw = odometry_->twist.twist.linear;
+      nero_leg_need = std::max(nero_leg_settle.min_m, nero_leg_settle.lag_s * std::hypot(tw.x, tw.y));
+      const auto along = [&](const lanelet::ConstLanelet & ll) {
+        return lanelet::utils::getArcCoordinates(lanelet::ConstLanelets{ll}, pose).length;
+      };
+      lanelet::ConstLanelets leg_lanelets;
+      double s_min = std::numeric_limits<double>::max();
+      bool on_last_section = false;
+      for (size_t k = 0; k < current_route_->segments.size(); ++k) {
+        for (const auto & pr : current_route_->segments.at(k).primitives) {
+          if (!lanelet_map_ptr_->laneletLayer.exists(pr.id)) {
+            continue;
+          }
+          const lanelet::ConstLanelet ll = lanelet_map_ptr_->laneletLayer.get(pr.id);
+          leg_lanelets.push_back(ll);
+          if (!lanelet::utils::isInLanelet(pose, ll)) {
+            continue;
+          }
+          on_last_section = on_last_section || k + 1 == current_route_->segments.size();
+          const double s = along(ll);
+          if (s < s_min) {
+            s_min = s;
+            nero_leg_on = pr.id;
+          }
+        }
+      }
+      lanelet::ConstLanelet nearest;
+      if (nero_leg_on == lanelet::InvalId && lanelet::utils::query::getClosestLanelet(leg_lanelets, pose, &nearest)) {
+        s_min = along(nearest);  // the pose in no lanelet of the first leg (e.g. base_link over the lane line): the nearest one
+        nero_leg_on = nearest.id();
+      }
+      nero_leg_in = nero_leg_on != lanelet::InvalId ? s_min : -1.0;
+      nero_leg_settled = on_last_section || (nero_leg_on != lanelet::InvalId && s_min >= nero_leg_need);
+      if (!nero_leg_settled) {
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 1000, "[NERO_MISSION_LEG_ON_LANE] the second leg waits: the robot is %.1f m along lanelet %ld of "
+          "the first leg, needs %.1f m (%.0f m to the first leg's goal)", nero_leg_in, nero_leg_on, nero_leg_need, d);
+      }
+    }
+    if (
+      nero_leg_wp_reached_ && nero_leg_settled && d < 150.0 && (now() - nero_leg_last_try_).seconds() > 1.0) {
       nero_leg_last_try_ = now();
       Header header;
       header.stamp = now();
@@ -215,6 +301,11 @@ void MissionPlanner::on_odometry(const Odometry::ConstSharedPtr msg)
         RCLCPP_INFO(
           get_logger(), "[NERO_LC_GIVEUP] second leg: route to the goal (%zu sections), %.0f m before the first leg's goal",
           route.segments.size(), d);
+        if (nero_leg_on_lane) {
+          RCLCPP_INFO(
+            get_logger(), "[NERO_MISSION_LEG_ON_LANE] second leg set %.1f m along lanelet %ld of the first leg (needed %.1f m), it "
+            "starts on lanelet %ld", nero_leg_in, nero_leg_on, nero_leg_need, route.segments.front().preferred_primitive.id);
+        }
       }
     }
   } else if (nero_leg_goal_ && current_route_ && rclcpp::Time(current_route_->header.stamp) != rclcpp::Time(nero_leg_stamp_)) {
