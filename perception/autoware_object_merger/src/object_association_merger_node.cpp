@@ -115,6 +115,59 @@ autoware_perception_msgs::msg::DetectedObject neroHullCopy(
   }
   return copy;
 }
+
+// NERO_MERGER_VRU_UNKNOWN_RATIO=<ratio> (frontmiss, 2026-12-14, EMERGENCY capture nero-g0-002-1797263340-7): a PEDESTRIAN /
+// BICYCLE / MOTORCYCLE object is no reason to remove an UNKNOWN whose footprint area is more than <ratio> times its own. The
+// stock test removes an UNKNOWN when a known object lies inside it (recall > 0.5) or beside it (generalized IoU > -0.1): right
+// for the road user's own cluster, wrong when a small road user stands in a much larger cluster. 12-14 18:48:52: a hatchback
+// stopped in the robot's lane with its door open; CenterPoint called the door a PEDESTRIAN (0.4-0.7 m2) inside the car-body
+// cluster (2.1-2.7 m2: precision 0.09-0.25, recall 0.51-0.88), the body left the object list and the robot crept to 3.2 m of
+// it. The door's own cluster (0.5-0.7 m2, ratio <= 1.6) is still removed. Never removes an object the stock test keeps; the
+// vehicles' tests are unchanged. Unset / <= 0 = as before.
+double neroVruUnknownRatio()
+{
+  static const double v = [] {
+    const char * e = std::getenv("NERO_MERGER_VRU_UNKNOWN_RATIO");
+    double r = -1.0;
+    if (e != nullptr && e[0] != '\0') {
+      char * end = nullptr;
+      const double d = std::strtod(e, &end);
+      if (end != e && d > 0.0) r = d;
+    }
+    std::fprintf(stderr, "[NERO_MERGER] vru_unknown_ratio=%s ratio=%.3f\n", r > 0.0 ? "on" : "off", r);
+    return r;
+  }();
+  return v;
+}
+
+// true when the known object is a road user (pedestrian / bicycle / motorcycle) and the unknown's footprint is more than
+// <ratio> times the known's: the known object is then not counted in the overlap test of that unknown
+bool neroVruExcused(
+  const autoware_perception_msgs::msg::DetectedObject & unknown_object,
+  const autoware_perception_msgs::msg::DetectedObject & known_object, const double ratio,
+  double * unknown_area = nullptr, double * known_area = nullptr)
+{
+  if (ratio <= 0.0) return false;
+  const auto label = autoware::object_recognition_utils::getHighestProbLabel(known_object.classification);
+  if (label != Label::PEDESTRIAN && label != Label::BICYCLE && label != Label::MOTORCYCLE) return false;
+  namespace bg = boost::geometry;
+  double ua = 0.0;
+  double ka = 0.0;
+  try {
+    auto up = autoware_utils_geometry::to_polygon2d(unknown_object);
+    bg::correct(up);
+    auto kp = autoware_utils_geometry::to_polygon2d(known_object);
+    bg::correct(kp);
+    ua = std::abs(bg::area(up));
+    ka = std::abs(bg::area(kp));
+  } catch (const std::exception &) {
+    return false;  // invalid geometry: the stock test decides
+  }
+  if (!(ka > 1e-6 && ua > ratio * ka)) return false;
+  if (unknown_area != nullptr) *unknown_area = ua;
+  if (known_area != nullptr) *known_area = ka;
+  return true;
+}
 }  // namespace
 
 namespace
@@ -277,9 +330,26 @@ void ObjectAssociationMergerNode::objectsCallback(
     output_msg.objects.clear();
     output_msg.objects = known_objects;
     const double nero_cover = neroUnknownHullCover();  // NERO_MERGER_UNKNOWN_HULL (< 0 = off)
+    const double nero_vru_ratio = neroVruUnknownRatio();  // NERO_MERGER_VRU_UNKNOWN_RATIO (<= 0 = off)
     for (const auto & unknown_object : unknown_objects) {
       bool is_overlapped = false;
+      int nero_vru_excused = 0;  // road users that the stock test counts and the switch does not
+      double nero_ua = 0.0;
+      double nero_ka = 0.0;
       for (const auto & known_object : known_objects) {
+        // [nero frontmiss] NERO_MERGER_VRU_UNKNOWN_RATIO: a small road user inside a much larger UNKNOWN does not remove it
+        if (
+          nero_vru_ratio > 0.0 &&
+          neroVruExcused(unknown_object, known_object, nero_vru_ratio, &nero_ua, &nero_ka)) {
+          if (isUnknownObjectOverlapped(
+                unknown_object, known_object, overlapped_judge_param_.precision_threshold,
+                overlapped_judge_param_.recall_threshold,
+                overlapped_judge_param_.distance_threshold_map,
+                overlapped_judge_param_.generalized_iou_threshold)) {
+            ++nero_vru_excused;
+          }
+          continue;
+        }
         if (isUnknownObjectOverlapped(
               unknown_object, known_object, overlapped_judge_param_.precision_threshold,
               overlapped_judge_param_.recall_threshold,
@@ -297,6 +367,10 @@ void ObjectAssociationMergerNode::objectsCallback(
         const auto hull_object = neroHullCopy(unknown_object);
         bool hull_hit = false;
         for (const auto & known_object : known_objects) {
+          // [nero frontmiss] NERO_MERGER_VRU_UNKNOWN_RATIO: the same rule on the hull (its area >= the outline's)
+          if (nero_vru_ratio > 0.0 && neroVruExcused(hull_object, known_object, nero_vru_ratio)) {
+            continue;
+          }
           if (isUnknownObjectOverlapped(
                 hull_object, known_object, overlapped_judge_param_.precision_threshold,
                 overlapped_judge_param_.recall_threshold,
@@ -343,6 +417,14 @@ void ObjectAssociationMergerNode::objectsCallback(
         }
       }
       if (!is_overlapped) {
+        if (nero_vru_excused > 0) {
+          // the evidence line: this UNKNOWN is published only because of the switch
+          const auto & p = unknown_object.kinematics.pose_with_covariance.pose.position;
+          std::fprintf(
+            stderr, "[NERO_MERGER_VRU] %.2f kept UNKNOWN at (%.2f, %.2f) %s area %.2f m2: %d road user(s), last area %.2f m2\n",
+            rclcpp::Time(output_msg.header.stamp).seconds(), p.x, p.y, output_msg.header.frame_id.c_str(), nero_ua,
+            nero_vru_excused, nero_ka);
+        }
         output_msg.objects.push_back(unknown_object);
       }
     }
