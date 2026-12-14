@@ -225,8 +225,20 @@ void ShapeEstimationNode::callback(const DetectedObjectsWithFeature::ConstShared
     if (use_vehicle_reference_shape_size_ && is_vehicle) {
       ref_shape_size_info = ReferenceShapeSizeInfo{object.shape, ReferenceShapeSizeInfo::Mode::Min};
     }
+    // [nero 2026-12-14 camveh] NERO_SHAPE_CAMERA_HULL=1: a cluster labelled by the camera (roi_cluster_fusion: any vehicle or two-wheeler
+    // label on the cluster path; pedestrians keep their own path) keeps the shape of its own points: it is estimated as UNKNOWN (the
+    // convex hull: no L-shape fit, no vehicle filter, no corrector growing it toward a 4.4 m default) and keeps its label. The tracker
+    // then tracks it like an UNKNOWN cluster (polygon tracker); only the class differs. Unset = the label's own estimator (the car).
+    static const bool nero_cam_hull = [] {
+      const char * e = std::getenv("NERO_SHAPE_CAMERA_HULL");
+      const bool on = e != nullptr && (std::string(e) == "1" || std::string(e) == "true");
+      if (on) std::fprintf(stderr, "[NERO_SHAPE_CAMERA_HULL] on: camera-labelled clusters keep their convex hull and their label\n");
+      return on;
+    }();
+    const bool nero_hull_this = nero_cam_hull && label != Label::UNKNOWN && label != Label::PEDESTRIAN;
     const bool estimated_success = estimator_->estimateShapeAndPose(
-      label, *cluster, ref_yaw_info, ref_shape_size_info, ref_pose, shape, pose);
+      nero_hull_this ? static_cast<uint8_t>(Label::UNKNOWN) : label, *cluster, nero_hull_this ? boost::none : ref_yaw_info,
+      nero_hull_this ? boost::none : ref_shape_size_info, ref_pose, shape, pose);
 
     // If the shape estimation fails, change to Unknown object.
     if (!fix_filtered_objects_label_to_unknown_ && !estimated_success) {

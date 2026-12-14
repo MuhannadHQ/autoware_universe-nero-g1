@@ -22,6 +22,9 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <string>
@@ -53,6 +56,29 @@ RoiClusterFusionNode::RoiClusterFusionNode(const rclcpp::NodeOptions & options)
   remove_unknown_ = declare_parameter<bool>("remove_unknown");
   fusion_distance_ = declare_parameter<double>("fusion_distance");
   trust_object_distance_ = declare_parameter<double>("trust_object_distance");
+  // [nero 2026-12-14 camveh] NERO_RCF_VEHICLE=<min_point_frac>,<min_extent_m>,<min_cover>[,<scale>] (with NERO_CAMERA0_LABEL_CLASSES): how a
+  // camera box of a vehicle (CAR / TRUCK / BUS / TRAILER) picks the UNKNOWN cluster it labels. Upstream it needs iou_x > iou_threshold AND
+  // the whole cluster image box inside the camera box x1.1: a car whose cluster also holds an open door / a mirror / a kerb point never
+  // passes (12-14 18:48: 0 of 252 frames). With the switch a vehicle box takes the cluster, among those that pass, with the best iou_x,
+  // where a cluster passes the upstream test, or ALL of: (1) >= <min_point_frac> of its projected points lie inside the camera box x<scale>
+  // (the cluster is mostly the vehicle), (2) the cluster's image box covers >= <min_cover> of the camera box's width (the cluster is the
+  // whole vehicle, not a fragment of it), (3) its points span >= <min_extent_m> horizontally (a second witness: a bin- or person-sized
+  // cluster never becomes a vehicle). Nothing is created or dropped; only the label of an existing UNKNOWN cluster changes. Unset = upstream.
+  if (const char * e = std::getenv("NERO_RCF_VEHICLE")) {
+    double f = -1.0, ext = 0.0, cov = 0.8, sc = 1.1;
+    const int n = std::sscanf(e, "%lf,%lf,%lf,%lf", &f, &ext, &cov, &sc);
+    if (n >= 3 && f > 0.0 && f <= 1.0) {
+      nero_veh_frac_ = f;
+      nero_veh_min_extent_ = ext;
+      nero_veh_min_cover_ = cov;
+      nero_veh_scale_ = (n >= 4 && sc >= 1.0) ? sc : 1.1;
+      RCLCPP_INFO(
+        get_logger(),
+        "[NERO_RCF_VEHICLE] on: a vehicle box labels a cluster with >= %.2f of its points inside the box x%.2f, covering >= %.2f of its "
+        "width, extent >= %.2f m (or the upstream test)",
+        nero_veh_frac_, nero_veh_scale_, nero_veh_min_cover_, nero_veh_min_extent_);
+    }
+  }
 
   // publisher
   pub_ptr_ = this->create_publisher<ClusterMsgType>("output", rclcpp::QoS{1});
@@ -99,6 +125,8 @@ void RoiClusterFusionNode::fuse_on_single_image(
   }
 
   std::map<std::size_t, RegionOfInterest> m_cluster_roi;
+  std::map<std::size_t, std::vector<Eigen::Vector2d>> nero_cluster_points;  // [nero camveh] NERO_RCF_VEHICLE only
+  std::map<std::size_t, double> nero_cluster_extent;
 
   for (std::size_t i = 0; i < input_cluster_msg.feature_objects.size(); ++i) {
     if (input_cluster_msg.feature_objects.at(i).feature.cluster.data.empty()) {
@@ -148,6 +176,18 @@ void RoiClusterFusionNode::fuse_on_single_image(
       continue;
     }
 
+    if (nero_veh_frac_ > 0.0) {
+      // [nero camveh] the projected points and the horizontal extent of the cluster (its own frame) for NERO_RCF_VEHICLE
+      float bx0 = 1e9f, bx1 = -1e9f, by0 = 1e9f, by1 = -1e9f;
+      for (sensor_msgs::PointCloud2ConstIterator<float> ix(input_cluster_msg.feature_objects.at(i).feature.cluster, "x"),
+           iy(input_cluster_msg.feature_objects.at(i).feature.cluster, "y");
+           ix != ix.end(); ++ix, ++iy) {
+        bx0 = std::min(bx0, *ix); bx1 = std::max(bx1, *ix); by0 = std::min(by0, *iy); by1 = std::max(by1, *iy);
+      }
+      nero_cluster_points[i] = projected_points;
+      nero_cluster_extent[i] = std::max(bx1 - bx0, by1 - by0);
+    }
+
     sensor_msgs::msg::RegionOfInterest roi;
     roi.x_offset = min_x;
     roi.y_offset = min_y;
@@ -163,6 +203,9 @@ void RoiClusterFusionNode::fuse_on_single_image(
     double max_iou = 0.0;
     const bool is_roi_label_known =
       feature_obj.object.classification.front().label != ObjectClassification::UNKNOWN;
+    const bool nero_vehicle_box = nero_veh_frac_ > 0.0 && neroIsVehicleLabel(feature_obj.object.classification.front().label);
+    bool nero_chosen_by_points = false;
+    std::array<double, 4> nero_why{0, 0, 0, 0}, nero_chosen_why{0, 0, 0, 0};
     for (const auto & cluster_map : m_cluster_roi) {
       double iou(0.0);
       bool is_use_non_trust_object_iou_mode = is_far_enough(
@@ -177,12 +220,45 @@ void RoiClusterFusionNode::fuse_on_single_image(
         iou = cal_iou_by_mode(cluster_roi, image_roi, trust_object_iou_mode_);
       }
 
-      const bool passed_inside_cluster_gate =
+      bool passed_inside_cluster_gate =
         only_allow_inside_cluster_ ? is_inside(image_roi, cluster_roi, roi_scale_factor_) : true;
+      // [nero camveh] NERO_RCF_VEHICLE: the vehicle path (see the constructor)
+      bool nero_by_points = false;
+      if (nero_vehicle_box) {
+        const bool upstream_ok = passed_inside_cluster_gate && iou > iou_threshold_;
+        passed_inside_cluster_gate = upstream_ok;
+        const auto pit = nero_cluster_points.find(cluster_map.first);
+        const auto eit = nero_cluster_extent.find(cluster_map.first);
+        if (
+          !upstream_ok && pit != nero_cluster_points.end() && !pit->second.empty() && eit != nero_cluster_extent.end() &&
+          eit->second >= nero_veh_min_extent_ && image_roi.width > 0) {
+          const double ov = std::min<double>(image_roi.x_offset + image_roi.width, cluster_roi.x_offset + cluster_roi.width) -
+                            std::max<double>(image_roi.x_offset, cluster_roi.x_offset);
+          const double cover = std::max(0.0, ov) / image_roi.width;
+          if (cover >= nero_veh_min_cover_) {
+            const double sw = image_roi.width * nero_veh_scale_, sh = image_roi.height * nero_veh_scale_;
+            const double x0 = image_roi.x_offset - (sw - image_roi.width) / 2.0;
+            const double y0 = image_roi.y_offset - (sh - image_roi.height) / 2.0;
+            std::size_t in = 0;
+            for (const auto & pt : pit->second) {
+              if (pt.x() >= x0 && pt.x() <= x0 + sw && pt.y() >= y0 && pt.y() <= y0 + sh) ++in;
+            }
+            const double frac = static_cast<double>(in) / static_cast<double>(pit->second.size());
+            if (frac >= nero_veh_frac_) {
+              passed_inside_cluster_gate = true;
+              nero_by_points = true;
+              iou = std::max(iou, 1e-3);  // ranked by its iou_x among the passing clusters
+              nero_why = {frac, cover, eit->second, static_cast<double>(pit->second.size())};
+            }
+          }
+        }
+      }
       if (max_iou < iou && passed_inside_cluster_gate) {
         index = cluster_map.first;
         max_iou = iou;
         associated = true;
+        nero_chosen_by_points = nero_by_points;
+        nero_chosen_why = nero_why;
       }
     }
 
@@ -196,7 +272,15 @@ void RoiClusterFusionNode::fuse_on_single_image(
         fused_object.existence_probability <= feature_obj.object.existence_probability;
       const bool is_roi_iou_over_threshold =
         (is_roi_label_known && iou_threshold_ < max_iou) ||
-        (!is_roi_label_known && unknown_iou_threshold_ < max_iou);
+        (!is_roi_label_known && unknown_iou_threshold_ < max_iou) || nero_chosen_by_points;
+      if (nero_chosen_by_points && is_roi_existence_prob_higher) {
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 500,
+          "[NERO_RCF_VEHICLE] %.3f label %d score %.2f -> cluster %d by points: %.2f of %.0f inside, covers %.2f, extent %.1f m, iou_x %.2f",
+          rclcpp::Time(input_cluster_msg.header.stamp).seconds(), feature_obj.object.classification.front().label,
+          feature_obj.object.existence_probability, index, nero_chosen_why[0], nero_chosen_why[3], nero_chosen_why[1], nero_chosen_why[2],
+          max_iou);
+      }
 
       if (is_roi_iou_over_threshold && is_roi_existence_prob_higher) {
         fused_object.classification = feature_obj.object.classification;

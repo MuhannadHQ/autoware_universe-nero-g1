@@ -50,6 +50,17 @@ private:
   double fusion_distance_;
   double trust_object_distance_;
   std::string non_trust_object_iou_mode_{"iou_x"};
+  // [nero 2026-12-14 camveh] NERO_RCF_VEHICLE (see the constructor); frac <= 0 = off
+  double nero_veh_frac_{-1.0};
+  double nero_veh_min_extent_{0.0};
+  double nero_veh_min_cover_{0.8};
+  double nero_veh_scale_{1.1};
+  static bool neroIsVehicleLabel(const uint8_t l)
+  {
+    using autoware_perception_msgs::msg::ObjectClassification;
+    return l == ObjectClassification::CAR || l == ObjectClassification::TRUCK || l == ObjectClassification::BUS ||
+           l == ObjectClassification::TRAILER;
+  }
 
   bool is_far_enough(const ClusterObjType & obj, const double distance_threshold);
   bool out_of_scope(const ClusterObjType & obj);

@@ -74,18 +74,25 @@
   </group>
 
   <!-- the boxes allowed to LABEL lidar clusters (roi_cluster_fusion, lidar_rule_detector.launch.xml): pedestrians by default -->
+  <!-- [nero 2026-12-14 camveh] NERO_CAMERA0_LABEL_CLASSES=<CLASS>[,<CLASS>...] (e.g. PEDESTRIAN,CAR,TRUCK,BUS,BICYCLE,MOTORCYCLE): the camera
+       classes allowed to label an UNKNOWN lidar cluster (roi_class_filter keep_classes). Unset = PEDESTRIAN only (the yaml, the car). A camera
+       vehicle label never creates or drops an object: roi_cluster_fusion only relabels an existing UNKNOWN cluster. -->
+  <let name="nero_label_classes" value="$(env NERO_CAMERA0_LABEL_CLASSES PEDESTRIAN)"/>
+  <!-- launch_ros passes the substituted text as ONE list entry; roi_class_filter splits entries on commas -->
   <!-- [nero 2026-11-10 camstack] C++ (autoware_nero_camera0_rect roi_class_filter_node, same parameters / output) with the C++ camera0 node;
        the Python filter with NERO_CAMERA0_NODE=py -->
   <node pkg="autoware_nero_camera0_rect" exec="roi_class_filter_node" name="roi_class_filter" namespace="$(var ns)/camera0" output="screen"
         if="$(eval &quot;'$(var cam0_node)' == 'cpp'&quot;)">
     <param from="$(find-pkg-share autoware_nero_camera0)/config/nero_roi_class_filter.param.yaml"/>
     <remap from="~/input/rois" to="$(var camera0/rois)"/>
+    <param name="keep_classes" value="$(var nero_label_classes)" value-sep=","/>
     <remap from="~/output/rois" to="$(var ns)/camera0/rois_label"/>
   </node>
   <node pkg="autoware_nero_camera0" exec="roi_class_filter" name="roi_class_filter" namespace="$(var ns)/camera0" output="screen"
         if="$(eval &quot;'$(var cam0_node)' == 'py'&quot;)">
     <param from="$(find-pkg-share autoware_nero_camera0)/config/nero_roi_class_filter.param.yaml"/>
     <remap from="~/input/rois" to="$(var camera0/rois)"/>
+    <param name="keep_classes" value="$(var nero_label_classes)" value-sep=","/>
     <remap from="~/output/rois" to="$(var ns)/camera0/rois_label"/>
   </node>
 

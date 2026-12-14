@@ -7,7 +7,10 @@
 #include <rclcpp_components/register_node_macro.hpp>
 #include <tier4_perception_msgs/msg/detected_objects_with_feature.hpp>
 
+#include <algorithm>
 #include <map>
+#include <sstream>
+#include <stdexcept>
 #include <set>
 #include <string>
 #include <vector>
@@ -25,9 +28,19 @@ public:
       {"UNKNOWN", 0}, {"CAR", 1}, {"TRUCK", 2}, {"BUS", 3}, {"TRAILER", 4}, {"MOTORCYCLE", 5}, {"BICYCLE", 6}, {"PEDESTRIAN", 7}};
     const auto keep = declare_parameter<std::vector<std::string>>("keep_classes", std::vector<std::string>{"PEDESTRIAN"});
     std::string ks;
-    for (const auto & k : keep) {
-      keep_.insert(labels.at(k));
-      ks += (ks.empty() ? "" : ", ") + k;
+    // [nero 2026-12-14 camveh] an entry may hold several comma-separated classes (NERO_CAMERA0_LABEL_CLASSES arrives from the launch
+    // as one string entry); spaces are ignored; an unknown class name stops the node with its name.
+    for (const auto & entry : keep) {
+      std::string tok;
+      std::stringstream ss(entry);
+      while (std::getline(ss, tok, ',')) {
+        tok.erase(std::remove_if(tok.begin(), tok.end(), ::isspace), tok.end());
+        if (tok.empty()) continue;
+        const auto it = labels.find(tok);
+        if (it == labels.end()) throw std::invalid_argument("roi_class_filter: unknown class '" + tok + "' in keep_classes");
+        keep_.insert(it->second);
+        ks += (ks.empty() ? "" : ", ") + tok;
+      }
     }
     min_score_ = declare_parameter<double>("min_score", 0.5);
     border_ = declare_parameter<int>("border_px", 4);
