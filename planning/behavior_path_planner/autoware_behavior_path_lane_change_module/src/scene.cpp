@@ -17834,7 +17834,9 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       // robot crossing at 2.7 m/s (kit brake 4.0 m/s2; an attentive driver needed 2.75 m/s2 or more). A rear car slower than <v_slow>
       // with no other target-lane vehicle within <ahead> m in front of it is free to speed up: R79's constant speed does not hold for
       // it, so it is not let out and the RSS judges it (as a car measured speeding up, NERO_LC_REAR_ACCEL). A car with a car ahead of it
-      // (a queue, UQJOIN), a shielded car and a measured holder are let out as before. Unset = the car.
+      // (a queue, UQJOIN), a shielded car and a measured holder are let out as before. Only while the change is not approved (R79 is a
+      // START test): us09 1214-070521 judged it on the approved path too and the change approved 0.3 m out stood 1 s for a U-turner whose
+      // predicted exit lane flipped. Unset = the car.
       static const std::array<double, 2> nero_free = [] {
         std::array<double, 2> p{-1.0, 30.0};
         if (const char * e = std::getenv("NERO_LC_R79_FREE")) {
@@ -17848,7 +17850,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
         }
         return p;
       }();
-      if (nero_free[0] > 0.0 && v_r < nero_free[0]) {
+      if (nero_free[0] > 0.0 && !is_approved && v_r < nero_free[0]) {  // the START test only: an approved change commits as before
         const double yaw_o = tf2::getYaw(o.initial_pose.orientation);
         const auto car_ahead = [&](const std::vector<ExtendedPredictedObject> & objs) {
           for (const auto & b : objs) {
