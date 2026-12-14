@@ -59,6 +59,16 @@ private:
   uint8_t prev_shift_command = autoware_vehicle_msgs::msg::GearCommand::PARK;
 
   bool park_on_goal_;
+
+  // [nero 2026-12-14 SHIFTSTEADY] While not DRIVING the vehicle's gear report was echoed back as the command every
+  // cycle. With the chassis' shifting delay that echo is a closed loop that keeps any gear caught mid-shift going round
+  // for good (car 12-14 14:46:34: a Stop after a Remote reverse, R/N flipping 338 times in 26 s, standing). The report
+  // is now followed only once it has held one value for steady_gear_s_ (NERO_SHIFT_STEADY_S, 0 = the old echo).
+  double steady_gear_s_{0.5};
+  bool have_report_{false};
+  bool report_steady_{true};
+  uint8_t last_report_{0};
+  rclcpp::Time last_report_change_;
 };
 }  // namespace autoware::shift_decider
 

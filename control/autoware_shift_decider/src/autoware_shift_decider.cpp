@@ -17,10 +17,35 @@
 #include <rclcpp/timer.hpp>
 
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 
 namespace autoware::shift_decider
 {
+namespace
+{
+// [nero 2026-12-14 SHIFTSTEADY] NERO_SHIFT_STEADY_S: how long (s) the gear report must hold one value before the
+// command follows it while not DRIVING. Unset = 0.5; 0 = the old echo of every report.
+double neroShiftSteadyS()
+{
+  const char * e = std::getenv("NERO_SHIFT_STEADY_S");
+  if (!e || !*e) {
+    return 0.5;
+  }
+  char * end = nullptr;
+  const double v = std::strtod(e, &end);
+  if (end == e || !(v >= 0.0 && v <= 5.0)) {
+    fprintf(stderr, "[NERO_SHIFT_STEADY_S] bad value '%s': 0.5 s\n", e);
+    return 0.5;
+  }
+  fprintf(
+    stderr, "[NERO_SHIFT_STEADY_S] %.2f s%s\n", v,
+    v > 0.0 ? ": not driving, the gear report is followed once it holds one value this long"
+            : ": off, every gear report echoed (upstream)");
+  return v;
+}
+}  // namespace
 
 ShiftDecider::ShiftDecider(const rclcpp::NodeOptions & node_options)
 : Node("shift_decider", node_options)
@@ -32,6 +57,8 @@ ShiftDecider::ShiftDecider(const rclcpp::NodeOptions & node_options)
   durable_qos.transient_local();
 
   park_on_goal_ = declare_parameter<bool>("park_on_goal");
+  steady_gear_s_ = neroShiftSteadyS();
+  last_report_change_ = now();
 
   pub_shift_cmd_ =
     create_publisher<autoware_vehicle_msgs::msg::GearCommand>("output/gear_cmd", durable_qos);
@@ -46,6 +73,18 @@ void ShiftDecider::onTimer()
   current_gear_ptr_ = sub_current_gear_.take_data();
   if (!autoware_state_ || !control_cmd_ || !current_gear_ptr_) {
     return;
+  }
+  if (!have_report_) {
+    // the first report counts as steady (nothing to compare it with): the node starts on the vehicle's gear
+    have_report_ = true;
+    report_steady_ = true;
+    last_report_ = current_gear_ptr_->report;
+  } else if (current_gear_ptr_->report != last_report_) {
+    last_report_ = current_gear_ptr_->report;
+    last_report_change_ = now();
+    report_steady_ = steady_gear_s_ <= 0.0;
+  } else if (!report_steady_ && (now() - last_report_change_).seconds() >= steady_gear_s_) {
+    report_steady_ = true;
   }
 
   updateCurrentShiftCmd();
@@ -73,8 +112,10 @@ void ShiftDecider::updateCurrentShiftCmd()
        autoware_state_->state == AutowareState::WAITING_FOR_ROUTE) &&
       park_on_goal_) {
       shift_cmd_.command = GearCommand::PARK;
+    } else if (report_steady_) {
+      shift_cmd_.command = current_gear_ptr_->report;  // the vehicle's gear, settled: keep it
     } else {
-      shift_cmd_.command = current_gear_ptr_->report;
+      shift_cmd_.command = prev_shift_command;  // the report is moving (mid-shift): hold, never echo it
     }
   }
   prev_shift_command = shift_cmd_.command;
