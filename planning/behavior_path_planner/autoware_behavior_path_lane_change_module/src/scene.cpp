@@ -1788,8 +1788,53 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             now0 - it0->second.last < std::chrono::milliseconds(500);
         }
         bool follower_exempted = false;
+        // NERO_LC_INCH_FAR_LANE=1 (lcperfect-13, uq03 base 1214-030312 / -030619 / -030004 = the 1212 m stall): a car on the FAR side of the
+        // target lane (body clear of the target lanes and the lanes leading in, its centre beyond the target lanes' centre away from
+        // the robot) with no predicted path into the target lanes at NERO_LC_TRAILING_LIKELY's confidence is listed as target-lane
+        // traffic only through lane_expansion (1.0 m); it cannot pass close to a robot leaning inside its own lane, so it does not cap
+        // the lean. In the base the L-lane cars (lf23 / lf24, 4 m/s, 3.1-3.3 m left of M's centre) kept the hug at 0.18 m (room 1.59)
+        // for the 30 s stand at the waiting stop: NERO_LC_SIGHT view 26.3 m < need 50 m past the follower queued 10 m behind in ego's
+        // lane, with M empty behind for ~15 s and the change ACCEPTED. Own-lane followers and target-lane cars cap as before; the
+        // sight gate and the safety check are not touched. Unset (or NERO_LC_TRAILING_LIKELY unset) = the car.
+        static const bool far_lane_on = [] {
+          const char * e = std::getenv("NERO_LC_INCH_FAR_LANE");
+          const bool on = e != nullptr && std::atoi(e) > 0;
+          if (on) {
+            RCLCPP_INFO(
+              rclcpp::get_logger("lane_change"),
+              "[NERO_LC_INCH_FAR_LANE] on: a car beyond the target lane (body clear of it, no likely path into it) does not cap the lean");
+          }
+          return on;
+        }();
+        static const double far_c = [] {
+          const char * v = std::getenv("NERO_LC_TRAILING_LIKELY");
+          return v != nullptr ? std::atof(v) : -1.0;
+        }();
+        const int far_dir = direction_ == Direction::LEFT ? 1 : -1;
+        const auto far_side = [&](const auto & obj) {
+          if (!far_lane_on || far_c <= 0.0 || !common_data_ptr_->lanes_polygon_ptr) return false;
+          const auto & lp = *common_data_ptr_->lanes_polygon_ptr;
+          if (lp.target.empty() || !boost::geometry::disjoint(obj.initial_polygon, lp.target)) return false;
+          for (const auto & poly : lp.preceding_target) {
+            if (!boost::geometry::disjoint(obj.initial_polygon, poly)) return false;
+          }
+          if (far_dir * lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).distance <= 0.0) return false;
+          for (const auto & pp : obj.predicted_paths) {
+            if (pp.confidence < far_c) continue;
+            autoware_utils::LineString2d ls;
+            ls.reserve(pp.path.size());
+            for (const auto & pt : pp.path) ls.push_back(autoware_utils::from_msg(pt.pose.position).to_2d());
+            if (!boost::geometry::disjoint(ls, lp.target)) return false;
+          }
+          return true;
+        };
+        int far_left_out = 0;
         for (const auto & obj : filtered_objects_.target_lane_trailing) {
           if (std::max(0.0, obj.initial_twist.linear.x) < 0.5) continue;
+          if (far_side(obj)) {
+            ++far_left_out;
+            continue;
+          }
           if (own_follower_exempt && std::any_of(cur_lanes.begin(), cur_lanes.end(), [&](const auto & ll) {
                 return lanelet::utils::isInLanelet(obj.initial_pose, ll);
               })) {
@@ -1801,7 +1846,18 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         }
         for (const auto & obj : filtered_objects_.target_lane_leading.moving) {
           const double s_obj = lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).length;
-          if (s_obj - 0.5 * obj.shape.dimensions.x < s_ego_t + vi.max_longitudinal_offset_m + 5.0) traffic = true;
+          if (s_obj - 0.5 * obj.shape.dimensions.x < s_ego_t + vi.max_longitudinal_offset_m + 5.0) {
+            if (far_side(obj)) {
+              ++far_left_out;
+              continue;
+            }
+            traffic = true;
+          }
+        }
+        if (far_left_out > 0 && nero_lc_debug_every("inch_far_lane", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_INCH_FAR_LANE] %d car(s) beyond the target lane left out of the lean cap (traffic %d)", far_left_out,
+            traffic ? 1 : 0);
         }
         const double cap = std::max(0.0, room - 0.5 * vi.vehicle_width_m - inch_clear);
         if (traffic && cmd > cap) {
