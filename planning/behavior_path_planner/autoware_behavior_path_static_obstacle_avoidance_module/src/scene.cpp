@@ -5393,7 +5393,54 @@ bool StaticObstacleAvoidanceModule::neroInsertSideWait(
   const double v = getEgoSpeed();
   const double d_max = t->longitudinal - planner_data_->parameters.base_link2front - nero_ovl::BESIDE_MARGIN;
   const bool same = data.stop_target_object && to_hex_string(data.stop_target_object->object.object_id) == nero_side_wait_id_;
-  const double line = same && data.to_stop_line < 1e6 ? data.to_stop_line : -1.0;
+  double line = same && data.to_stop_line < 1e6 ? data.to_stop_line : -1.0;
+  // NERO_SOA_SIDE_FIT=<v release m/s>[,<debug>] (mainpass 2026-12-14, row M2, capture #11 16:56:53-16:57:10): the module's stop line
+  // (calcDistanceToStopLine) leaves room for the sharpest shift at the map's lowest speed (max lateral jerk, the shortest prepare). The
+  // side wait for a car pacing alongside held the robot at that line while it crept up to it (21.8 -> 1.4 m in 12 s); when the car
+  // cleared, the robot sped up to 2.4 m/s before the shift was approved, the shift no longer fitted (INSUFFICIENT_LONGITUDINAL_
+  // DISTANCE, its near end 5.3 m), it stood beside the row and the next fast car (7.8 m/s) kept it there -> takeover. Here the side
+  // wait's stop is no nearer the target than where a shift begun at <v release> (prepare at that speed + the nominal-jerk shift at
+  // that speed + the class's front margin + stop_buffer) still fits: the robot waits a little farther back and can move out at a
+  // normal pace once the side is clear. Reached within the same hard constraints as before (neroSideStopDistance clamps a nearer
+  // stop to where those constraints end: never a harder stop). Unset = the car.
+  {
+    static const std::pair<double, int> fit = [] {
+      const char * e = std::getenv("NERO_SOA_SIDE_FIT");
+      double vr = 0.0;
+      int dbg = 1;
+      if (e != nullptr && *e != '\0') std::sscanf(e, "%lf,%d", &vr, &dbg);
+      if (vr > 0.0) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("static_obstacle_avoidance"),
+          "[NERO_SOA_SIDE_FIT] on: the side wait's stop is no nearer its target than a shift begun at %.2f m/s needs", vr);
+      }
+      return std::make_pair(vr, dbg);
+    }();
+    if (fit.first > 0.0) {
+      const auto & p = parameters_;
+      const auto object_type = utils::getHighestProbLabel(t->object.classification);
+      const auto & op = p->object_parameters.at(object_type);
+      const double hard = t->is_parked ? op.lateral_hard_margin_for_parked_vehicle : op.lateral_hard_margin;
+      const double margin = hard * t->distance_factor + op.lateral_soft_margin + 0.5 * planner_data_->parameters.vehicle_width;
+      const double shift =
+        std::abs(helper_->getShiftLength(*t, utils::static_obstacle_avoidance::isOnRight(*t), margin));
+      const double vr = fit.first;
+      const double jerk = p->lateral_min_jerk_map.at(helper_->getConstraintsMapIndex(vr, p->velocity_map));
+      const double d_shift = autoware::motion_utils::calc_longitudinal_dist_from_jerk(shift, jerk, vr);
+      const double need = helper_->getNominalPrepareDistance(vr) + d_shift + helper_->getFrontConstantDistance(*t) + p->stop_buffer;
+      // no nearer than a nominal stop (-1.0 m/s2, 0.5 m/s3) reaches from the robot's speed: never a firmer stop than before
+      const double d_fit = std::max(t->longitudinal - need, helper_->getFeasibleDecelDistance(0.0, false));
+      const double line0 = line;
+      if (d_fit > 0.0 && (line <= 0.0 || d_fit < line)) line = d_fit;
+      if (fit.second >= 1) {
+        RCLCPP_INFO_THROTTLE(
+          getLogger(), *clock_, 1000,
+          "[NERO_SOA_SIDE_FIT] wait before %s: a shift of %.2f m begun at %.2f m/s needs %.1f m (prepare + %.1f m shift + margin) before "
+          "its near end %.1f m -> stop line %.1f m (the module's %.1f m)",
+          nero_side_wait_id_.substr(0, 4).c_str(), shift, vr, need, d_shift, t->longitudinal, line, line0);
+      }
+    }
+  }
   const auto dd = neroSideStopDistance(line, d_max);
   if (!dd) {
     RCLCPP_WARN_THROTTLE(
