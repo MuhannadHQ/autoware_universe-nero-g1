@@ -3470,6 +3470,64 @@ bool nero_uptick_of(const std::string & uid, const double v_now, double & dv, do
 
 namespace
 {
+// NERO_LC_HOLDER_RISE=<dv m/s>,<a m/s2>[,<dt_min s>] (lcperfect-21 2026-12-14, sim stress3 hover r79g3 1214-094129 vs 1214-093833):
+// R79 latched the hovering driver hv (8 <-> 3 m/s) as holding for the robot ('slowed 3.1 m/s, closing 0.06') at 23.7 s; the change
+// was approved at 23.9 s, 0.2 s BEFORE his low (4.33 m/s at 24.1 s), so APPROVE_CHECK's uptick could not see his turn-up. He rose at
+// 1.5 m/s2 from 24.1 s; NERO_LC_REAR_ACCEL's least-squares slope over 1.0 s reads >= 0.8 m/s2 only ~0.7 s after a low (24.9 s): by then
+// the 1.0 s old approved path ramped out, the stock return no longer fitted, the 6-cycle hysteresis ran out at 25.4 s
+// (TooLateToAbort) and the robot crossed 7 m in front of him (kit brake 4.0 m/s2). READY (approved 24.2 s, after the low) aborted at
+// 24.8 s. With this switch a car R79 holds as a holder whose speed is >= <dv> above its lowest of the last 1.0 s, risen at >= <a>
+// m/s2 over >= <dt_min> s (default 0.25), is measured speeding up at once (REAR_ACCEL's flag with that rate: R79 no longer lets it
+// out, the approved-path check judges it speeding up); ~0.35 s after the low at 1.5 m/s2. Only latched holders (a car that slowed for
+// the robot and turns back up); everyone else as before. Unset = the car.
+struct NeroHolderRiseCfg
+{
+  bool on{false};
+  double dv{0.5};
+  double a{0.8};
+  double dt_min{0.25};
+};
+const NeroHolderRiseCfg & nero_holder_rise_cfg()
+{
+  static const NeroHolderRiseCfg c = [] {
+    NeroHolderRiseCfg r;
+    if (const char * e = std::getenv("NERO_LC_HOLDER_RISE")) {
+      double f[3] = {r.dv, r.a, r.dt_min};
+      const int n = std::sscanf(e, "%lf,%lf,%lf", &f[0], &f[1], &f[2]);
+      if (n >= 2 && f[0] > 0.0 && f[1] > 0.0) {
+        r.on = true;
+        r.dv = f[0];
+        r.a = f[1];
+        if (n >= 3 && f[2] > 0.0) r.dt_min = f[2];
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_HOLDER_RISE] on: a car held as holding for the robot that is >= %.2f m/s above its low of the last 1.0 s (>= %.2f "
+          "m/s2 over >= %.2f s) is measured speeding up at once%s",
+          r.dv, r.a, r.dt_min, nero_rear_accel_cfg().on ? "" : " (NERO_LC_REAR_ACCEL is OFF: nothing)");
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+// NERO_LC_ABORT_NOW=1 (lcperfect-21, same run): an approved change judged unsafe while the stock return (1 s on along the change
+// path) no longer fits but NERO_LC_ABORT_SMOOTH's safety return fits now is acted on at once instead of after the unsafe hysteresis
+// (6 cycles): the stock abort is already gone and the safety return only gets further out. Unset = the car.
+bool nero_abort_now_on()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_ABORT_NOW");
+    const bool b = e != nullptr && std::atoi(e) >= 1;
+    if (b) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_ABORT_NOW] on: an unsafe approved change whose stock return no longer fits but whose safety return fits now is acted "
+        "on at once");
+    }
+    return b;
+  }();
+  return on;
+}
 void nero_rear_accel_apply(
   ExtendedPredictedObjects & objs, const lanelet::ConstLanelets & current_lanes, const rclcpp::Logger & logger,
   const std::vector<const ExtendedPredictedObjects *> & free_lists = {}, const bool approved = true,
@@ -3519,6 +3577,29 @@ void nero_rear_accel_apply(
       if (den > 1e-9) {
         a = (n * stv - st * sv) / den;
         rising = a >= c.a_th && a * (t1 - t0) >= c.dv_min;
+      }
+    }
+    if (!rising && nero_holder_rise_cfg().on) {  // NERO_LC_HOLDER_RISE (unset: nothing)
+      const auto ith = nero_r79_hist().find(uid);
+      if (ith != nero_r79_hist().end() && ith->second.held) {
+        double v_lo = v, t_lo = now;
+        for (const auto & s : h.h) {
+          if (now - s[0] <= 1.0 + 1e-6 && s[1] < v_lo) {
+            v_lo = s[1];
+            t_lo = s[0];
+          }
+        }
+        const auto & hr = nero_holder_rise_cfg();
+        const double dv = v - v_lo, dt = now - t_lo;
+        if (dt >= hr.dt_min - 1e-6 && dv >= hr.dv && dv / dt >= hr.a) {
+          rising = true;
+          a = dv / dt;
+          if (nero_lc_debug_every("holder_rise_" + uid, 1000)) {
+            RCLCPP_INFO(
+              logger, "[NERO_LC_HOLDER_RISE] %s (held as holding) turning up: +%.2f m/s in %.2f s from its low %.2f m/s (%.2f m/s2), %.1f m "
+              "behind: measured speeding up now", uid.substr(0, 6).c_str(), dv, dt, v_lo, a, -o.dist_from_ego);
+          }
+        }
       }
     }
     if (rising) {
@@ -15195,6 +15276,26 @@ PathSafetyStatus NormalLaneChange::evaluateApprovedPathWithUnsafeHysteresis(
           : 0,
         lane_change_parameters_->cancel.overhang_tolerance, isEgoOnPreparePhase() ? 1 : 0, isAbleToReturnCurrentLane() ? 1 : 0,
         getEgoVelocity());
+      // lcperfect-21 (log only): the safety return's verdict now and after the rest of the hysteresis (the pnr_now / ABORT_NOW inputs)
+      if (nero_abort_smooth().on && !isEgoOnPreparePhase()) {
+        const double rest_dbg = 0.1 * static_cast<double>(th + 1 - unsafe_hysteresis_count_);
+        double pk0 = -1.0, pk1 = -1.0;
+        const bool f0 = nero_return_fits(0.0, false, &pk0);
+        const bool f1 = nero_return_fits(rest_dbg, false, &pk1);
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_FAIL] unsafe cycle %d: safety return fits now %d (peak %.2f m), after %.1f s more %d (peak %.2f m)",
+          unsafe_hysteresis_count_, f0 ? 1 : 0, pk0, rest_dbg, f1 ? 1 : 0, pk1);
+      }
+    }
+    // NERO_LC_ABORT_NOW (see nero_abort_now_on; unset: nothing)
+    if (
+      nero_abort_now_on() && nero_abort_smooth().on && unsafe_hysteresis_count_ <= th && !isEgoOnPreparePhase() &&
+      !isAbleToReturnCurrentLane() && nero_return_fits(0.0, false)) {
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_ABORT_NOW] unsafe %d/%d: the stock return (1 s on) no longer fits, the safety return fits now: acted on at once",
+        unsafe_hysteresis_count_, th + 1);
+      unsafe_hysteresis_count_ = th + 1;
+      return approved_path_safety_status;
     }
     if (
       nero_abort_smooth().on && nero_abort_smooth().pnr_now == 1 && unsafe_hysteresis_count_ <= th &&
@@ -15663,8 +15764,9 @@ bool NormalLaneChange::nero_smooth_return_possible() const
 
 // the firm return from where the robot will be after the lag (+ extra_lag s more along its current path) keeps the body within
 // ret_tol of the current lanes (NERO_LC_ABORT_SMOOTH)
-bool NormalLaneChange::nero_return_fits(const double extra_lag, const bool log) const
+bool NormalLaneChange::nero_return_fits(const double extra_lag, const bool log, double * peak_out) const
 {
+  if (peak_out) *peak_out = -1.0;
   if (!nero_abort_smooth().on || prev_module_output_.path.points.size() < 2) return false;
   const auto & curr_lanes_poly = common_data_ptr_->lanes_polygon_ptr->current;
   const auto ego = getEgoPose();
@@ -15694,6 +15796,7 @@ bool NormalLaneChange::nero_return_fits(const double extra_lag, const bool log) 
   moved.position.y += std::cos(byaw) * extra;
   const bool ok =
     utils::isEgoWithinOriginalLane(curr_lanes_poly, moved, planner_data_->parameters, tol + nero_abort_smooth().ret_tol);
+  if (peak_out) *peak_out = prof.peak;
   if (log && nero_lc_debug_every("smooth_return", 500)) {
     RCLCPP_INFO(
       logger_,

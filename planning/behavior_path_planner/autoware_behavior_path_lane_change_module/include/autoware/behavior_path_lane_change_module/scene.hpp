@@ -141,7 +141,7 @@ public:
     const ExtendedPredictedObject & o, double len, double & d0, double & L, bool & firm, bool force_firm = false,
     double v_plan = -1.0, double extra_lag = 0.0) const;
   bool nero_smooth_return_possible() const;  // NERO_LC_ABORT_SMOOTH: the smooth return keeps the body inside the current lanes
-  bool nero_return_fits(double extra_lag, bool log) const;  // NERO_LC_ABORT_SMOOTH: the firm return after lag + extra_lag fits
+  bool nero_return_fits(double extra_lag, bool log, double * peak_out = nullptr) const;  // NERO_LC_ABORT_SMOOTH: the firm return after lag + extra_lag fits (peak_out: its peak offset, -1 = not judged)
   // NERO_LC_ABORT_CLOSER (mainlc-6): this cycle's closer (false = none, state cleared); a closer seen within 0.35 s; its firm
   // return clears it from its arrival on and no current-lane car is close behind. Non-virtual.
   bool nero_closer_update(bool unsafe);
