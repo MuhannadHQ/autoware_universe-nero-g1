@@ -303,10 +303,13 @@ double nero_park_past_r() { return nero_park_past().r; }
 // <gap s> and <km/h> are the parking planner's (freespace_planner: the crossing's gap rule and the swing's speed). The
 // spot on the road's own side (from the south) is unchanged. Unset = NERO_BPP_PARK_PAST's stop past the spot in the
 // route's last lane (izpark_1213).
+// 5th field <lead m> (izpark-12 2026-12-14): the lead of P past the spot for the swing alone (NERO_BPP_PARK_PAST's 4th value
+// keeps moving the stop past the spot on the spot's own lane); absent = NERO_BPP_PARK_PAST's lead (as before). freespace_planner
+// reads the same field for P.
 struct NeroParkSwing
 {
   bool on = false;
-  double r = 4.0, end = 1.0, gap = 12.0, kmh = 5.4;
+  double r = 4.0, end = 1.0, gap = 12.0, kmh = 5.4, lead = -1.0;  // lead < 0: NERO_BPP_PARK_PAST's
 };
 const NeroParkSwing & nero_park_swing()
 {
@@ -314,14 +317,16 @@ const NeroParkSwing & nero_park_swing()
     NeroParkSwing q;
     const char * v = std::getenv("NERO_PARK_SWING");
     if (!v || !*v || std::string(v) == "0") return q;
-    double a[4] = {4.0, 1.0, 12.0, 5.4};
-    const int n = std::sscanf(v, "%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3]);
+    double a[5] = {4.0, 1.0, 12.0, 5.4, -1.0};
+    const int n = std::sscanf(v, "%lf,%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3], &a[4]);
     if (n < 1 || a[0] < 2.0 || a[0] > 10.0 || a[1] < 0.0 || a[1] > 5.0) return q;
+    if (n >= 5 && (a[4] < 0.0 || a[4] > 5.0)) return q;
     q.on = true;
     q.r = a[0];
     q.end = a[1];
     q.gap = a[2];
     q.kmh = a[3];
+    q.lead = n >= 5 ? a[4] : -1.0;
     return q;
   }();
   return p;
@@ -367,7 +372,7 @@ std::optional<NeroPullPast> nero_pull_past(
   const double off = std::clamp(pp.straight - (best_u - t), 0.0, pp.side);
   const double cross_df = dx * fy - dy * fx;
   const double lam = std::abs(cross_df) > 1e-3 ? off * (fx * ay - fy * ax) / cross_df : 0.0;
-  const double past = lam + t + pp.lead;
+  const double past = lam + t + (nero_park_swing().lead >= 0.0 ? nero_park_swing().lead : pp.lead);  // NERO_PARK_SWING 5th
   const double s_q = s_i + (reversed ? -past : past);
   if (s_q < 0.3 || s_q > lanelet::geometry::length(cl) - 0.3) return std::nullopt;
   const auto q0 = lanelet::geometry::interpolatedPointAtDistance(cl, s_q);
