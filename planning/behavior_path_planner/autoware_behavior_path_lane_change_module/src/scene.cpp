@@ -4327,6 +4327,16 @@ bool nero_trailing_unlikely(const LanesPolygon & lp, const ExtendedPredictedObje
   return c_in < c;
 }
 
+// NERO_LC_ABORT_RESUME debug >= 2 (see nero_abort_resume): why the status found during an abort is not approvable
+namespace
+{
+std::unordered_map<const void *, std::string> & nero_resume_why()
+{
+  static std::unordered_map<const void *, std::string> m;
+  return m;
+}
+}  // namespace
+
 void NormalLaneChange::updateLaneChangeStatus()
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
@@ -4963,6 +4973,23 @@ void NormalLaneChange::updateLaneChangeStatus()
   }
   status_.is_safe = found_safe_path && !nero_hold_for_passing && !nero_commit_wait && !nero_sight_hold && !nero_young_hold &&
                     !nero_abort_settle && !nero_yield_hold && !nero_busy_clear_hold && c.n >= min_safe_cycles;
+  {
+    static const bool resume_dbg = [] {
+      const char * e = std::getenv("NERO_LC_ABORT_RESUME");
+      int d = 1;
+      double x = 0.0, y = 0.0, z = 0.0;
+      return e != nullptr && std::sscanf(e, "%lf,%lf,%lf,%d", &x, &y, &z, &d) == 4 && d >= 2;
+    }();
+    if (resume_dbg && isAbortState()) {
+      char b[256];
+      std::snprintf(
+        b, sizeof(b), "search valid %d safe %d; holds passing %d commit %d sight %d young %d settle %d yield %d busy %d; safe cycles %d/%d",
+        found_valid_path ? 1 : 0, found_safe_path ? 1 : 0, nero_hold_for_passing ? 1 : 0, nero_commit_wait ? 1 : 0,
+        nero_sight_hold ? 1 : 0, nero_young_hold ? 1 : 0, nero_abort_settle ? 1 : 0, nero_yield_hold ? 1 : 0,
+        nero_busy_clear_hold ? 1 : 0, c.n, min_safe_cycles);
+      nero_resume_why()[this] = b;
+    }
+  }
   // keepright-3: a keep-right change crosses only from the drift held <lean s> at the line, with the rear view gate passing now
   if (status_.is_safe && nero_kr_hold_approval()) {
     status_.is_safe = false;
@@ -15892,6 +15919,15 @@ bool NormalLaneChange::nero_abort_resume()
   const bool inside =
     !curr_lanes_poly.empty() && utils::isEgoWithinOriginalLane(curr_lanes_poly, getEgoPose(), planner_data_->parameters, 0.0);
   const bool go = safe && t_abort >= cfg.min_s && t_safe >= cfg.safe_s && std::abs(off) <= cfg.max_off && inside;
+  if (cfg.debug >= 2 && !safe && now - st.last_log > 0.5) {
+    st.last_log = now;
+    const auto it = nero_resume_why().find(this);
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_ABORT_RESUME] %s not approvable (valid %d safe %d): %s; abort %.1f s, robot %.2f m from its lane's centre, "
+      "footprint %s, v %.2f", direction_ == Direction::LEFT ? "L" : "R", status_.is_valid_path ? 1 : 0, status_.is_safe ? 1 : 0,
+      it != nero_resume_why().end() ? it->second.c_str() : "no search", t_abort, off, inside ? "inside" : "not inside",
+      getEgoVelocity());
+  }
   if (cfg.debug >= 1 && (go || (safe && now - st.last_log > 0.5))) {
     st.last_log = now;
     RCLCPP_INFO(
