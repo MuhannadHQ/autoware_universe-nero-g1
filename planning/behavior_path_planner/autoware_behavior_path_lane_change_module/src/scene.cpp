@@ -9000,6 +9000,63 @@ lane_change::TargetObjects NormalLaneChange::get_target_objects(
   [[maybe_unused]] const lanelet::ConstLanelets & current_lanes) const
 {
   ExtendedPredictedObjects leading_objects = filtered_objects.target_lane_leading.moving;
+  // NERO_LC_LEADING_LIKELY=<c> (lcperfect-14, the 1212 m stall: uq03 base nine2 1214-030312 / cand2 -030619 / cand+PU -030004, uq06
+  // 1214-033138): a MOVING car ahead on the FAR side of the target lane (its body clear of the target lanes and the lanes leading in,
+  // its centre beyond the target lanes' centre away from ego) counts in the change's safety check (approval and the approved path's
+  // re-check) only through a predicted path of confidence >= <c> that enters the target lanes, as NERO_LC_TRAILING_LIKELY does for
+  // the cars behind. It is listed only through lane_expansion (1.0 m): in every base run the change R -> M approved at ~59.5 s was
+  // aborted 0.3-0.5 s later, "approved path unsafe (strict): 878b9f overlap_extended_polygon front 1 rss -17.6 min_lon 12.0 gap ~10"
+  // = lf18 in L, 5.9 m left of the robot (M = +3.1), 17-24 m ahead and pulling away at 9.0 m/s against 5.6, then no gap in M for
+  // 40 s and the 30 s stand. A car that starts into the target lane gets its change path at ~0.77 and its body is in the target
+  // lanes after ~0.5 m sideways; stopped cars, ego's lane and the near side are kept as before. Unset = the car.
+  static const double nero_leading_likely = [] {
+    const char * v = std::getenv("NERO_LC_LEADING_LIKELY");
+    const double c = v != nullptr ? std::atof(v) : -1.0;
+    if (c > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_LEADING_LIKELY] on: a moving car ahead beyond the target lane counts only by a path into it at >= %.2f", c);
+    }
+    return c;
+  }();
+  if (nero_leading_likely > 0.0 && common_data_ptr_->lanes_polygon_ptr && common_data_ptr_->lanes_ptr) {
+    const auto & lp = *common_data_ptr_->lanes_polygon_ptr;
+    const auto & tl = common_data_ptr_->lanes_ptr->target;
+    const int fdir = direction_ == Direction::LEFT ? 1 : -1;
+    if (!lp.target.empty() && !tl.empty()) {
+      ExtendedPredictedObjects kept;
+      kept.reserve(leading_objects.size());
+      std::string out_ids;
+      for (const auto & o : leading_objects) {
+        bool out = boost::geometry::disjoint(o.initial_polygon, lp.target) &&
+                   std::all_of(lp.preceding_target.begin(), lp.preceding_target.end(), [&](const auto & poly) {
+                     return boost::geometry::disjoint(o.initial_polygon, poly);
+                   }) &&
+                   fdir * lanelet::utils::getArcCoordinates(tl, o.initial_pose).distance > 0.0;
+        if (out) {
+          out = std::none_of(o.predicted_paths.begin(), o.predicted_paths.end(), [&](const auto & pp) {
+            if (pp.confidence < nero_leading_likely) return false;
+            autoware_utils::LineString2d ls;
+            ls.reserve(pp.path.size());
+            for (const auto & pt : pp.path) ls.push_back(autoware_utils::from_msg(pt.pose.position).to_2d());
+            return !boost::geometry::disjoint(ls, lp.target);
+          });
+        }
+        if (out) {
+          if (!out_ids.empty()) out_ids += " ";
+          out_ids += autoware_utils::to_hex_string(o.uuid).substr(0, 8);
+        } else {
+          kept.push_back(o);
+        }
+      }
+      if (!out_ids.empty() && nero_lc_debug_every("leading_likely", 1000)) {
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_LEADING_LIKELY] %s: %s ahead beyond the target lane left out of the safety check (no path into it)",
+          direction_ == Direction::LEFT ? "L" : "R", out_ids.c_str());
+      }
+      leading_objects = std::move(kept);
+    }
+  }
   auto insert_leading_objects = [&](const auto & objects) {
     ranges::actions::insert(leading_objects, leading_objects.end(), objects);
   };
