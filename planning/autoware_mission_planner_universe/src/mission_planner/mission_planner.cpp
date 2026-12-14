@@ -154,7 +154,46 @@ void MissionPlanner::on_odometry(const Odometry::ConstSharedPtr msg)
     rclcpp::Time(current_route_->header.stamp) == rclcpp::Time(nero_leg_stamp_)) {
     const auto & p = odometry_->pose.pose.position;
     const double d = std::hypot(nero_leg_goal_->position.x - p.x, nero_leg_goal_->position.y - p.y);
-    if (std::hypot(nero_leg_wp_.position.x - p.x, nero_leg_wp_.position.y - p.y) < 8.0) nero_leg_wp_reached_ = true;
+    // NERO_MISSION_LEG_ON_LANE=1 (lcperfect-21 2026-12-14, sim ls_uturn e72 1214-100910): the waypoint (the first ordinary lane
+    // straight on after the given-up lane) counted as reached within 8 m, i.e. while the robot was still on the last metres of the
+    // given-up lane 2096963; the second leg was then routed from that lane, needed the given-up change again at its end (to_end 0),
+    // the lane change module had no path ('planning trajectory forward length is not enough') and the emergency stop MRM fired
+    // (111.3 -> 111.8 s, -3.3 m/s2). With the switch the waypoint counts only once the robot is on the waypoint's section of the first
+    // leg (or a later one) and on no earlier section. Unset = the car (8 m).
+    static const bool nero_leg_on_lane = [] {
+      const char * e = std::getenv("NERO_MISSION_LEG_ON_LANE");
+      return e != nullptr && std::atoi(e) >= 1;
+    }();
+    if (!nero_leg_wp_reached_ && nero_leg_on_lane && lanelet_map_ptr_) {
+      const auto first_seg = [&](const Pose & q) -> int {
+        for (size_t k = 0; k < current_route_->segments.size(); ++k) {
+          for (const auto & pr : current_route_->segments.at(k).primitives) {
+            if (
+              lanelet_map_ptr_->laneletLayer.exists(pr.id) &&
+              lanelet::utils::isInLanelet(q, lanelet_map_ptr_->laneletLayer.get(pr.id))) {
+              return static_cast<int>(k);
+            }
+          }
+        }
+        return -1;
+      };
+      const int k_wp = first_seg(nero_leg_wp_);
+      const int k_ego = first_seg(odometry_->pose.pose);
+      if (k_wp < 0) {  // the waypoint on no section of the first leg (should not happen): the 8 m test as before
+        nero_leg_wp_reached_ = std::hypot(nero_leg_wp_.position.x - p.x, nero_leg_wp_.position.y - p.y) < 8.0;
+      } else if (k_ego >= k_wp) {
+        nero_leg_wp_reached_ = true;
+        RCLCPP_INFO(
+          get_logger(), "[NERO_MISSION_LEG_ON_LANE] the first leg's waypoint reached: ego on section %d (the waypoint's %d), %.0f m to "
+          "the first leg's goal", k_ego, k_wp, d);
+      } else if (std::hypot(nero_leg_wp_.position.x - p.x, nero_leg_wp_.position.y - p.y) < 8.0) {
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 1000, "[NERO_MISSION_LEG_ON_LANE] within 8 m of the first leg's waypoint but ego is on section %d (the waypoint's %d): "
+          "the second leg waits", k_ego, k_wp);
+      }
+    } else if (std::hypot(nero_leg_wp_.position.x - p.x, nero_leg_wp_.position.y - p.y) < 8.0) {
+      nero_leg_wp_reached_ = true;
+    }
     if (nero_leg_wp_reached_ && d < 150.0 && (now() - nero_leg_last_try_).seconds() > 1.0) {
       nero_leg_last_try_ = now();
       Header header;
