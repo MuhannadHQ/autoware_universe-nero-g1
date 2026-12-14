@@ -22,6 +22,7 @@
 #include "autoware/multi_object_tracker/tracker/nero/nero_stand_hold.hpp"
 #include "autoware/multi_object_tracker/tracker/nero/nero_cam_class.hpp"
 #include "autoware/multi_object_tracker/tracker/nero/nero_person_cam.hpp"
+#include "autoware/multi_object_tracker/tracker/nero/nero_cam_vehicle_pub.hpp"
 #include "autoware/multi_object_tracker/tracker/trackers/static_tracker.hpp"
 #include "autoware/multi_object_tracker/types.hpp"
 
@@ -1166,6 +1167,11 @@ void TrackerProcessor::getTrackedObjects(
       if (neroStandHoldParams().enabled) {
         neroStandHold(tracker, time, tracked_object);  // NERO_MOT_STAND_HOLD (tracker-1): publication only
         if (neroStandHoldParams().cls_enabled) neroClassHold(tracker, time, tracked_object);  // NERO_MOT_CLASS_HOLD (lidar only)
+      }
+      if (nero_cam_vehicle_pub::params().enabled) {  // [nero camveh] NERO_MOT_CAM_VEHICLE_PUB (unset: nothing)
+        nero_cam_vehicle_pub::apply(
+          std::dynamic_pointer_cast<PolygonTracker>(tracker) != nullptr, tracker->nero_cam_box_seen,
+          tracker->nero_cam_move_since, tracker->nero_cam_moved, time, tracked_object);
       }
       if (tracker->neroHasPubUUID()) tracked_object.uuid = tracker->neroPubUUID();  // [nero trkup] REBIRTH
       if (cam) {

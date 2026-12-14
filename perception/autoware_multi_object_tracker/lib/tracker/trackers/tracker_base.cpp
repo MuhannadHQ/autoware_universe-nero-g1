@@ -191,6 +191,12 @@ bool Tracker::updateWithMeasurement(
 
   last_update_with_measurement_time_ = measurement_time;
 
+  // [nero camveh] NERO_MOT_CAM_VEHICLE_PUB: remember a box-shaped vehicle measurement (the camera's hull is a POLYGON); only read with the switch
+  if (object.shape.type != autoware_perception_msgs::msg::Shape::POLYGON && !object.classification.empty()) {
+    const auto nero_l = classes::getHighestProbLabel(object.classification);
+    if (nero_l != classes::Label::UNKNOWN && nero_l != classes::Label::PEDESTRIAN) nero_cam_box_seen = true;
+  }
+
   // Update classification
   if (
     channel_info.trust_classification &&

@@ -252,6 +252,48 @@ PairDecision decidePair(TrackerSnapshot & a, TrackerSnapshot & b, const Decision
       return PairDecision::NoMerge;
     }
   }
+  // [nero camveh] NERO_MOT_VRU_NO_ABSORB_VEHICLE=<area_ratio> (2026-12-14): a pedestrian / bicycle / motorcycle track never
+  // absorbs a CAR / TRUCK / BUS / TRAILER track whose extent is more than <area_ratio> times its own, whatever its shape.
+  // A cluster labelled by camera0 (NERO_SHAPE_CAMERA_HULL) is a POLYGON track with a vehicle label: neither
+  // NERO_MOT_BIKE_NO_ABSORB (vehicle tracker types only) nor NERO_MOT_VRU_NO_ABSORB_UNKNOWN (UNKNOWN only) covers it, and in
+  // the 12-14 18:48 replay the door PEDESTRIAN absorbed the hatchback's camera CAR track at 18:48:57.9. Both tracks stay:
+  // never fewer objects than upstream. Unset = upstream.
+  static const double nero_vru_vehicle_ratio = [] {
+    double v = -1.0;
+    if (const char * e = std::getenv("NERO_MOT_VRU_NO_ABSORB_VEHICLE")) {
+      if (std::sscanf(e, "%lf", &v) == 1 && v > 0.0) {
+        std::fprintf(
+          stderr, "[NERO_MOT_VRU_NO_ABSORB_VEHICLE] on: a ped/bicycle/motorcycle track never absorbs a vehicle-labelled track > %.1fx its area\n", v);
+      } else {
+        v = -1.0;
+      }
+    }
+    return v;
+  }();
+  if (
+    nero_vru_vehicle_ratio > 0.0 &&
+    (loser.label == classes::Label::CAR || loser.label == classes::Label::TRUCK ||
+     loser.label == classes::Label::BUS || loser.label == classes::Label::TRAILER) &&
+    (winner.label == classes::Label::PEDESTRIAN || winner.label == classes::Label::BICYCLE ||
+     winner.label == classes::Label::MOTORCYCLE)) {
+    const double winner_width = winner.width > 0.0 ? winner.width : winner.length;
+    const double area_w = winner.length * winner_width;
+    const double area_l = loser.length * loser.width;
+    if (area_w > 0.0 && area_l > nero_vru_vehicle_ratio * area_w) {
+      static double nero_last_print = -1e9;
+      static int nero_blocked = 0;
+      ++nero_blocked;
+      const double now_s = ctx.time.seconds();
+      if (now_s - nero_last_print >= 1.0 || now_s < nero_last_print) {
+        std::fprintf(
+          stderr, "[NERO_MOT_VRU_NO_ABSORB_VEHICLE] %.2f kept vehicle %.1fx%.1f m beside a road user %.1fx%.1f m (%d since last line)\n",
+          now_s, loser.length, loser.width, winner.length, winner_width, nero_blocked);
+        nero_last_print = now_s;
+        nero_blocked = 0;
+      }
+      return PairDecision::NoMerge;
+    }
+  }
   // [nero trkup] NERO_MOT_REBIRTH: an UNKNOWN track hidden behind its vehicle successor absorbs no other track
   if (winner.tracker->neroHidden()) {
     return PairDecision::NoMerge;

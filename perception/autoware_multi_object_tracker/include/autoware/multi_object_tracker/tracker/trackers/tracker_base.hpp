@@ -213,7 +213,12 @@ public:
   std::weak_ptr<Tracker> nero_successor;  // set on the UNKNOWN track while a live vehicle track continues it
   bool nero_handed_over_to{false};        // the UNKNOWN track's object was published by its successor
   unique_identifier_msgs::msg::UUID nero_own_uuid;  // the object's uuid, taken back if the successor dies
-  int nero_removed_at_count{-1};  // its measurement count when the stock prune last would have absorbed it
+  int nero_removed_at_count{-1};
+  // [nero camveh] NERO_MOT_CAM_VEHICLE_PUB: a box-shaped vehicle measurement (CenterPoint / detection_by_tracker) updated this track;
+  // the camera-only track's moving clock (s, < 0 = not moving) and its latched "has moved"
+  bool nero_cam_box_seen{false};
+  double nero_cam_move_since{-1.0};
+  bool nero_cam_moved{false};  // its measurement count when the stock prune last would have absorbed it
   // the UNKNOWN track hidden behind its handed-over vehicle successor (where the stock prune would absorb it, until
   // it has had kNeroRepublishCount measurements since)
   static constexpr int kNeroRepublishCount = 5;  // the car's confident_count_threshold for UNKNOWN
