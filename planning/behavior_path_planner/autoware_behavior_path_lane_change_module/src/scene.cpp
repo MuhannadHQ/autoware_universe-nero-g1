@@ -9008,7 +9008,8 @@ lane_change::TargetObjects NormalLaneChange::get_target_objects(
   // aborted 0.3-0.5 s later, "approved path unsafe (strict): 878b9f overlap_extended_polygon front 1 rss -17.6 min_lon 12.0 gap ~10"
   // = lf18 in L, 5.9 m left of the robot (M = +3.1), 17-24 m ahead and pulling away at 9.0 m/s against 5.6, then no gap in M for
   // 40 s and the 30 s stand. A car that starts into the target lane gets its change path at ~0.77 and its body is in the target
-  // lanes after ~0.5 m sideways; stopped cars, ego's lane and the near side are kept as before. Unset = the car.
+  // lanes after ~0.5 m sideways; only cars pulling away (>= ego + 1 m/s) are left out; stopped / slower cars, ego's lane and the
+  // near side are kept as before. Unset = the car.
   static const double nero_leading_likely = [] {
     const char * v = std::getenv("NERO_LC_LEADING_LIKELY");
     const double c = v != nullptr ? std::atof(v) : -1.0;
@@ -9028,7 +9029,9 @@ lane_change::TargetObjects NormalLaneChange::get_target_objects(
       kept.reserve(leading_objects.size());
       std::string out_ids;
       for (const auto & o : leading_objects) {
-        bool out = boost::geometry::disjoint(o.initial_polygon, lp.target) &&
+        // only a car pulling away (>= ego + 1 m/s): a slower one ahead that cuts in is closed on and stays in the check
+        bool out = o.initial_twist.linear.x >= std::max(0.0, common_data_ptr_->get_ego_speed()) + 1.0 &&
+                   boost::geometry::disjoint(o.initial_polygon, lp.target) &&
                    std::all_of(lp.preceding_target.begin(), lp.preceding_target.end(), [&](const auto & poly) {
                      return boost::geometry::disjoint(o.initial_polygon, poly);
                    }) &&
