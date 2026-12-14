@@ -3510,6 +3510,74 @@ const NeroHolderRiseCfg & nero_holder_rise_cfg()
   }();
   return c;
 }
+// NERO_LC_HOLDER_SETTLE=<dv m/s>,<t s>[,<max s>[,<all>]] (lcperfect-22 2026-12-14, sim stress3h hover_l36 hv6 1214-104145 / 1214-103849):
+// with NERO_LC_HOLDER_RISE the hovering driver is flagged ~0.35-0.6 s after his low, but an approval made while he was still
+// braking toward that low (R79's holder latch exempts him in APPROVE_CHECK's preview) is then 0.3-0.6 s old: at 0.3 s a return
+// still fitted (abort, 103849), at 0.6 s it did not (104145: HR 24.7 s, approved 24.1 s, TooLateToAbort 25.2 s, crossed 7 m in
+// front of him, his yield brake 4.0 m/s2). With this switch a car R79 holds as a holder whose speed now is >= <dv> below its
+// speed <t> s ago (R79's own samples) holds the approval: wait for its low (at most <max> s per slowing, default 2.0); then the
+// uptick hold (APPROVE_CHECK's 5th field) and HOLDER_RISE judge a turn-up, and a car that holds its low speed is let go as
+// before. Only latched holders within 40 m behind; <all> = 1: every moving car behind within 40 m in the target lane (hover_l37
+// 1214-104710: R79 let go of the latch 0.3 s before an approval made while he was still braking). Only ever holds. Unset = the car.
+struct NeroHolderSettleCfg
+{
+  bool on{false};
+  double dv{0.2};
+  double t{0.4};
+  double max_s{2.0};
+  bool all{false};
+};
+const NeroHolderSettleCfg & nero_holder_settle_cfg()
+{
+  static const NeroHolderSettleCfg c = [] {
+    NeroHolderSettleCfg r;
+    if (const char * e = std::getenv("NERO_LC_HOLDER_SETTLE")) {
+      double f[4] = {r.dv, r.t, r.max_s, 0.0};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3]);
+      if (n >= 2 && f[0] > 0.0 && f[1] >= 0.2) {
+        r.on = true;
+        r.dv = f[0];
+        r.t = f[1];
+        if (n >= 3 && f[2] > 0.0) r.max_s = f[2];
+        r.all = n >= 4 && f[3] >= 1.0;
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_HOLDER_SETTLE] on: %s still slowing (>= %.2f m/s in %.1f s) holds the approval until its low is in (at most %.1f s "
+          "per slowing)",
+          r.all ? "a moving car behind in the target lane" : "a car held as holding for the robot", r.dv, r.t, r.max_s);
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+// true = hold the approval for this latched holder (see nero_holder_settle_cfg); dv = its speed <t> s ago - now, held_for = this
+// slowing's hold so far
+bool nero_holder_settle_holds(
+  const std::string & uid, const std::deque<std::array<double, 3>> & h, const double now, const double v_now, double & dv,
+  double & held_for)
+{
+  dv = held_for = 0.0;
+  const auto & c = nero_holder_settle_cfg();
+  if (!c.on || h.size() < 3) return false;
+  const std::array<double, 3> * ref = nullptr;
+  for (const auto & e : h) {  // the sample nearest to <t> s ago, within 0.15 s of it
+    const double a = now - e[0];
+    if (std::abs(a - c.t) <= 0.15 && (ref == nullptr || std::abs(a - c.t) < std::abs(now - (*ref)[0] - c.t))) ref = &e;
+  }
+  if (ref == nullptr) return false;
+  dv = (*ref)[1] - v_now;
+  static std::unordered_map<std::string, std::array<double, 2>> since;  // this slowing's first / last hold
+  if (since.size() > 200) {
+    for (auto it = since.begin(); it != since.end();) it = (now - it->second[1] > 5.0) ? since.erase(it) : std::next(it);
+  }
+  if (dv < c.dv) return false;
+  auto & s = since[uid];
+  if (now - s[1] > 1.0) s[0] = now;  // a new slowing
+  s[1] = now;
+  held_for = now - s[0];
+  return held_for <= c.max_s;
+}
 // NERO_LC_ABORT_NOW=1 (lcperfect-21, same run): an approved change judged unsafe while the stock return (1 s on along the change
 // path) no longer fits but NERO_LC_ABORT_SMOOTH's safety return fits now is acted on at once instead of after the unsafe hysteresis
 // (6 cycles): the stock abort is already gone and the safety return only gets further out. Unset = the car.
@@ -15129,6 +15197,21 @@ bool NormalLaneChange::nero_approve_preview_refuses(const LaneChangePath & path,
     // a measured holder is exempt, unless it is speeding up again: then it is no holder (NERO_LC_REAR_ACCEL's rule (3), which the
     // approved check applies a moment later; sim stress3 hover 1202-143723: latched 23.82 s, approved 24.52 s, "is no holder:
     // speeding up 1.01 m/s2" 24.82 s, abort from the 0.86 m lean out to 1.07 m)
+    // NERO_LC_HOLDER_SETTLE (unset: nothing): a holder still slowing holds the approval until its low is in
+    if (
+      (held || nero_holder_settle_cfg().all) && !turning_up && obj_front >= -40.0 && it != nero_r79_hist().end()) {
+      double s_dv = 0.0, s_for = 0.0;
+      if (nero_holder_settle_holds(uid, it->second.h, now_s, v_now, s_dv, s_for)) {
+        refuse = true;
+        char bs[220];
+        std::snprintf(
+          bs, sizeof(bs), "%s %.1f m behind at %.2f%s: still slowing %.2f m/s in %.1f s: waiting for its low (%.1f s so far) (settle)",
+          uid.substr(0, 6).c_str(), -obj_front - vi.rear_overhang_m, v_now, held ? " (held as holding)" : "", s_dv,
+          nero_holder_settle_cfg().t, s_for);
+        why = bs;
+        break;
+      }
+    }
     if (held && !turning_up) continue;
     const double span = std::min(1.0, std::max(0.2, age));
     const double rise = std::min((v_pk - v_lo) / span, 2.5);
