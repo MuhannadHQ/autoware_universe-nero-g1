@@ -11908,7 +11908,12 @@ bool NormalLaneChange::nero_queue_eval() const
   bool nero_pu_slot = false;
   if (const auto & pc = nero_queue_pace_cfg(); pc.on() && pc.pu > 0.0 && e.pace.in_zone && cfg.keep_gf > nero_lead_lim) {
     const auto & ps = nero_queue_pace_states()[this];
-    if (!ps.pu_uid.empty() && e.pace.fol.found && e.pace.fol.uid == ps.pu_uid && now - ps.pu_t0 <= 2.0 * pc.pu) {
+    // ... and only once the robot's rear is g_rear past the yielder's front (uq04 1214-031053: PU_SLOT from the yielder's centre
+    // behind the robot's centre, g_r 0.0 at 9.1 s: the queue rule, whose F was the car behind the yielder, approved at 8.2 s and the
+    // approved path's strict check aborted at 9.2 s on the yielder beside the robot's rear)
+    if (
+      !ps.pu_uid.empty() && e.pace.fol.found && e.pace.fol.uid == ps.pu_uid && e.pace.fol.gr >= cfg.g_rear &&
+      now - ps.pu_t0 <= 2.0 * pc.pu) {
       nero_lead_lim = cfg.keep_gf;
       nero_pu_slot = true;
     }
