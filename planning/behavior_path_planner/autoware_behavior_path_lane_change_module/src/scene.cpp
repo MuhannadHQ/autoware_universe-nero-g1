@@ -3262,7 +3262,9 @@ const NeroRearAccelCfg & nero_rear_accel_cfg()
 // brake 4.0 m/s2; an attentive driver needed 2.0-2.75 m/s2). R79's S_crit let it out at its current speed, and the RSS alone passed it
 // too (v2 us10 1214-071951: constant speed again). A target-lane VEHICLE behind the robot moving at <v_min> .. <v_slow> m/s with no other
 // target-lane vehicle within <ahead> m in front of it is free to speed up: while the change is NOT approved (the start test) it is
-// (1) not let out by R79 and (2) predicted speeding up at <a_free> m/s2 (default 1.5) for NERO_LC_REAR_ACCEL's t_acc up to its v_max
+// (1) judged by R79's S_crit test on that speed-up (its place and speed when the robot leaves its lane: pass = let out as before,
+// v4 us11 base 1214-074430: two U-turners 17 m back held a gap the nine took with need 0) and (2) for the RSS (when R79 does not let it
+// out) predicted speeding up at <a_free> m/s2 (default 1.0) for NERO_LC_REAR_ACCEL's t_acc up to its v_max
 // (REAR_ACCEL's own path rewrite), so the RSS judges where it will be. A car with a car ahead of it (a queue, UQJOIN), a standing car
 // (< v_min, default 1.0: parked rows; one starting off is REAR_ACCEL / R79_YIELD's), a shielded car, a measured holder and an approved
 // change (us09 1214-070521: judged on the approved path, the change 0.3 m out stood 1 s) are as before. Needs NERO_LC_REAR_ACCEL on
@@ -3272,7 +3274,7 @@ struct NeroR79FreeCfg
   bool on{false};
   double v_slow{5.0};
   double ahead{30.0};
-  double a_free{1.5};
+  double a_free{1.0};
   double v_min{1.0};
 };
 const NeroR79FreeCfg & nero_r79_free_cfg()
@@ -17916,17 +17918,30 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       }
       // NERO_LC_R79_FREE (definition at nero_r79_free_cfg): before the approval a slow moving vehicle with free road ahead of it is not
       // let out; the RSS judges it on NERO_LC_REAR_ACCEL's speeding-up prediction (update_filtered_objects). Unset = the car.
+      // free_a > 0: the S_crit tests below carry this car speeding up at free_a (to free_cap) from now
+      double free_a = 0.0, free_cap = v_r;
       if (!is_approved && nero_r79_free_cfg().on) {
         double v_free = 0.0;
         if (nero_r79_free_car(o, {&collision_check_objects.leading, &collision_check_objects.trailing}, &v_free)) {
+          free_a = nero_r79_free_cfg().a_free;
+          free_cap = std::max(v_r, std::min(v_r + free_a * nero_rear_accel_cfg().t_acc, nero_rear_accel_cfg().v_max));
           if (nero_lc_debug_every("r79_free", 1000)) {
             RCLCPP_INFO(
-              logger_, "[NERO_LC_R79_FREE] %s behind at %.1f m/s, nothing within %.0f m ahead of it: free to speed up, left to the RSS",
-              nero_cf_hex(o.uuid).substr(0, 6).c_str(), v_free, nero_r79_free_cfg().ahead);
+              logger_, "[NERO_LC_R79_FREE] %s behind at %.1f m/s, nothing within %.0f m ahead of it: S_crit judged on it speeding up "
+              "%.1f m/s2 to %.1f m/s", nero_cf_hex(o.uuid).substr(0, 6).c_str(), v_free, nero_r79_free_cfg().ahead, free_a, free_cap);
           }
-          return false;
+          if (nero_r79[0] <= 0.0) return false;  // no S_crit test: the RSS judges it
         }
       }
+      const auto free_s = [&](const double t) {  // its travel in t s (free_a = 0: constant speed)
+        if (free_a <= 0.0) return v_r * t;
+        const double cap = std::max(free_cap, v_r);  // v_r may carry the measured speed-up correction below
+        const double tc = std::clamp((cap - v_r) / free_a, 0.0, t);
+        return v_r * tc + 0.5 * free_a * tc * tc + cap * std::max(0.0, t - tc);
+      };
+      const auto free_v = [&](const double t) {
+        return free_a <= 0.0 ? v_r : std::min(std::max(free_cap, v_r), v_r + free_a * t);
+      };
       if (nero_r79[0] <= 0.0) return false;  // NERO_LC_R79_YIELD alone: only measured holders leave the check
       const double t_react = nero_r79[1];
       if (nero_yield[0] > 0.0) {  // the speed-up correction of the hold test's history (no new sample)
@@ -17960,8 +17975,8 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
           if (only >= 0 && static_cast<int>(k) != only) continue;  // NERO_LC_GAP_AHEAD: judged per ego predicted path
           const auto & lv = leaves[k];
           if (!lv.found) return false;
-          const double gap = (lv.s - vi.rear_overhang_m) - (obj_front + v_r * lv.t);
-          const double dv = std::max(v_r - lv.v, 0.0);
+          const double gap = (lv.s - vi.rear_overhang_m) - (obj_front + free_s(lv.t));
+          const double dv = std::max(free_v(lv.t) - lv.v, 0.0);
           // NERO_LC_GAP_AHEAD (v10): while CHOOSING a change, 1 s of closing more (the robot launches later than its prediction:
           // lc05cz pass approved from a stand on a knife edge, the car behind closed in, hold + ABORT 5 s); kept with the bare value
           const bool nero_release = nero_approved_pred_fix() && &lane_change_path == &status_.lane_change_path &&
@@ -17984,8 +17999,8 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
           if (i > 0) s_e += autoware_utils::calc_distance2d(path.at(i - 1).pose, path.at(i).pose);
           if (path.at(i).time + 1e-3 < t_lc) continue;
           const double v_e = std::max(0.0, static_cast<double>(path.at(i).velocity));
-          const double gap = (s_e - vi.rear_overhang_m) - (obj_front + v_r * path.at(i).time);
-          const double dv = std::max(v_r - v_e, 0.0);
+          const double gap = (s_e - vi.rear_overhang_m) - (obj_front + free_s(path.at(i).time));
+          const double dv = std::max(free_v(path.at(i).time) - v_e, 0.0);
           const double s_crit = dv * t_react + dv * dv / (2.0 * nero_r79[0]) + v_e * nero_r79[2];
           if (gap < s_crit) return false;
           checked = true;
