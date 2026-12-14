@@ -17828,6 +17828,50 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
         }
         return true;
       }
+      // NERO_LC_R79_FREE=<v_slow m/s>,<ahead m> (lcperfect-18 2026-12-14, UTURNSLOW-1210, scene us_2123447 late1nf, NINE 3 of 3): the
+      // second change after U-turn 2123447 was approved 0.4 s after its request in front of the U-turner aebc0c 11 m behind at a steady
+      // 3.3 m/s, let out of the RSS by S_crit at that speed; leaving its U-turn it then sped up (field 12-10: 3.7 -> 12 m/s) into the
+      // robot crossing at 2.7 m/s (kit brake 4.0 m/s2; an attentive driver needed 2.75 m/s2 or more). A rear car slower than <v_slow>
+      // with no other target-lane vehicle within <ahead> m in front of it is free to speed up: R79's constant speed does not hold for
+      // it, so it is not let out and the RSS judges it (as a car measured speeding up, NERO_LC_REAR_ACCEL). A car with a car ahead of it
+      // (a queue, UQJOIN), a shielded car and a measured holder are let out as before. Unset = the car.
+      static const std::array<double, 2> nero_free = [] {
+        std::array<double, 2> p{-1.0, 30.0};
+        if (const char * e = std::getenv("NERO_LC_R79_FREE")) {
+          std::sscanf(e, "%lf,%lf", &p[0], &p[1]);
+        }
+        if (p[0] > 0.0) {
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_R79_FREE] on: a rear car below %.1f m/s with no target-lane car within %.0f m ahead of it is left to the RSS "
+            "(free to speed up)", p[0], p[1]);
+        }
+        return p;
+      }();
+      if (nero_free[0] > 0.0 && v_r < nero_free[0]) {
+        const double yaw_o = tf2::getYaw(o.initial_pose.orientation);
+        const auto car_ahead = [&](const std::vector<ExtendedPredictedObject> & objs) {
+          for (const auto & b : objs) {
+            if (b.uuid == o.uuid || !utils::path_safety_checker::filter::is_vehicle(b.classification)) continue;
+            const double dx = b.initial_pose.position.x - o.initial_pose.position.x;
+            const double dy = b.initial_pose.position.y - o.initial_pose.position.y;
+            const double lon = dx * std::cos(yaw_o) + dy * std::sin(yaw_o);
+            const double lat = -dx * std::sin(yaw_o) + dy * std::cos(yaw_o);
+            if (lon > 0.0 && lon - 0.5 * (b.shape.dimensions.x + o.shape.dimensions.x) < nero_free[1] && std::abs(lat) < 2.5) {
+              return true;
+            }
+          }
+          return false;
+        };
+        if (!car_ahead(collision_check_objects.leading) && !car_ahead(collision_check_objects.trailing)) {
+          if (nero_lc_debug_every("r79_free", 1000)) {
+            RCLCPP_INFO(
+              logger_, "[NERO_LC_R79_FREE] %s behind at %.1f m/s, nothing within %.0f m ahead of it: free to speed up, left to the RSS",
+              nero_cf_hex(o.uuid).substr(0, 6).c_str(), v_r, nero_free[1]);
+          }
+          return false;
+        }
+      }
       if (nero_r79[0] <= 0.0) return false;  // NERO_LC_R79_YIELD alone: only measured holders leave the check
       const double t_react = nero_r79[1];
       if (nero_yield[0] > 0.0) {  // the speed-up correction of the hold test's history (no new sample)
