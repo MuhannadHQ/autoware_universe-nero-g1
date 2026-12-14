@@ -1702,6 +1702,53 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       bool inch_threat = false;
       const auto & tgt_lanes = common_data_ptr_->lanes_ptr->target;
       const double s_ego_t = lanelet::utils::getArcCoordinates(tgt_lanes, ego_pose).length;
+      // NERO_LC_INCH_FAR_LANE=1 (lcperfect-13, uq03 base 1214-030312 / -030619 / -030004 = the 1212 m stall): a car on the FAR side of the
+      // target lane (body clear of the target lanes and the lanes leading in, its centre beyond the target lanes' centre away from
+      // the robot) with no predicted path into the target lanes at NERO_LC_TRAILING_LIKELY's confidence is listed as target-lane
+      // traffic only through lane_expansion (1.0 m); it cannot pass close to a robot leaning inside its own lane, so it does not cap
+      // the lean. In the base the L-lane cars (lf23 / lf24, 4 m/s, 3.1-3.3 m left of M's centre) kept the hug at 0.18 m (room 1.59)
+      // for the 30 s stand at the waiting stop: NERO_LC_SIGHT view 26.3 m < need 50 m past the follower queued 10 m behind in ego's
+      // lane, with M empty behind for ~15 s and the change ACCEPTED. Own-lane followers and target-lane cars cap as before; the
+      // sight gate and the safety check are not touched. Unset (or NERO_LC_TRAILING_LIKELY unset) = the car.
+      // NERO_LC_INCH_FAR_LANE=2 (lcperfect-14, uq06 1214-033138 64-70 s): such a car does not stop the held lean (NERO_LC_WAIT_STEADY=2,
+      // NERO_LC_SIGHT_PEEK) from being taken or keep it given back either: in uq06 the peek past the own follower r03 (11 m behind in
+      // ego's lane, view 30.7-31.2 m < need 31.4 m) was never taken ("lane centre kept: the lane behind is not seen far enough") while
+      // lf19, in L 5.5-6.1 m left of the robot (M = +3.1), 31-23 m back at 9.5 m/s, sat in the closing rule's window (9.5 x 3 + 5 m);
+      // the robot stayed at 0.00 m with the sight lean's hug at 0.94 m. 1 = the lean cap only (uq06).
+      static const int far_lane_lvl = [] {
+        const char * e = std::getenv("NERO_LC_INCH_FAR_LANE");
+        const int lvl = e != nullptr ? std::atoi(e) : 0;
+        if (lvl > 0) {
+          RCLCPP_INFO(
+            rclcpp::get_logger("lane_change"),
+            "[NERO_LC_INCH_FAR_LANE] %d: a car beyond the target lane (body clear of it, no likely path into it) does not cap the lean%s",
+            lvl, lvl >= 2 ? ", nor stop / give back the held lean as beside or closing" : "");
+        }
+        return lvl;
+      }();
+      const bool far_lane_on = far_lane_lvl > 0;
+      static const double far_c = [] {
+        const char * v = std::getenv("NERO_LC_TRAILING_LIKELY");
+        return v != nullptr ? std::atof(v) : -1.0;
+      }();
+      const int far_dir = direction_ == Direction::LEFT ? 1 : -1;
+      const auto far_side = [&](const auto & obj) {
+        if (!far_lane_on || far_c <= 0.0 || !common_data_ptr_->lanes_polygon_ptr) return false;
+        const auto & lp = *common_data_ptr_->lanes_polygon_ptr;
+        if (lp.target.empty() || !boost::geometry::disjoint(obj.initial_polygon, lp.target)) return false;
+        for (const auto & poly : lp.preceding_target) {
+          if (!boost::geometry::disjoint(obj.initial_polygon, poly)) return false;
+        }
+        if (far_dir * lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).distance <= 0.0) return false;
+        for (const auto & pp : obj.predicted_paths) {
+          if (pp.confidence < far_c) continue;
+          autoware_utils::LineString2d ls;
+          ls.reserve(pp.path.size());
+          for (const auto & pt : pp.path) ls.push_back(autoware_utils::from_msg(pt.pose.position).to_2d());
+          if (!boost::geometry::disjoint(ls, lp.target)) return false;
+        }
+        return true;
+      };
       for (const auto & obj : filtered_objects_.target_lane_trailing) {
         const double v = std::max(0.0, obj.initial_twist.linear.x);
         if (v < 0.5) continue;
@@ -1788,46 +1835,6 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             now0 - it0->second.last < std::chrono::milliseconds(500);
         }
         bool follower_exempted = false;
-        // NERO_LC_INCH_FAR_LANE=1 (lcperfect-13, uq03 base 1214-030312 / -030619 / -030004 = the 1212 m stall): a car on the FAR side of the
-        // target lane (body clear of the target lanes and the lanes leading in, its centre beyond the target lanes' centre away from
-        // the robot) with no predicted path into the target lanes at NERO_LC_TRAILING_LIKELY's confidence is listed as target-lane
-        // traffic only through lane_expansion (1.0 m); it cannot pass close to a robot leaning inside its own lane, so it does not cap
-        // the lean. In the base the L-lane cars (lf23 / lf24, 4 m/s, 3.1-3.3 m left of M's centre) kept the hug at 0.18 m (room 1.59)
-        // for the 30 s stand at the waiting stop: NERO_LC_SIGHT view 26.3 m < need 50 m past the follower queued 10 m behind in ego's
-        // lane, with M empty behind for ~15 s and the change ACCEPTED. Own-lane followers and target-lane cars cap as before; the
-        // sight gate and the safety check are not touched. Unset (or NERO_LC_TRAILING_LIKELY unset) = the car.
-        static const bool far_lane_on = [] {
-          const char * e = std::getenv("NERO_LC_INCH_FAR_LANE");
-          const bool on = e != nullptr && std::atoi(e) > 0;
-          if (on) {
-            RCLCPP_INFO(
-              rclcpp::get_logger("lane_change"),
-              "[NERO_LC_INCH_FAR_LANE] on: a car beyond the target lane (body clear of it, no likely path into it) does not cap the lean");
-          }
-          return on;
-        }();
-        static const double far_c = [] {
-          const char * v = std::getenv("NERO_LC_TRAILING_LIKELY");
-          return v != nullptr ? std::atof(v) : -1.0;
-        }();
-        const int far_dir = direction_ == Direction::LEFT ? 1 : -1;
-        const auto far_side = [&](const auto & obj) {
-          if (!far_lane_on || far_c <= 0.0 || !common_data_ptr_->lanes_polygon_ptr) return false;
-          const auto & lp = *common_data_ptr_->lanes_polygon_ptr;
-          if (lp.target.empty() || !boost::geometry::disjoint(obj.initial_polygon, lp.target)) return false;
-          for (const auto & poly : lp.preceding_target) {
-            if (!boost::geometry::disjoint(obj.initial_polygon, poly)) return false;
-          }
-          if (far_dir * lanelet::utils::getArcCoordinates(tgt_lanes, obj.initial_pose).distance <= 0.0) return false;
-          for (const auto & pp : obj.predicted_paths) {
-            if (pp.confidence < far_c) continue;
-            autoware_utils::LineString2d ls;
-            ls.reserve(pp.path.size());
-            for (const auto & pt : pp.path) ls.push_back(autoware_utils::from_msg(pt.pose.position).to_2d());
-            if (!boost::geometry::disjoint(ls, lp.target)) return false;
-          }
-          return true;
-        };
         int far_left_out = 0;
         for (const auto & obj : filtered_objects_.target_lane_trailing) {
           if (std::max(0.0, obj.initial_twist.linear.x) < 0.5) continue;
@@ -2044,8 +2051,16 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // ahead too: a car up to 8 m ahead of the nose is (or soon is) beside a leaning robot (sim stress alongside 1129-231430: a slow
         // passer 1.5 m ahead of the nose when the lean started, then 1.03 m from the leaning robot)
         const double near_front = s_ego_t + vi.max_longitudinal_offset_m + 8.0;
+        // NERO_LC_INCH_FAR_LANE=2: a car beyond the target lane (far_side) is neither beside nor closing for the held lean
+        std::string far_held_id;
+        const auto far_held = [&](const auto & obj) {
+          if (far_lane_lvl < 2 || !far_side(obj)) return false;
+          if (far_held_id.empty()) far_held_id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
+          return true;
+        };
         const auto check_beside = [&](const auto & objs) {
           for (const auto & obj : objs) {
+            if (far_held(obj)) continue;
             const double so = arc_tgt(obj);
             if (so + 0.5 * obj.shape.dimensions.x > near_rear && so - 0.5 * obj.shape.dimensions.x < near_front) {
               beside_id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
@@ -2073,11 +2088,17 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           }
           const double v_rel = v - std::max(0.0, common_data_ptr_->get_ego_speed());
           if (v_rel < 0.3) continue;  // not closing: yielding or slower
+          if (far_held(obj)) continue;
           const double so = arc_tgt(obj);
           const double gap = s_ego_t - vi.rear_overhang_m - (so + 0.5 * obj.shape.dimensions.x);
           // NERO_LC_BUSY_CLEAR 2nd field: in the busy extension's early part the window is <s> s (nero_busy_window_s)
           if (gap < v * std::max(3.0, nero_busy_window_s(this)) + 5.0) closing_id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
           if (gap < v_rel * 3.0 + 2.0) closing_near = true;
+        }
+        if (!far_held_id.empty() && nero_lc_debug_every("far_held", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_INCH_FAR_LANE] %s held lean: %s beyond the target lane is not beside / closing (lean %s, ego at %.2f m)",
+            direction_ == Direction::LEFT ? "L" : "R", far_held_id.c_str(), hl.taken ? "taken" : "not taken", ego_lat);
         }
         if (hl.taken && closing_near) {
           hl.taken = false;
@@ -2233,14 +2254,30 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           ks.signal = signal;
           ks.last = now_h;
         }
+        // NERO_LC_INCH_FAR_LANE=2: the short-view reason names what else keeps the peek (the reason line put the view first and hid
+        // a beside / closing car or a follower that is not ego's own)
+        std::string why_more;
+        if (far_lane_lvl >= 2) {
+          char wb[220];
+          std::snprintf(
+            wb, sizeof(wb), " [peek %s%s%s%s%s%s%s]", peek_ok ? "ok" : "no",
+            its != nero_sight_state().end() && !its->second.blocker.empty()
+              ? (its->second.blocker_own ? ", own follower " : ", hidden by (not own) ")
+              : "",
+            its != nero_sight_state().end() ? its->second.blocker.c_str() : "", beside_id.empty() ? "" : ", beside ",
+            beside_id.c_str(), closing_id.empty() ? "" : ", closing ", closing_id.c_str());
+          why_more = wb;
+          if (!far_held_id.empty()) why_more += " far lane left out " + far_held_id;
+        }
         if (!hl.taken && nero_lc_debug_every("held_lean_wait", 1000)) {
           RCLCPP_INFO(
-            logger_, "[NERO_LC_WAIT_STEADY] %s lane centre kept: %s", direction_ == Direction::LEFT ? "L" : "R",
+            logger_, "[NERO_LC_WAIT_STEADY] %s lane centre kept: %s%s", direction_ == Direction::LEFT ? "L" : "R",
             kr_block ? (kru_junction ? "the lean + the crossing do not fit before the junction ahead"
                                      : kru_wait ? "KR_UTURN lamp first: the lean waits for the gate" : "the keep-right drift is given back")
                      : view_short ? "the lane behind is not seen far enough"
                        : (!beside_id.empty() ? ("a car beside / in the blind spot: " + beside_id).c_str()
-                                             : ("a car closing behind without a yield: " + closing_id).c_str()));
+                                             : ("a car closing behind without a yield: " + closing_id).c_str()),
+            why_more.c_str());
         }
         cmd = hl.taken ? (hl.peek ? peek_level : signal) : 0.0;
         // NERO_LC_LEAN_ANCHOR: one outward ramp anchored where the lean (or its new level) was taken
