@@ -1244,8 +1244,16 @@ NormalLaneChange::NormalLaneChange(
   stop_watch_.tic("stop_time");
 }
 
+// NERO_LC_R79_FREE: update_lanes' is_approved of this cycle per lane change instance (a file-level map, not a class member: the
+// avoidance-by-lane-change module derives from NormalLaneChange in its own package, so the class layout must not change).
+static std::unordered_map<const void *, bool> & nero_r79_free_approved()
+{
+  static std::unordered_map<const void *, bool> m;
+  return m;
+}
 void NormalLaneChange::update_lanes(const bool is_approved)
 {
+  nero_r79_free_approved()[this] = is_approved;  // NERO_LC_R79_FREE: read by update_filtered_objects, called right after this
   if (is_approved) {
     return;
   }
@@ -3248,6 +3256,72 @@ const NeroRearAccelCfg & nero_rear_accel_cfg()
   }();
   return c;
 }
+// NERO_LC_R79_FREE=<v_slow m/s>,<ahead m>[,<a_free m/s2>[,<v_min m/s>]] (lcperfect-18/19 2026-12-14, UTURNSLOW-1210, scene us_2123447
+// late1nf, NINE 3 of 3): the second change after U-turn 2123447 was approved 0.4 s after its request in front of the U-turner aebc0c 11 m
+// behind at a steady 3.3 m/s; leaving its U-turn it then sped up (field 12-10: 3.7 -> 12 m/s) into the robot crossing at 2.7 m/s (kit
+// brake 4.0 m/s2; an attentive driver needed 2.0-2.75 m/s2). R79's S_crit let it out at its current speed, and the RSS alone passed it
+// too (v2 us10 1214-071951: constant speed again). A target-lane VEHICLE behind the robot moving at <v_min> .. <v_slow> m/s with no other
+// target-lane vehicle within <ahead> m in front of it is free to speed up: while the change is NOT approved (the start test) it is
+// (1) not let out by R79 and (2) predicted speeding up at <a_free> m/s2 (default 1.5) for NERO_LC_REAR_ACCEL's t_acc up to its v_max
+// (REAR_ACCEL's own path rewrite), so the RSS judges where it will be. A car with a car ahead of it (a queue, UQJOIN), a standing car
+// (< v_min, default 1.0: parked rows; one starting off is REAR_ACCEL / R79_YIELD's), a shielded car, a measured holder and an approved
+// change (us09 1214-070521: judged on the approved path, the change 0.3 m out stood 1 s) are as before. Needs NERO_LC_REAR_ACCEL on
+// (the car: 0.8). Unset = the car.
+struct NeroR79FreeCfg
+{
+  bool on{false};
+  double v_slow{5.0};
+  double ahead{30.0};
+  double a_free{1.5};
+  double v_min{1.0};
+};
+const NeroR79FreeCfg & nero_r79_free_cfg()
+{
+  static const NeroR79FreeCfg c = [] {
+    NeroR79FreeCfg r;
+    if (const char * e = std::getenv("NERO_LC_R79_FREE")) {
+      double f[4] = {-1.0, r.ahead, r.a_free, r.v_min};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3]);
+      if (n >= 1 && f[0] > 0.0) {
+        r.on = true;
+        r.v_slow = f[0];
+        if (n >= 2 && f[1] > 0.0) r.ahead = f[1];
+        if (n >= 3 && f[2] > 0.0) r.a_free = f[2];
+        if (n >= 4 && f[3] >= 0.0) r.v_min = f[3];
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_R79_FREE] on: a target-lane vehicle behind at %.1f .. %.1f m/s with no vehicle within %.0f m ahead of it is free to "
+          "speed up: before the approval not let out by R79, predicted speeding up at %.1f m/s2%s",
+          r.v_min, r.v_slow, r.ahead, r.a_free, nero_rear_accel_cfg().on ? "" : " (NERO_LC_REAR_ACCEL is OFF: no prediction)");
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+// NERO_LC_R79_FREE: is <o> (a target-lane vehicle behind) free to speed up? <lists> = the target lane's vehicles to look ahead of it in.
+bool nero_r79_free_car(
+  const ExtendedPredictedObject & o, const std::vector<const ExtendedPredictedObjects *> & lists, double * v_out = nullptr)
+{
+  const auto & c = nero_r79_free_cfg();
+  if (!c.on || !utils::path_safety_checker::filter::is_vehicle(o.classification)) return false;
+  const double v = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
+  if (v_out) *v_out = v;
+  if (v < c.v_min || v >= c.v_slow) return false;
+  const double yaw_o = tf2::getYaw(o.initial_pose.orientation);
+  for (const auto * l : lists) {
+    if (!l) continue;
+    for (const auto & b : *l) {
+      if (b.uuid == o.uuid || !utils::path_safety_checker::filter::is_vehicle(b.classification)) continue;
+      const double dx = b.initial_pose.position.x - o.initial_pose.position.x;
+      const double dy = b.initial_pose.position.y - o.initial_pose.position.y;
+      const double lon = dx * std::cos(yaw_o) + dy * std::sin(yaw_o);
+      const double lat = -dx * std::sin(yaw_o) + dy * std::cos(yaw_o);
+      if (lon > 0.0 && lon - 0.5 * (b.shape.dimensions.x + o.shape.dimensions.x) < c.ahead && std::abs(lat) < 2.5) return false;
+    }
+  }
+  return true;
+}
 struct NeroRearAccelHist
 {
   std::deque<std::array<double, 2>> h;  // steady clock time, measured speed
@@ -3377,7 +3451,8 @@ bool nero_uptick_of(const std::string & uid, const double v_now, double & dv, do
 namespace
 {
 void nero_rear_accel_apply(
-  ExtendedPredictedObjects & objs, const lanelet::ConstLanelets & current_lanes, const rclcpp::Logger & logger)
+  ExtendedPredictedObjects & objs, const lanelet::ConstLanelets & current_lanes, const rclcpp::Logger & logger,
+  const std::vector<const ExtendedPredictedObjects *> & free_lists = {}, const bool approved = true)
 {
   const auto & c = nero_rear_accel_cfg();
   if (!c.on) return;
@@ -3429,8 +3504,11 @@ void nero_rear_accel_apply(
       h.a = a;
       h.flagged_until = now + latch;
     }
-    if (now > h.flagged_until) continue;
-    const double a_use = std::min(std::max(h.a, c.a_th), c.a_max);
+    const bool measured = now <= h.flagged_until;
+    // NERO_LC_R79_FREE (unset / approved: false): a slow moving vehicle with free road ahead is predicted speeding up at a_free
+    const bool free = !measured && !approved && !free_lists.empty() && nero_r79_free_car(o, free_lists);
+    if (!measured && !free) continue;
+    const double a_use = measured ? std::min(std::max(h.a, c.a_th), c.a_max) : nero_r79_free_cfg().a_free;
     const double v_cap = std::max(v, std::min(v + a_use * c.t_acc, c.v_max));
     const double t_cap = (v_cap - v) / a_use;
     const auto s_of = [&](const double t) {
@@ -3469,7 +3547,8 @@ void nero_rear_accel_apply(
         logger,
         "[NERO_LC_REAR_ACCEL] %s %.1f m behind in the target lane at %.2f m/s speeding up %.2f m/s2 (%s): predicted to reach %.1f m/s in "
         "%.1f s",
-        uid.substr(0, 6).c_str(), -o.dist_from_ego, v, h.a, rising ? "measured now" : "held", v_cap, t_cap);
+        uid.substr(0, 6).c_str(), -o.dist_from_ego, v, measured ? h.a : a_use,
+        free ? "assumed: free road ahead (NERO_LC_R79_FREE)" : rising ? "measured now" : "held", v_cap, t_cap);
     }
   }
 }
@@ -3483,7 +3562,14 @@ void NormalLaneChange::update_filtered_objects()
     filtered_objects_.target_lane_leading.moving, filtered_objects_.target_lane_leading.stopped, logger_);
   // NERO_LC_REAR_ACCEL (unset: nothing)
   if (nero_rear_accel_cfg().on && common_data_ptr_ && common_data_ptr_->is_lanes_available()) {
-    nero_rear_accel_apply(filtered_objects_.target_lane_trailing, get_current_lanes(), logger_);
+    std::vector<const ExtendedPredictedObjects *> free_lists;  // NERO_LC_R79_FREE (unset: empty = nothing)
+    if (nero_r79_free_cfg().on) {
+      free_lists = {
+        &filtered_objects_.target_lane_leading.moving, &filtered_objects_.target_lane_leading.stopped,
+        &filtered_objects_.target_lane_trailing};
+    }
+    nero_rear_accel_apply(
+      filtered_objects_.target_lane_trailing, get_current_lanes(), logger_, free_lists, nero_r79_free_approved()[this]);
   }
   nero_uptick_update(filtered_objects_.target_lane_trailing);  // NERO_LC_APPROVE_CHECK 5th field (unset: nothing)
 }
@@ -17828,48 +17914,15 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
         }
         return true;
       }
-      // NERO_LC_R79_FREE=<v_slow m/s>,<ahead m> (lcperfect-18 2026-12-14, UTURNSLOW-1210, scene us_2123447 late1nf, NINE 3 of 3): the
-      // second change after U-turn 2123447 was approved 0.4 s after its request in front of the U-turner aebc0c 11 m behind at a steady
-      // 3.3 m/s, let out of the RSS by S_crit at that speed; leaving its U-turn it then sped up (field 12-10: 3.7 -> 12 m/s) into the
-      // robot crossing at 2.7 m/s (kit brake 4.0 m/s2; an attentive driver needed 2.75 m/s2 or more). A rear car slower than <v_slow>
-      // with no other target-lane vehicle within <ahead> m in front of it is free to speed up: R79's constant speed does not hold for
-      // it, so it is not let out and the RSS judges it (as a car measured speeding up, NERO_LC_REAR_ACCEL). A car with a car ahead of it
-      // (a queue, UQJOIN), a shielded car and a measured holder are let out as before. Only while the change is not approved (R79 is a
-      // START test): us09 1214-070521 judged it on the approved path too and the change approved 0.3 m out stood 1 s for a U-turner whose
-      // predicted exit lane flipped. Unset = the car.
-      static const std::array<double, 2> nero_free = [] {
-        std::array<double, 2> p{-1.0, 30.0};
-        if (const char * e = std::getenv("NERO_LC_R79_FREE")) {
-          std::sscanf(e, "%lf,%lf", &p[0], &p[1]);
-        }
-        if (p[0] > 0.0) {
-          RCLCPP_INFO(
-            rclcpp::get_logger("lane_change"),
-            "[NERO_LC_R79_FREE] on: a rear car below %.1f m/s with no target-lane car within %.0f m ahead of it is left to the RSS "
-            "(free to speed up)", p[0], p[1]);
-        }
-        return p;
-      }();
-      if (nero_free[0] > 0.0 && !is_approved && v_r < nero_free[0]) {  // the START test only: an approved change commits as before
-        const double yaw_o = tf2::getYaw(o.initial_pose.orientation);
-        const auto car_ahead = [&](const std::vector<ExtendedPredictedObject> & objs) {
-          for (const auto & b : objs) {
-            if (b.uuid == o.uuid || !utils::path_safety_checker::filter::is_vehicle(b.classification)) continue;
-            const double dx = b.initial_pose.position.x - o.initial_pose.position.x;
-            const double dy = b.initial_pose.position.y - o.initial_pose.position.y;
-            const double lon = dx * std::cos(yaw_o) + dy * std::sin(yaw_o);
-            const double lat = -dx * std::sin(yaw_o) + dy * std::cos(yaw_o);
-            if (lon > 0.0 && lon - 0.5 * (b.shape.dimensions.x + o.shape.dimensions.x) < nero_free[1] && std::abs(lat) < 2.5) {
-              return true;
-            }
-          }
-          return false;
-        };
-        if (!car_ahead(collision_check_objects.leading) && !car_ahead(collision_check_objects.trailing)) {
+      // NERO_LC_R79_FREE (definition at nero_r79_free_cfg): before the approval a slow moving vehicle with free road ahead of it is not
+      // let out; the RSS judges it on NERO_LC_REAR_ACCEL's speeding-up prediction (update_filtered_objects). Unset = the car.
+      if (!is_approved && nero_r79_free_cfg().on) {
+        double v_free = 0.0;
+        if (nero_r79_free_car(o, {&collision_check_objects.leading, &collision_check_objects.trailing}, &v_free)) {
           if (nero_lc_debug_every("r79_free", 1000)) {
             RCLCPP_INFO(
               logger_, "[NERO_LC_R79_FREE] %s behind at %.1f m/s, nothing within %.0f m ahead of it: free to speed up, left to the RSS",
-              nero_cf_hex(o.uuid).substr(0, 6).c_str(), v_r, nero_free[1]);
+              nero_cf_hex(o.uuid).substr(0, 6).c_str(), v_free, nero_r79_free_cfg().ahead);
           }
           return false;
         }
