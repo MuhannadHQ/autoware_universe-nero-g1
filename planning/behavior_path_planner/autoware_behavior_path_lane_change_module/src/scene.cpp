@@ -15807,6 +15807,104 @@ bool NormalLaneChange::nero_abort_stalled()
   return true;
 }
 
+// NERO_LC_ABORT_RESUME=<safe s>,<min abort s>,<max offset m>[,<debug>] (mainpass 2026-12-14, row M2, capture #15 17:01:28.85): the route's
+// left change was approved 36 m before parked dc640d; 1.7 s later a car first seen 6 m behind at 18.5 m/s cut across the lanes and the
+// change was aborted (right) from 0.18 m out. The abort's return (NERO_LC_ABORT_SMOOTH, 29.3 m / 5.45 s, kept by NERO_BPP_ABORT_KEEP_SOA)
+// then ran to its end although the change was clear again 0.5, 1.7 and 2.7 s later (`[NERO_LC_PATH_CLEAR] L passes`): the robot came
+// back into its lane behind dc640d, squeezed past it at the hard margin, obstacle_slow_down cut 19 -> 8 km/h, takeover 4.4 s after the
+// abort. Here an abort of a NORMAL change ends early (Cancel "NeroAbortResume", the exit NERO_LC_ABORT_ROOM's stalled abort uses: the
+// module is re-created and a new change needs its own approval with every check and hold) once
+//  - the abort has run >= <min abort s> (its cause had time to show itself: a car that keeps coming stays unsafe), and
+//  - the change found during the abort (updateLaneChangeStatus runs in ABORT) has been approvable (status_.is_safe: the safety check,
+//    every NERO hold and NERO_LC_MIN_SAFE_CYCLES) for <safe s> without a break, and
+//  - the robot is within <max offset m> of the current lanes' centre line with its footprint inside them (the path the module leaves
+//    for is the lane the robot is still in: no sideways jump; deeper aborts return as before).
+// Nothing is approved here: the new instance waits for its own approval (the abort's settle is not started: the robot never came back).
+// Unset = the car.
+namespace
+{
+struct NeroAbortResume
+{
+  bool on{false};
+  double safe_s{1.0};
+  double min_s{1.0};
+  double max_off{0.6};
+  int debug{1};
+};
+const NeroAbortResume & nero_abort_resume_cfg()
+{
+  static const NeroAbortResume c = [] {
+    NeroAbortResume r;
+    const char * e = std::getenv("NERO_LC_ABORT_RESUME");
+    if (e == nullptr || *e == '\0' || std::string(e) == "0") return r;
+    double s = r.safe_s, m = r.min_s, o = r.max_off;
+    int d = r.debug;
+    const int k = std::sscanf(e, "%lf,%lf,%lf,%d", &s, &m, &o, &d);
+    if (k < 1) return r;
+    r.on = true;
+    r.safe_s = std::max(0.0, s);
+    r.min_s = std::max(0.0, m);
+    r.max_off = std::max(0.0, o);
+    r.debug = d;
+    RCLCPP_INFO(
+      rclcpp::get_logger("lane_change"),
+      "[NERO_LC_ABORT_RESUME] on: an abort of a route change ends once the change has been approvable for %.1f s (abort >= %.1f s, "
+      "robot within %.2f m of its lane's centre, footprint inside it): a new change, its own approval",
+      r.safe_s, r.min_s, r.max_off);
+    return r;
+  }();
+  return c;
+}
+struct NeroAbortResumeState
+{
+  double abort_since{-1.0};
+  double safe_since{-1.0};
+  double last_log{-1.0e9};
+};
+std::unordered_map<const void *, NeroAbortResumeState> & nero_abort_resume_states()
+{
+  static std::unordered_map<const void *, NeroAbortResumeState> m;
+  return m;
+}
+}  // namespace
+
+bool NormalLaneChange::nero_abort_resume()
+{
+  const auto & cfg = nero_abort_resume_cfg();
+  if (!cfg.on) return false;
+  auto & st = nero_abort_resume_states()[this];
+  if (type_ != LaneChangeModuleType::NORMAL || !isAbortState() || hasFinishedAbort()) {
+    st = NeroAbortResumeState{};
+    return false;
+  }
+  const double now = nero_now_s();
+  if (st.abort_since < 0.0) st.abort_since = now;
+  const bool safe = status_.is_valid_path && status_.is_safe;
+  if (!safe) {
+    st.safe_since = -1.0;
+  } else if (st.safe_since < 0.0) {
+    st.safe_since = now;
+  }
+  const double t_abort = now - st.abort_since;
+  const double t_safe = st.safe_since < 0.0 ? 0.0 : now - st.safe_since;
+  const double off = common_data_ptr_ ? common_data_ptr_->transient_data.current_lanes_ego_arc.distance : 1.0e9;
+  const auto & curr_lanes_poly = common_data_ptr_->lanes_polygon_ptr->current;
+  const bool inside =
+    !curr_lanes_poly.empty() && utils::isEgoWithinOriginalLane(curr_lanes_poly, getEgoPose(), planner_data_->parameters, 0.0);
+  const bool go = safe && t_abort >= cfg.min_s && t_safe >= cfg.safe_s && std::abs(off) <= cfg.max_off && inside;
+  if (cfg.debug >= 1 && (go || (safe && now - st.last_log > 0.5))) {
+    st.last_log = now;
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_ABORT_RESUME] %s: the change approvable for %.1f s (need %.1f), abort %.1f s (need %.1f), robot %.2f m from its "
+      "lane's centre (<= %.2f), footprint %s the current lanes, v %.2f%s",
+      direction_ == Direction::LEFT ? "L" : "R", t_safe, cfg.safe_s, t_abort, cfg.min_s, off, cfg.max_off,
+      inside ? "inside" : "not inside", getEgoVelocity(), go ? ": the abort ends here (cancel), a new change is planned" : ": the abort goes on");
+  }
+  if (!go) return false;
+  st = NeroAbortResumeState{};
+  return true;
+}
+
 bool NormalLaneChange::isRequiredStop(const bool is_trailing_object)
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);

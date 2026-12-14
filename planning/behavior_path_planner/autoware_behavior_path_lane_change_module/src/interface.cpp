@@ -613,6 +613,10 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
     if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get()); nlc != nullptr && nlc->nero_abort_stalled()) {
       return {LaneChangeStates::Cancel, "NeroAbortStalled"};
     }
+    // NERO_LC_ABORT_RESUME (mainpass, 12-14 #15): the change is approvable again while the robot is still in its lane -> a new change
+    if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get()); nlc != nullptr && nlc->nero_abort_resume()) {
+      return {LaneChangeStates::Cancel, "NeroAbortResume"};
+    }
     return {LaneChangeStates::Abort, "Aborting"};
   }
 

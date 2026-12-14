@@ -114,6 +114,9 @@ public:
   // abort not finished, footprint inside the current lanes) -> cancel. Both empty / false when the switch is unset (non-virtual).
   std::optional<std::string> nero_abort_room_refuse(bool decide = true);  // decide false: record positions only (every cycle)
   bool nero_abort_stalled();
+  // NERO_LC_ABORT_RESUME=<safe s>,<min abort s>,<max offset m>[,<debug>] (mainpass, 12-14 #15): true when an abort of a NORMAL change
+  // should end before its return is done because the change is approvable again (-> cancel, a new change). False when unset (non-virtual).
+  bool nero_abort_resume();
   // NERO_LC_CANCEL_CLEAR (abortsoa v12c): true = refuse a prepare-phase cancel whose line squeezes a standing current-lane car
   bool nero_cancel_squeeze_refuse();
   // NERO_LC_ABORT_CLEAR=<gap m>[,<mode>] (abortsoa): at the approval, the path an abort would return to (the previous module's output)
