@@ -3519,6 +3519,10 @@ const NeroHolderRiseCfg & nero_holder_rise_cfg()
 // uptick hold (APPROVE_CHECK's 5th field) and HOLDER_RISE judge a turn-up, and a car that holds its low speed is let go as
 // before. Only latched holders within 40 m behind; <all> = 1: every moving car behind within 40 m in the target lane (hover_l37
 // 1214-104710: R79 let go of the latch 0.3 s before an approval made while he was still braking). Only ever holds. Unset = the car.
+// 5th field <gap s> (lcperfect-23, r79g7 waver3 1214-121221 / waver6 1214-121504): only a car within max(10 m, <gap s> x its
+// speed) behind is held (0 = within 40 m, as before). The hover holds were 8.0-10.9 m behind at 4.6-5.3 m/s (1.5-2.4 s); the
+// stress3 wavering drivers were held 23-24 m behind at 6.6-6.8 m/s (3.4-3.6 s), which READY let in front at once (20.8 / 21.1 s,
+// the driver never braked) and v7 held 3.5 / 16.3 s longer (the driver turned up before the approval: HOLDER_RISE + the RSS).
 struct NeroHolderSettleCfg
 {
   bool on{false};
@@ -3526,25 +3530,33 @@ struct NeroHolderSettleCfg
   double t{0.4};
   double max_s{2.0};
   bool all{false};
+  double gap_s{0.0};
 };
 const NeroHolderSettleCfg & nero_holder_settle_cfg()
 {
   static const NeroHolderSettleCfg c = [] {
     NeroHolderSettleCfg r;
     if (const char * e = std::getenv("NERO_LC_HOLDER_SETTLE")) {
-      double f[4] = {r.dv, r.t, r.max_s, 0.0};
-      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3]);
+      double f[5] = {r.dv, r.t, r.max_s, 0.0, 0.0};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3], &f[4]);
       if (n >= 2 && f[0] > 0.0 && f[1] >= 0.2) {
         r.on = true;
         r.dv = f[0];
         r.t = f[1];
         if (n >= 3 && f[2] > 0.0) r.max_s = f[2];
         r.all = n >= 4 && f[3] >= 1.0;
+        if (n >= 5 && f[4] > 0.0) r.gap_s = f[4];
+        char rg[80];
+        if (r.gap_s > 0.0) {
+          std::snprintf(rg, sizeof(rg), "within max(10 m, %.1f s x its speed) behind", r.gap_s);
+        } else {
+          std::snprintf(rg, sizeof(rg), "within 40 m behind");
+        }
         RCLCPP_INFO(
           rclcpp::get_logger("lane_change"),
-          "[NERO_LC_HOLDER_SETTLE] on: %s still slowing (>= %.2f m/s in %.1f s) holds the approval until its low is in (at most %.1f s "
-          "per slowing)",
-          r.all ? "a moving car behind in the target lane" : "a car held as holding for the robot", r.dv, r.t, r.max_s);
+          "[NERO_LC_HOLDER_SETTLE] on: %s %s still slowing (>= %.2f m/s in %.1f s) holds the approval until its low is in (at most "
+          "%.1f s per slowing)",
+          r.all ? "a moving car in the target lane" : "a car held as holding for the robot", rg, r.dv, r.t, r.max_s);
       }
     }
     return r;
@@ -15199,7 +15211,9 @@ bool NormalLaneChange::nero_approve_preview_refuses(const LaneChangePath & path,
     // speeding up 1.01 m/s2" 24.82 s, abort from the 0.86 m lean out to 1.07 m)
     // NERO_LC_HOLDER_SETTLE (unset: nothing): a holder still slowing holds the approval until its low is in
     if (
-      (held || nero_holder_settle_cfg().all) && !turning_up && obj_front >= -40.0 && it != nero_r79_hist().end()) {
+      (held || nero_holder_settle_cfg().all) && !turning_up && obj_front >= -40.0 && it != nero_r79_hist().end() &&
+      (nero_holder_settle_cfg().gap_s <= 0.0 ||
+       -obj_front - vi.rear_overhang_m <= std::max(10.0, nero_holder_settle_cfg().gap_s * v_now))) {
       double s_dv = 0.0, s_for = 0.0;
       if (nero_holder_settle_holds(uid, it->second.h, now_s, v_now, s_dv, s_for)) {
         refuse = true;
