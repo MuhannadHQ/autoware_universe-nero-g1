@@ -52,6 +52,7 @@
 #include <cstring>
 #include <iomanip>  // NERO_MISSION_DEADEND_START
 #include <limits>
+#include <unordered_set>  // NERO_MISSION_LOOP_GUARD
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -1526,6 +1527,102 @@ bool nero_plan_to_parking_goal(
     logger, "[NERO_MISSION_PARK_APPROACH] the spot is reached from lanelet %ld (route %.1f m)", path->back().id(), best_m);
   return true;
 }
+// NERO_MISSION_LOOP_GUARD=1 (repair routeloop 2026-12-15, TRIAGE captures-1214pm G3; found by nerostation/routefar's offline route
+// probe): upstream RouteHandler::createMapSegments -> getMainLanelets builds the route's main lanelet chain by walking back from the
+// last route lanelet's sequence, one getPreviousLaneletSequence() step at a time, until a sequence comes back empty (a start lanelet,
+// or no right / left neighbour with route lanelets behind it). Each step depends only on the sequence's FRONT lanelet. When the route
+// lanelets form a ring through the neighbour jumps (seen on e81 with the room-priced search, p429: start (72916.6, 41659.1) -> goal
+// (74303.4, 42181.6), and p456), a front comes back and the walk never ends: one executor thread at 100 % CPU, main_lanelets growing,
+// no route answer until a restart. This walks the same chain with public RouteHandler calls (the start lanelets = all neighbours of
+// the first route lanelet, as setRouteLanelets; getLaneletSequenceUpTo(l) = getLaneletSequence(l, max, 0, route lanes) without l)
+// and stops at the first repeated front. It must run after setRouteLanelets. Returns the repeated front, or InvalId (no loop: the
+// walk ends and createMapSegments returns the same segments as without this check). *chain = the main lanelets it walked.
+// getLaneletSequenceUpTo(l, max, route lanes) of upstream, with the one case where upstream never returns: every route predecessor
+// of the current lanelet is already in the sequence (a ring behind l that does not hold l itself), so nothing is added and its loop
+// repeats with the same lanelet and length. Returns false in that case (*seq = what it had), true otherwise (*seq = upstream's).
+bool nero_up_to(
+  const autoware::route_handler::RouteHandler & route_handler, const lanelet::ConstLanelet & lanelet,
+  const lanelet::ConstLanelets & goal_lanelets, lanelet::ConstLanelets * seq)
+{
+  seq->clear();
+  if (!route_handler.isRouteLanelet(lanelet)) return true;
+  const auto in = [](const lanelet::ConstLanelets & v, const lanelet::Id id) {
+    return std::any_of(v.begin(), v.end(), [id](const auto & x) { return x.id() == id; });
+  };
+  lanelet::ConstLanelet current = lanelet;
+  lanelet::ConstLanelets previous;
+  while (true) {
+    if (!route_handler.getPreviousLaneletsWithinRoute(current, &previous)) break;
+    if (std::none_of(previous.begin(), previous.end(), [&lanelet](const auto & p) { return p.id() != lanelet.id(); })) {
+      break;  // upstream's checkForLoop (route lanelets): every predecessor is the lanelet itself
+    }
+    bool added = false;
+    for (const auto & p : previous) {
+      if (p.id() == lanelet.id() || in(*seq, p.id()) || in(goal_lanelets, p.id())) continue;
+      seq->push_back(p);
+      current = p;
+      added = true;
+      break;
+    }
+    if (!added) {
+      std::reverse(seq->begin(), seq->end());
+      return false;
+    }
+  }
+  std::reverse(seq->begin(), seq->end());
+  return true;
+}
+
+// The walk of upstream getMainLanelets (see above), with its steps through nero_up_to. Returns the lanelet where upstream would
+// never return (a repeated front lanelet of the walk, or the lanelet whose backward sequence spins), or InvalId (upstream ends and
+// createMapSegments gives the same segments). *chain = the main lanelets walked.
+lanelet::Id nero_main_walk_loops(
+  const autoware::route_handler::RouteHandler & route_handler, const lanelet::ConstLanelets & route_lanelets,
+  lanelet::ConstLanelets * chain)
+{
+  chain->clear();
+  if (route_lanelets.empty()) return lanelet::InvalId;
+  const auto routing_graph = route_handler.getRoutingGraphPtr();
+  const auto starts = lanelet::utils::query::getAllNeighbors(routing_graph, route_lanelets.front());
+  const auto goals = lanelet::utils::query::getAllNeighbors(routing_graph, route_lanelets.back());
+  const auto is_start = [&starts](const lanelet::ConstLanelet & l) {
+    return std::any_of(starts.begin(), starts.end(), [&l](const auto & s) { return s.id() == l.id(); });
+  };
+  // getLaneletSequence(back): upstream's backward part + back; its forward part is empty (back is one of the goal lanelets)
+  lanelet::ConstLanelets seq;
+  if (!route_handler.isRouteLanelet(route_lanelets.back())) return lanelet::InvalId;
+  if (!nero_up_to(route_handler, route_lanelets.back(), goals, &seq)) return route_lanelets.back().id();
+  seq.push_back(route_lanelets.back());
+  std::unordered_set<lanelet::Id> fronts;
+  while (!seq.empty()) {
+    if (!fronts.insert(seq.front().id()).second) return seq.front().id();
+    chain->insert(chain->begin(), seq.begin(), seq.end());
+    const auto front = seq.front();
+    seq.clear();
+    if (is_start(front)) break;
+    bool found = false;
+    for (const auto & right : lanelet::utils::query::getAllNeighborsRight(routing_graph, front)) {
+      if (!nero_up_to(route_handler, right, goals, &seq)) return right.id();
+      if (!seq.empty()) { found = true; break; }
+    }
+    if (found) continue;
+    for (const auto & left : lanelet::utils::query::getAllNeighborsLeft(routing_graph, front)) {
+      if (!nero_up_to(route_handler, left, goals, &seq)) return left.id();
+      if (!seq.empty()) break;
+    }
+  }
+  return lanelet::InvalId;
+}
+
+int nero_loop_guard_level()  // 0 = off (the car), 1 = on, 2 = on + compare the walk with createMapSegments (test)
+{
+  static const int level = [] {
+    const char * e = std::getenv("NERO_MISSION_LOOP_GUARD");
+    return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+  }();
+  return level;
+}
+bool nero_loop_guard_enabled() { return nero_loop_guard_level() > 0; }
 }  // namespace
 
 PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
@@ -1676,7 +1773,37 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
     }
   }
   route_handler_.setRouteLanelets(all_route_lanelets);
+  lanelet::ConstLanelets nero_chain;  // NERO_MISSION_LOOP_GUARD
+  if (nero_loop_guard_enabled()) {  // NERO_MISSION_LOOP_GUARD: see nero_main_walk_loops()
+    static bool said_on = false;
+    if (!said_on) {
+      said_on = true;
+      RCLCPP_INFO(
+        logger,
+        "[NERO_MISSION_LOOP_GUARD] on: a route whose map-segment walk would never end (a ring of route lanes) is refused "
+        "at once instead of hanging the planner");
+    }
+    const auto repeated = nero_main_walk_loops(route_handler_, all_route_lanelets, &nero_chain);
+    if (repeated != lanelet::InvalId) {
+      RCLCPP_WARN(
+        logger,
+        "Loop detected within route! [NERO_MISSION_LOOP_GUARD] the map-segment walk would never end at lane %ld "
+        "(%zu main lanelets walked; route %zu lanelets, %ld -> %ld): refused instead of hanging",
+        repeated, nero_chain.size(), all_route_lanelets.size(), all_route_lanelets.front().id(),
+        all_route_lanelets.back().id());
+      return route_msg;
+    }
+  }
   route_sections = route_handler_.createMapSegments(all_route_lanelets);
+  if (nero_loop_guard_level() >= 2) {  // test: the guard's walk must equal upstream's main lanelets, segment for segment
+    bool same = nero_chain.size() == route_sections.size();
+    for (size_t k = 0; same && k < nero_chain.size(); ++k) {
+      same = nero_chain[k].id() == route_sections[k].preferred_primitive.id;
+    }
+    RCLCPP_INFO(
+      logger, "[NERO_MISSION_LOOP_GUARD] check: walk %zu lanelets, createMapSegments %zu sections: %s", nero_chain.size(),
+      route_sections.size(), same ? "SAME" : "DIFFERENT");
+  }
   // NERO_KEEP_RIGHT_EARLY_FB=1 (lcturn 2026-11-29, QUEUE LCSTAND-1129): the fallback below adds an inner lanelet only to the
   // segment whose PREFERRED lane is its right-lane partner, i.e. one level deep. Two changes moved back (2097466 -> 67 -> 68 to
   // 2097460 -> 61 -> 62) leave the junction section as [2097465] + 2097464 (the middle lane's piece, partner of the preferred
