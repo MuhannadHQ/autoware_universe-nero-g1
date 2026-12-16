@@ -333,6 +333,22 @@ double nero_search_hold_s()
   }();
   return s;
 }
+// NERO_FREESPACE_KEEP_PLAN=<s> (izpark-13, Ahmed 12-16: "keep the plan, keep checking"): something on the remaining path
+// stops the robot at once as upstream does, but the plan is KEPT and checked again every cycle: clear again = it goes on
+// with it; still blocked after <s> s standing = a search for another way from where it stands, the kept plan staying until
+// one is found, again every <s> s, never giving up. Upstream drops the plan at the first blocked cycle (reset()) and plans
+// anew only once stopped (car 12-14 18:55 N, 12-15 14:33 N, 12-15 15:08 S, 12-16 12:38 N: one blocked frame - a dust
+// puff, a stray point - threw the swing away). Unset / 0 = upstream.
+double nero_keep_plan_s()
+{
+  static const double s = [] {
+    const char * v = std::getenv("NERO_FREESPACE_KEEP_PLAN");
+    if (!v || !*v) return 0.0;
+    const double x = std::atof(v);
+    return (x > 0.0 && x <= 30.0) ? x : 0.0;
+  }();
+  return s;
+}
 // NERO_FREESPACE_SEARCH_HOLD_TEST=<n> (research only, izpark-11): the first <n> searches are forced to fail after waiting
 // time_limit (a failing HA* search on the car), with or without the hold, so it can be tested in the planning sim. Never
 // on the car.
@@ -930,6 +946,13 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
       this, get_clock(), period_ns, std::bind(&FreespacePlannerNode::onTimer, this));
   }
   // NERO_FREESPACE_SEARCH_HOLD: the stop trajectory goes on out while a search blocks the timer above
+  if (nero_keep_plan_s() > 0.0) {
+    RCLCPP_INFO(
+      get_logger(),
+      "[NERO_FREESPACE_KEEP_PLAN] on: something on the path stops the robot and the plan is kept; clear again = on with it; "
+      "blocked %.1f s = a search from where it stands, the plan kept until one is found",
+      nero_keep_plan_s());
+  }
   if (nero_search_hold_s() > 0.0) {
     nero_hold_cbg_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     nero_hold_timer_ = rclcpp::create_timer(
@@ -1759,6 +1782,11 @@ void FreespacePlannerNode::onTimer()
     return;
   }
 
+  // NERO_FREESPACE_KEEP_PLAN: blocked = stop, plan kept (published here); otherwise the upstream flow below
+  if (nero_keep_plan_s() > 0.0 && neroKeepPlan()) {
+    return;
+  }
+
   // Must stop before replanning any new trajectory
   const bool is_reset_required = !reset_in_progress_ && isPlanRequired();
   if (is_reset_required) {
@@ -2420,6 +2448,82 @@ void FreespacePlannerNode::neroHoldTick()
   trajectory_pub_->publish(hold);
   nero_hold_last_ns_ = now;
   ++nero_hold_count_;
+}
+
+bool FreespacePlannerNode::neroKeepPlan()
+{
+  if (
+    reset_in_progress_ || is_completed_ || trajectory_.points.size() <= 1 || partial_trajectory_.points.empty() ||
+    !node_param_.replan_when_obstacle_found || (nero_predicted_hold_moving() && nero_holding_)) {
+    nero_blocked_since_ = -1.0;
+    return false;
+  }
+  const double now = get_clock()->now().seconds();
+  if (!checkCurrentTrajectoryCollision()) {
+    if (nero_blocked_since_ >= 0.0) {
+      RCLCPP_INFO(
+        get_logger(), "[NERO_FREESPACE_KEEP_PLAN] the path is clear again after %.1f s: going on with the plan",
+        now - nero_blocked_since_);
+      nero_blocked_since_ = -1.0;
+    }
+    return false;
+  }
+  // blocked: the same stop upstream sends, at once; the plan stays
+  const auto stop_trajectory = utils::create_stop_trajectory(partial_trajectory_);
+  trajectory_pub_->publish(stop_trajectory);
+  debug_pose_array_pub_->publish(utils::trajectory_to_pose_array(trajectory_));
+  debug_partial_pose_array_pub_->publish(utils::trajectory_to_pose_array(stop_trajectory));
+  is_new_parking_cycle_ = false;
+  if (nero_blocked_since_ < 0.0) {
+    nero_blocked_since_ = now;
+    nero_keep_tries_ = 0;
+    nero_keep_try_t_ = -1e9;
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_KEEP_PLAN] something on the path: stopping; the plan is kept and checked every cycle");
+  }
+  const bool stopped = utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps);
+  if (!stopped || now - nero_blocked_since_ < nero_keep_plan_s() || now - nero_keep_try_t_ < nero_keep_plan_s()) {
+    return true;
+  }
+  // still blocked, standing: look for another way from here; the kept plan stays until one is found
+  nero_keep_try_t_ = now;
+  ++nero_keep_tries_;
+  const auto k_traj = trajectory_;
+  const auto k_partial = partial_trajectory_;
+  const auto k_rev = reversing_indices_;
+  const auto k_prev = prev_target_index_;
+  const auto k_target = target_index_;
+  const bool k_one = nero_one_move_plan_;
+  const bool k_swing = nero_swing_plan_;
+  const int k_lead_end = nero_lead_end_;
+  const bool k_lead_back = nero_lead_back_;
+  const size_t k_swing_end = nero_swing_fwd_end_;
+  neroPlanWithHold();
+  if (trajectory_.points.size() > 1) {
+    partial_trajectory_ =
+      utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_KEEP_PLAN] blocked %.1f s: another way from here found (try %d): taking it",
+      now - nero_blocked_since_, nero_keep_tries_);
+    nero_blocked_since_ = -1.0;
+    return true;
+  }
+  trajectory_ = k_traj;
+  partial_trajectory_ = k_partial;
+  reversing_indices_ = k_rev;
+  prev_target_index_ = k_prev;
+  target_index_ = k_target;
+  nero_one_move_plan_ = k_one;
+  nero_swing_plan_ = k_swing;
+  nero_lead_end_ = k_lead_end;
+  nero_lead_back_ = k_lead_back;
+  nero_swing_fwd_end_ = k_swing_end;
+  is_completed_ = false;
+  RCLCPP_INFO(
+    get_logger(),
+    "[NERO_FREESPACE_KEEP_PLAN] blocked %.1f s: no other way from here yet (try %d): the plan is kept, again in %.1f s",
+    now - nero_blocked_since_, nero_keep_tries_, nero_keep_plan_s());
+  return true;
 }
 
 void FreespacePlannerNode::planTrajectory()

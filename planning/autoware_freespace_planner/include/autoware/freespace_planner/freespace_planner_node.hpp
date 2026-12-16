@@ -146,6 +146,11 @@ private:
   int nero_search_forced_ = 0;                   // research: NERO_FREESPACE_SEARCH_HOLD_TEST forced failures so far
   void neroHoldTick();
   void neroPlanWithHold();
+  // NERO_FREESPACE_KEEP_PLAN (izpark-13): blocked = stop with the plan kept; standing <s> = search for another way
+  bool neroKeepPlan();
+  double nero_blocked_since_ = -1.0;  // when the kept plan's path got blocked (-1 = clear)
+  double nero_keep_try_t_ = -1e9;     // when it last searched for another way
+  int nero_keep_tries_ = 0;
 
   // NERO_FREESPACE_PREDICTED_HOLD_S (nero, 2026-10-24): created only with the switch set
   rclcpp::Subscription<autoware_perception_msgs::msg::PredictedObjects>::SharedPtr nero_objects_sub_;
