@@ -150,6 +150,11 @@ public:
   bool nero_closer_past_terminal() const;  // mainlc-10: a closer near the change's terminal needing >= a_end (9th field)
   // NERO_LC_GIVEUP (scene.cpp): true while a held route change near the lane end is given up (ego carries on, re-route asked)
   bool nero_lc_giveup();
+  // NERO_LC_PERSIST (lc-persist 2026-12-15): no give-up, the new route is asked for once the last start is passed. Non-virtual.
+  void nero_lc_persist();
+  // NERO_LC_LEAN_BOTH: the side room to the cars beside; where a change taken back ends. Non-virtual.
+  double nero_lean_side_cap(double room, double side, double horizon, std::string & id) const;
+  double nero_abort_lean_offset(const std::vector<autoware_internal_planning_msgs::msg::PathPointWithLaneId> & base) const;
   // lcturn 2026-11-29 C1 (src/nero_c1.cpp). Non-virtual: no layout change.
   // NERO_LC_SIGHT_BESIDE=1: NERO_LC_SIGHT's lanes cut to the target lanelets that begin at or behind ego (+ the lanes leading in).
   void nero_c1_sight_lanes(lanelet::ConstLanelets & tl) const;
@@ -158,6 +163,7 @@ public:
   // the give-up gate: 0 = the car, 1 = such a change still fits: no give-up, 2 = it no longer fits: the give-up at any speed.
   void nero_c1_update() const;
   bool nero_c1_slow_cap(double & v_w, double & d_slow, double & b, double & b_max) const;
+  bool nero_persist_speed(double & to_last, double & v_floor, double & decel) const;  // NERO_LC_PERSIST (interface.cpp)
   bool nero_busy_lamp_off() const;  // NERO_LC_BUSY_CLEAR (lclate): no lamp while the early change waits for an avoidance shift ahead
   int nero_c1_giveup_gate() const;
   // NERO_LC_COMMIT_ROUTE=<walk>[,<recheck>] (lcearly 2026-11-24, scene.cpp): NERO_LC_COMMIT_ZONE decided from where ego's own

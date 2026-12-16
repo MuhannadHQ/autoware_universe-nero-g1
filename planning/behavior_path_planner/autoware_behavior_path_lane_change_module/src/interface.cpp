@@ -315,7 +315,23 @@ BehaviorModuleOutput LaneChangeInterface::planWaitingApproval()
     const char * e = std::getenv("NERO_LC_GAP_AHEAD_KEEP");
     return e != nullptr && std::atoi(e) > 0;
   }();
-  if (!(nero_ga_keep && nlc_wait != nullptr && nlc_wait->nero_gap_picked()))
+  // NERO_LC_PERSIST: rolling on through the last start at >= the floor instead of NERO_LC_WAIT_*'s crawl to a stop there
+  double np_last = 0.0, np_floor = 0.0, np_b = 0.0;
+  const bool nero_persist_roll = nlc_wait != nullptr && nlc_wait->nero_persist_speed(np_last, np_floor, np_b);
+  if (nero_persist_roll && out.path.points.size() >= 2) {
+    const double v0 = std::max(0.0, module_type_->getEgoVelocity());
+    const size_t ego_idx =
+      autoware::motion_utils::findNearestIndex(out.path.points, module_type_->getEgoPose().position);
+    double s_acc = 0.0;
+    for (size_t i = ego_idx; i < out.path.points.size(); ++i) {
+      if (i > ego_idx) s_acc += autoware_utils::calc_distance2d(out.path.points.at(i - 1), out.path.points.at(i));
+      const double plan = std::sqrt(np_floor * np_floor + 2.0 * np_b * std::max(0.0, np_last - s_acc));
+      const double lim = std::max(plan, std::sqrt(std::max(0.0, v0 * v0 - 2.0 * 1.0 * s_acc)));
+      auto & pv = out.path.points.at(i).point.longitudinal_velocity_mps;
+      pv = std::min(pv, static_cast<float>(lim));
+    }
+  }
+  if (!nero_persist_roll && !(nero_ga_keep && nlc_wait != nullptr && nlc_wait->nero_gap_picked()))
   nero_cap_waiting_velocity(
     out.path, module_type_->getStopPose(), module_type_->getDirection(),
     // NERO_LC_MULTI_ROLL: also the change that continues a double change made from the waiting place (the second of two
@@ -330,7 +346,7 @@ BehaviorModuleOutput LaneChangeInterface::planWaitingApproval()
   // NormalLaneChange::nero_roll_arrival_cap): the path from ego to the stop is capped at that average speed, never below
   // 1.0 m/s (then the robot crawls up and waits), never above the crawl / the path, ramped down at 0.8 m/s2
   static const bool nero_multi_roll = nero_env("NERO_LC_MULTI_ROLL", 0.0) > 0.0;
-  if (nlc_wait != nullptr && nero_multi_roll && module_type_->getStopPose() && out.path.points.size() >= 2) {
+  if (!nero_persist_roll && nlc_wait != nullptr && nero_multi_roll && module_type_->getStopPose() && out.path.points.size() >= 2) {
     const auto & ego_pos = module_type_->getEgoPosition();
     const double d_stop = autoware::motion_utils::calcSignedArcLength(
       out.path.points, ego_pos, module_type_->getStopPose()->pose.position);
