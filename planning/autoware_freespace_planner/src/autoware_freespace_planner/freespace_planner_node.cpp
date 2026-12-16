@@ -2468,8 +2468,11 @@ bool FreespacePlannerNode::neroKeepPlan()
     }
     return false;
   }
-  // blocked: the same stop upstream sends, at once; the plan stays
-  const auto stop_trajectory = utils::create_stop_trajectory(partial_trajectory_);
+  // blocked: the same stop upstream sends, at once; the plan stays. Stamped now: partial_trajectory_ keeps the stamp of
+  // the last clear cycle, and the scenario selector drops a parking trajectory older than th_max_message_delay (1 s) ->
+  // standing blocked > 1 s was an emergency stop (izpark-14, run 1217-005417 ghost_s: MRM x2)
+  auto stop_trajectory = utils::create_stop_trajectory(partial_trajectory_);
+  stop_trajectory.header.stamp = get_clock()->now();
   trajectory_pub_->publish(stop_trajectory);
   debug_pose_array_pub_->publish(utils::trajectory_to_pose_array(trajectory_));
   debug_partial_pose_array_pub_->publish(utils::trajectory_to_pose_array(stop_trajectory));
