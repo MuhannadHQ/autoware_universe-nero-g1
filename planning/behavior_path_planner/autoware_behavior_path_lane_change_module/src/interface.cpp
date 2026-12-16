@@ -514,7 +514,10 @@ bool LaneChangeInterface::canTransitSuccessState()
   // 1.4 m toward the target lane by static avoidance it read "finished" (RTC: "cannot transit from WAITING_FOR_EXECUTION to
   // SUCCEEDED"), the wait was reset and a second lamp-first request followed 3 s later (a blinking lamp). Unset: false, stock.
   const auto * nlc_kru_wait = dynamic_cast<const NormalLaneChange *>(module_type_.get());
-  const bool nero_kru_wait = isWaitingApproval() && nlc_kru_wait != nullptr && nlc_kru_wait->nero_kru_waiting();
+  // NERO_LC_REG_HOLD: the same for any waiting change kept through a junction (no valid path there either)
+  const bool nero_kru_wait =
+    isWaitingApproval() && nlc_kru_wait != nullptr &&
+    (nlc_kru_wait->nero_kru_waiting() || (nlc_kru_wait->nero_reg_hold() && nlc_kru_wait->is_near_regulatory_element()));
 
   if (!nero_kru_wait && module_type_->hasFinishedLaneChange()) {
     if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get())) {
@@ -597,6 +600,11 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
   if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get()); nlc != nullptr) {
     nlc->nero_abort_room_refuse(false);
   }
+  // NERO_LC_REG_HOLD: also an approved change and one being taken back (the waiting one that follows stands near a junction too)
+  if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get()); nlc != nullptr) {
+    nlc->nero_reg_hold_note(isWaitingApproval());
+  }
+
   if (module_type_->isAbortState()) {
     if (module_type_->hasFinishedAbort()) {
       return {LaneChangeStates::Cancel, "Aborted"};
@@ -634,7 +642,8 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
       // ku4: also while a keep-right change under the junction test still has its lean out (nero_kr_cancel_ready below gives it
       // back by its ramp first and cancels then: no drop of a held lean at once). Unset: false, the stock cancel.
       const auto * nlc_kru = dynamic_cast<const NormalLaneChange *>(module_type_.get());
-      if (nlc_kru == nullptr || !nlc_kru->nero_kr_reg_cancel_waits()) {
+      // NERO_LC_REG_HOLD: every waiting route change stands through the junction with its lamp and lean
+      if (nlc_kru == nullptr || !(nlc_kru->nero_kr_reg_cancel_waits() || nlc_kru->nero_reg_hold())) {
         return {LaneChangeStates::Cancel, "CloseToRegElement"};
       }
     }
@@ -698,6 +707,9 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
         nlc != nullptr && nlc->nero_cancel_squeeze_refuse()) {
       return {LaneChangeStates::Warning, "NeroCancelClear"};
     }
+    if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get()); nlc != nullptr) {
+      nlc->nero_lean_stay();  // NERO_LC_LEAN_STAY: the cancelled change's lean is carried on
+    }
     return {LaneChangeStates::Cancel, "SafeToCancel"};
   }
 
@@ -731,6 +743,11 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
   if (auto * nlc = dynamic_cast<NormalLaneChange *>(module_type_.get());
       nlc != nullptr && nlc->nero_abort_room_refuse()) {
     return {LaneChangeStates::Warning, "NeroAbortRoom"};
+  }
+
+  // NERO_LC_LEAN_STAY: the robot has not left its lean yet, so there is nothing to return from: it waits on at once
+  if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get()); nlc != nullptr && nlc->nero_lean_stay()) {
+    return {LaneChangeStates::Cancel, "NeroLeanStay"};
   }
 
   const auto found_abort_path = module_type_->calcAbortPath();

@@ -4667,6 +4667,10 @@ void NormalLaneChange::updateLaneChangeStatus()
   if (status_.is_safe && nero_kr_hold_approval()) {
     status_.is_safe = false;
   }
+  // NERO_LC_REG_HOLD: the change was not cancelled near the junction, so its crossing is held there (stock: no change is requested here)
+  if (status_.is_safe && nero_reg_hold() && is_near_regulatory_element()) {
+    status_.is_safe = false;
+  }
   // NERO_LC_APPROVE_CHECK=<mode> (lc2check 2026-12-01, QUEUE LC2CHECK-1201; sim S5 1201-103035 65.26 / 66.05 s): the change was approved
   // on the candidate check (`[NERO_LC_SHIFTER] L ACCEPT`, 4d6006 26 m behind at 8.0 m/s let out of the RSS by NERO_LC_R79's S_crit) and the
   // approved path's own check called it unsafe 0.8 s later (`approved path unsafe (abort rss ...): 4d6006 ... rss 6.9 min_lon 8.2 gap
@@ -6240,6 +6244,50 @@ double NormalLaneChange::nero_abort_lean_offset(
   return sgn * std::clamp(level, 0.0, d0);
 }
 
+// NERO_LC_LEAN_STAY=<max distance to the lean m>,<max outward speed m/s> (lcmust 2026-12-16; drive 12-16 12:27:20, 13:48:52, 14:16:04): a
+// change approved from the held lean was unsafe again before the robot had left the lean, and "returned" 2.7-3.2 s from 1.08 m to 1.08 m: no
+// gap was looked for meanwhile. While the robot is at the lean the return would end at (a car beside already counted), hardly moves outward
+// and its body is inside its own lanes, the change goes back to waiting at once and the lean is carried on (NERO_LC_LEAN_CARRY). Unset = the car.
+bool NormalLaneChange::nero_lean_stay() const
+{
+  static const std::array<double, 2> prm = [] {
+    std::array<double, 2> q{-1.0, 0.25};
+    if (const char * e = std::getenv("NERO_LC_LEAN_STAY")) std::sscanf(e, "%lf,%lf", &q[0], &q[1]);
+    if (q[0] > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_LEAN_STAY] on: an unsafe change waits on at once while the robot is within %.2f m of its lean (outward < %.2f m/s)", q[0], q[1]);
+    }
+    return q;
+  }();
+  if (
+    prm[0] <= 0.0 || !nero_lean_both().ret || type_ != LaneChangeModuleType::NORMAL ||
+    (direction_ != Direction::LEFT && direction_ != Direction::RIGHT) || prev_module_output_.path.points.size() < 2) {
+    return false;
+  }
+  const auto base = utils::resamplePathWithSpline(prev_module_output_.path, 0.5);
+  const auto & pts = base.points;
+  if (pts.size() < 3) return false;
+  const auto ego = getEgoPose();
+  const size_t seg = autoware::motion_utils::findNearestSegmentIndex(pts, ego.position);
+  const size_t a = seg + 1 < pts.size() ? seg : seg - 1;
+  const auto & p = pts.at(a).point.pose.position;
+  const auto & q = pts.at(a + 1).point.pose.position;
+  const double sgn = direction_ == Direction::LEFT ? 1.0 : -1.0;
+  const double d0 = sgn * autoware::motion_utils::calcLateralOffset(pts, ego.position, seg);
+  const double lean = sgn * nero_abort_lean_offset(pts);
+  const double v_out =
+    sgn * getEgoVelocity() * std::sin(autoware_utils::normalize_radian(tf2::getYaw(ego.orientation) - std::atan2(q.y - p.y, q.x - p.x)));
+  if (!std::isfinite(d0) || lean < 0.05 || d0 - lean > prm[0] || v_out > prm[1]) return false;
+  const auto & poly = common_data_ptr_->lanes_polygon_ptr->current;
+  if (poly.empty() || !utils::isEgoWithinOriginalLane(poly, ego, planner_data_->parameters, 0.0)) return false;
+  nero_lean_held_last(direction_ == Direction::LEFT ? 0 : 1) = std::chrono::steady_clock::now();
+  RCLCPP_INFO(
+    logger_, "[NERO_LC_LEAN_STAY] %s change unsafe while the robot is still at its lean (%.2f m, lean %.2f m, outward %.2f m/s): it waits on at once",
+    direction_ == Direction::LEFT ? "L" : "R", d0, lean, v_out);
+  return true;
+}
+
 // NERO_LC_PERSIST: a held route change that ends ego's lanes. Finds the way straight on once per lane and route, and asks the mission
 // planner for it only once the change can no longer be started.
 void NormalLaneChange::nero_lc_persist()
@@ -6511,7 +6559,7 @@ bool NormalLaneChange::isLaneChangeRequired()
   // candidate path before the next regulatory element). Rule (a) and the time between two changes still refuse the request.
   const bool nero_kru_first = nero_kru_lamp_first();
 
-  if (!nero_kru_first && is_near_regulatory_element()) {
+  if (!nero_kru_first && is_near_regulatory_element() && !nero_reg_hold_request()) {
     RCLCPP_DEBUG(logger_, "Ego is close to regulatory element, don't run LC module");
     nero_req_log("no: near regulatory element");
     return false;
@@ -8237,6 +8285,81 @@ bool NormalLaneChange::nero_kr_reg_cancel_waits() const
   const auto & ks = nero_kr::state(this);
   const bool lean_active = std::chrono::steady_clock::now() - ks.last < std::chrono::milliseconds(300);
   return ks.kr && lean_active && (ks.taken || ks.ego_lat >= 0.1);
+}
+
+// NERO_LC_REG_HOLD=1 (lcmust 2026-12-16, Ahmed: "i want to remove the optionality in lane changes they all should switch like the have to
+// ones"; drive 12:28 and sim 1216-162400 at 48.6 s): stock refuses and cancels a waiting change from the prepare length (3 s x 5.56 m/s =
+// 16.7 m) before a junction to its end, so the lamp went off and the lean back to the lane centre at every junction (0.55 -> 0 -> 0.89 m
+// in 10 s). With the switch a route change that already waits stands through the junction: lamp on, lean held; the crossing is held there
+// as before. It is also requested with the junction ahead in the window after a U-turn (NERO_LC_KR_UTURN). Both directions. Only through
+// a junction the robot drives straight on: where its own lane turns, the lamp belongs to the turn (the stock cancel). Needs
+// NERO_LC_LEAN_BOTH (the side room limits the lean). Unset = the car.
+bool NormalLaneChange::nero_reg_hold() const
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_REG_HOLD");
+    const bool q = e != nullptr && std::atoi(e) > 0;
+    if (q) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_REG_HOLD] on: a waiting route change keeps its lamp and lean through a junction, the crossing waits for its end");
+    }
+    return q;
+  }();
+  if (
+    !on || !nero_lean_both().on || type_ != LaneChangeModuleType::NORMAL ||
+    (direction_ != Direction::LEFT && direction_ != Direction::RIGHT) || nero_kr_instance()) {
+    return false;
+  }
+  if (!common_data_ptr_ || !common_data_ptr_->is_data_available() || !common_data_ptr_->is_lanes_available()) return false;
+  // the junction lanelet the robot is on, or the first one that starts within the prepare length
+  const auto & lanes = common_data_ptr_->lanes_ptr->current;
+  const auto & ego_pose = common_data_ptr_->get_ego_pose();
+  lanelet::ConstLanelet ego_lane;
+  if (!lanelet::utils::query::getClosestLanelet(lanes, ego_pose, &ego_lane)) return false;
+  double ahead = 0.0;
+  bool passed = false;
+  for (const auto & llt : lanes) {
+    if (llt == ego_lane) {
+      passed = true;
+      ahead = -lanelet::utils::getArcCoordinates({llt}, ego_pose).length;
+    }
+    if (!passed) continue;
+    if (ahead > common_data_ptr_->transient_data.max_prepare_length) break;
+    if (llt.hasAttribute("turn_direction")) return llt.attribute("turn_direction").value() == std::string("straight");
+    ahead += lanelet::utils::getLaneletLength2d(llt);
+  }
+  return true;
+}
+
+namespace
+{
+std::array<std::chrono::steady_clock::time_point, 2> & nero_reg_hold_seen()
+{
+  static std::array<std::chrono::steady_clock::time_point, 2> seen{};
+  return seen;
+}
+}  // namespace
+
+void NormalLaneChange::nero_reg_hold_note(const bool waiting) const
+{
+  if (!nero_reg_hold()) return;
+  nero_reg_hold_seen().at(direction_ == Direction::LEFT ? 0 : 1) = std::chrono::steady_clock::now();
+  if (waiting && is_near_regulatory_element() && nero_lc_debug_every("reg_hold", 1000)) {
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_REG_HOLD] %s change stands through the junction: lamp on, lean held, the crossing waits for its end",
+      direction_ == Direction::LEFT ? "L" : "R");
+  }
+}
+
+bool NormalLaneChange::nero_reg_hold_request() const
+{
+  if (!nero_reg_hold()) return false;
+  const auto & seen = nero_reg_hold_seen().at(direction_ == Direction::LEFT ? 0 : 1);
+  if (seen.time_since_epoch().count() != 0 && std::chrono::steady_clock::now() - seen < std::chrono::seconds(1)) return true;
+  if (!nero_kr::kru_param().on) return false;
+  const auto & stamp = common_data_ptr_->self_odometry_ptr->header.stamp;
+  return nero_kr::kru_open(static_cast<double>(stamp.sec) + 1e-9 * static_cast<double>(stamp.nanosec));
 }
 
 bool NormalLaneChange::is_near_regulatory_element() const

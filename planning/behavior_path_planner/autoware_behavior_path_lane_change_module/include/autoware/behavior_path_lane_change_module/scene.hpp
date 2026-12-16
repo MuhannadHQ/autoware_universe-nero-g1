@@ -253,6 +253,14 @@ public:
   bool nero_kr_fit_on() const;
   nero_kr::Fit nero_kr_fit(double margin_s, bool as_new) const;
   bool nero_kr_reg_cancel_waits() const;
+  // NERO_LC_REG_HOLD (lcmust 2026-12-16): a waiting route change keeps its lamp and lean through a junction / crosswalk / traffic light
+  // (the crossing waits for its end). nero_reg_hold: it acts for this change; nero_reg_hold_note: the change stands (every cycle, any state);
+  // nero_reg_hold_request: a re-created instance, or one right after a U-turn, may be requested with the junction ahead. Non-virtual.
+  bool nero_reg_hold() const;
+  void nero_reg_hold_note(bool waiting) const;
+  bool nero_reg_hold_request() const;
+  // NERO_LC_LEAN_STAY (lcmust): an approved change found unsafe while the robot is still at its lean: nothing to return from. Non-virtual.
+  bool nero_lean_stay() const;
 
   // NERO_LC_QUEUE (mainlane-19, LCQUEUE step 1, option A; scene.cpp): a change at the lane end beside a slow target-lane queue.
   // nero_queue_on: the switch is set (static); nero_queue_eval: the per-cycle evaluation (lead L, follower F, histories, phase) and
