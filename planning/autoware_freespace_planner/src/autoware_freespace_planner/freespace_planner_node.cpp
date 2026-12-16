@@ -81,6 +81,20 @@ double nero_straight_in_m()
   return v ? std::max(0.0, std::atof(v)) : 0.0;
 }
 
+// NERO_FREESPACE_STRAIGHT_IN=<m>,<over m> (izpark-14 2026-12-17): the straight piece is planned <over> m past the goal
+// along its axis when that stretch is free too (the same rule as NERO_FREESPACE_ONE_MOVE's 7th value): the controller
+// stops 0.2-0.36 m short of a segment's end, so a piece ending ON the goal parked 0.28-0.32 m short (sim n1_block5 x3:
+// every park that went round a block, A* + this piece). No 2nd field = the piece ends on the goal (as before).
+double nero_straight_in_over_m()
+{
+  static const double over = [] {
+    const char * v = std::getenv("NERO_FREESPACE_STRAIGHT_IN");
+    const char * c = v ? std::strchr(v, ',') : nullptr;
+    return c ? std::clamp(std::atof(c + 1), 0.0, 0.5) : 0.0;
+  }();
+  return over;
+}
+
 size_t nero_direction_changes(const autoware::freespace_planning_algorithms::PlannerWaypoints & w)
 {
   size_t n = 0;
@@ -2851,6 +2865,22 @@ void FreespacePlannerNode::planTrajectory()
               p.position.y += sgn * s0 * i / n * uy;
               straight.poses.push_back(p);
             }
+            // NERO_FREESPACE_STRAIGHT_IN 2nd field: on past the goal for the controller's short stop, only when free
+            double over_used = 0.0;
+            if (const double over = nero_straight_in_over_m(); over > 0.0) {
+              auto longer = straight;
+              const int m = std::max(1, static_cast<int>(std::ceil(over / 0.1)));
+              for (int k = 1; k <= m; ++k) {
+                auto p = goal;
+                p.position.x -= sgn * over * k / m * ux;
+                p.position.y -= sgn * over * k / m * uy;
+                longer.poses.push_back(p);
+              }
+              if (!algo_->hasObstacleOnTrajectory(longer)) {
+                straight = longer;
+                over_used = over;
+              }
+            }
             if (algo_->hasObstacleOnTrajectory(straight)) {
               why += dtxt + "the straight piece is blocked; ";
             } else {
@@ -2864,8 +2894,8 @@ void FreespacePlannerNode::planTrajectory()
                 w2.waypoints.push_back(wp);
               }
               RCLCPP_INFO(
-                get_logger(), "[NERO_FREESPACE_STRAIGHT_IN] last %.2f m %s straight into the goal",
-                s0, back ? "reversing" : "forward");
+                get_logger(), "[NERO_FREESPACE_STRAIGHT_IN] last %.2f m %s straight into the goal (planned %.2f m past it)",
+                s0, back ? "reversing" : "forward", over_used);
               waypoints = w2;
               why.clear();
               break;
