@@ -3661,7 +3661,38 @@ struct NeroCloserState
   const void * bypass_path{nullptr};  // mainlc-10: the abort path built past the stock abort tests (its stop = the lanes' end)
   std::string id0;     // mainlc-10: the closer of the first verdict and its a_need then (a_end is judged on it)
   double a_need0{0.0};
+  // NERO_LC_CLOSER_EASE (lcbuild 12-17): the gentlest return level that still clears this closer (-1 = none: the firm return)
+  int ease_lv{-1};
+  double ease_a{-1.0}, ease_j{-1.0}, ease_clr{0.0}, firm_clr{0.0};
+  // the same for a return that is firm for its own reason (abort too late / the gentle return leaves the lane): firm .. 2.0/6
+  int fease_lv{-1};
+  double fease_a{-1.0}, fease_j{-1.0}, fease_clr{0.0};
 };
+// NERO_LC_CLOSER_EASE=1 (lcbuild 12-17, Ahmed 12-09 "try to make the cancel as gentle as you can", 12-16 "returns too far and jerky"):
+// a cancel for a closer (NERO_LC_ABORT_CLOSER) took the firm return every time (2.0 m/s2, jerk 6). With the switch, once the firm
+// return passes the gate's strict test (clearance >= clear from the closer's arrival on), 5 levels from the gentle limits
+// (NERO_LC_ABORT_SMOOTH, 0.8 / 2) up to the closer's (a_lat / j_lat) are tried, gentlest first; the first whose return keeps
+// >= 0.9 m from the closer (absolute, never relative to the firm return), checked from 0.5 s BEFORE its arrival on, is the return
+// (0.9 = the 0.7 + 0.2 m the lean keeps from a closer beside). None, or a firm return that itself clears it by less than 0.9 m = the
+// firm return exactly as today. The gate's yes / no and the moment of the cancel are
+// the firm test's alone; the return still ends at the lean. Where the return is already firm for its own reason (the car's abort too
+// late, or the gentle return would leave the lane) the closer raised it from the firm limits (NERO_LC_ABORT_SMOOTH 6th / 7th, car 1 / 3)
+// to its own (2.0 / 6): there 5 levels from the firm limits up to 2.0 / 6 are tried with the same 0.9 m test; none = 2.0 / 6 as today.
+// Unset / 0 = the pushed code.
+bool nero_closer_ease()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_CLOSER_EASE");
+    const bool b = e != nullptr && std::atoi(e) > 0;
+    if (b) {
+      std::fprintf(
+        stderr, "[NERO_LC_CLOSER_EASE] on: a cancel for a closer takes the gentlest of 5 return levels (gentle .. closer limits) that "
+        "still clears it by 0.9 m from 0.5 s before its arrival (only where the firm return clears it by 0.9 m); none = the firm return\n");
+    }
+    return b;
+  }();
+  return on;
+}
 std::unordered_map<const void *, NeroCloserState> & nero_closer_states()
 {
   static std::unordered_map<const void *, NeroCloserState> m;
@@ -15668,6 +15699,8 @@ bool NormalLaneChange::nero_closer_return_possible(const bool log) const
 {
   if (!nero_closer_active() || !nero_abort_smooth().on || prev_module_output_.path.points.size() < 2) return false;
   auto & st = nero_closer_states()[this];
+  st.ease_lv = -1, st.ease_a = -1.0, st.ease_j = -1.0, st.ease_clr = 0.0, st.firm_clr = 0.0;  // NERO_LC_CLOSER_EASE: this test's
+  st.fease_lv = -1, st.fease_a = -1.0, st.fease_j = -1.0, st.fease_clr = 0.0;
   const auto & cfg = nero_abort_closer();
   const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
   const double v_ego = getEgoVelocity();
@@ -15797,6 +15830,58 @@ bool NormalLaneChange::nero_closer_return_possible(const bool log) const
         logger_, "[NERO_LC_ABORT_CLOSER] return test: least clearance %.2f m at %.1f m on (offset %.2f, slope %.3f, corner %.2f, "
         "closer's inner side %.2f; start offset %.2f slope %.3f, after the lag %.1f m: %.2f / %.3f, peak %.2f)", min_clr, m_r, m_off,
         m_slope, m_corner, d_obj, prof.d0, prof.s0, prof.s_lag, prof.d1, prof.s1, prof.peak);
+    }
+    // NERO_LC_CLOSER_EASE (see nero_closer_ease): only where the firm return passed the strict test (not the short return); the
+    // gate's answer stays the firm test's
+    if (nero_closer_ease() && why.empty() && min_clr >= cfg.clear) {
+      const auto & sm = nero_abort_smooth();
+      st.firm_clr = min_clr;
+      const double need = 0.9;  // absolute: a gentler level only where it keeps 0.9 m, and only where the firm return does
+      const double r_from = std::max(0.0, v_ego * (st.t_arr - 0.5));
+      // 5 levels from (a_lo, j_lo) up to the closer's limits, gentlest first; firm_shape = the shape of a return firm for its own reason
+      const auto ladder = [&](const bool firm_shape, const double a_lo, const double j_lo, int & lv_out, double & a_out, double & j_out,
+                              double & clr_out, std::string & tried) {
+        const double a_hi = std::max(cfg.a_lat, a_lo), j_hi = std::max(cfg.j_lat, j_lo);
+        for (int lv = 0; lv < 5; ++lv) {
+          const double a = a_lo + (a_hi - a_lo) * lv / 4.0, j = j_lo + (j_hi - j_lo) * lv / 4.0;
+          const auto pg = nero_return_profile(
+            pts, status_.lane_change_path.path.points, ego, v, firm_shape, 0.0, a, j, nero_abort_lean_offset(pts));
+          const double r_to = std::max(r_from, pg.total);
+          double c_min = 1.0e9;
+          for (int k = 0; k <= 60; ++k) {
+            const double r = r_from + (r_to - r_from) * k / 60.0;
+            double off = 0.0, slope = 0.0;
+            pg.at(r, off, slope);
+            const double reach = (side * slope > 0.0) ? nose : tail;
+            const double corner = reach * std::abs(slope) / std::sqrt(1.0 + slope * slope);
+            c_min = std::min(c_min, side * (d_obj - (off + side * (w2 + corner))));
+          }
+          char b[64];
+          std::snprintf(b, sizeof(b), " %d:%.2f", lv, c_min);
+          tried += b;
+          if (c_min >= need) {
+            lv_out = lv, a_out = a, j_out = j, clr_out = c_min;
+            return;
+          }
+        }
+      };
+      std::string tried, ftried;
+      if (min_clr >= need) {
+        ladder(false, sm.a_max, sm.j_max, st.ease_lv, st.ease_a, st.ease_j, st.ease_clr, tried);
+        ladder(
+          true, std::max(sm.a_max, sm.a_firm), std::max(sm.j_max, sm.j_firm), st.fease_lv, st.fease_a, st.fease_j, st.fease_clr,
+          ftried);
+      } else {
+        tried = ftried = " none tried (the firm return clears it by less than 0.9 m)";
+      }
+      if (log || nero_lc_debug_every("closer_ease", 300)) {
+        const std::string pick = st.ease_lv >= 0 ? "level " + std::to_string(st.ease_lv) : std::string("firm");
+        const std::string fpick = st.fease_lv >= 0 ? "level " + std::to_string(st.fease_lv) : std::string("closer limits");
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_CLOSER_EASE] closer %s: firm return clears it by %.2f m; levels (clearance from 0.5 s before its arrival, "
+          "need %.2f):%s -> %s; firm-shape levels:%s -> %s", st.id.c_str(), min_clr, need, tried.c_str(), pick.c_str(), ftried.c_str(),
+          fpick.c_str());
+      }
     }
   }
   st.clr = min_clr;
@@ -15942,18 +16027,8 @@ bool NormalLaneChange::calcAbortPath()
       }
       // NERO_LC_ABORT_CLOSER: the return from a closer takes at least its limits (the ones its gate test assumed)
       const bool closer = nero_closer_active();
+      const bool firm_own = firm;  // NERO_LC_CLOSER_EASE: firm for its own reason (abort too late, gate A, the gentle return out)
       if (closer) firm = true;
-      const auto prof = nero_return_profile(
-        pts, selected_path.path.points, current_pose, v_cap > 0.0 ? v_cap : v, firm,
-        v_cap > 0.0 ? nero_abort_room_states()[this].quick_xlag : 0.0, closer ? nero_abort_closer().a_lat : -1.0,
-        closer ? nero_abort_closer().j_lat : -1.0, nero_abort_lean_offset(pts));
-      nero_abort_lean_end()[this] = prof.d_end;
-      if (nero_lean_both().ret) {
-        RCLCPP_INFO(
-          logger_, "[NERO_LC_LEAN_BOTH] %s change taken back: from %.2f m to the lean at %.2f m (0 = the lane's centre), lamp and search stay on",
-          direction_ == Direction::LEFT ? "L" : "R", d0, prof.d_end);
-      }
-      const double T = prof.q.T + nero_abort_smooth().t_lag, a_pk = prof.q.a_pk, j_pk = prof.q.j_pk, L = prof.total;
       const double stock_stop_dist = calculation::calc_stopping_distance(common_data_ptr_->lc_param_ptr);
       // NERO_LC_ABORT_CLOSER 10th field a_stop (la20, see nero_abort_closer): past the stock tests the stop after the return is
       // the robot's own stop from its speed, front at the lanes' end (never more than the stock buffer)
@@ -15964,6 +16039,41 @@ bool NormalLaneChange::calcAbortPath()
       // the closer's return past the stock tests: room to the current lanes' end (not the change's terminal start)
       const double room = stock_refusal.empty() ? common_data_ptr_->transient_data.dist_to_terminal_start
                                                 : common_data_ptr_->transient_data.dist_to_terminal_end;
+      auto prof = nero_return_profile(
+        pts, selected_path.path.points, current_pose, v_cap > 0.0 ? v_cap : v, firm,
+        v_cap > 0.0 ? nero_abort_room_states()[this].quick_xlag : 0.0, closer ? nero_abort_closer().a_lat : -1.0,
+        closer ? nero_abort_closer().j_lat : -1.0, nero_abort_lean_offset(pts));
+      // NERO_LC_CLOSER_EASE: the gate test is run again here (the caller may have short-circuited it); its gentlest clearing level is
+      // the return when it has room before the terminal, else the return above (as today). A return firm for its own reason takes the
+      // firm-shape levels (the firm limits .. 2.0 / 6); gate A's quick return (its own speed and lag) is left as today.
+      if (closer && !quick && nero_closer_ease() && nero_closer_return_possible(false)) {
+        const auto & cs = nero_closer_states()[this];
+        const int lv = firm_own ? cs.fease_lv : cs.ease_lv;
+        const double ea = firm_own ? cs.fease_a : cs.ease_a, ej = firm_own ? cs.fease_j : cs.ease_j;
+        const double eclr = firm_own ? cs.fease_clr : cs.ease_clr;
+        const char * kind = firm_own ? "firm-shape level" : "level";
+        if (lv >= 0) {
+          const auto pg = nero_return_profile(
+            pts, selected_path.path.points, current_pose, v, firm_own, 0.0, ea, ej, nero_abort_lean_offset(pts));
+          const bool fits = pg.total + stop_dist <= room;
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_CLOSER_EASE] %s cancel for closer %s: %s %d (a %.2f, jerk %.2f) clears it by %.2f m (firm %.2f m), "
+            "%.1f m long vs today's %.1f m (room %.1f m): %s", direction_ == Direction::LEFT ? "L" : "R", cs.id.c_str(), kind, lv,
+            ea, ej, eclr, cs.firm_clr, pg.total, prof.total, room - stop_dist, fits ? "the gentler return" : "no room, today's return");
+          if (fits) prof = pg;
+        } else {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_CLOSER_EASE] %s cancel for closer %s: no gentler %s clears it (firm %.2f m): today's return",
+            direction_ == Direction::LEFT ? "L" : "R", cs.id.c_str(), kind, cs.firm_clr);
+        }
+      }
+      nero_abort_lean_end()[this] = prof.d_end;
+      if (nero_lean_both().ret) {
+        RCLCPP_INFO(
+          logger_, "[NERO_LC_LEAN_BOTH] %s change taken back: from %.2f m to the lean at %.2f m (0 = the lane's centre), lamp and search stay on",
+          direction_ == Direction::LEFT ? "L" : "R", d0, prof.d_end);
+      }
+      const double T = prof.q.T + nero_abort_smooth().t_lag, a_pk = prof.q.a_pk, j_pk = prof.q.j_pk, L = prof.total;
       if (L + stop_dist > room) {
         nero_room_need = L + stop_dist;
         why = stock_refusal.empty() ? "no room before the terminal" : "no room before the current lanes' end";
