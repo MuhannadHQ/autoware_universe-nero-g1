@@ -185,6 +185,23 @@ double nero_predicted_hold_s()
   return v ? std::clamp(std::atof(v), 0.0, 10.0) : 0.0;
 }
 
+// NERO_FREESPACE_PREDICTED_HOLD_S=<s>,<m/s> (izpark-14 2026-12-17): for road users slower than <m/s> (people, slow
+// cyclists) the hold also looks through the following segments in the SAME gear (NERO_FREESPACE_ONE_MOVE's split: the final
+// straight into the spot is its own segment after the arc), not only the current one. Before, a person about to cross behind
+// the spot was judged only once the final straight began (sim c14_south_pt35: "holding ... 1.8 m away ... within 0.0 s", the
+// robot still reversing at 0.65 m/s, 1.14 m at 0.24 m/s). Faster road users keep the current segment: with them in the
+// look-ahead the robot waited in the arc for cars that would pass its nose during the final straight (pt30: 8.8 s for a car
+// 54 m away, 31 s instead of 20). Only earlier holds, never fewer. No 2nd field = the current segment for all (as before).
+double nero_predicted_hold_ahead_mps()
+{
+  static const double s = [] {
+    const char * v = std::getenv("NERO_FREESPACE_PREDICTED_HOLD_S");
+    const char * c = v ? std::strchr(v, ',') : nullptr;
+    return c ? std::clamp(std::atof(c + 1), 0.0, 10.0) : 0.0;
+  }();
+  return s;
+}
+
 // NERO_FREESPACE_PREDICTED_HOLD_MOVING=1 (nero, pull-out 2026-10-24, with NERO_FREESPACE_PREDICTED_HOLD_S): the hold
 // also while moving: the vehicle stops before its footprint enters a moving road user's way (not in it yet) and waits
 // as when standing; once in that way it goes on. Pulling out of the parking spot the view up the lane opens only
@@ -1221,6 +1238,16 @@ bool FreespacePlannerNode::neroPredictedHold()
     }
   }
   if (nero_rolling_skip && !swing_gap) return release();
+  // NERO_FREESPACE_PREDICTED_HOLD_S 2nd field: for slow road users, the following segments in the same gear too
+  std::vector<NeroQuad> path_fp_ahead = path_fp;
+  if (!swing_gap && nero_predicted_hold_ahead_mps() > 0.0 && !partial_trajectory_.points.empty()) {
+    const bool back = partial_trajectory_.points.front().longitudinal_velocity_mps < 0.0;
+    for (size_t i = target_index_ + 1; i < trajectory_.points.size(); ++i) {
+      const double vi = trajectory_.points.at(i).longitudinal_velocity_mps;
+      if (vi != 0.0 && (vi < 0.0) != back) break;
+      path_fp_ahead.push_back(nero_quad(trajectory_.points.at(i).pose, front, rear, half_w));
+    }
+  }
 
   for (const auto & o : nero_objects_->objects) {
     const auto & k = o.kinematics;
@@ -1275,7 +1302,7 @@ bool FreespacePlannerNode::neroPredictedHold()
       way.push_back(oq);
       if (nero_overlap(oq, now_fp)) in_now = true;
       if (!in_path) {
-        for (const auto & q : path_fp) {
+        for (const auto & q : (v < nero_predicted_hold_ahead_mps() ? path_fp_ahead : path_fp)) {
           if (nero_overlap(oq, q)) {
             in_path = true;
             t_hit = t;
