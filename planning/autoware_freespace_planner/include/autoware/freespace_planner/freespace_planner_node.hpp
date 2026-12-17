@@ -258,7 +258,7 @@ private:
   bool nero_one_move_plan_ = false;
   int neroViewBlockers(const geometry_msgs::msg::Pose & start, const double side) const;
   size_t nero_one_move_straight_from_ = 0;  // index of the final straight's first point in the last one-move plan
-  Trajectory neroExtendForMpc(const Trajectory & in, const bool last_segment) const;
+  Trajectory neroExtendForMpc(const Trajectory & in, const bool last_segment, const int run_on_dm = 20) const;
   // NERO_FREESPACE_ONE_MOVE (izpark 2026-11-29): straight + arc + straight in one direction of travel
   bool neroOneMove(
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
@@ -270,6 +270,11 @@ private:
   bool neroSwing(
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why);
+  bool neroPass(  // NERO_PARK_PASS (izpark-15 2026-12-17): the spot's own lane: forward past the spot + the one reverse
+    const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
+    autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked);
+  bool nero_pass_plan_ = false;       // the current trajectory is that plan (nero_swing_plan_ is on too)
+  double nero_pass_wait_since_ = -1.0;  // [s] something stands on it since
   bool nero_swing_plan_ = false;      // the current trajectory is a swing + reverse
   size_t nero_swing_fwd_end_ = 0;     // index of the swing's last (forward) point in trajectory_
   bool nero_swing_waiting_ = false;   // logging: waiting for a gap before the swing
