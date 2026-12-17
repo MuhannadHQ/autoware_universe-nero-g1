@@ -257,6 +257,8 @@ private:
   // NERO_FREESPACE_ONE_MOVE: the current trajectory is a one-move plan; its published copy runs on at both ends
   bool nero_one_move_plan_ = false;
   int neroViewBlockers(const geometry_msgs::msg::Pose & start, const double side) const;
+  bool nero_goal_slid_ = false;  // NERO_PARK_SHORT_REVERSE: the goal of this plan was moved out of a blocked spot
+  bool neroOwnStraight() const;
   size_t nero_one_move_straight_from_ = 0;  // index of the final straight's first point in the last one-move plan
   Trajectory neroExtendForMpc(const Trajectory & in, const bool last_segment, const int run_on_dm = 20) const;
   // NERO_FREESPACE_ONE_MOVE (izpark 2026-11-29): straight + arc + straight in one direction of travel

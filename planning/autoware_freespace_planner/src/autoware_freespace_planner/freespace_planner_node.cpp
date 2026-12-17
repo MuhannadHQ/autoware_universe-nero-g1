@@ -729,6 +729,20 @@ const NeroParkPastF & nero_park_past_f()
   }();
   return p;
 }
+// NERO_PARK_SHORT_REVERSE=<m> (nero, izpark-15 2026-12-17): something in the spot (NERO_FREESPACE_GOAL_SLIDE_M moved the
+// goal out of it) = still the one move, into what is free: its final straight may be as short as <m>. The pose 0.4 m out
+// left no room for the usual 1.0 m straight, and A* backed 4 m down the street, pulled out nose first and reversed in
+// (3 moves, 38 s) to end at the same place (sim of the car's 12-16 21:14 object; Ahmed "it should just reverse!!!").
+// Unset = as before.
+double nero_short_reverse_m()
+{
+  static const double v = [] {
+    const char * e = std::getenv("NERO_PARK_SHORT_REVERSE");
+    return e ? std::clamp(std::atof(e), 0.0, 1.0) : 0.0;
+  }();
+  return v;
+}
+
 // NERO_PARK_PASS=<side m>,<wait s>[,<km/h>] (nero, izpark-15 2026-12-17; Ahmed, capture 17:09:00: "it shouldnt even pull it
 // should just go forward then reverse into the spot without going left"): the robot stands in the spot's OWN lane, short of
 // the stop past the spot, and the Parking scenario has it already (set down there by Remote, a route sent from beside the
@@ -2103,8 +2117,13 @@ bool FreespacePlannerNode::neroOneMove(
   constexpr double step = 0.1;
   // the final straight: <final straight> first; a shorter one (1.0 m) only when that does not fit; planned <over> past
   // the goal first, exactly to it when that is blocked
+  std::vector<double> straights{prm.l_min, std::min(prm.l_min, 1.0)};
+  if (nero_goal_slid_ && nero_short_reverse_m() > 0.0) {  // NERO_PARK_SHORT_REVERSE: the longest that fits
+    for (double l = 0.85; l > nero_short_reverse_m(); l -= 0.15) straights.push_back(l);
+    straights.push_back(nero_short_reverse_m());
+  }
   for (const double over : {prm.over, 0.0}) {
-  for (const double l_min : {prm.l_min, std::min(prm.l_min, 1.0)}) {
+  for (const double l_min : straights) {
   for (const bool back : {true, false}) {
     if (back_only && !back) continue;  // NERO_PARK_SWING: the reverse after the swing
     const double d = back ? -1.0 : 1.0;
@@ -2246,6 +2265,13 @@ bool FreespacePlannerNode::neroOneMove(
   }
   }
   return false;
+}
+
+// ONE_MOVE's final straight as its own segment? Not with a goal moved out of a blocked spot (NERO_PARK_SHORT_REVERSE): its
+// short straight is too short to start again from the stop before it (0.44 m: planned again, A* pulled out 1.7 m)
+bool FreespacePlannerNode::neroOwnStraight() const
+{
+  return nero_one_move().split && !(nero_goal_slid_ && nero_short_reverse_m() > 0.0);
 }
 
 // NERO_PARK_SWING: see the switch. start / goal in the costmap frame (= map, checked)
@@ -2861,6 +2887,7 @@ void FreespacePlannerNode::planTrajectory()
   auto goal_pose_in_costmap_frame = utils::transform_pose(
     goal_pose_.pose, getTransform(occupancy_grid_->header.frame_id, goal_pose_.header.frame_id));
 
+  nero_goal_slid_ = false;  // NERO_PARK_SHORT_REVERSE
   if (const double slide = nero_goal_slide_m(); slide > 0.0) {
     const auto blocked = [this](const geometry_msgs::msg::Pose & p) {
       geometry_msgs::msg::PoseArray a;
@@ -2886,6 +2913,7 @@ void FreespacePlannerNode::planTrajectory()
             "[NERO_FREESPACE_GOAL_SLIDE_M] goal blocked: planning to the pose %.2f m out of it",
             k * 0.05);
           goal_pose_in_costmap_frame = p;
+          nero_goal_slid_ = true;
           found = true;
         }
       }
@@ -2978,7 +3006,7 @@ void FreespacePlannerNode::planTrajectory()
         trajectory_.points.at(i).longitudinal_velocity_mps = nero_swing().kmh / 3.6;
       }
       reversing_indices_ = utils::get_reversing_indices(trajectory_);
-      if (nero_one_move().split && nero_one_move_straight_from_ > nero_swing_fwd_end_ + 1) {
+      if (neroOwnStraight() && nero_one_move_straight_from_ > nero_swing_fwd_end_ + 1) {
         const size_t cut = nero_straight_cut(trajectory_, nero_one_move_straight_from_);
         if (cut + 5 < trajectory_.points.size() && cut > nero_swing_fwd_end_ + 5) {
           reversing_indices_.push_back(cut);
@@ -3030,7 +3058,7 @@ void FreespacePlannerNode::planTrajectory()
         }
       }
       reversing_indices_ = utils::get_reversing_indices(trajectory_);
-      if (nero_one_move().split && nero_one_move_straight_from_ > 0) {
+      if (neroOwnStraight() && nero_one_move_straight_from_ > 0) {
         const size_t cut = nero_straight_cut(trajectory_, nero_one_move_straight_from_);
         if (cut + 5 < trajectory_.points.size() && cut > 5) {
           reversing_indices_.push_back(cut);
@@ -3067,7 +3095,7 @@ void FreespacePlannerNode::planTrajectory()
         trajectory_.points.at(i).longitudinal_velocity_mps = nero_pass().kmh / 3.6;
       }
       reversing_indices_ = utils::get_reversing_indices(trajectory_);
-      if (nero_one_move().split && nero_one_move_straight_from_ > nero_swing_fwd_end_ + 1) {
+      if (neroOwnStraight() && nero_one_move_straight_from_ > nero_swing_fwd_end_ + 1) {
         const size_t cut = nero_straight_cut(trajectory_, nero_one_move_straight_from_);
         if (cut + 5 < trajectory_.points.size() && cut > nero_swing_fwd_end_ + 5) {
           reversing_indices_.push_back(cut);
