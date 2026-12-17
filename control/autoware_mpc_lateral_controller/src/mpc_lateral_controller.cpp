@@ -96,6 +96,32 @@ double neroMpcConvergeWindow()
   }();
   return w;
 }
+
+// [nero] NERO_MPC_PARK_STEADY=<rad> (izpark-15 2026-12-17): isMpcConverged()'s limit in Parking: the MPC's steering within
+// <rad> over the last 1.0 s instead of mpc_converged_threshold_rps (0.01 rad). A robot held in the middle of its reverse
+// arc never met 0.01: the solution moved 0.07 rad with the pose's noise, so with the path free again it stood 5 s, until
+// freespace_planner's stall guard planned another way (a pull forward; sim 12-17, bin in the spot, 5 of 8 runs). The
+// wheels must still be at the commanded angle (isSteerConverged, converged_steer_rad). Unset = as before.
+double neroMpcParkSteady()
+{
+  static const double r = []() {
+    const char * e = std::getenv("NERO_MPC_PARK_STEADY");
+    if (!e || !*e) {
+      return 0.0;
+    }
+    char * end = nullptr;
+    const double v = std::strtod(e, &end);
+    if (end == e || !(v >= 0.0 && v <= 0.2)) {
+      fprintf(stderr, "[NERO_MPC_PARK_STEADY] bad value '%s': off (the car)\n", e);
+      return 0.0;
+    }
+    if (v > 0.0) {
+      fprintf(stderr, "[NERO_MPC_PARK_STEADY] on: Parking starts with the steering steady within %.3f rad\n", v);
+    }
+    return v;
+  }();
+  return r;
+}
 }  // namespace
 
 
@@ -208,7 +234,7 @@ MpcLateralController::MpcLateralController(
   m_pub_steer_offset = node.create_publisher<Float32Stamped>("~/output/estimated_steer_offset", 1);
 
   // [nero] NERO_MPC_CONVERGE_WINDOW: the planning scenario (the window acts in LaneDriving only)
-  if (neroMpcConvergeWindow() < 1.0) {
+  if (neroMpcConvergeWindow() < 1.0 || neroMpcParkSteady() > 0.0) {
     auto & ns = neroMpcScenario(this);
     const auto logger = logger_;
     ns.sub = node.create_subscription<autoware_internal_planning_msgs::msg::Scenario>(
@@ -648,7 +674,11 @@ bool MpcLateralController::isMpcConverged()
       max_steering_value = m_mpc_steering_history.at(i).first.steering_tire_angle;
     }
   }
-  return (max_steering_value - min_steering_value) < m_mpc_converged_threshold_rps;
+  // [nero] NERO_MPC_PARK_STEADY: the limit in Parking
+  const double limit = neroMpcParkSteady() > 0.0 && neroMpcScenario(this).scenario == 2
+                         ? std::max<double>(neroMpcParkSteady(), m_mpc_converged_threshold_rps)
+                         : m_mpc_converged_threshold_rps;
+  return (max_steering_value - min_steering_value) < limit;
 }
 
 void MpcLateralController::declareMPCparameters(rclcpp::Node & node)
