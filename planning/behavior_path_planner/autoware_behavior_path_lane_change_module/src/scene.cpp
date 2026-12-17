@@ -10283,6 +10283,66 @@ std::vector<LaneChangePhaseMetrics> NormalLaneChange::get_prepare_metrics() cons
 
 namespace
 {
+// NERO_LC_GRADUAL_LIKELY=<c> (lcswitch-6 2026-12-17; Ahmed 12-16 "cancelling: it returns too far and jerky"): NERO_LC_GRADUAL's
+// rear rule (4th / 5th field) withholds the gentle shapes while a car is behind in the target lane closer than max(<min gap>,
+// <headway> x its speed); it read the raw target_lane_trailing list, where upstream puts every moving car with ANY predicted path
+// into the target lanes. map_based_prediction gives a car going straight a change toward the target lane at low confidence, so
+// the robot's own follower (centred in the robot's lane, 0-7 m behind, as after most U-turns and junction exits of 12-16) read
+// as "behind in the target lane" and every slow change got the car's time-shaped path: 13 m at 2 m/s = a 22-25 deg crossing
+// (12-16: slow right crossings median 16.1 deg, 20 of 30 >= 15 deg; 14:48:44 crossed at 21 deg, then the take-back swung 0.9 m
+// further out and stopped across the line). Sim f1448 (U-turn 2118557): e1a21d at offset -0.04 m in the robot's lane, paths 0.43
+// / 0.43 lane keeping, 0.13 into the target lane -> "the car's shape only: e1a21d 7.6 m behind in the target lane". The safety
+// check never judged that car (NERO_LC_TRAILING_LIKELY=0.3 leaves it out), nor do the holds (NERO_LC_YIELD_LIKELY=0.3). With
+// <c> > 0 the rear rule counts the same set as the safety check: a car whose body is in the target lanes or the lanes leading
+// into them, or one of whose predicted paths of confidence >= <c> enters the target lanes. A car left out only stops withholding
+// the gentle shapes: each gentle candidate still passes the full safety check (gap rules, RSS, every listed car) or the next,
+// shorter one is tried. Unset / 0 = the approved package.
+double nero_gradual_likely_c()
+{
+  static const double c = [] {
+    const char * e = std::getenv("NERO_LC_GRADUAL_LIKELY");
+    const double v = e != nullptr ? std::atof(e) : 0.0;
+    if (v > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_GRADUAL_LIKELY] on: the gentle shapes' rear rule counts a car behind only when its body is in the target lanes "
+        "(or the lanes leading in) or a predicted path of confidence >= %.2f enters them (the safety check's set)", v);
+    }
+    return v;
+  }();
+  return c;
+}
+// true = left out of the rear rule (logged under NERO_LC_DEBUG)
+bool nero_gradual_unlikely(
+  const lane_change::CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & o, const double gap, const double v_o)
+{
+  const double c = nero_gradual_likely_c();
+  if (c <= 0.0 || !common_data_ptr || !common_data_ptr->lanes_polygon_ptr) return false;
+  const auto & lp = *common_data_ptr->lanes_polygon_ptr;
+  if (lp.target.empty()) return false;
+  if (!boost::geometry::disjoint(o.initial_polygon, lp.target)) return false;
+  for (const auto & poly : lp.preceding_target) {
+    if (!boost::geometry::disjoint(o.initial_polygon, poly)) return false;
+  }
+  double c_in = 0.0;
+  for (const auto & pp : o.predicted_paths) {
+    if (pp.confidence <= c_in) continue;
+    autoware_utils::LineString2d ls;
+    ls.reserve(pp.path.size());
+    for (const auto & pt : pp.path) ls.push_back(autoware_utils::from_msg(pt.pose.position).to_2d());
+    if (!boost::geometry::disjoint(ls, lp.target)) c_in = pp.confidence;
+  }
+  if (c_in >= c) return false;
+  if (std::getenv("NERO_LC_DEBUG") != nullptr && nero_lc_debug_every("gradual_likely", 1000)) {
+    RCLCPP_INFO(
+      rclcpp::get_logger("lane_change").get_child("NORMAL"),
+      "[NERO_LC_GRADUAL_LIKELY] %s %.1f m behind at %.1f m/s, listed in the target lane only through a predicted path of confidence "
+      "%.3f < %.2f (body outside the target lanes and the lanes leading in): no reason for the car's shape (the safety check "
+      "leaves it out too)", autoware_utils::to_hex_string(o.uuid).substr(0, 6).c_str(), gap, v_o, c_in, c);
+  }
+  return true;
+}
+
 // NERO_LC_ADJ_LIMIT=1 (session 5): the distance from ego to the end of the stretch of current lanes (from ego's lanelet
 // on) whose lane-changeable neighbour on the change side is a target lane. A lane change has to end within it — beyond,
 // the two lanes are not side by side for lanelet2 (93612 / 28800 share nodes but not a bound). Infinite = no limit.
@@ -10405,6 +10465,7 @@ std::vector<LaneChangePhaseMetrics> NormalLaneChange::get_lane_changing_metrics(
         const double v_o = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
         const double gap = -(o.dist_from_ego + 0.5 * o.shape.dimensions.x) - rear;
         const double need = std::max(g[2], g[1] * v_o);
+        if (gap < need && nero_gradual_unlikely(common_data_ptr_, o, gap, v_o)) continue;  // NERO_LC_GRADUAL_LIKELY
         if (gap < need) {
           nero_gentle_ok = false;
           if (nero_lc_debug_every("gradual_rear", 1000)) {
