@@ -10481,9 +10481,56 @@ std::vector<LaneChangePhaseMetrics> NormalLaneChange::get_lane_changing_metrics(
   // NERO_LC_QUEUE_PACE: in the queue mode inside the pace zone only the car's shape, as near the terminal start (where the gentle
   // candidates are never offered): a 5-7 deg diagonal at 2 m/s takes 23-33 s beside a queue whose follower would have to hold that long
   if (nero_gentle_ok && nero_queue_pace_on() && nero_queue_eval()) nero_gentle_ok = false;
-  return calculation::calc_shift_phase_metrics(
+  auto nero_lc_metrics = calculation::calc_shift_phase_metrics(
     common_data_ptr_, shift_length, prep_metric.velocity, max_path_velocity,
     prep_metric.sampled_lon_accel, max_lane_changing_length, nero_gentle_ok);
+  // NERO_LC_STEEP_WAIT=<deg>,<room m> (lcswitch-6 2026-12-17; Ahmed 12-16 "cancelling: it returns too far and jerky"): a change
+  // whose room ends early at a junction lanelet (lane change regulation) or at the end of the side-by-side stretch
+  // (NERO_LC_ADJ_LIMIT) gets only the shapes that fit there: right after U-turn 2118496 the exit lanelet 2097023 is 18.7 m long
+  // and 2097026 (turn_direction straight, no lane-changeable neighbour) follows, so at 2 m/s only the car's 13 m shape fit = a
+  // 22.6 deg crossing (sim XH_bes_far 21.87 s "lc 1": every gentle shape skipped as longer than the room), and a take-back from
+  // such a heading swings ~0.9 m further out first (14:48:44 on the road). The route has 105 m of the same target lane after the
+  // junction. With the switch, while that early end binds the length and the latest start of the change lies at least <room> m
+  // beyond it, candidates crossing steeper than <deg> (heading ~ atan(1.75 |shift| / length), NERO_LC_GRADUAL's estimate) are
+  // dropped: none left = the change waits through the junction (NERO_LC_REG_HOLD keeps lamp and lean) and is made in the lane
+  // after it at its usual shape. Not in the queue mode (its steep shape is deliberate) nor near the terminal start. Only ever
+  // removes candidates; every kept one passes the same checks. Unset = the approved package.
+  {
+    static const std::array<double, 2> sw = [] {
+      std::array<double, 2> r{-1.0, 60.0};
+      if (const char * v = std::getenv("NERO_LC_STEEP_WAIT"); v && *v && std::string(v) != "0") {
+        double d = -1.0, room = 60.0;
+        std::sscanf(v, "%lf,%lf", &d, &room);
+        r = {d, std::max(0.0, room)};
+      }
+      return r;
+    }();
+    if (sw[0] > 0.5 && sw[0] < 45.0 && !nero_lc_metrics.empty() && !transient_data.is_ego_near_current_terminal_start &&
+        !nero_queue_eval()) {
+      const double d_adj = nero_dist_to_end_of_adjacency(common_data_ptr_, direction_, getEgoPose());
+      const double early_end = std::min(dist_to_reg_element, d_adj);  // from ego
+      const bool binds = early_end < transient_data.dist_to_terminal_end &&
+                         early_end - prep_metric.length <= max_lane_changing_length + 1e-3;
+      const double after = transient_data.dist_to_terminal_start - early_end;
+      if (binds && after >= sw[1]) {
+        const double l_min = 1.75 * std::abs(shift_length) / std::tan(sw[0] * M_PI / 180.0);
+        const size_t n0 = nero_lc_metrics.size();
+        nero_lc_metrics.erase(
+          std::remove_if(nero_lc_metrics.begin(), nero_lc_metrics.end(), [&](const auto & m) { return m.length < l_min; }),
+          nero_lc_metrics.end());
+        if (nero_lc_metrics.size() < n0 && nero_lc_debug_every("steep_wait", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_STEEP_WAIT] %s: room for %.1f m of change before the %s %.1f m ahead; a change of <= %.0f deg needs "
+            ">= %.1f m (shift %.2f m at %.2f m/s); the latest start is %.0f m beyond it: %zu steep candidate(s) dropped, %zu kept%s",
+            direction_ == Direction::LEFT ? "L" : "R", max_lane_changing_length,
+            dist_to_reg_element <= d_adj ? "junction" : "end of the side-by-side stretch", early_end, sw[0], l_min,
+            shift_length, prep_metric.velocity, after, n0 - nero_lc_metrics.size(), nero_lc_metrics.size(),
+            nero_lc_metrics.empty() ? " (waits for the lane after it)" : "");
+        }
+      }
+    }
+  }
+  return nero_lc_metrics;
 }
 
 bool NormalLaneChange::get_lane_change_paths(LaneChangePaths & candidate_paths) const
