@@ -16,8 +16,14 @@
 #include "autoware/lidar_centerpoint/postprocess/postprocess_kernel.hpp"
 
 #include <thrust/count.h>
+#include <thrust/device_ptr.h>
 #include <thrust/device_vector.h>
 #include <thrust/sort.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 
 namespace
 {
@@ -138,10 +144,105 @@ __global__ void generateBoxes3D_kernel(
 
 PostProcessCUDA::PostProcessCUDA(const CenterPointConfig & config) : config_(config)
 {
+  const char * env = std::getenv("NERO_CP_POSTPROC_PERSIST");
+  const std::string v = env ? env : "";
+  nero_persist_ = (v == "1") ? 1 : (v == "verify") ? 2 : 0;
+  if (nero_persist_ != 0) {
+    const std::size_t n = config_.down_grid_size_y_ * config_.down_grid_size_x_;
+    nero_boxes3d_d_ = cuda::make_unique<Box3D[]>(n);
+    nero_yaw_norm_thresholds_d_ = cuda::make_unique<float[]>(config_.yaw_norm_thresholds_.size());
+    CHECK_CUDA_ERROR(cudaMemcpy(
+      nero_yaw_norm_thresholds_d_.get(), config_.yaw_norm_thresholds_.data(),
+      config_.yaw_norm_thresholds_.size() * sizeof(float), cudaMemcpyHostToDevice));
+    std::fprintf(
+      stderr, "[NERO_CP_POSTPROC_PERSIST] %s: box grid %zu boxes (%zu bytes) allocated once\n",
+      nero_persist_ == 1 ? "on" : "verify", n, n * sizeof(Box3D));
+  }
+}
+
+cudaError_t PostProcessCUDA::generateDetectedBoxes3D_launch(
+  const float * out_heatmap, const float * out_offset, const float * out_z, const float * out_dim,
+  const float * out_rot, const float * out_vel, std::vector<Box3D> & det_boxes3d,
+  cudaStream_t stream)
+{
+  if (nero_persist_ == 1) {
+    return generate_persist(out_heatmap, out_offset, out_z, out_dim, out_rot, out_vel, det_boxes3d, stream);
+  }
+  const auto err =
+    generate_stock(out_heatmap, out_offset, out_z, out_dim, out_rot, out_vel, det_boxes3d, stream);
+  if (nero_persist_ == 2 && err == cudaSuccess) {
+    std::vector<Box3D> boxes_persist;
+    generate_persist(out_heatmap, out_offset, out_z, out_dim, out_rot, out_vel, boxes_persist, stream);
+    ++nero_frames_;
+    if (
+      boxes_persist.size() != det_boxes3d.size() ||
+      (!det_boxes3d.empty() &&
+       std::memcmp(boxes_persist.data(), det_boxes3d.data(), det_boxes3d.size() * sizeof(Box3D)) != 0)) {
+      ++nero_mismatch_;
+    }
+    if (nero_frames_ % 500 == 0) {
+      std::fprintf(
+        stderr, "[NERO_CP_POSTPROC_PERSIST] verify: %zu frames, %zu with different boxes\n", nero_frames_,
+        nero_mismatch_);
+    }
+  }
+  return err;
+}
+
+// persistent box grid: zeroed on the default stream, as the stock value-initialising device_vector is, so the kernel on
+// `stream` (a blocking stream) sees the same memory; the rest is the stock code on the same data.
+cudaError_t PostProcessCUDA::generate_persist(
+  const float * out_heatmap, const float * out_offset, const float * out_z, const float * out_dim,
+  const float * out_rot, const float * out_vel, std::vector<Box3D> & det_boxes3d,
+  cudaStream_t stream)
+{
+  const std::size_t n = config_.down_grid_size_y_ * config_.down_grid_size_x_;
+  dim3 blocks(
+    divup(config_.down_grid_size_y_, THREADS_PER_BLOCK),
+    divup(config_.down_grid_size_x_, THREADS_PER_BLOCK));
+  dim3 threads(THREADS_PER_BLOCK, THREADS_PER_BLOCK);
+  Box3D * boxes = nero_boxes3d_d_.get();
+  CHECK_CUDA_ERROR(cudaMemsetAsync(boxes, 0, n * sizeof(Box3D), 0));
+  generateBoxes3D_kernel<<<blocks, threads, 0, stream>>>(
+    out_heatmap, out_offset, out_z, out_dim, out_rot, out_vel, config_.voxel_size_x_,
+    config_.voxel_size_y_, config_.range_min_x_, config_.range_min_y_, config_.down_grid_size_x_,
+    config_.down_grid_size_y_, config_.downsample_factor_, config_.class_size_,
+    config_.has_variance_, nero_yaw_norm_thresholds_d_.get(), boxes);
+  const auto first = thrust::device_pointer_cast(boxes);
+  const auto last = first + n;
+
+  // suppress by score
+  const auto num_det_boxes3d =
+    thrust::count_if(thrust::device, first, last, is_score_greater(config_.score_threshold_));
+  if (num_det_boxes3d == 0) {
+    return cudaGetLastError();  // as stock: det_boxes3d left as the caller passed it
+  }
+  thrust::device_vector<Box3D> det_boxes3d_d(num_det_boxes3d);
+  thrust::copy_if(
+    thrust::device, first, last, det_boxes3d_d.begin(), is_score_greater(config_.score_threshold_));
+
+  // sort by score
+  thrust::sort(det_boxes3d_d.begin(), det_boxes3d_d.end(), score_greater());
+
+  // supress by NMS
+  thrust::device_vector<bool> final_keep_mask_d(num_det_boxes3d);
+  const auto num_final_det_boxes3d =
+    circleNMS(det_boxes3d_d, config_.circle_nms_dist_threshold_, final_keep_mask_d, stream);
+
+  thrust::device_vector<Box3D> final_det_boxes3d_d(num_final_det_boxes3d);
+  thrust::copy_if(
+    thrust::device, det_boxes3d_d.begin(), det_boxes3d_d.end(), final_keep_mask_d.begin(),
+    final_det_boxes3d_d.begin(), is_kept());
+
+  // memcpy device to host
+  det_boxes3d.resize(num_final_det_boxes3d);
+  thrust::copy(final_det_boxes3d_d.begin(), final_det_boxes3d_d.end(), det_boxes3d.begin());
+
+  return cudaGetLastError();
 }
 
 // cspell: ignore divup
-cudaError_t PostProcessCUDA::generateDetectedBoxes3D_launch(
+cudaError_t PostProcessCUDA::generate_stock(
   const float * out_heatmap, const float * out_offset, const float * out_z, const float * out_dim,
   const float * out_rot, const float * out_vel, std::vector<Box3D> & det_boxes3d,
   cudaStream_t stream)

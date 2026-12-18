@@ -16,6 +16,7 @@
 #define AUTOWARE__LIDAR_CENTERPOINT__POSTPROCESS__POSTPROCESS_KERNEL_HPP_
 
 #include "autoware/lidar_centerpoint/centerpoint_config.hpp"
+#include "autoware/lidar_centerpoint/cuda_utils.hpp"
 #include "autoware/lidar_centerpoint/utils.hpp"
 #include "cuda.h"
 #include "cuda_runtime_api.h"
@@ -36,6 +37,24 @@ public:
 
 private:
   CenterPointConfig config_;
+
+  // [nero 2026-12-18 cpuopt] NERO_CP_POSTPROC_PERSIST: 0 stock; 1 the per-cell box grid (down_grid_y x down_grid_x boxes,
+  // 18 MB for the car's 480 x 480 grid) and the yaw thresholds live in buffers allocated once instead of a
+  // thrust::device_vector allocated, zero-filled and freed every frame (cudaMalloc + cudaFree: nvmap page zeroing and a
+  // device-wide wait); 2 ("verify") run both, return the stock boxes, count frames whose boxes differ byte for byte.
+  int nero_persist_{0};
+  cuda::unique_ptr<Box3D[]> nero_boxes3d_d_{nullptr};
+  cuda::unique_ptr<float[]> nero_yaw_norm_thresholds_d_{nullptr};
+  std::size_t nero_frames_{0};
+  std::size_t nero_mismatch_{0};
+  cudaError_t generate_stock(
+    const float * out_heatmap, const float * out_offset, const float * out_z, const float * out_dim,
+    const float * out_rot, const float * out_vel, std::vector<Box3D> & det_boxes3d,
+    cudaStream_t stream);
+  cudaError_t generate_persist(
+    const float * out_heatmap, const float * out_offset, const float * out_z, const float * out_dim,
+    const float * out_rot, const float * out_vel, std::vector<Box3D> & det_boxes3d,
+    cudaStream_t stream);
 };
 
 }  // namespace autoware::lidar_centerpoint
