@@ -174,8 +174,15 @@ private:
   Eigen::Matrix4f eigen_lidar_to_base_link_;
   Eigen::Matrix4f eigen_base_link_to_lidar_;
 
+  // [nero 2026-12-18 cpuopt] NERO_DC_EXP_SKIP: 0 off (stock), 1 skip exp(0) for a point stamped like the previous one,
+  // 2 ("verify") compute both for those points, output the stock result, count transforms that differ.
+  int nero_exp_skip_{0};
+  uint64_t nero_skip_points_{0};
+  uint64_t nero_skip_mismatch_{0};
+  uint64_t nero_skip_next_log_{1u << 22};
+
 public:
-  explicit DistortionCorrector3D(rclcpp::Node & node) : DistortionCorrector(node) {}
+  explicit DistortionCorrector3D(rclcpp::Node & node);
   void initialize() override;
   void set_pointcloud_transform(
     const std::string & base_frame, const std::string & lidar_frame) override;

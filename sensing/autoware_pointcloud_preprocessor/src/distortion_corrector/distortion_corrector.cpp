@@ -20,6 +20,8 @@
 #include <autoware_utils/math/trigonometry.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <string>
@@ -422,6 +424,24 @@ void DistortionCorrector2D::initialize()
   theta_ = 0.0f;
 }
 
+// [nero 2026-12-18 cpuopt] NERO_DC_EXP_SKIP=1: the 3D step is T_k = exp(twist * dt_k) * T_{k-1}, dt_k = the point's stamp
+// minus the previous point's. On the car's lidars 81-86 % of the points share the previous point's stamp (5-48 points per
+// firing), so dt_k == 0, exp(0) is exactly the identity and T_k == T_{k-1}: skipping exp and the 4x4 product for those
+// points gives the same bytes and saves ~half the corrector's CPU. NERO_DC_EXP_SKIP=verify computes both for every such
+// point, keeps the stock result and logs how many transforms differed (expected: 0). Unset / 0 / other: stock.
+DistortionCorrector3D::DistortionCorrector3D(rclcpp::Node & node) : DistortionCorrector(node)
+{
+  const char * env = std::getenv("NERO_DC_EXP_SKIP");
+  const std::string v = env ? env : "";
+  nero_exp_skip_ = (v == "1") ? 1 : (v == "verify") ? 2 : 0;
+  if (nero_exp_skip_ != 0) {
+    RCLCPP_INFO(
+      node_.get_logger(), "[NERO_DC_EXP_SKIP] %s",
+      nero_exp_skip_ == 1 ? "on: exp skipped for points stamped like the previous one"
+                          : "verify: both computed for those points, stock result kept, differences counted");
+  }
+}
+
 void DistortionCorrector3D::initialize()
 {
   prev_transformation_matrix_ = Eigen::Matrix4f::Identity();
@@ -546,10 +566,27 @@ inline void DistortionCorrector3D::undistort_point_implementation(
     point_eigen_ = eigen_lidar_to_base_link_ * point_eigen_;
   }
 
-  Sophus::SE3f::Tangent twist(v_x, v_y, v_z, w_x, w_y, w_z);
-  twist = twist * time_offset;
-  transformation_matrix_ = Sophus::SE3f::exp(twist).matrix();
-  transformation_matrix_ = transformation_matrix_ * prev_transformation_matrix_;
+  if (nero_exp_skip_ == 1 && time_offset == 0.0f) {
+    transformation_matrix_ = prev_transformation_matrix_;  // exp(0) == identity: T unchanged
+  } else {
+    Sophus::SE3f::Tangent twist(v_x, v_y, v_z, w_x, w_y, w_z);
+    twist = twist * time_offset;
+    transformation_matrix_ = Sophus::SE3f::exp(twist).matrix();
+    transformation_matrix_ = transformation_matrix_ * prev_transformation_matrix_;
+    if (nero_exp_skip_ == 2 && time_offset == 0.0f) {
+      ++nero_skip_points_;
+      if (std::memcmp(
+            transformation_matrix_.data(), prev_transformation_matrix_.data(), sizeof(float) * 16) != 0) {
+        ++nero_skip_mismatch_;
+      }
+      if (nero_skip_points_ >= nero_skip_next_log_) {
+        nero_skip_next_log_ *= 2;
+        RCLCPP_INFO(
+          node_.get_logger(), "[NERO_DC_EXP_SKIP] verify: %lu points with dt == 0, %lu transforms differ",
+          static_cast<unsigned long>(nero_skip_points_), static_cast<unsigned long>(nero_skip_mismatch_));
+      }
+    }
+  }
   undistorted_point_eigen_ = transformation_matrix_ * point_eigen_;
 
   if (pointcloud_transform_needed_) {
