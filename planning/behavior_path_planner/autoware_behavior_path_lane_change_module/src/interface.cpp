@@ -63,6 +63,15 @@ LaneChangeInterface::LaneChangeInterface(
 
 void LaneChangeInterface::processOnExit()
 {
+  // NERO_LC_DEBUG (log only, lcjerk 2026-12-19): every exit of an instance, with its state; one with no "[NERO_LC_EXIT] cancel" /
+  // "success" line before it in the same cycle was deleted by the planner manager (12-17 18:56:44: a waiting change with its lean
+  // ended on a same-uuid re-route and no line said which exit)
+  if (std::getenv("NERO_LC_DEBUG") != nullptr) {
+    RCLCPP_INFO(
+      getLogger(), "[NERO_LC_EXIT] %s exits: status %d waiting %d abort %d (last failure check: %s)", name().c_str(),
+      static_cast<int>(getCurrentStatus()), isWaitingApproval() ? 1 : 0, module_type_->isAbortState() ? 1 : 0,
+      std::string(interface_debug_.failing_reason).c_str());
+  }
   module_type_->resetParameters();
   debug_marker_.markers.clear();
   post_process_safety_status_ = {};
@@ -506,6 +515,9 @@ bool LaneChangeInterface::canTransitSuccessState()
 
   if (module_type_->specialExpiredCheck() && isWaitingApproval()) {
     log_debug_throttled("Run specialExpiredCheck.");
+    if (std::getenv("NERO_LC_DEBUG") != nullptr) {
+      RCLCPP_INFO(getLogger(), "[NERO_LC_EXIT] %s success: special expired check while waiting", name().c_str());
+    }
     return true;
   }
 
@@ -525,6 +537,10 @@ bool LaneChangeInterface::canTransitSuccessState()
     }
     module_type_->resetParameters();
     log_debug_throttled("Lane change process has completed.");
+    if (std::getenv("NERO_LC_DEBUG") != nullptr) {
+      RCLCPP_INFO(
+        getLogger(), "[NERO_LC_EXIT] %s success: lane change finished (waiting %d)", name().c_str(), isWaitingApproval() ? 1 : 0);
+    }
     return true;
   }
 
@@ -570,6 +586,11 @@ bool LaneChangeInterface::canTransitFailureState()
   updateDebugMarker();
 
   if (state == LaneChangeStates::Cancel) {
+    if (std::getenv("NERO_LC_DEBUG") != nullptr) {
+      RCLCPP_INFO(
+        getLogger(), "[NERO_LC_EXIT] %s cancel: %s (waiting %d)", name().c_str(), std::string(reason).c_str(),
+        isWaitingApproval() ? 1 : 0);
+    }
     updateRTCStatus(
       std::numeric_limits<double>::lowest(), std::numeric_limits<double>::lowest(), true,
       State::FAILED);
