@@ -1213,6 +1213,44 @@ std::unordered_map<const void *, NeroLeanEase> & nero_lean_ease_map()
   return m;
 }
 
+// NERO_LC_LEAN_FRESH=1 (lcjerk 2026-12-20, NIGHT.md B; drive 12-17 18:32:01.3 seg 15 3.3 m/s3, 18:46:42.7 seg 19 2.6 m/s3, the day's
+// module starts while rolling = 13 of its 33 body jerks > 1.5 m/s3): the lean block runs in every cycle of an instance that is not
+// approved, also while its output is not the plan (the idle instance the commit zone holds back, a change not requested yet, a candidate
+// not run). NERO_LC_LEAN_ANCHOR keeps its ramp fixed in the map and re-draws it only > 0.3 m above / off the robot, so the robot rolls
+// 10-12 m into it unseen; the first cycle that is used output that ramp: the path 0.2-0.3 m out at the robot with 2.6-3.3 deg, then
+// re-drawn from the robot 0.2-0.45 s later (-0.29 / -0.37 m), an out-and-back of the body. With the switch, an instance whose output
+// was not the plan in the cycle before draws the ramp anew from the robot's own place, heading and sideways motion (its slope toward
+// the level, never away from it), every such cycle; the first used path therefore starts where the robot is and as it moves. Levels,
+// cars, side caps, the anchor rules once used: all as today. Unset = the car (nothing stored).
+bool nero_lean_fresh()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_LEAN_FRESH");
+    const bool v = e != nullptr && std::atoi(e) > 0;
+    if (v) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_LEAN_FRESH] on: a waiting change whose output was not the plan the cycle before draws its lean ramp from the robot's "
+        "own place and heading (no stale ramp at the first used cycle)");
+    }
+    return v;
+  }();
+  return on;
+}
+struct NeroLeanUse
+{
+  unsigned long upd{0};       // updates of this instance (update_transient_data)
+  unsigned long used_upd{0};  // the update after which its output was last the plan (0 = never)
+  int unused{0};              // updates in a row not followed by the output being used
+  bool redrawn{false};        // the lean ramp was drawn from the robot in the latest unused update
+  double ego_lat{0.0}, slope{0.0}, cmd{0.0}, len{0.0};
+};
+std::unordered_map<const void *, NeroLeanUse> & nero_lean_use_map()
+{
+  static std::unordered_map<const void *, NeroLeanUse> m;
+  return m;
+}
+
 // NERO_LC_LEAN_BOTH 4th field: the roll of this instance from its waiting stop to take the lean
 struct NeroLeanCreep
 {
@@ -1497,6 +1535,7 @@ std::unordered_map<const void *, std::shared_ptr<LaneChangeParameters>> & nero_s
 
 void NormalLaneChange::update_transient_data(const bool is_approved)
 {
+  if (nero_lean_fresh()) ++nero_lean_use_map()[this].upd;  // NERO_LC_LEAN_FRESH: one more update of this instance
   nero_lean_first_map()[this] = false;  // NERO_LC_LEAN_CARRY 2nd field: set again below when this cycle carries the lean
   nero_overrun_borrow()[this] = 0.0;    // NERO_LC_TERMINAL_OVERRUN: set again below when this cycle borrows
   if (
@@ -2711,6 +2750,19 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // NERO_LC_LEAN_BOTH: the same ramp back toward the centre, and kept at its end. Planned anew from the robot's own place every cycle the
         // way back never pulled it in: it stood 0.19 m further out than its level for 5 s, a car passed at 0.28 m (sim 1215_205848 at 42 s)
         const bool anc_back = lean_keep && cmd < ego_lat;
+        // NERO_LC_LEAN_FRESH: this instance's output was not the plan after its previous update (held back, not requested, not run)
+        NeroLeanUse * fresh_u = nullptr;
+        if (nero_lean_fresh()) {
+          auto & u = nero_lean_use_map()[this];
+          u.redrawn = false;
+          if (u.used_upd + 1 != u.upd) {
+            fresh_u = &u;
+            ++u.unused;
+          } else {
+            u.unused = 0;
+          }
+        }
+        const bool lean_fresh = fresh_u != nullptr;
         side_left =
           nero_lean_ahead().on && lean_keep && !lean_ease && cmd <= hl.side_cap + 1.0e-6 && hl.side_due > now_h
             ? std::chrono::duration<double>(hl.side_due - now_h).count()
@@ -2740,6 +2792,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           double s_ego_in = 0.0;  // ego's arc from the anchor along the path
           if (!hl.anc) {
             why = "taken";
+          } else if (lean_fresh) {
+            why = "fresh";  // NERO_LC_LEAN_FRESH: not the plan the cycle before: from the robot
           } else if (lean_ease && ease_begin) {
             why = "eased";  // NERO_LC_LEAN_EASE: from the body, at the running ramp's slope
           } else if (std::abs(cmd - hl.anc_cmd) > 0.05) {
@@ -2796,6 +2850,23 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             hl.anc_lat0 = lat0;
             hl.anc_cmd = cmd;
             hl.anc_len = ramp_len(lat0);
+            if (lean_fresh) {
+              // NERO_LC_LEAN_FRESH: the ramp leaves the robot as it moves: its heading against the path's, toward the level only and no
+              // steeper than the ramp can take without passing the level (a cubic stays monotone up to 3 x rise / length)
+              const size_t i0 = std::min(ego_idx, path.points.size() - 2);
+              const auto & pa = path.points.at(i0).point.pose.position;
+              const auto & pb = path.points.at(i0 + 1).point.pose.position;
+              const double dyaw =
+                autoware_utils::normalize_radian(tf2::getYaw(ego_pose.orientation) - std::atan2(pb.y - pa.y, pb.x - pa.x));
+              const double slope = sgn * std::tan(std::clamp(dyaw, -0.5, 0.5));
+              const double lim = std::min(0.15, 3.0 * std::abs(cmd - lat0) / std::max(hl.anc_len, 1.0));
+              m0 = cmd >= lat0 ? std::clamp(slope, 0.0, lim) : std::clamp(slope, -lim, 0.0);
+              fresh_u->redrawn = true;
+              fresh_u->ego_lat = ego_lat;
+              fresh_u->slope = slope;
+              fresh_u->cmd = cmd;
+              fresh_u->len = hl.anc_len;
+            }
             hl.anc_m0 = m0;
             s_ego_in = 0.0;
             if (nero_lc_debug_every(std::string("lean_anchor_") + why, 1000)) {
@@ -16947,6 +17018,26 @@ std::unordered_map<const void *, double> & nero_ga_pick_times()
   return m;
 }
 }  // namespace
+
+void NormalLaneChange::nero_lean_output_used() const
+{
+  if (!nero_lean_fresh()) return;  // unset: nothing stored (the car)
+  auto & u = nero_lean_use_map()[this];
+  if (u.used_upd + 1 != u.upd && u.redrawn) {  // the first used cycle after unused ones, with the ramp drawn from the robot
+    static std::chrono::steady_clock::time_point last[2]{};
+    const int d = direction_ == Direction::LEFT ? 0 : 1;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last[d] > std::chrono::seconds(1)) {
+      last[d] = now;
+      RCLCPP_INFO(
+        logger_,
+        "[NERO_LC_LEAN_FRESH] %s first used cycle after %d unused: the lean ramp starts at the robot, %.2f -> %.2f m over %.1f m, "
+        "robot heading %+.1f deg to the path",
+        d == 0 ? "L" : "R", u.unused, u.ego_lat, u.cmd, u.len, std::atan(u.slope) * 180.0 / M_PI);
+    }
+  }
+  u.used_upd = u.upd;
+}
 
 bool NormalLaneChange::nero_lean_first_out() const
 {

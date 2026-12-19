@@ -195,6 +195,9 @@ BehaviorModuleOutput LaneChangeInterface::plan()
 
   auto output = module_type_->generateOutput();
   path_reference_ = std::make_shared<PathWithLaneId>(output.reference_path);
+  if (const auto * nlc_used = dynamic_cast<const NormalLaneChange *>(module_type_.get())) {
+    nlc_used->nero_lean_output_used();  // NERO_LC_LEAN_FRESH (unset: nothing)
+  }
 
   stop_pose_ = module_type_->getStopPose();
 
@@ -316,6 +319,7 @@ BehaviorModuleOutput LaneChangeInterface::planWaitingApproval()
 
   module_type_->insert_stop_point(module_type_->get_current_lanes(), out.path, true);
   const auto * nlc_wait = dynamic_cast<const NormalLaneChange *>(module_type_.get());
+  if (nlc_wait != nullptr) nlc_wait->nero_lean_output_used();  // NERO_LC_LEAN_FRESH (unset: nothing)
   // NERO_LC_GAP_AHEAD_KEEP=1 (mainlane-7, Fable research/gapahead/DESIGN.md item 5 "keep rolling"): while a gap behind a passing car is
   // being planned (NormalLaneChange::nero_gap_picked), the waiting cap does not slow the robot toward its waiting stop: a slower robot
   // needs a longer gap from the next car (S_crit grows with dv) and launches late (K1103 y v3: 4.2 -> 2.9 m/s while B passed, the gap

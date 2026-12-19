@@ -192,6 +192,9 @@ public:
   // NERO_LC_LEAN_CARRY 2nd field = 1 (lc2check, LCLEANCONT-1201): this instance carried a held lean into its first cycles and holds it in
   // this cycle's path (set by update_transient_data every cycle)
   bool nero_lean_first_out() const;
+  // NERO_LC_LEAN_FRESH (lcjerk 2026-12-20): called by the interface each cycle this instance's output is returned as the plan
+  // (planWaitingApproval / a non-IDLE plan); unset = nothing stored. Non-virtual, no data members.
+  void nero_lean_output_used() const;
   // NERO_LC_APPROVE_CHECK (lc2check, LC2CHECK-1201): isApprovedPathSafe() run on the path about to be approved (status_.lane_change_path
   // = the chosen candidate), its queue bookkeeping restored; true = unsafe, why = the first unsafe object (no data members: the
   // avoidance_by_lane_change module derives from this class)
