@@ -156,7 +156,10 @@ public:
   // NERO_LC_PERSIST (lc-persist 2026-12-15): no give-up, the new route is asked for once the last start is passed. Non-virtual.
   void nero_lc_persist();
   // NERO_LC_LEAN_BOTH: the side room to the cars beside; where a change taken back ends. Non-virtual.
-  double nero_lean_side_cap(double room, double side, double horizon, std::string & id) const;
+  // by: NERO_LC_LEAN_AHEAD, the seconds the way back may take for the car that sets the cap (0 = as the car); ahead: the held lean's
+  // call (NERO_LC_LEAN_AHEAD judges a car moving out where it will be beside the robot)
+  double nero_lean_side_cap(
+    double room, double side, double horizon, std::string & id, double * by = nullptr, bool ahead = false) const;
   double nero_abort_lean_offset(const std::vector<autoware_internal_planning_msgs::msg::PathPointWithLaneId> & base) const;
   // lcturn 2026-11-29 C1 (src/nero_c1.cpp). Non-virtual: no layout change.
   // NERO_LC_SIGHT_BESIDE=1: NERO_LC_SIGHT's lanes cut to the target lanelets that begin at or behind ego (+ the lanes leading in).

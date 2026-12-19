@@ -1139,6 +1139,51 @@ const NeroLeanBoth & nero_lean_both()
   return p;
 }
 
+// NERO_LC_LEAN_AHEAD=1[,<noise m/s>,<centre margin m>,<margin s>] (lcjerk 2026-12-19; drive 12-17 18:32:23 seg 16, 19:59:54 seg 30): the
+// held lean's side cap (NERO_LC_LEAN_BOTH) judged a car by where its nearest corner is NOW. An overtaker leaving the robot's own lane (its
+// centre 0.1 m past the line, moving out at 0.5-0.8 m/s, 25-36 m back at 40-70 km/h) read as passing 1 m inside the robot's lane: lean
+// 1.1 -> 0 m in one cycle (plan 0.7 m at 8 m ahead; the body 1.3-1.5 m/s2, 2.3-3.6 m/s3); both passed 1.0 m past the line.
+// With the switch, in the held lean only: a car moving OUT (its centre's sideways speed, least squares over the last 1.2 s, above <noise>,
+// default 0.2 m/s = the drift rule's own threshold) is judged where it will be beside the robot: now + (speed - <noise>) x the time until
+// it is beside, never past <centre margin> (0.3 m) short of its lane's centre, never nearer than the car's rule. BUT the lean stays above
+// the car's rule for that car (floored at the lane centre) only by what the car's own way back (0.8 m/s2 smoothstep) takes back in the
+// time until the car is beside less <margin> (2.5 s): a car that straightens or turns back toward the robot is then met with the room
+// the car's rule gives, within 0.08 m (lcfix/jerk an/sweep.py: the two overtakers bent at 25-2 m behind, straight or back at
+// 0.3-1.0 m/s, 48 cases; without the margin up to 0.66 m less and contact in 6). A car moving toward the robot (< -0.2 m/s, or the drift
+// rule acting) keeps the car's rule exactly: same cycle, same room. A way back for a car not moving toward the robot is spread to end
+// <margin> s before the car is beside (never faster than the car's 0.8 m/s2 ramp; the car's ramp while the margin binds). Unset = the car.
+struct NeroLeanAhead
+{
+  bool on{false};
+  double sig{0.2};
+  double cent{0.3};
+  double margin{2.5};
+};
+const NeroLeanAhead & nero_lean_ahead()
+{
+  static const NeroLeanAhead p = [] {
+    NeroLeanAhead q;
+    if (const char * e = std::getenv("NERO_LC_LEAN_AHEAD")) {
+      int on = 0;
+      std::sscanf(e, "%d,%lf,%lf,%lf", &on, &q.sig, &q.cent, &q.margin);
+      q.on = on > 0;
+      q.sig = std::clamp(q.sig, 0.0, 2.0);
+      q.cent = std::clamp(q.cent, 0.0, 2.0);
+      q.margin = std::clamp(q.margin, 0.0, 6.0);
+      if (q.on) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_LEAN_AHEAD] on: the held lean judges a car moving out where it will be beside the robot (its sideways speed less "
+          "%.2f m/s, at most %.2f m short of its lane's centre), above the car's rule only by what its way back takes back by %.1f s "
+          "before the car is beside",
+          q.sig, q.cent, q.margin);
+      }
+    }
+    return q;
+  }();
+  return p;
+}
+
 // NERO_LC_LEAN_BOTH 4th field: the roll of this instance from its waiting stop to take the lean
 struct NeroLeanCreep
 {
@@ -2148,6 +2193,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       bool anc_on = false;
       double anc_s0 = 0.0, anc_len = 8.0, anc_lat0 = 0.0, anc_cmd = 0.0, anc_m0 = 0.0;
       double held_gap = inch_signal_gap;  // NERO_LC_SIGHT_PEEK: the body's margin inside the line while peeking
+      double side_left = 0.0;  // NERO_LC_LEAN_AHEAD: the seconds left until the side cap's level is due (it limits cmd; 0 = the car's ramp)
       if (wait_steady == 2) {
         struct HeldLean
         {
@@ -2161,6 +2207,9 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           double anc_x{0.0}, anc_y{0.0}, anc_lat0{0.0}, anc_cmd{0.0}, anc_len{8.0}, anc_m0{0.0};
           double side_cap{1.0e9};  // NERO_LC_LEAN_BOTH: the lean a car beside allows, and when it last went down / was updated
           std::chrono::steady_clock::time_point side_low{}, side_t{};
+          // NERO_LC_LEAN_AHEAD: by when the side cap's level must be reached (the car that set it beside the robot less the margin; zero =
+          // at the car's own rate), and when the anchored way back ends
+          std::chrono::steady_clock::time_point side_due{}, anc_until{};
         };
         static std::unordered_map<const NormalLaneChange *, HeldLean> held_leans;
         auto & hl = held_leans[this];
@@ -2506,7 +2555,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           hl.taken = true;
           hl.peek = false;
           std::string cap_id;
-          double cap = nero_lean_side_cap(room, nero_lean_both().side, 4.0, cap_id);
+          double cap_by = 0.0;  // NERO_LC_LEAN_AHEAD: the seconds the way back may take for the car that sets the cap
+          double cap = nero_lean_side_cap(room, nero_lean_both().side, 4.0, cap_id, &cap_by, true);
           // a lane that widens (a pocket, a fork): its line runs away from the path, the lean does not follow it (sim 1215_205101 at 92 s:
           // level 4.2 m, 3.5 m out, an MRM)
           cap = std::min(cap, 1.2);
@@ -2527,6 +2577,13 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
                               : std::clamp(std::chrono::duration<double>(now_h - hl.side_t).count(), 0.0, 0.5);
           hl.side_t = now_h;
           if (cap < hl.side_cap) {
+            // NERO_LC_LEAN_AHEAD: a lower level is due when its car comes beside, never later than one set before (a car with no time
+            // left, or moving toward the robot: now, the car's ramp)
+            if (nero_lean_ahead().on && cap < signal) {
+              const auto due = now_h + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                         std::chrono::duration<double>(std::clamp(cap_by, 0.0, 6.0)));
+              hl.side_due = hl.side_due > now_h ? std::min(hl.side_due, due) : due;
+            }
             hl.side_cap = cap;
             if (cap < signal) hl.side_low = now_h;
           } else if (now_h - hl.side_low > std::chrono::seconds(1)) {
@@ -2576,6 +2633,10 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // NERO_LC_LEAN_BOTH: the same ramp back toward the centre, and kept at its end. Planned anew from the robot's own place every cycle the
         // way back never pulled it in: it stood 0.19 m further out than its level for 5 s, a car passed at 0.28 m (sim 1215_205848 at 42 s)
         const bool anc_back = lean_keep && cmd < ego_lat;
+        side_left =
+          nero_lean_ahead().on && lean_keep && cmd <= hl.side_cap + 1.0e-6 && hl.side_due > now_h
+            ? std::chrono::duration<double>(hl.side_due - now_h).count()
+            : 0.0;
         if (nero_lean_anchor() && hl.taken && (cmd > ego_lat + 0.02 || lean_keep)) {
           const auto ramp_len = [&](const double from) {
             // NERO_LC_SIGHT_PEEK_ROOM: a slow robot takes its lean at up to <deg> so it fits the kept room
@@ -2584,9 +2645,12 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             const double deg =
               slow_pr ? std::max(nero_held_lean_deg(), creep_on ? nero_lean_both().creep_deg : nero_peek_room_param().deg) : nero_held_lean_deg();
             if (anc_back) {  // over for a car: at most 0.8 m/s2 sideways
-              const double t_b = std::clamp(std::sqrt(6.0 * std::abs(cmd - from) / 0.8), 1.5, 3.0);
+              // NERO_LC_LEAN_AHEAD: or over the time left until the car that sets the level is beside (less the margin)
+              const double t_b = std::max(std::clamp(std::sqrt(6.0 * std::abs(cmd - from) / 0.8), 1.5, 3.0), side_left);
+              hl.anc_until = now_h + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(t_b));
               return std::max(4.0, t_b * std::abs(common_data_ptr_->get_ego_speed()));
             }
+            hl.anc_until = {};
             return std::max(slow_pr ? 3.0 : 8.0, 1.5 * std::abs(cmd - from) / std::tan(deg * M_PI / 180.0));
           };
           const auto profile = [&](const double s, const double lat0, const double c, const double len) {
@@ -2600,6 +2664,10 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             why = "taken";
           } else if (std::abs(cmd - hl.anc_cmd) > 0.05) {
             why = "new level";
+          } else if (
+            nero_lean_ahead().on && anc_back && hl.anc_until.time_since_epoch().count() != 0 && hl.side_due > now_h &&
+            hl.anc_until - hl.side_due > std::chrono::milliseconds(300)) {
+            why = "new level";  // NERO_LC_LEAN_AHEAD: the car comes sooner than the running way back ends (it sped up): replanned from it
           } else {
             geometry_msgs::msg::Point ap;
             ap.x = hl.anc_x;
@@ -2757,7 +2825,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         s_a = 0.0;
         s_b = std::max(8.0, 1.5 * std::abs(cmd - ego_lat) / std::tan(held_deg * M_PI / 180.0));
         if (lean_both && !kr_lean && cmd < ego_lat - 0.03) {  // NERO_LC_LEAN_BOTH: over for a car, at most 0.8 m/s2 sideways
-          const double t_b = std::clamp(std::sqrt(6.0 * (ego_lat - cmd) / 0.8), 1.5, 3.0);
+          // NERO_LC_LEAN_AHEAD: or over the time left until the car that sets the level is beside
+          const double t_b = std::max(std::clamp(std::sqrt(6.0 * (ego_lat - cmd) / 0.8), 1.5, 3.0), side_left);
           s_b = std::max(4.0, t_b * std::abs(common_data_ptr_->get_ego_speed()));
         }
       } else if (sight_lean) {
@@ -6421,17 +6490,79 @@ bool NormalLaneChange::nero_lc_giveup()
 
 // NERO_LC_LEAN_BOTH: the furthest the robot may stand toward the target lane for the cars beside it (or beside it within <horizon> s) and
 // keep <side> m to their nearest corner; <room> = its path's distance from its own line. 1e9 = no car beside.
-double NormalLaneChange::nero_lean_side_cap(const double room, const double side, const double horizon, std::string & id) const
+double NormalLaneChange::nero_lean_side_cap(
+  const double room, const double side, const double horizon, std::string & id, double * by, const bool ahead_call) const
 {
   double cap = 1.0e9;
+  if (by != nullptr) *by = 0.0;
   const auto & cur_lanes = get_current_lanes();
   const auto & tgt_lanes = get_target_lanes();
   if (cur_lanes.empty() || tgt_lanes.empty()) return cap;
   const auto & vi = common_data_ptr_->bpp_param_ptr->vehicle_info;
   const double s_ego = lanelet::utils::getArcCoordinates(tgt_lanes, common_data_ptr_->get_ego_pose()).length;
   const double v_e = std::max(0.0, common_data_ptr_->get_ego_speed());
+  // NERO_LC_LEAN_AHEAD (see nero_lean_ahead): the held lean's call only; every listed car's centre, how far past the line (+ = into the
+  // target lane), over the last 1.2 s, also while its centre is still in ego's lane (an overtaker leaving it)
+  const auto & la = nero_lean_ahead();
+  const bool la_on = ahead_call && la.on;
+  const auto t_la = std::chrono::steady_clock::now();
+  struct CentreHist
+  {
+    std::deque<std::pair<std::chrono::steady_clock::time_point, double>> h;
+  };
+  static std::unordered_map<std::string, CentreHist> la_hist;
+  if (la_on && la_hist.size() > 60) {
+    for (auto i = la_hist.begin(); i != la_hist.end();) {
+      i = i->second.h.empty() || t_la - i->second.h.back().first > std::chrono::seconds(2) ? la_hist.erase(i) : std::next(i);
+    }
+  }
+  const auto past_line = [&](const lanelet::BasicPoint2d & q) {
+    double d = 1.0e9;
+    for (const auto & ll : tgt_lanes) {
+      const double sd = direction_ == Direction::LEFT ? lanelet::geometry::signedDistance(ll.rightBound2d(), q)
+                                                      : -lanelet::geometry::signedDistance(ll.leftBound2d(), q);
+      if (std::abs(sd) < std::abs(d)) d = sd;
+    }
+    return d;
+  };
+  double cap_car = 1.0e9;  // the car's rule (log)
+  std::string la_why;      // the car the projection lifted most (log)
+  double la_lift = 0.0;
   const auto side_of = [&](const auto & objs) {
     for (const auto & obj : objs) {
+      // NERO_LC_LEAN_AHEAD: its centre's sideways speed (least squares), + = moving out (away from ego)
+      bool la_rate_ok = false;
+      double la_rate = 0.0;
+      if (la_on) {
+        auto & ch = la_hist[autoware_utils::to_hex_string(obj.uuid).substr(0, 8) + (direction_ == Direction::LEFT ? "L" : "R")];
+        if (!ch.h.empty() && t_la - ch.h.back().first > std::chrono::milliseconds(500)) ch.h.clear();
+        if (ch.h.empty() || t_la - ch.h.back().first > std::chrono::milliseconds(40)) {
+          ch.h.emplace_back(t_la, past_line(lanelet::BasicPoint2d(obj.initial_pose.position.x, obj.initial_pose.position.y)));
+        }
+        while (!ch.h.empty() && t_la - ch.h.front().first > std::chrono::milliseconds(1200)) ch.h.pop_front();
+        if (ch.h.size() >= 3) {
+          const double span = std::chrono::duration<double>(ch.h.back().first - ch.h.front().first).count();
+          if (span >= 0.5) {
+            double mt = 0.0, my = 0.0;
+            for (const auto & [tp, y] : ch.h) {
+              mt += std::chrono::duration<double>(tp - ch.h.front().first).count();
+              my += y;
+            }
+            mt /= static_cast<double>(ch.h.size());
+            my /= static_cast<double>(ch.h.size());
+            double sty = 0.0, stt = 0.0;
+            for (const auto & [tp, y] : ch.h) {
+              const double dt = std::chrono::duration<double>(tp - ch.h.front().first).count() - mt;
+              sty += dt * (y - my);
+              stt += dt * dt;
+            }
+            if (stt > 1.0e-6) {
+              la_rate = sty / stt;
+              la_rate_ok = true;
+            }
+          }
+        }
+      }
       if (std::any_of(cur_lanes.begin(), cur_lanes.end(), [&](const auto & ll) {
             return lanelet::utils::isInLanelet(obj.initial_pose, ll);
           })) {
@@ -6453,6 +6584,7 @@ double NormalLaneChange::nero_lean_side_cap(const double room, const double side
         if (lanelet::utils::isInLanelet(obj.initial_pose, ll)) own = &ll;
       }
       double near = 1.0e9;
+      double near_raw = 1.0e9;  // NERO_LC_LEAN_AHEAD: the nearest corner before the angle rule below
       if (own != nullptr) {
         for (const auto & c : obj.initial_polygon.outer()) {
           const lanelet::BasicPoint2d q(c.x(), c.y());
@@ -6464,6 +6596,7 @@ double NormalLaneChange::nero_lean_side_cap(const double room, const double side
           }
           near = std::min(near, d);
         }
+        near_raw = near;
         // more than 1.5 s from being beside and at an angle to its lane (it turns in behind): where it will pass is not where it is now:
         // on the line at worst
         const double t_side = std::max(behind, ahead) / std::max(0.1, behind > ahead ? v_rel : -v_rel);
@@ -6496,6 +6629,7 @@ double NormalLaneChange::nero_lean_side_cap(const double room, const double side
       }
       // a car that moves over toward the robot while it passes: judged where it will be, at its own sideways speed over the last 0.5-1.2 s
       // (0870e15c: 0.92 m beyond the line 5.6 m behind, 0.53 m over it 2.3 s later; passed at 0.40 m, sim 1215_212130 at 43 s)
+      bool drift_on = false;  // NERO_LC_LEAN_AHEAD: the drift rule acted (a car moving toward the robot keeps the car's rule)
       {
         struct NearHist
         {
@@ -6519,19 +6653,78 @@ double NormalLaneChange::nero_lean_side_cap(const double room, const double side
         if (span >= 0.5 && (std::max(behind, ahead) <= 0.0 || std::max(behind, ahead) < 1.5 * closing)) {
           const double rate = (nh.h.back().second - nh.h.front().second) / span;
           const double left = v_rel > 0.3 ? std::clamp(-ahead / v_rel, 0.0, 1.5) : 1.5;  // until its rear is past the robot's front
-          if (rate < -0.2) near += std::max(rate, -1.0) * left;
+          if (rate < -0.2) {
+            near += std::max(rate, -1.0) * left;
+            drift_on = true;
+          }
         }
+      }
+      // NERO_LC_LEAN_AHEAD: a car in the target lanes that is not moving toward the robot: where it will be beside it, and the time the
+      // way back may take (a car within 1.5 m of beside, or moving toward the robot: the car's rule and its ramp)
+      double by_obj = 0.0;
+      const double cap_car_obj = room - 0.5 * vi.vehicle_width_m + near - side;
+      cap_car = std::min(cap_car, cap_car_obj);
+      if (la_on && own != nullptr && !drift_on && !(la_rate_ok && la_rate < -0.2)) {
+        const double gap = std::max(behind, ahead);
+        const double tau = gap <= 0.0 ? 0.0
+                           : behind > ahead ? (v_rel > 0.1 ? behind / v_rel : 1.0e9)
+                                            : (v_rel < -0.1 ? ahead / -v_rel : 1.0e9);
+        bool env_bind = false;  // the margin limits the lift: the way back is the car's ramp
+        if (la_rate_ok && la_rate > la.sig) {
+          // its lane's width where it is: the centre lies half of it past the line
+          const lanelet::BasicPoint2d pc(obj.initial_pose.position.x, obj.initial_pose.position.y);
+          const double w_own = static_cast<double>(lanelet::geometry::distance2d(own->leftBound2d(), pc)) +
+                               static_cast<double>(lanelet::geometry::distance2d(own->rightBound2d(), pc));
+          const double near_cent = 0.5 * w_own - 0.5 * obj.shape.dimensions.y - la.cent;
+          double proj = std::min(near_cent, near_raw + (la_rate - la.sig) * std::min(tau, horizon));
+          // the margin: above the car's rule (floored at the centre) only by what the way back (0.8 m/s2) takes back by <margin> s
+          // before the car is beside
+          const double t_av = std::max(0.0, std::min(tau, 99.0) - la.margin);
+          const double lvl_car = room - 0.5 * vi.vehicle_width_m + near - side;
+          const double lvl_env = std::max(0.0, lvl_car) + 0.8 * t_av * t_av / 6.0;
+          const double lvl_proj = room - 0.5 * vi.vehicle_width_m + proj - side;
+          if (lvl_env < lvl_proj) {
+            proj = near + (lvl_env - lvl_car);
+            env_bind = true;
+          }
+          if (proj > near) {
+            if (proj - near > la_lift) {
+              la_lift = proj - near;
+              char b[200];
+              std::snprintf(
+                b, sizeof(b), "%s (centre %.2f m past the line, moving out %.2f m/s, beside in %.1f s: its near side %.2f -> %.2f m)",
+                autoware_utils::to_hex_string(obj.uuid).substr(0, 8).c_str(),
+                past_line(lanelet::BasicPoint2d(obj.initial_pose.position.x, obj.initial_pose.position.y)), la_rate, std::min(tau, 99.0),
+                near, proj);
+              la_why = b;
+            }
+            near = proj;
+          }
+        }
+        // a car not closing, or the margin binding: the car's ramp
+        if (gap > 1.5 && tau < 1.0e8 && !env_bind) by_obj = std::clamp(tau - la.margin, 0.0, 6.0);
       }
       const double a = room - 0.5 * vi.vehicle_width_m + near - side;
       if (a < cap) {
         cap = a;
         id = autoware_utils::to_hex_string(obj.uuid).substr(0, 8);
+        if (by != nullptr) *by = by_obj;
       }
     }
   };
   side_of(filtered_objects_.target_lane_trailing);
   side_of(filtered_objects_.target_lane_leading.moving);
   side_of(filtered_objects_.target_lane_leading.stopped);
+  // NERO_LC_LEAN_AHEAD: say when the projection keeps a lean the car's rule would have cut (not only in debug)
+  if (la_on && !la_why.empty() && cap_car < cap - 0.1 && cap_car < 1.2) {
+    static auto la_last = std::chrono::steady_clock::time_point{};
+    if (t_la - la_last > std::chrono::milliseconds(1000)) {
+      la_last = t_la;
+      RCLCPP_INFO(
+        logger_, "[NERO_LC_LEAN_AHEAD] %s judged where it will be beside the robot: %s; lean <= %.2f m (now-rule %.2f m)",
+        direction_ == Direction::LEFT ? "L" : "R", la_why.c_str(), std::min(cap, 9.99), cap_car);
+    }
+  }
   return cap;
 }
 
