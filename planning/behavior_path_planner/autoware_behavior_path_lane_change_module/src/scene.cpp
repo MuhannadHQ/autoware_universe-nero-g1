@@ -1579,6 +1579,271 @@ std::unordered_map<const void *, std::shared_ptr<LaneChangeParameters>> & nero_s
 }
 }  // namespace
 
+// NERO_LC_TURN_ANGLED_R / NERO_LC_TURN_ANGLED_L =1[,<in_by m>,<corner m>,<conflict m>,<queue m>,<latch m>] (lcmissed, 2026-12-20,
+// Ahmed 12-19 22:03: "allow the last lane change to be steeper since we are almost there ... directed toward the turn"; Report 6).
+// The LAST change before a turn to the same side (one change left, the target lane's lanelet at the end of the current lanes has
+// turn_direction right / left; a U-turn is "left") may END ANGLED toward the turn: the body only has to be wholly in the target
+// lane (its trailing edge past the line by half the width + 0.1 m, the frenet out-of-bound rule) <in_by> m (1.0) before the
+// current lanes end, and it straightens up inside the turn. Today the last start keeps room for the whole shift + the 2 m finish
+// buffer (3.1 m at 2 m/s, jerk 1, accel 1: 9.3 + 2 = 11.3 m before the lane end; 12-17 seg 04 / 32 missed there). The shape is
+// today's (same jerk / accel), only the last start moves (~5.3 m before the end), so a take-back before the body moves is today's.
+// It acts only once today's last start is (nearly) reached (<latch> m, 0.5) while the change is not approved, so every earlier
+// cycle and every change approved before is the car's code; it is stable (the old number only falls as the robot drives on).
+// While it acts: candidates come from the frenet search (as near today's last start); a go needs the corner clear (no person /
+// bicycle within <corner> m (3) of the turn lanelet or a crosswalk on it, no vehicle in a lanelet that conflicts with the turn
+// within <conflict> m (40) of it, no vehicle under 1 m/s in the turn lanelet or <queue> m (15) after it), so no stop the lane
+// change cannot see (crosswalk, intersection, run_out, a queue) catches the robot before it is wholly in; once approved this way
+// there is no cancel / abort after the prepare phase (the body is moving into the lane: "NeroTurnAngledCommitted"). No gap by the
+// new last start = today's miss (NERO_LC_PERSIST), only later. The NERO_LC_TERMINAL_OVERRUN borrow is not taken on top.
+// Unset = the car's code.
+namespace
+{
+struct NeroTurnAngled
+{
+  bool on{false};
+  double in_by{1.0};
+  double corner{3.0};
+  double conflict{40.0};
+  double queue{15.0};
+  double latch{0.5};
+};
+NeroTurnAngled nero_turn_angled_parse(const char * name)
+{
+  NeroTurnAngled p;
+  if (const char * e = std::getenv(name)) {
+    int on = 0;
+    std::sscanf(e, "%d,%lf,%lf,%lf,%lf,%lf", &on, &p.in_by, &p.corner, &p.conflict, &p.queue, &p.latch);
+    p.on = on > 0;
+    p.in_by = std::max(0.5, p.in_by);
+    p.latch = std::clamp(p.latch, 0.0, 2.0);
+    if (p.on) {
+      std::fprintf(
+        stderr, "[%s] on: the last change before a same-side turn may end angled: wholly in the target lane %.1f m before the lane "
+        "end; corner %.1f m, conflict %.0f m, queue %.0f m, from %.1f m before today's last start\n", name, p.in_by, p.corner,
+        p.conflict, p.queue, p.latch);
+    }
+  }
+  return p;
+}
+const NeroTurnAngled & nero_turn_angled_param(const bool left)
+{
+  static const NeroTurnAngled r = nero_turn_angled_parse("NERO_LC_TURN_ANGLED_R");
+  static const NeroTurnAngled l = nero_turn_angled_parse("NERO_LC_TURN_ANGLED_L");
+  return left ? l : r;
+}
+struct NeroTurnAngledState
+{
+  bool acting{false};        // this cycle's credit applied
+  bool committed{false};     // approved while acting (kept until the approval ends)
+  bool plain{false};         // approved while not acting: a normal change, left as the car's code
+  double credit{0.0};
+  lanelet::Id turn{lanelet::InvalId};
+  lanelet::Id logged_turn{lanelet::InvalId};
+  std::chrono::steady_clock::time_point t_refuse{};
+};
+std::unordered_map<const void *, NeroTurnAngledState> & nero_turn_angled_state()
+{
+  static std::unordered_map<const void *, NeroTurnAngledState> m;
+  return m;
+}
+// where the trailing edge (half the width + 0.1 m past the path) crosses the line on today's shift profile, as metres at the
+// minimum lane-changing speed (the profile calc_shift_time_from_jerk times: jerk +J tj, accel A ta, -J 2 tj, -A ta, +J tj)
+double nero_turn_angled_in_length(const double D, const double J, const double A, const double v, const double width)
+{
+  if (D <= 0.0 || J <= 0.0 || A <= 0.0) return std::numeric_limits<double>::max();
+  double tj = A / J;
+  double ta = (std::sqrt(A * A + 4.0 * J * J * D / A) - 3.0 * A) / (2.0 * J);
+  if (ta < 0.0) {
+    ta = 0.0;
+    tj = std::cbrt(D / (2.0 * J));
+  }
+  const double T = 4.0 * tj + 2.0 * ta;
+  const double need = 0.5 * D + 0.5 * width + 0.1;
+  if (need >= D) return v * T;
+  const double t1 = tj, t2 = tj + ta, t3 = 3.0 * tj + ta, t4 = 3.0 * tj + 2.0 * ta;
+  const auto jerk = [&](const double t) { return t < t1 ? J : t < t2 ? 0.0 : t < t3 ? -J : t < t4 ? 0.0 : J; };
+  double a = 0.0, vy = 0.0, y = 0.0;
+  constexpr double dt = 1.0e-3;
+  for (double t = 0.0; t < T; t += dt) {
+    a += jerk(t) * dt;
+    vy += a * dt;
+    y += vy * dt;
+    if (y >= need) return v * t;
+  }
+  return v * T;
+}
+}  // namespace
+
+double NormalLaneChange::nero_turn_angled_apply(const bool is_approved)
+{
+  auto & st = nero_turn_angled_state()[this];
+  const auto & p = nero_turn_angled_param(direction_ == Direction::LEFT);
+  if (!p.on || direction_ == Direction::NONE || common_data_ptr_->lc_type != LaneChangeModuleType::NORMAL) {
+    st = NeroTurnAngledState{};
+    return 0.0;
+  }
+  const bool was_acting = st.acting;
+  st.acting = false;
+  if (!is_approved) {
+    st.committed = false;
+    st.plain = false;
+  } else if (!st.committed && !st.plain) {
+    (was_acting ? st.committed : st.plain) = true;  // decided at the approval, kept until it ends
+  }
+  if (st.plain) return 0.0;
+  auto & td = common_data_ptr_->transient_data;
+  if (td.next_dist_buffer.min > 1.0e-3) return 0.0;  // not the last change
+  const auto & cur = common_data_ptr_->lanes_ptr->current;
+  const auto & tgt = common_data_ptr_->lanes_ptr->target;
+  if (cur.empty() || tgt.empty() || cur.back().centerline2d().size() < 2) return 0.0;
+  // the target lanelet that begins where the current lanes end: a turn to this side?
+  const auto end_pose = utils::to_geom_msg_pose(cur.back().centerline2d().back(), cur.back());
+  const double s_end = lanelet::utils::getArcCoordinates(tgt, end_pose).length;
+  lanelet::Id turn = lanelet::InvalId;
+  double s = 0.0;
+  for (const auto & l : tgt) {
+    if (std::abs(s - s_end) < 3.0) {
+      const std::string td_attr = l.attributeOr("turn_direction", "else");
+      if (td_attr == (direction_ == Direction::LEFT ? "left" : "right")) turn = l.id();
+      break;
+    }
+    s += lanelet::utils::getLaneletLength2d(l);
+    if (s > s_end + 3.0) break;
+  }
+  if (turn == lanelet::InvalId) return 0.0;
+  const auto & lp = *common_data_ptr_->lc_param_ptr;
+  // the lateral interval of this (last) change, as calc_shift_intervals takes it for the minimum length
+  const auto iv = common_data_ptr_->route_handler_ptr->getLateralIntervalsToPreferredLane(cur.back(), direction_);
+  if (iv.empty()) return 0.0;
+  const double v_min = lp.trajectory.min_lane_changing_velocity;
+  const double a_max = std::get<1>(lp.trajectory.lat_acc_map.find(v_min));
+  const double need =
+    nero_turn_angled_in_length(std::abs(iv.front()), lp.trajectory.lateral_jerk, a_max, v_min,
+                               common_data_ptr_->bpp_param_ptr->vehicle_width) + p.in_by;
+  const double credit = td.current_dist_buffer.min - need;
+  if (credit < 0.1) return 0.0;
+  if (!st.committed && td.dist_to_terminal_start > p.latch) return 0.0;  // today's last start not reached yet: the car's code
+  td.current_dist_buffer.min -= credit;
+  td.dist_to_terminal_start += credit;
+  st.acting = true;
+  st.credit = credit;
+  st.turn = turn;
+  if (st.logged_turn != turn) {
+    st.logged_turn = turn;
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_TURN_ANGLED] %s change before turn %ld: today's last start reached (%.2f m); it may end angled, wholly in "
+      "%.1f m before the lane end: last start %.1f m later (%.1f m before the end instead of %.1f)",
+      direction_ == Direction::LEFT ? "L" : "R", turn, td.dist_to_terminal_start - credit, p.in_by, credit, need,
+      need + credit);
+  }
+  return credit;
+}
+
+bool NormalLaneChange::nero_turn_angled_acting() const
+{
+  const auto it = nero_turn_angled_state().find(this);
+  return it != nero_turn_angled_state().end() && it->second.acting;
+}
+
+bool NormalLaneChange::nero_turn_angled_committed() const
+{
+  const auto it = nero_turn_angled_state().find(this);
+  return it != nero_turn_angled_state().end() && it->second.committed;
+}
+
+bool NormalLaneChange::nero_turn_angled_corner_clear() const
+{
+  auto & st = nero_turn_angled_state()[this];
+  if (!st.acting || st.committed) return true;
+  const auto & p = nero_turn_angled_param(direction_ == Direction::LEFT);
+  const auto & rh = *common_data_ptr_->route_handler_ptr;
+  if (!planner_data_ || !planner_data_->dynamic_object || !rh.getLaneletMapPtr()->laneletLayer.exists(st.turn)) return false;
+  const auto turn = rh.getLaneletMapPtr()->laneletLayer.get(st.turn);
+  const auto turn_poly = turn.polygon2d().basicPolygon();
+  // the crosswalks on the turn, the lanelets that conflict with it, the lanelet after it (in the target lanes)
+  std::vector<lanelet::BasicPolygon2d> walks;
+  {
+    double x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+    for (const auto & q : turn_poly) {
+      x0 = std::min(x0, q.x());
+      y0 = std::min(y0, q.y());
+      x1 = std::max(x1, q.x());
+      y1 = std::max(y1, q.y());
+    }
+    lanelet::BoundingBox2d box(lanelet::BasicPoint2d(x0 - 10.0, y0 - 10.0), lanelet::BasicPoint2d(x1 + 10.0, y1 + 10.0));
+    for (const auto & l : rh.getLaneletMapPtr()->laneletLayer.search(box)) {
+      if (std::string(l.attributeOr(lanelet::AttributeName::Subtype, "")) != "crosswalk") continue;
+      const auto wp = l.polygon2d().basicPolygon();
+      if (!boost::geometry::disjoint(wp, turn_poly)) walks.push_back(wp);
+    }
+  }
+  std::vector<lanelet::BasicPolygon2d> conflicts;
+  for (const auto & c : rh.getRoutingGraphPtr()->conflicting(turn)) {
+    if (const auto cl = c.lanelet()) conflicts.push_back(cl->polygon2d().basicPolygon());
+  }
+  std::optional<lanelet::ConstLanelet> after;
+  for (size_t i = 0; i + 1 < common_data_ptr_->lanes_ptr->target.size(); ++i) {
+    if (common_data_ptr_->lanes_ptr->target[i].id() == st.turn) after = common_data_ptr_->lanes_ptr->target[i + 1];
+  }
+  using L = autoware_perception_msgs::msg::ObjectClassification;
+  std::string why;
+  for (const auto & o : planner_data_->dynamic_object->objects) {
+    if (o.classification.empty()) continue;
+    const auto label = std::max_element(o.classification.begin(), o.classification.end(), [](const auto & a, const auto & b) {
+                         return a.probability < b.probability;
+                       })->label;
+    const auto & op = o.kinematics.initial_pose_with_covariance.pose.position;
+    const lanelet::BasicPoint2d pt(op.x, op.y);
+    const double v = std::hypot(o.kinematics.initial_twist_with_covariance.twist.linear.x,
+                                o.kinematics.initial_twist_with_covariance.twist.linear.y);
+    const double d_turn = boost::geometry::distance(pt, turn_poly);
+    char buf[160];
+    if (label == L::PEDESTRIAN || label == L::BICYCLE || label == L::MOTORCYCLE) {
+      double d = d_turn;
+      for (const auto & w : walks) d = std::min(d, static_cast<double>(boost::geometry::distance(pt, w)));
+      if (d < p.corner) {
+        std::snprintf(buf, sizeof(buf), "a person / bike %.1f m from the turn (or its crosswalk)", d);
+        why = buf;
+        break;
+      }
+    }
+    if (label == L::PEDESTRIAN || label == L::UNKNOWN) continue;
+    if (d_turn < 0.3 && v < 1.0) {
+      std::snprintf(buf, sizeof(buf), "a vehicle standing in the turn (%.1f m/s)", v);
+      why = buf;
+      break;
+    }
+    if (after && v < 1.0 && boost::geometry::distance(pt, after->polygon2d().basicPolygon()) < 0.3 && d_turn < p.queue) {
+      std::snprintf(buf, sizeof(buf), "a queue after the turn (%.1f m from it, %.1f m/s)", d_turn, v);
+      why = buf;
+      break;
+    }
+    if (d_turn < p.conflict && d_turn > 0.3) {
+      bool in_conf = false;
+      for (const auto & c : conflicts) {
+        if (boost::geometry::distance(pt, c) < 0.3) {
+          in_conf = true;
+          break;
+        }
+      }
+      if (in_conf) {
+        std::snprintf(buf, sizeof(buf), "a vehicle in a lane that crosses / joins the turn, %.1f m from it at %.1f m/s", d_turn, v);
+        why = buf;
+        break;
+      }
+    }
+  }
+  if (why.empty()) return true;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - st.t_refuse > std::chrono::milliseconds(1000)) {
+    st.t_refuse = now;
+    RCLCPP_INFO(
+      logger_, "[NERO_LC_TURN_ANGLED] %s no go into turn %ld: %s (the corner must be clear before the body crosses the line)",
+      direction_ == Direction::LEFT ? "L" : "R", st.turn, why.c_str());
+  }
+  return false;
+}
+
 void NormalLaneChange::update_transient_data(const bool is_approved)
 {
   if (nero_lean_fresh()) ++nero_lean_use_map()[this].upd;  // NERO_LC_LEAN_FRESH: one more update of this instance
@@ -1737,6 +2002,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
     common_data_ptr_, common_data_ptr_->lanes_ptr->current, common_data_ptr_->get_ego_pose());
   transient_data.dist_to_terminal_start =
     transient_data.dist_to_terminal_end - transient_data.current_dist_buffer.min;
+  // NERO_LC_TURN_ANGLED_R / _L (lcmissed): the last change before a same-side turn may end angled (see nero_turn_angled_apply)
+  const double nero_angled_credit = nero_turn_angled_apply(is_approved);
 
   // NERO_LC_TERMINAL_OVERRUN=<m>[,<v>] (mainlane 2026-11-11): a robot that stands / crawls (< v, default 1.5 m/s) up to <m> past the
   // change's terminal start borrows that much (+0.5 m) from the end-of-lane buffer for this cycle, so its terminal start lies just
@@ -1798,7 +2065,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
     const bool stand_rest = overrun.m_stand > 0.0 && last_change && ego_v < overrun.v && past + 0.5 > fin_buffer &&
                             past + overrun.m_stand <= fin_buffer;
     const double borrow = stand_rest ? fin_buffer : past + 0.5;
-    const bool in_reach = overrun.m > 0.0 && !is_approved && past >= 0.0 && past < overrun.m;
+    const bool in_reach =
+      overrun.m > 0.0 && !is_approved && past >= 0.0 && past < overrun.m && nero_angled_credit <= 0.0;
     const bool standing = in_reach && ego_v < (last_change ? std::max(overrun.v, overrun.v_last) : overrun.v);
     const bool from_next = ego_v < overrun.v && transient_data.next_dist_buffer.min - borrow >= 5.0;
     const bool from_finish =
@@ -1840,7 +2108,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
     common_data_ptr_->lanes_ptr->target, common_data_ptr_->get_ego_pose());
 
   transient_data.is_ego_near_current_terminal_start =
-    transient_data.dist_to_terminal_start < transient_data.max_prepare_length;
+    transient_data.dist_to_terminal_start < transient_data.max_prepare_length ||
+    nero_angled_credit > 0.0;  // NERO_LC_TURN_ANGLED: the frenet search, as near today's last start
 
   transient_data.current_footprint = utils::lane_change::get_ego_footprint(
     common_data_ptr_->get_ego_pose(), common_data_ptr_->bpp_param_ptr->vehicle_info);
@@ -10465,6 +10734,9 @@ bool NormalLaneChange::is_near_terminal() const
   if (!common_data_ptr_ || !common_data_ptr_->is_data_available()) {
     return true;
   }
+  if (nero_turn_angled_committed()) {
+    return true;  // NERO_LC_TURN_ANGLED: an angled change before its turn is never taken back once it moves
+  }
 
   // TODO(Azu) fully change to transient data
   const auto & lc_param_ptr = common_data_ptr_->lc_param_ptr;
@@ -11712,6 +11984,11 @@ bool NormalLaneChange::get_path_using_frenet(
       nc.thrown_msg.c_str());
   };
   const char * nero_fn = __func__;  // the stop watch key (inside the lambda __func__ is operator())
+  std::optional<bool> nero_corner;  // NERO_LC_TURN_ANGLED: the corner check, at most once per search
+  const auto nero_corner_clear = [&]() {
+    if (!nero_corner) nero_corner = nero_turn_angled_corner_clear();
+    return *nero_corner;
+  };
   // the candidate loop (the base's, unchanged); side = NERO_LC_FRENET_STAND's check pass (no report, its own time budget from t0)
   const auto nero_frenet_loop =
     [&](const NeroTGs & cands, LaneChangePaths & out, const bool side, const double t0, bool & hit_limit) -> bool {
@@ -11743,7 +12020,8 @@ bool NormalLaneChange::get_path_using_frenet(
       }
 
       try {
-        if (check_candidate_path_safety(*candidate_path_opt, target_objects)) {
+        // NERO_LC_TURN_ANGLED: an angled change goes only with the corner clear (checked once per search, below the safety check)
+        if (check_candidate_path_safety(*candidate_path_opt, target_objects) && (side || nero_corner_clear())) {
           RCLCPP_DEBUG(
             logger_, "Found safe path after %lu candidate(s). Total time: %2.2f[us]",
             cands.size(), stop_watch_.toc(nero_fn));

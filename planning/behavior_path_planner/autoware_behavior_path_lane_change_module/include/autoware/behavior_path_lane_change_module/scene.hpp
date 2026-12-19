@@ -151,6 +151,13 @@ public:
   bool nero_closer_active() const;
   bool nero_closer_return_possible(bool log) const;
   bool nero_closer_past_terminal() const;  // mainlc-10: a closer near the change's terminal needing >= a_end (9th field)
+  // NERO_LC_TURN_ANGLED_R / _L (lcmissed 2026-12-20, scene.cpp): the last change before a same-side turn may end angled.
+  // apply: this cycle's credit to the last start (0 = none), from update_transient_data; acting: applied this cycle;
+  // committed: approved while acting (no take-back after the prepare phase); corner_clear: the go gate. Non-virtual.
+  double nero_turn_angled_apply(bool is_approved);
+  bool nero_turn_angled_acting() const;
+  bool nero_turn_angled_committed() const;
+  bool nero_turn_angled_corner_clear() const;
   // NERO_LC_GIVEUP (scene.cpp): true while a held route change near the lane end is given up (ego carries on, re-route asked)
   bool nero_lc_giveup();
   // NERO_LC_PERSIST (lc-persist 2026-12-15): no give-up, the new route is asked for once the last start is passed. Non-virtual.

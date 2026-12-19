@@ -744,6 +744,12 @@ std::pair<LaneChangeStates, std::string_view> LaneChangeInterface::check_transit
 
   // NERO_LC_ABORT_CLOSER (mainlc-10): a closer's return is not held back by the change's terminal; it checks its own room (the current
   // lanes' end, calcAbortPath) and stops there (sim y12_flow 1208-181937: "TooNearTerminal" every cycle, the change went on, 6-cycle graze)
+  // NERO_LC_TURN_ANGLED (lcmissed): an angled change before its turn is not taken back once the body moves into the lane
+  if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get());
+      nlc != nullptr && nlc->nero_turn_angled_committed()) {
+    return {LaneChangeStates::Warning, "NeroTurnAngledCommitted"};
+  }
+
   if (module_type_->is_near_terminal()) {
     const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get());
     if (nlc == nullptr || !nlc->nero_closer_past_terminal()) {
