@@ -1942,7 +1942,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
     // cycle, and given back (lamp off, then the change cancelled) the cycle it does not. Never the nose-in.
     const bool kr_lean = wait_steady == 2 && inch_over >= 0.0 && !is_approved && nero_kr_instance();
     // NERO_LC_LEAN_EASE (see nero_lean_ease): the last start is lost with this instance's held lean out: the block goes on, level 0
-    auto & ease_st = nero_lean_ease_map()[this];
+    static NeroLeanEase ease_off;  // unset: nothing is stored per instance (the car's code)
+    auto & ease_st = nero_lean_ease() ? nero_lean_ease_map()[this] : ease_off;
     bool ease_begin = false;
     const bool lean_ease = std::invoke([&]() {
       if (
