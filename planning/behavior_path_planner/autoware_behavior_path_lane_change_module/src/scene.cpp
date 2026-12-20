@@ -20369,7 +20369,14 @@ bool NormalLaneChange::is_colliding(
     // A car beside or behind, a slower car ahead, and every entry not wholly ahead are checked exactly as before. Unset = the car.
     static const bool nero_ahead_fast = [] {
       const char * v = std::getenv("NERO_LC_AHEAD_FAST");
-      return v != nullptr && std::atoi(v) > 0;
+      const bool on = v != nullptr && std::atoi(v) > 0;
+      if (on) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_AHEAD_FAST] on: a target-lane car wholly ahead of the robot's nose and faster than it: prepare-phase RSS while the "
+          "robot is in its lanes, velocity headway at the robot's speed once it leaves");
+      }
+      return on;
     }();
     if (nero_ahead_fast && !predicted_obj_path.path.empty() && !ego_predicted_path.empty()) {
       // the first predicted time at which a corner of the robot's body is outside its current lanes (inf: never)

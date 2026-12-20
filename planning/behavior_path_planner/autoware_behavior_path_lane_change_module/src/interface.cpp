@@ -858,7 +858,13 @@ void LaneChangeInterface::updateSteeringFactorPtr(const BehaviorModuleOutput & o
   // after-approval objects while collision_check_objects is empty. Output only: no decision reads the factor. Unset = the car.
   static const bool nero_factor_after = [] {
     const char * v = std::getenv("NERO_LC_FACTOR_AFTER");
-    return v != nullptr && std::atoi(v) > 0;
+    const bool on = v != nullptr && std::atoi(v) > 0;
+    if (on) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_FACTOR_AFTER] on: an approved change's planning factor names the objects of its after-approval safety check");
+    }
+    return on;
   }();
   const auto & factor_objects =
     (nero_factor_after && lane_change_debug.collision_check_objects.empty())
