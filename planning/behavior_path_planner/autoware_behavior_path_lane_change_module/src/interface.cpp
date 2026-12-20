@@ -851,10 +851,23 @@ void LaneChangeInterface::updateSteeringFactorPtr(const BehaviorModuleOutput & o
   });
 
   const auto & lane_change_debug = module_type_->getDebugData();
+  // NERO_LC_FACTOR_AFTER=1 (lcmarks 2026-12-21, ADD1 "15 unexplained cancels"; bug B8 of causes/TABLE.md): an approved change's
+  // safety check stores its objects in collision_check_objects_after_approval and clears collision_check_objects, so the planning
+  // factor of an approved change never named the car that made it unsafe (the recorded factor said "unsafe []" at every cancel of
+  // 12-20; the object showed only in the waiting cycles after). With the switch the factor of an approved change carries the
+  // after-approval objects while collision_check_objects is empty. Output only: no decision reads the factor. Unset = the car.
+  static const bool nero_factor_after = [] {
+    const char * v = std::getenv("NERO_LC_FACTOR_AFTER");
+    return v != nullptr && std::atoi(v) > 0;
+  }();
+  const auto & factor_objects =
+    (nero_factor_after && lane_change_debug.collision_check_objects.empty())
+      ? lane_change_debug.collision_check_objects_after_approval
+      : lane_change_debug.collision_check_objects;
   planning_factor_interface_->add(
     start_distance, finish_distance, status.lane_change_path.info.shift_line.start,
     status.lane_change_path.info.shift_line.end, planning_factor_direction,
-    utils::path_safety_checker::to_safety_factor_array(lane_change_debug.collision_check_objects));
+    utils::path_safety_checker::to_safety_factor_array(factor_objects));
 }
 
 void LaneChangeInterface::updateSteeringFactorPtr(
