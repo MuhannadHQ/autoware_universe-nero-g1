@@ -4166,6 +4166,36 @@ bool nero_holder_settle_holds(
   held_for = now - s[0];
   return held_for <= c.max_s;
 }
+// NERO_LC_SETTLE_STAND=<T s> (lclate 2026-12-20, cut-in f1215_144703; set-1220c 1220-060828 / 061132 late by 18-21 s, the car's code
+// on time 4 of 4): HOLDER_SETTLE waits for a slowing holder's low so that a turn-up after it can be seen (HOLDER_RISE, the uptick
+// hold). When that low is a stand, nothing can be seen there: a car under the module's stopped threshold (1.0 m/s) leaves
+// target_lane_trailing and this preview, so the hold ends at the stand and the approval comes exactly when a yielding driver who
+// has stopped starts off again (replayed field car baf389 m_00029d00: brakes 4 m/s2 for the robot's lean, stands 0.4 m/s, turns up
+// 2.3 m/s2 0.1-0.3 s after the approval -> REAR_ACCEL -> the RSS refuses with the body still in its lane -> LEAN_STAY / abort, the
+// next gap 20 s later behind a hovering driver). With this switch a holder whose braking now (SETTLE's own <dv> over <t>) brings it
+// under the stopped threshold within <T> s is not held for its low: the approval goes while it is stopping for the robot, as in the
+// car's code. Holders that slow to a moving low (stress3h hover / hover_l36 / hover_l37: 4.6-5.3 m/s at ~1.5 m/s2, >= 2.4 s from a
+// stand) are held as before. Every other check is unchanged. Unset = HOLDER_SETTLE as it is.
+double nero_settle_stand_s()
+{
+  static const double t = [] {
+    double r = 0.0;
+    if (const char * e = std::getenv("NERO_LC_SETTLE_STAND")) {
+      r = std::atof(e);
+      if (r > 0.0) {
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_SETTLE_STAND] on: HOLDER_SETTLE does not hold a car whose braking now brings it under the stopped threshold within "
+          "%.2f s (its low is a stand no rear check sees)",
+          r);
+      } else {
+        r = 0.0;
+      }
+    }
+    return r;
+  }();
+  return t;
+}
 // NERO_LC_ABORT_NOW=1 (lcperfect-21, same run): an approved change judged unsafe while the stock return (1 s on along the change
 // path) no longer fits but NERO_LC_ABORT_SMOOTH's safety return fits now is acted on at once instead of after the unsafe hysteresis
 // (6 cycles): the stock abort is already gone and the safety return only gets further out. Unset = the car.
@@ -16010,7 +16040,20 @@ bool NormalLaneChange::nero_approve_preview_refuses(const LaneChangePath & path,
       (nero_holder_settle_cfg().gap_s <= 0.0 ||
        -obj_front - vi.rear_overhang_m <= std::max(10.0, nero_holder_settle_cfg().gap_s * v_now))) {
       double s_dv = 0.0, s_for = 0.0;
-      if (nero_holder_settle_holds(uid, it->second.h, now_s, v_now, s_dv, s_for)) {
+      const bool s_holds = nero_holder_settle_holds(uid, it->second.h, now_s, v_now, s_dv, s_for);
+      // NERO_LC_SETTLE_STAND (unset: nothing): a car braking to a stand is not held for its low (see nero_settle_stand_s)
+      const double s_dec = s_dv / std::max(0.2, nero_holder_settle_cfg().t);
+      const double s_to_stand = s_dec > 1e-3 ? (v_now - stopped_th) / s_dec : 1e9;
+      if (s_holds && nero_settle_stand_s() > 0.0 && s_to_stand <= nero_settle_stand_s()) {
+        if (nero_lc_debug_every("settle_stand", 500)) {
+          RCLCPP_INFO(
+            logger_,
+            "[NERO_LC_SETTLE_STAND] %s %.1f m behind at %.2f m/s%s braking %.1f m/s2: under %.1f m/s in %.2f s, a stand no rear check "
+            "sees: not held for its low",
+            uid.substr(0, 6).c_str(), -obj_front - vi.rear_overhang_m, v_now, held ? " (held as holding)" : "", s_dec, stopped_th,
+            s_to_stand);
+        }
+      } else if (s_holds) {
         refuse = true;
         char bs[220];
         std::snprintf(
