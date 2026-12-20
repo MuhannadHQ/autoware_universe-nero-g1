@@ -20225,6 +20225,106 @@ bool NormalLaneChange::is_colliding(
         });
     }
 
+    // NERO_LC_AHEAD_FAST=1 (lcmarks 2026-12-21, Ahmed's marks of 12-20, rule C: "a faster car ahead in the target lane, pulling away,
+    // never holds or cancels the change"; 13 marks, e.g. 16:17:04.7 car 274 10.5 m ahead at 58.7 km/h with the robot at 13 km/h, sim
+    // LM_R1_m23_CARMIX: approved, then 0.9 s later "68f401 overlap_extended_polygon front 1 min_lon 19.2 gap 13.0" -> LEAN_STAY cancel,
+    // when NERO_LC_GAP_AHEAD's exemption dropped for one cycle on the car's measured -0.6 m/s2). The general branch judged a car wholly
+    // ahead of the robot's nose with the velocity headway at max(its speed, the robot's) (calc_minimum_longitudinal_length: 19.3 m at
+    // 58.7 km/h) and with the 2.0 m execution side margin from t = 0, while the robot's body is still in its own lane. With the switch an
+    // entry of this object wholly ahead of the robot's nose and faster than the robot (the same test as NERO_LC_MULTI_FRONT_HEADWAY's
+    // front_headway_dt, entry moved back by the launch lead_shift) is checked
+    //  - while the robot's predicted body is still wholly inside its current lanes: with the prepare-phase RSS of upstream #11307 (lateral
+    //    0.5 m, longitudinal 1.0 m, the braking terms kept): a car cutting into the robot's own lane is still caught;
+    //  - from the first predicted pose with the body out of its lanes on: with the selected RSS set, its velocity headway at the robot's
+    //    speed (longitudinal_velocity_delta_time x v_ego / v_obj, the largest of these entries), its braking term unchanged.
+    // A car beside or behind, a slower car ahead, and every entry not wholly ahead are checked exactly as before. Unset = the car.
+    static const bool nero_ahead_fast = [] {
+      const char * v = std::getenv("NERO_LC_AHEAD_FAST");
+      return v != nullptr && std::atoi(v) > 0;
+    }();
+    if (nero_ahead_fast && !predicted_obj_path.path.empty() && !ego_predicted_path.empty()) {
+      // the first predicted time at which a corner of the robot's body is outside its current lanes (inf: never)
+      double t_out = std::numeric_limits<double>::infinity();
+      {
+        const auto & vi = bpp_param.vehicle_info;
+        const double hw = 0.5 * vi.vehicle_width_m;
+        for (const auto & e : ego_predicted_path) {
+          bool out = false;
+          for (const auto & [lx, ly] : {std::pair<double, double>{vi.max_longitudinal_offset_m, hw}, {vi.max_longitudinal_offset_m, -hw},
+                                        {-vi.rear_overhang_m, hw}, {-vi.rear_overhang_m, -hw}}) {
+            const auto c = autoware_utils::calc_offset_pose(e.pose, lx, ly, 0.0).position;
+            if (!boost::geometry::within(lanelet::BasicPoint2d(c.x, c.y), current_polygon)) {
+              out = true;
+              break;
+            }
+          }
+          if (out) {
+            t_out = e.time;
+            break;
+          }
+        }
+      }
+      const double v0 = std::max(0.0, common_data_ptr_->get_ego_speed());
+      const double a_f = std::max(0.1, common_data_ptr_->bpp_param_ptr->max_acc);
+      const double v_cap = std::max(
+        {v0, lane_change_path.info.velocity.prepare, lane_change_path.info.velocity.lane_changing,
+         lane_change_path.info.terminal_lane_changing_velocity});
+      utils::path_safety_checker::PredictedPathWithPolygon ff_pre, ff_post, rest;
+      ff_pre.confidence = ff_post.confidence = rest.confidence = predicted_obj_path.confidence;
+      double dt_post = 0.0;
+      for (const auto & entry : predicted_obj_path.path) {
+        const auto shifted = lead_shift(entry);
+        const auto it = std::min_element(
+          ego_predicted_path.begin(), ego_predicted_path.end(),
+          [&](const auto & a, const auto & b) { return std::abs(a.time - shifted.time) < std::abs(b.time - shifted.time); });
+        const auto nose = autoware_utils::calc_offset_pose(it->pose, bpp_param.vehicle_info.max_longitudinal_offset_m, 0.0, 0.0);
+        bool ahead = true;
+        for (const auto & p : shifted.poly.outer()) {
+          if (autoware_utils::calc_longitudinal_deviation(nose, autoware_utils::create_point(p.x(), p.y(), 0.0)) <= 0.0) {
+            ahead = false;
+            break;
+          }
+        }
+        const double v_ego = std::max(static_cast<double>(it->velocity), std::min(v_cap, v0 + a_f * it->time));
+        const double v_obj = shifted.velocity;
+        if (!ahead || v_obj <= v_ego + 0.1) {
+          rest.path.push_back(entry);
+        } else if (shifted.time < t_out) {
+          ff_pre.path.push_back(shifted);
+        } else {
+          ff_post.path.push_back(shifted);
+          dt_post = std::max(dt_post, selected_rss_param.longitudinal_velocity_delta_time * v_ego / v_obj);
+        }
+      }
+      if (!ff_pre.path.empty() || !ff_post.path.empty()) {
+        auto ff_polys = ff_pre.path.empty() ? std::vector<autoware_utils::Polygon2d>{} : nero_collided_polygons(
+          lane_change_path.path, ego_predicted_path, obj, ff_pre, bpp_param.vehicle_info, nero_prepare_rss(), hysteresis_factor,
+          safety_check_max_vel, common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff, current_debug_data.second);
+        if (!ff_post.path.empty()) {
+          auto rss = selected_rss_param;
+          rss.longitudinal_velocity_delta_time = dt_post;
+          const auto post = nero_collided_polygons(
+            lane_change_path.path, ego_predicted_path, obj, ff_post, bpp_param.vehicle_info, rss, hysteresis_factor,
+            safety_check_max_vel, common_data_ptr_->lc_param_ptr->safety.collision_check.th_yaw_diff, current_debug_data.second);
+          ff_polys.insert(ff_polys.end(), post.begin(), post.end());
+        }
+        const bool ff_unsafe = !ff_polys.empty() && (nero_cf_in_lanes(ff_polys, current_polygon) ||
+                                                     nero_cf_in_lanes(ff_polys, expanded_target_polygon));
+        if (nero_lc_debug_every("ahead_fast", 1000)) {
+          RCLCPP_INFO(
+            logger_, "[NERO_LC_AHEAD_FAST] %s: %zu entries wholly ahead and faster (%zu before the body leaves its lanes at %.1f s: prepare "
+            "RSS; %zu after: headway at the robot's speed, %.2f s), %zu as before: %s",
+            autoware_utils::to_hex_string(obj.uuid).substr(0, 6).c_str(), ff_pre.path.size() + ff_post.path.size(), ff_pre.path.size(),
+            std::isfinite(t_out) ? t_out : -1.0, ff_post.path.size(), dt_post, rest.path.size(), ff_unsafe ? "UNSAFE" : "clear");
+        }
+        if (ff_unsafe) {
+          utils::path_safety_checker::updateCollisionCheckDebugMap(debug_data, current_debug_data, !is_safe);
+          return is_colliding;
+        }
+        predicted_obj_path.path = std::move(rest.path);
+      }
+    }
+
     // NERO_LC_RSS_FAST=1: fewer copies of the same values: the filtered object path moved into the debug entry (the base copies it
     // there), a safe outcome on the LAST predicted path not written twice (the write after the loop writes the same entry), the
     // entry's last write moved in. Not in the check modes (=2, NERO_LC_WAIT_FAST's base body): there every copy is made as the base.
