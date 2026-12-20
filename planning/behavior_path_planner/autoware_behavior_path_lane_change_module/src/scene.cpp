@@ -757,6 +757,51 @@ bool nero_sight_peek_behind()
   }();
   return on;
 }
+// NERO_LC_LEAN_GENTLE=<a_y max m/s2>,<jerk max m/s3> (lcmarks 2026-12-21, Ahmed 12-20 21:10 "the first lean is too strong meaning when
+// switching to lane switch mode the first action is too strong", ADD2 rule L): the held lean's outward ramp (NERO_LC_LEAN_ANCHOR) is a
+// cubic smoothstep, whose curvature is 6 x rise / length^2 at its very first metre: the robot is asked for its largest sideways
+// acceleration at once (at 20 km/h a 0.9 m lean over the 3 deg length, 25.8 m, steps to 0.25 m/s2 in one cycle; shorter at a lower level
+// angle). With the switch an OUTWARD ramp (to a higher level, not the way back for a car, which keeps the car's ramp and timing) is a
+// quintic (offset, slope as taken, curvature 0 at both ends: 10x^3 - 15x^4 + 6x^5, the start slope on x - 6x^3 + 8x^4 - 3x^5) and
+// at least as long as the robot's speed x the time a quintic needs for its rise within <a_y max> (5.77 x rise / T^2) and <jerk max>
+// (60 x rise / T^3). The level, where it is taken and when, are unchanged. Unset = the car.
+struct NeroLeanGentle
+{
+  bool on{false};
+  double a{0.3};
+  double j{0.5};
+};
+const NeroLeanGentle & nero_lean_gentle()
+{
+  static const NeroLeanGentle g = [] {
+    NeroLeanGentle r;
+    if (const char * e = std::getenv("NERO_LC_LEAN_GENTLE")) {
+      double f[2] = {r.a, r.j};
+      const int n = std::sscanf(e, "%lf,%lf", &f[0], &f[1]);
+      if (n >= 1 && f[0] > 0.0) {
+        r.on = true;
+        r.a = f[0];
+        if (n >= 2 && f[1] > 0.0) r.j = f[1];
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_LEAN_GENTLE] on: the held lean's outward ramp starts and ends with zero sideways acceleration and takes at least the "
+          "time for <= %.2f m/s2 and <= %.2f m/s3", r.a, r.j);
+      }
+    }
+    return r;
+  }();
+  return g;
+}
+// the held lean's offset at x = s / len in [0, 1]: the car's cubic or (NERO_LC_LEAN_GENTLE) the quintic; m0 = the start slope
+double nero_lean_shape(const double x_in, const double lat0, const double c, const double m0, const double len, const bool quintic)
+{
+  const double x = std::clamp(x_in, 0.0, 1.0);
+  if (!quintic) {
+    return lat0 + (c - lat0) * x * x * (3.0 - 2.0 * x) + m0 * len * x * (1.0 - x) * (1.0 - x);
+  }
+  const double x3 = x * x * x;
+  return lat0 + (c - lat0) * x3 * (10.0 - 15.0 * x + 6.0 * x * x) + m0 * len * (x - 6.0 * x3 + 8.0 * x3 * x - 3.0 * x3 * x * x);
+}
 double nero_held_lean_deg()
 {
   static const double d = [] {
@@ -2595,6 +2640,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
       // NERO_LC_LEAN_ANCHOR: the outward ramp as anchored (arc from ego to its start along the path, <= 0; its length; from / to)
       bool anc_on = false;
       double anc_s0 = 0.0, anc_len = 8.0, anc_lat0 = 0.0, anc_cmd = 0.0, anc_m0 = 0.0;
+      bool anc_q = false;  // NERO_LC_LEAN_GENTLE: the anchored ramp is the quintic
       double held_gap = inch_signal_gap;  // NERO_LC_SIGHT_PEEK: the body's margin inside the line while peeking
       double side_left = 0.0;  // NERO_LC_LEAN_AHEAD: the seconds left until the side cap's level is due (it limits cmd; 0 = the car's ramp)
       if (wait_steady == 2) {
@@ -2608,6 +2654,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           std::chrono::steady_clock::time_point release_until{};
           bool anc{false};  // NERO_LC_LEAN_ANCHOR: the ramp's start (map point), ego's lateral place there, its level and length
           double anc_x{0.0}, anc_y{0.0}, anc_lat0{0.0}, anc_cmd{0.0}, anc_len{8.0}, anc_m0{0.0};
+          bool anc_q{false};  // NERO_LC_LEAN_GENTLE: this ramp is the quintic
           double side_cap{1.0e9};  // NERO_LC_LEAN_BOTH: the lean a car beside allows, and when it last went down / was updated
           std::chrono::steady_clock::time_point side_low{}, side_t{};
           // NERO_LC_LEAN_AHEAD: by when the side cap's level must be reached (the car that set it beside the robot less the margin; zero =
@@ -3096,12 +3143,18 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               return std::max(4.0, t_b * std::abs(common_data_ptr_->get_ego_speed()));
             }
             hl.anc_until = {};
-            return std::max(slow_pr ? 3.0 : 8.0, 1.5 * std::abs(cmd - from) / std::tan(deg * M_PI / 180.0));
+            const double len_car = std::max(slow_pr ? 3.0 : 8.0, 1.5 * std::abs(cmd - from) / std::tan(deg * M_PI / 180.0));
+            const auto & lg = nero_lean_gentle();
+            if (lg.on && cmd > from) {  // NERO_LC_LEAN_GENTLE: an outward ramp takes at least the quintic's time within the limits
+              const double rise = cmd - from;
+              const double t_q = std::max(std::sqrt(5.7735 * rise / lg.a), std::cbrt(60.0 * rise / lg.j));
+              return std::max(len_car, t_q * std::abs(common_data_ptr_->get_ego_speed()));
+            }
+            return len_car;
           };
           const auto profile = [&](const double s, const double lat0, const double c, const double len) {
-            const double x = std::clamp(s / len, 0.0, 1.0);
             // anc_m0: the slope it starts with (NERO_LC_LEAN_BOTH, 0 otherwise)
-            return lat0 + (c - lat0) * x * x * (3.0 - 2.0 * x) + hl.anc_m0 * len * x * (1.0 - x) * (1.0 - x);
+            return nero_lean_shape(s / len, lat0, c, hl.anc_m0, len, hl.anc_q);
           };
           const char * why = nullptr;
           double s_ego_in = 0.0;  // ego's arc from the anchor along the path
@@ -3165,6 +3218,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             hl.anc_lat0 = lat0;
             hl.anc_cmd = cmd;
             hl.anc_len = ramp_len(lat0);
+            hl.anc_q = nero_lean_gentle().on && !anc_back && cmd > lat0;  // NERO_LC_LEAN_GENTLE: outward ramps only
             // NERO_LC_LEAN_TAKEN_HEADING: a lean taken from the robot (a new wait's first lean) leaves the same way
             const bool taken_hd = nero_lean_taken_heading() && std::strcmp(why, "taken") == 0;
             if (lean_fresh || taken_hd) {
@@ -3176,7 +3230,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               const double dyaw =
                 autoware_utils::normalize_radian(tf2::getYaw(ego_pose.orientation) - std::atan2(pb.y - pa.y, pb.x - pa.x));
               const double slope = sgn * std::tan(std::clamp(dyaw, -0.5, 0.5));
-              const double lim = std::min(0.15, 3.0 * std::abs(cmd - lat0) / std::max(hl.anc_len, 1.0));
+              // (NERO_LC_LEAN_GENTLE's quintic stays monotone up to 2.5 x rise / length)
+              const double lim = std::min(0.15, (hl.anc_q ? 2.5 : 3.0) * std::abs(cmd - lat0) / std::max(hl.anc_len, 1.0));
               m0 = cmd >= lat0 ? std::clamp(slope, 0.0, lim) : std::clamp(slope, -lim, 0.0);
               if (fresh_u != nullptr) {
                 fresh_u->redrawn = true;
@@ -3207,6 +3262,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           anc_lat0 = hl.anc_lat0;
           anc_cmd = hl.anc_cmd;
           anc_m0 = hl.anc_m0;
+          anc_q = hl.anc_q;
           if (nero_lc_debug_every("lean_anchor", 1000)) {
             RCLCPP_INFO(
               logger_, "[NERO_LC_LEAN_ANCHOR] %s on the ramp %.1f of %.1f m: path at the robot %.2f m, ego at %.2f m -> %.2f m",
@@ -3404,9 +3460,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         if (anc_on && held_lean && held_taken && !back_stand && i > ego_idx) {
           // NERO_LC_LEAN_ANCHOR: the anchored ramp (never behind ego's own place: the robot ahead of the ramp keeps its offset)
           const double x = std::clamp((arc - anc_s0) / anc_len, 0.0, 1.0);
-          off = std::max(
-            std::min(ego_lat, anc_cmd),
-            anc_lat0 + (anc_cmd - anc_lat0) * x * x * (3.0 - 2.0 * x) + anc_m0 * anc_len * x * (1.0 - x) * (1.0 - x));
+          off = std::max(std::min(ego_lat, anc_cmd), nero_lean_shape(x, anc_lat0, anc_cmd, anc_m0, anc_len, anc_q));
         }
         if (held_lean && i >= ego_idx) {
           // keep the body at the line's margin (the cap), and while the lean is held never plan the robot back below where it already is
