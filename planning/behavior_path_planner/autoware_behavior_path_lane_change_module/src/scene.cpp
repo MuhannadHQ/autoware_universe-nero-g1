@@ -803,14 +803,15 @@ struct NeroLeanGentle
   double stretch{1.4};
   bool ease_heading{false};  // 5th field 1: the start slope taken from the robot's heading rises with the level too
   double lead{0.0};          // 6th field <m> > 0: a lean drawn from the robot is fixed in the world from its first cycle (see below)
+  double lead_rise{0.0};     // 7th field <s>: such a lean's level rises from the robot's place over <s> s (0 = at once)
 };
 const NeroLeanGentle & nero_lean_gentle()
 {
   static const NeroLeanGentle g = [] {
     NeroLeanGentle r;
     if (const char * e = std::getenv("NERO_LC_LEAN_GENTLE")) {
-      double f[6] = {r.a, r.j, r.t_rise, r.stretch, 0.0, 0.0};
-      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3], &f[4], &f[5]);
+      double f[7] = {r.a, r.j, r.t_rise, r.stretch, 0.0, 0.0, 0.0};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6]);
       if (n >= 1 && f[0] > 0.0) {
         r.on = true;
         r.a = f[0];
@@ -819,6 +820,7 @@ const NeroLeanGentle & nero_lean_gentle()
         if (n >= 4 && f[3] >= 1.0) r.stretch = f[3];
         r.ease_heading = n >= 5 && f[4] > 0.0;
         r.lead = (n >= 6 && f[5] > 0.0) ? std::min(f[5], 0.2) : 0.0;
+        r.lead_rise = (n >= 7 && f[6] > 0.0) ? std::min(f[6], 10.0) : 0.0;
         RCLCPP_INFO(
           rclcpp::get_logger("lane_change"),
           "[NERO_LC_LEAN_GENTLE] on: the held lean's outward ramp starts and ends with zero sideways acceleration, its level rises over "
@@ -829,7 +831,7 @@ const NeroLeanGentle & nero_lean_gentle()
             rclcpp::get_logger("lane_change"),
             "[NERO_LC_LEAN_GENTLE] lead %.2f m: a lean drawn from the robot (taken / fresh) is one quintic fixed in the world, the "
             "path's heading at its start, starting far enough ahead that the plan 3 / 8 m ahead moves <= %.2f m, its level rising "
-            "over %.1f s", r.lead, r.lead, r.t_rise);
+            "over %.1f s (0 = at once)", r.lead, r.lead, r.lead_rise);
         }
       }
     }
@@ -838,9 +840,9 @@ const NeroLeanGentle & nero_lean_gentle()
   return g;
 }
 // NERO_LC_LEAN_GENTLE: the share of an outward ramp's level risen after <dt> s (septic smootherstep over t_rise; 1 = all of it)
-double nero_lean_rise_share(const double dt)
+double nero_lean_rise_share(const double dt, const double t_rise = -1.0)
 {
-  const double tr = nero_lean_gentle().t_rise;
+  const double tr = t_rise >= 0.0 ? t_rise : nero_lean_gentle().t_rise;
   if (tr <= 1.0e-3) return 1.0;
   const double u = std::clamp(dt / tr, 0.0, 1.0);
   const double u4 = u * u * u * u;
@@ -2712,6 +2714,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           double anc_cfrom{0.0};  // NERO_LC_LEAN_GENTLE: the level the ramp's own level rises from (over t_rise from anc_t0)
           bool anc_m0_hd{false};  // NERO_LC_LEAN_GENTLE 5th field: anc_m0 came from the robot's heading (FRESH / TAKEN_HEADING)
           double anc_lead{0.0};   // NERO_LC_LEAN_GENTLE 6th field: how far ahead of the robot this ramp was started (0: at the robot)
+          double anc_trise{-1.0};  // NERO_LC_LEAN_GENTLE: this ramp's own rise time (-1: the 3rd field's)
           std::chrono::steady_clock::time_point anc_t0{};
           double side_cap{1.0e9};  // NERO_LC_LEAN_BOTH: the lean a car beside allows, and when it last went down / was updated
           std::chrono::steady_clock::time_point side_low{}, side_t{};
@@ -3186,7 +3189,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
         // NERO_LC_LEAN_GENTLE: the anchored ramp's level now (rising from anc_cfrom to anc_cmd over t_rise); the car's ramp: its level
         const auto anc_level = [&]() {
           if (!hl.anc_q) return hl.anc_cmd;
-          const double sh = nero_lean_rise_share(std::chrono::duration<double>(now_h - hl.anc_t0).count());
+          const double sh = nero_lean_rise_share(std::chrono::duration<double>(now_h - hl.anc_t0).count(), hl.anc_trise);
           return hl.anc_cfrom + (hl.anc_cmd - hl.anc_cfrom) * sh;
         };
         side_left =
@@ -3220,7 +3223,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           const auto anc_m0_now = [&]() {
             // only a slope taken from the robot's heading is eased; a re-anchor's slope is the running ramp's (no kink)
             if (!hl.anc_q || !nero_lean_gentle().ease_heading || !hl.anc_m0_hd) return hl.anc_m0;
-            return hl.anc_m0 * nero_lean_rise_share(std::chrono::duration<double>(now_h - hl.anc_t0).count());
+            return hl.anc_m0 * nero_lean_rise_share(std::chrono::duration<double>(now_h - hl.anc_t0).count(), hl.anc_trise);
           };
           const auto profile = [&](const double s, const double lat0, const double c, const double len) {
             // anc_m0: the slope it starts with (NERO_LC_LEAN_BOTH, 0 otherwise)
@@ -3329,6 +3332,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             hl.anc_m0_hd = lean_fresh || taken_hd;
             s_ego_in = 0.0;
             hl.anc_lead = 0.0;
+            hl.anc_trise = -1.0;
             // NERO_LC_LEAN_GENTLE 6th field (lcmarks 2026-12-21, rule L in sim): a lean drawn from the robot (a first lean, or LEAN_FRESH's
             // redraw) whose level rose in time moved the plan under the robot: the controller lagged it by up to 0.25 m and caught up
             // at its end (stress3 at 20 km/h: first 2 s ay 0.06-0.12 / jerk 0.20-0.35, then 0.33-0.48 / 0.73-0.85 at 4-7 s). With
@@ -3343,10 +3347,12 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               const double d_a = std::clamp(8.0 - hl.anc_len * xq, 0.0, 8.0);
               const auto pa = d_a > 0.05 ? autoware::motion_utils::calcLongitudinalOffsetPoint(path.points, ego_pose.position, d_a)
                                          : std::nullopt;
-              // its level rises from the robot's place over t_rise (3rd field) while the robot still rolls on the flat part before the
-              // ramp: drawn at once, the motion planner's path smoother carried the far part back (sim lateyield, lcm9: behavior path
-              // 0.038 m at 8 m, trajectory 0.105 m)
-              hl.anc_cfrom = lat0;
+              // 7th field <s> > 0: its level rises from the robot's place over <s> s while the robot still rolls on the flat part
+              // before the ramp (drawn at once, the motion planner's path smoother carried the far part back: sim lateyield, lcm9:
+              // behavior path 0.038 m at 8 m, trajectory 0.105 m; but rising, the controller saw the ramp late: stopgo lcm10, first
+              // 2 s ay 0.36 / jerk 0.59). 0 = the level at once.
+              hl.anc_cfrom = nero_lean_gentle().lead_rise > 0.0 ? lat0 : cmd;
+              hl.anc_trise = nero_lean_gentle().lead_rise;
               hl.anc_m0 = 0.0;
               hl.anc_m0_hd = false;
               if (pa) {
