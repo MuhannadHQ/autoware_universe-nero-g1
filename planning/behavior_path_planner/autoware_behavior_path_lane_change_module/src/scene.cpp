@@ -757,6 +757,25 @@ bool nero_sight_peek_behind()
   }();
   return on;
 }
+// NERO_LC_COMMIT_MULTI=<m> (lcmarks 2026-12-21, Ahmed's marks of 12-20 18:18:30.6 / 18:18:34.5 "Go now", rule F): with two changes
+// due the commit zone is NERO_LC_COMMIT_ZONE's D0 + 2 x D1 = 180 m; the robot at 20 km/h 420-426 m before the lane end, the target
+// lane empty, was held (sim LM_R1_m46_CARMIX: `[NERO_LC_COMMIT_ZONE] left change held (request): ... ends in 426 m, zone 180 m (2
+// changes due)`). His 22 Nov rule ("went left too early": ~240 m early for one change, ~560 m early = ~720 m before the end for two)
+// stays: with the switch each change due beyond the first adds <m> metres to the zone (250: two changes 430 m, three 730 m; one change
+// as today). The busy extension and every latch on it are unchanged. Unset = the car.
+double nero_commit_multi_m()
+{
+  static const double m = [] {
+    double v = 0.0;
+    if (const char * e = std::getenv("NERO_LC_COMMIT_MULTI")) v = std::max(0.0, std::atof(e));
+    if (v > 0.0) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"), "[NERO_LC_COMMIT_MULTI] on: each change due beyond the first adds %.0f m to the commit zone", v);
+    }
+    return v;
+  }();
+  return m;
+}
 // NERO_LC_LEAN_GENTLE=<a_y max m/s2>,<jerk max m/s3> (lcmarks 2026-12-21, Ahmed 12-20 21:10 "the first lean is too strong meaning when
 // switching to lane switch mode the first action is too strong", ADD2 rule L): the held lean's outward ramp (NERO_LC_LEAN_ANCHOR) is a
 // cubic smoothstep, whose curvature is 6 x rise / length^2 at its very first metre: the robot is asked for its largest sideways
@@ -7927,7 +7946,7 @@ bool NormalLaneChange::isLaneChangeRequired()
         !rh->isInGoalRouteSection(current_lanes.back()) && !rh->getNextLaneletWithinRoute(current_lanes.back(), &next);
       if (leaves_route) {
         const int n = std::max(1, std::abs(rh->getNumLaneToPreferredLane(current_lanes.back(), Direction::LEFT)));
-        double zone = cz[0] + cz[1] * static_cast<double>(n);
+        double zone = cz[0] + cz[1] * static_cast<double>(n) + nero_commit_multi_m() * static_cast<double>(std::max(0, n - 1));
         bool busy = false;
         if (cz[2] > 0.0) {
           const auto spd = [](const auto & o) { return std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y); };
@@ -8281,7 +8300,8 @@ bool NormalLaneChange::nero_commit_zone_holds(const char * where)
   }
   const double s_ego = lanelet::utils::getArcCoordinates({ego_ll}, ego_pose).length;
   const double to_end = std::max(0.0, lanelet::utils::getLaneletLength2d(ego_ll) - s_ego) + w.beyond;
-  double zone = cz[0] + cz[1] * static_cast<double>(w.n_due);
+  double zone = cz[0] + cz[1] * static_cast<double>(w.n_due) +
+                nero_commit_multi_m() * static_cast<double>(std::max(0, w.n_due - 1));  // NERO_LC_COMMIT_MULTI (unset: 0)
   bool busy = false;
   if (cz[2] > 0.0) {
     const auto spd = [](const auto & o) { return std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y); };
