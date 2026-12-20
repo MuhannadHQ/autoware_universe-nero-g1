@@ -765,32 +765,51 @@ bool nero_sight_peek_behind()
 // quintic (offset, slope as taken, curvature 0 at both ends: 10x^3 - 15x^4 + 6x^5, the start slope on x - 6x^3 + 8x^4 - 3x^5) and
 // at least as long as the robot's speed x the time a quintic needs for its rise within <a_y max> (5.77 x rise / T^2) and <jerk max>
 // (60 x rise / T^3). The level, where it is taken and when, are unchanged. Unset = the car.
+// 3rd / 4th fields <t_rise s>,<stretch> (defaults 4.5, 1.4; ADD2's bar "no plan step > 0.05 m between two cycles"): a ramp drawn whole
+// in one cycle moves the plan ahead of the robot by its full shape at once (0.14 m at 8 m ahead for a 1 m lean at 20 km/h). With the
+// switch the outward ramp's level itself rises over <t_rise> s (septic smootherstep 35t^4 - 84t^5 + 70t^6 - 20t^7: zero speed,
+// acceleration and jerk at both ends), so no point of the plan moves more than 2.19 x rise x 0.1 / t_rise per 0.1 s cycle (<= 0.05 m
+// for a 1 m lean), and the quintic is <stretch> x longer so the product of both keeps the body within <a_y max> / <jerk max>
+// (worst over 1-30 km/h and 0.15-1.5 m rises: 0.29 m/s2, 0.41 m/s3; 90 % of a 1 m lean at 20 km/h in 5.2 s vs the car's 4.1 s).
 struct NeroLeanGentle
 {
   bool on{false};
   double a{0.3};
   double j{0.5};
+  double t_rise{4.5};
+  double stretch{1.4};
 };
 const NeroLeanGentle & nero_lean_gentle()
 {
   static const NeroLeanGentle g = [] {
     NeroLeanGentle r;
     if (const char * e = std::getenv("NERO_LC_LEAN_GENTLE")) {
-      double f[2] = {r.a, r.j};
-      const int n = std::sscanf(e, "%lf,%lf", &f[0], &f[1]);
+      double f[4] = {r.a, r.j, r.t_rise, r.stretch};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3]);
       if (n >= 1 && f[0] > 0.0) {
         r.on = true;
         r.a = f[0];
         if (n >= 2 && f[1] > 0.0) r.j = f[1];
+        if (n >= 3 && f[2] >= 0.0) r.t_rise = f[2];
+        if (n >= 4 && f[3] >= 1.0) r.stretch = f[3];
         RCLCPP_INFO(
           rclcpp::get_logger("lane_change"),
-          "[NERO_LC_LEAN_GENTLE] on: the held lean's outward ramp starts and ends with zero sideways acceleration and takes at least the "
-          "time for <= %.2f m/s2 and <= %.2f m/s3", r.a, r.j);
+          "[NERO_LC_LEAN_GENTLE] on: the held lean's outward ramp starts and ends with zero sideways acceleration, its level rises over "
+          "%.1f s and it takes %.2f x the time for <= %.2f m/s2 and <= %.2f m/s3", r.t_rise, r.stretch, r.a, r.j);
       }
     }
     return r;
   }();
   return g;
+}
+// NERO_LC_LEAN_GENTLE: the share of an outward ramp's level risen after <dt> s (septic smootherstep over t_rise; 1 = all of it)
+double nero_lean_rise_share(const double dt)
+{
+  const double tr = nero_lean_gentle().t_rise;
+  if (tr <= 1.0e-3) return 1.0;
+  const double u = std::clamp(dt / tr, 0.0, 1.0);
+  const double u4 = u * u * u * u;
+  return u4 * (35.0 - 84.0 * u + 70.0 * u * u - 20.0 * u * u * u);
 }
 // the held lean's offset at x = s / len in [0, 1]: the car's cubic or (NERO_LC_LEAN_GENTLE) the quintic; m0 = the start slope
 double nero_lean_shape(const double x_in, const double lat0, const double c, const double m0, const double len, const bool quintic)
@@ -2655,6 +2674,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           bool anc{false};  // NERO_LC_LEAN_ANCHOR: the ramp's start (map point), ego's lateral place there, its level and length
           double anc_x{0.0}, anc_y{0.0}, anc_lat0{0.0}, anc_cmd{0.0}, anc_len{8.0}, anc_m0{0.0};
           bool anc_q{false};  // NERO_LC_LEAN_GENTLE: this ramp is the quintic
+          double anc_cfrom{0.0};  // NERO_LC_LEAN_GENTLE: the level the ramp's own level rises from (over t_rise from anc_t0)
+          std::chrono::steady_clock::time_point anc_t0{};
           double side_cap{1.0e9};  // NERO_LC_LEAN_BOTH: the lean a car beside allows, and when it last went down / was updated
           std::chrono::steady_clock::time_point side_low{}, side_t{};
           // NERO_LC_LEAN_AHEAD: by when the side cap's level must be reached (the car that set it beside the robot less the margin; zero =
@@ -3125,6 +3146,12 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           }
         }
         const bool lean_fresh = fresh_u != nullptr;
+        // NERO_LC_LEAN_GENTLE: the anchored ramp's level now (rising from anc_cfrom to anc_cmd over t_rise); the car's ramp: its level
+        const auto anc_level = [&]() {
+          if (!hl.anc_q) return hl.anc_cmd;
+          const double sh = nero_lean_rise_share(std::chrono::duration<double>(now_h - hl.anc_t0).count());
+          return hl.anc_cfrom + (hl.anc_cmd - hl.anc_cfrom) * sh;
+        };
         side_left =
           nero_lean_ahead().on && lean_keep && !lean_ease && cmd <= hl.side_cap + 1.0e-6 && hl.side_due > now_h
             ? std::chrono::duration<double>(hl.side_due - now_h).count()
@@ -3148,7 +3175,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             if (lg.on && cmd > from) {  // NERO_LC_LEAN_GENTLE: an outward ramp takes at least the quintic's time within the limits
               const double rise = cmd - from;
               const double t_q = std::max(std::sqrt(5.7735 * rise / lg.a), std::cbrt(60.0 * rise / lg.j));
-              return std::max(len_car, t_q * std::abs(common_data_ptr_->get_ego_speed()));
+              return std::max(len_car, lg.stretch * t_q * std::abs(common_data_ptr_->get_ego_speed()));
             }
             return len_car;
           };
@@ -3174,15 +3201,15 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             if (s_ego_in < -0.5 || s_ego_in > hl.anc_len + 50.0) {
               why = "off the path";
             } else if (
-              profile(s_ego_in, hl.anc_lat0, hl.anc_cmd, hl.anc_len) - ego_lat > 0.3 ||
-              (lean_keep && ego_lat - profile(s_ego_in, hl.anc_lat0, hl.anc_cmd, hl.anc_len) > 0.4)) {
+              profile(s_ego_in, hl.anc_lat0, anc_level(), hl.anc_len) - ego_lat > 0.3 ||
+              (lean_keep && ego_lat - profile(s_ego_in, hl.anc_lat0, anc_level(), hl.anc_len) > 0.4)) {
               why = "robot behind the ramp";
             } else if (
               nero_lean_ahead().on && anc_back && hl.anc_until.time_since_epoch().count() != 0 &&
               hl.side_due.time_since_epoch().count() != 0) {
               // NERO_LC_LEAN_AHEAD: the car that holds the level comes sooner (it sped up): the way back is re-planned from the running
               // ramp only when that ends it sooner (never slower, never a ramp started over at every cycle)
-              const double on = profile(s_ego_in, hl.anc_lat0, hl.anc_cmd, hl.anc_len);
+              const double on = profile(s_ego_in, hl.anc_lat0, anc_level(), hl.anc_len);
               const double left = hl.side_due > now_h ? std::chrono::duration<double>(hl.side_due - now_h).count() : 0.0;
               const double t_new = std::max(std::clamp(std::sqrt(6.0 * std::abs(cmd - on) / 0.8), 1.5, 3.0), left);
               if (now_h + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(t_new + 0.3)) <
@@ -3197,18 +3224,22 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             // beside a car (sims 1215_212130 at 41 s, 1215_211807 at 36 s)
             double lat0 = ego_lat, m0 = 0.0;
             const bool eased = std::strcmp(why, "eased") == 0;
+            // NERO_LC_LEAN_GENTLE: the level the plan had far ahead the cycle before: the running ramp's (its own output), else the robot's
+            // place (a first lean, or LEAN_FRESH: the output before was not this ramp)
+            const double level_was = (hl.anc && !lean_fresh) ? anc_level() : ego_lat;
             if (lean_keep && hl.anc && (std::strcmp(why, "new level") == 0 || std::strcmp(why, "sooner") == 0 || eased)) {
               geometry_msgs::msg::Point ap;
               ap.x = hl.anc_x;
               ap.y = hl.anc_y;
               const double s_on = -autoware::motion_utils::calcSignedArcLength(path.points, ego_pose.position, ap);
               if (s_on >= 0.0 && s_on <= hl.anc_len + 50.0) {
-                const double on = profile(s_on, hl.anc_lat0, hl.anc_cmd, hl.anc_len);
+                const double lv = anc_level();
+                const double on = profile(s_on, hl.anc_lat0, lv, hl.anc_len);
                 if (eased) {
-                  m0 = std::clamp((profile(s_on + 0.2, hl.anc_lat0, hl.anc_cmd, hl.anc_len) - on) / 0.2, -0.15, 0.15);
+                  m0 = std::clamp((profile(s_on + 0.2, hl.anc_lat0, lv, hl.anc_len) - on) / 0.2, -0.15, 0.15);
                 } else if (std::abs(on - ego_lat) <= 0.35) {
                   lat0 = on;
-                  m0 = std::clamp((profile(s_on + 0.2, hl.anc_lat0, hl.anc_cmd, hl.anc_len) - on) / 0.2, -0.15, 0.15);
+                  m0 = std::clamp((profile(s_on + 0.2, hl.anc_lat0, lv, hl.anc_len) - on) / 0.2, -0.15, 0.15);
                 }
               }
             }
@@ -3219,6 +3250,10 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             hl.anc_cmd = cmd;
             hl.anc_len = ramp_len(lat0);
             hl.anc_q = nero_lean_gentle().on && !anc_back && cmd > lat0;  // NERO_LC_LEAN_GENTLE: outward ramps only
+            // NERO_LC_LEAN_GENTLE: its level rises from the running ramp's level far ahead (a first lean: from the robot's own place), so
+            // no point ahead moves by more than the rise's own step per cycle
+            hl.anc_cfrom = std::clamp(level_was, lat0, std::max(lat0, cmd));
+            hl.anc_t0 = now_h;
             // NERO_LC_LEAN_TAKEN_HEADING: a lean taken from the robot (a new wait's first lean) leaves the same way
             const bool taken_hd = nero_lean_taken_heading() && std::strcmp(why, "taken") == 0;
             if (lean_fresh || taken_hd) {
@@ -3260,7 +3295,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           anc_s0 = -s_ego_in;
           anc_len = hl.anc_len;
           anc_lat0 = hl.anc_lat0;
-          anc_cmd = hl.anc_cmd;
+          anc_cmd = anc_level();  // NERO_LC_LEAN_GENTLE: the level risen so far (the car: hl.anc_cmd)
           anc_m0 = hl.anc_m0;
           anc_q = hl.anc_q;
           if (nero_lc_debug_every("lean_anchor", 1000)) {
