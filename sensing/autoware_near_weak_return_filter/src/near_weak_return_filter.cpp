@@ -791,6 +791,64 @@ std::optional<std::vector<bool>> find_bloom(const PointCloud2 & cloud, const Blo
   return bloom;
 }
 
+std::optional<std::vector<bool>> find_handle_dots(const PointCloud2 & cloud, const HandleParams & params, HandleStats & stats)
+{
+  stats = HandleStats{};
+  const auto fx = field(cloud, "x");
+  const auto fy = field(cloud, "y");
+  const auto fz = field(cloud, "z");
+  for (const auto & f : {fx, fy, fz}) {
+    if (!f || f->datatype != PointField::FLOAT32) return std::nullopt;
+  }
+  const bool cap = params.max_intensity >= 0.0;
+  const auto fi = field(cloud, "intensity");
+  if (cap && !fi) return std::nullopt;  // the intensity test needs the field: nothing dropped
+  const double r = params.neighbor_radius;
+  struct Near
+  {
+    size_t k;
+    double x, y, z;
+    bool on_handle;
+  };
+  std::vector<Near> near;
+  const size_t n = static_cast<size_t>(cloud.width) * cloud.height;
+  for (size_t k = 0; k < n; ++k) {
+    const uint8_t * p = cloud.data.data() + k * cloud.point_step;
+    const double x = read_float(p, *fx);
+    if (!(x > params.min_x - r && x < params.max_x + r)) continue;  // NaN too
+    const double y = read_float(p, *fy);
+    const double z = read_float(p, *fz);
+    const double s = (params.lidar_x - params.plane_x) / (params.lidar_x - x);
+    const double hy = params.lidar_y + s * (y - params.lidar_y);
+    const double hz = params.lidar_z + s * (z - params.lidar_z);
+    const bool on_beam = hy > params.min_y && hy < params.max_y && hz > params.min_z && hz < params.max_z;
+    const bool in_x = x > params.min_x && x < params.max_x;
+    if (on_beam && !in_x) continue;  // the handle's beams just past min_x: not dropped, and no neighbour either
+    bool weak = true;
+    if (cap) {
+      const auto v = read_number(p, *fi);
+      weak = v && *v <= params.max_intensity;  // NaN / unreadable = not weak
+    }
+    const bool on_handle = on_beam && weak;  // a bright return on the beams is a real one: a neighbour, never dropped
+    if (on_beam) ++stats.candidates;          // every near return on the beams counts, bright ones too
+    near.push_back({k, x, y, z, on_handle});
+  }
+  if (stats.candidates == 0 || stats.candidates > static_cast<size_t>(std::max(params.max_returns, 0))) return std::nullopt;
+
+  std::vector<bool> dots(n, false);
+  for (const auto & c : near) {
+    if (!c.on_handle) continue;
+    const bool touches = std::any_of(near.begin(), near.end(), [&](const Near & o) {
+      return !o.on_handle && (o.x - c.x) * (o.x - c.x) + (o.y - c.y) * (o.y - c.y) + (o.z - c.z) * (o.z - c.z) <= r * r;
+    });
+    if (touches) continue;
+    dots[c.k] = true;
+    ++stats.dots;
+  }
+  if (stats.dots == 0) return std::nullopt;
+  return dots;
+}
+
 PointCloud2 remove_points(const PointCloud2 & cloud, const std::vector<bool> & drop, bool keep_dropped)
 {
   PointCloud2 out;

@@ -204,6 +204,47 @@ struct BloomStats
 std::optional<std::vector<bool>> find_bloom(
   const sensor_msgs::msg::PointCloud2 & cloud, const BloomParams & params, BloomStats & stats);
 
+// [nero 2026-12-17 HANDLEDOTS] The right door's handle stands in the right Airy's rearward beams. A beam that clips it
+// returns a mix of the handle and what is behind it: 1-6 dots a frame 0.1-2.2 m behind the rear bump, in free air. Each
+// one is an obstacle to the parking planner (12-14 18:55, 12-16 12:38 / 21:14: no self-park). All dots read (10-12, 12-14 ..
+// 12-17: 7,000) lie on beams through the handle, intensity 4-18 (real things behind the robot: 26-235). A return is a HANDLE
+// DOT when ALL hold (base_link, the right Airy only):
+//  - min_x < x < max_x (behind the body, near), and the line from the lidar to it crosses the handle's window
+//    (min_y..max_y, min_z..max_z at x = plane_x): 9 x 31 cm where the dots are,
+//  - its intensity is at most max_intensity (izpark-16 2026-12-20: a brighter return is never dropped; it counts as a real
+//    return, for the count below and as a neighbour),
+//  - at most max_returns returns on those beams in that x range in the frame: a real object on those beams returns in all of
+//    them (a 3 cm rod: 16 or more, a leg: 44 or more) and then nothing is dropped,
+//  - no other return within neighbor_radius of it: the edge of an object that reaches into the window is kept.
+// Off (handle.enabled false) = the component exactly as before.
+struct HandleParams
+{
+  bool enabled{false};
+  double lidar_x{0.609};  // [m] the right Airy's optical centre (sensor_kit_calibration.yaml + 0.0661 m up its axis)
+  double lidar_y{-0.183};
+  double lidar_z{0.717};
+  double plane_x{-0.14};  // [m] the handle (raw cloud 10-12: x -0.16..-0.07, y -0.27..-0.23, z 0.59..0.83)
+  double min_y{-0.29};
+  double max_y{-0.20};    // izpark-16: dots crossed up to -0.203 (12-17) and down to z 0.545: was -0.21 / 0.57
+  double min_z{0.54};
+  double max_z{0.85};
+  double max_x{-0.3};     // [m] the body self-crop's rear end
+  double min_x{-2.2};     // [m] farther returns on these beams are never touched (dots seen to -2.16; was -2.0)
+  double max_intensity{20.0};  // izpark-16: a brighter return is never a handle dot (dots 4-18); < 0 = no intensity test
+  int max_returns{8};
+  double neighbor_radius{0.3};  // [m] wider than the strip, and the row spacing on the flat top of something low
+};
+
+struct HandleStats
+{
+  size_t candidates{0};  // near returns on the handle's beams (any intensity)
+  size_t dots{0};
+};
+
+// true = a handle dot. std::nullopt when there is nothing to drop or the cloud lacks x / y / z as float32.
+std::optional<std::vector<bool>> find_handle_dots(
+  const sensor_msgs::msg::PointCloud2 & cloud, const HandleParams & params, HandleStats & stats);
+
 // The input with the dropped points removed; every kept point's bytes and the order are unchanged.
 sensor_msgs::msg::PointCloud2 remove_points(
   const sensor_msgs::msg::PointCloud2 & cloud, const std::vector<bool> & drop, bool keep_dropped = false);

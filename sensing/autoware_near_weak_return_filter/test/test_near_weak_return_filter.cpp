@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -544,4 +545,128 @@ TEST(BloomStage, MissingAzimuthIsNotFiltered)
   c2.fields.erase(c2.fields.begin() + 6);  // azimuth
   BloomStats st;
   EXPECT_FALSE(find_bloom(c2, on(), st).has_value());
+}
+
+// ---- [nero 2026-12-17 HANDLEDOTS] the door handle's dots on the right Airy
+using autoware::near_weak_return_filter::find_handle_dots;
+using autoware::near_weak_return_filter::HandleParams;
+using autoware::near_weak_return_filter::HandleStats;
+
+namespace
+{
+// the return at x of the beam that crosses the handle's plane at (hy, hz)
+Pt on_beam(double x, double hy, double hz)
+{
+  const HandleParams p;
+  const double s = (p.lidar_x - x) / (p.lidar_x - p.plane_x);
+  return {
+    static_cast<float>(x), static_cast<float>(p.lidar_y + s * (hy - p.lidar_y)),
+    static_cast<float>(p.lidar_z + s * (hz - p.lidar_z)), 20};
+}
+
+// what the Airy sees of an upright board at x, y0..y1, z0..z1 (0.4 deg columns, 0.94 deg rows), the handle's own beams blocked
+std::vector<Pt> board(double x, double y0, double y1, double z0, double z1)
+{
+  const HandleParams p;
+  std::vector<Pt> v;
+  for (double az = -60.0; az <= 60.0; az += 0.4)
+    for (double el = -45.0; el <= 45.0; el += 0.94) {
+      const double d = p.lidar_x - x;
+      const double y = p.lidar_y + d * std::tan(az * M_PI / 180.0);
+      const double z = p.lidar_z + d / std::cos(az * M_PI / 180.0) * std::tan(el * M_PI / 180.0);
+      const double s = (p.lidar_x - p.plane_x) / d;
+      const double hy = p.lidar_y + s * (y - p.lidar_y), hz = p.lidar_z + s * (z - p.lidar_z);
+      if (hy > -0.27 && hy < -0.235 && hz > 0.59 && hz < 0.83) continue;
+      if (y >= y0 && y <= y1 && z >= z0 && z <= z1) v.push_back({static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), 20});
+    }
+  return v;
+}
+size_t dropped(const std::vector<Pt> & pts)
+{
+  HandleStats st;
+  const auto d = find_handle_dots(make_cloud(pts), HandleParams{}, st);
+  return d ? static_cast<size_t>(std::count(d->begin(), d->end(), true)) : 0;
+}
+}  // namespace
+
+TEST(HandleStage, DropsTheHandlesLoneDots)
+{
+  const std::vector<Pt> dots = {on_beam(-0.35, -0.236, 0.64), on_beam(-0.5, -0.25, 0.62), on_beam(-0.52, -0.25, 0.63), on_beam(-1.6, -0.22, 0.70)};
+  std::vector<Pt> all = dots;
+  for (double y = -3.0; y <= 3.0; y += 0.05) all.push_back({-1.0f, static_cast<float>(y), 0.0f, 10});  // the road behind
+  HandleStats st;
+  const auto d = find_handle_dots(make_cloud(all), HandleParams{}, st);
+  ASSERT_TRUE(d.has_value());
+  for (size_t k = 0; k < all.size(); ++k) EXPECT_EQ((*d)[k], k < dots.size()) << k;
+  EXPECT_EQ(remove_points(make_cloud(all), *d).width, all.size() - dots.size());
+}
+
+TEST(HandleStage, KeepsRealObjectsOnTheHandlesBeams)
+{
+  for (const double x : {-0.4, -0.6, -0.85, -1.35, -1.75}) {
+    const double yc = on_beam(x, -0.25, 0.7).y;
+    EXPECT_EQ(dropped(board(x, yc - 0.225, yc + 0.225, 0.0, 1.75)), 0u) << "a person at " << x;
+    EXPECT_EQ(dropped(board(x, yc - 0.06, yc + 0.06, 0.0, 0.85)), 0u) << "a leg at " << x;
+    EXPECT_EQ(dropped(board(x, yc - 0.03, yc + 0.03, 0.0, 1.0)), 0u) << "a post at " << x;
+    EXPECT_EQ(dropped(board(x, yc - 0.06, yc + 0.06, 0.0, 0.25)), 0u) << "a cat at " << x;
+    EXPECT_EQ(dropped(board(x, yc - 0.2, yc + 0.2, 0.0, 0.5)), 0u) << "a box at " << x;
+    EXPECT_EQ(dropped(board(x, yc - 3.0, yc + 3.0, 0.0, 2.0)), 0u) << "a wall at " << x;
+  }
+}
+
+TEST(HandleStage, KeepsTheEdgeOfAnObjectThatReachesIntoTheStrip)
+{
+  for (const double x : {-0.4, -0.85, -1.75}) {
+    const double left = on_beam(x, HandleParams{}.max_y, 0.7).y;  // the strip's inner border at x
+    for (double in = 0.0; in <= 0.06; in += 0.005) EXPECT_EQ(dropped(board(x, left - in, left + 0.4, 0.0, 1.75)), 0u) << x << " " << in;
+  }
+}
+
+TEST(HandleStage, TouchesNothingOffTheHandlesBeams)
+{
+  EXPECT_EQ(dropped({on_beam(-2.3, -0.25, 0.65)}), 0u);  // farther than 2.2 m behind
+  EXPECT_EQ(dropped({on_beam(-0.6, -0.30, 0.65)}), 0u);  // beside the handle
+  EXPECT_EQ(dropped({on_beam(-0.6, -0.19, 0.65)}), 0u);
+  EXPECT_EQ(dropped({on_beam(-0.6, -0.25, 0.52)}), 0u);  // under it
+  EXPECT_EQ(dropped({on_beam(-0.6, -0.25, 0.87)}), 0u);  // over it
+  EXPECT_EQ(dropped({{0.5f, -0.25f, 0.65f, 20}, {-0.2f, -0.25f, 0.65f, 20}, {2.0f, -0.25f, 0.65f, 20}}), 0u);  // not behind the body
+  auto c = make_cloud({on_beam(-0.6, -0.25, 0.65)});
+  c.fields[0].name = "a";
+  HandleStats st;
+  EXPECT_FALSE(find_handle_dots(c, HandleParams{}, st).has_value());
+}
+
+// ---- [izpark-16 2026-12-20] the window's edges seen on 12-17, and the intensity test
+TEST(HandleStage, DropsTheEdgeDotsOf1217)
+{
+  // 12-17 lone dots the 12-17 window missed: beam crossings y -0.203 / z 0.545, 2.04-2.16 m behind
+  EXPECT_EQ(dropped({on_beam(-1.26, -0.203, 0.617)}), 1u);
+  EXPECT_EQ(dropped({on_beam(-0.46, -0.239, 0.545)}), 1u);
+  EXPECT_EQ(dropped({on_beam(-2.14, -0.206, 0.623)}), 1u);
+}
+
+TEST(HandleStage, ABrightReturnIsNeverAHandleDot)
+{
+  auto bright = [](Pt p, uint8_t i) { p.i = i; return p; };
+  EXPECT_EQ(dropped({bright(on_beam(-0.6, -0.25, 0.65), 20)}), 1u);  // as weak as the dots (4-18): dropped
+  EXPECT_EQ(dropped({bright(on_beam(-0.6, -0.25, 0.65), 21)}), 0u);  // brighter: kept
+  EXPECT_EQ(dropped({bright(on_beam(-1.2, -0.24, 0.70), 120)}), 0u);
+  // a bright return on the beams keeps a weak one beside it (the same object) ...
+  EXPECT_EQ(dropped({bright(on_beam(-1.0, -0.25, 0.65), 90), bright(on_beam(-1.02, -0.24, 0.66), 6)}), 0u);
+  // ... and counts toward max_returns: 8 bright + 1 weak far apart = 9 on the beams = an object, nothing dropped
+  std::vector<Pt> v;
+  for (int k = 0; k < 8; ++k) v.push_back(bright(on_beam(-0.4 - 0.2 * k, -0.26, 0.60 + 0.02 * k), 90));
+  v.push_back(bright(on_beam(-2.15, -0.22, 0.80), 5));
+  EXPECT_EQ(dropped(v), 0u);
+}
+
+TEST(HandleStage, WithoutIntensityTheCapDropsNothing)
+{
+  auto c = make_cloud({on_beam(-0.6, -0.25, 0.65)});
+  c.fields[3].name = "reflectivity";
+  HandleStats st;
+  EXPECT_FALSE(find_handle_dots(c, HandleParams{}, st).has_value());
+  HandleParams no_cap;
+  no_cap.max_intensity = -1.0;
+  EXPECT_TRUE(find_handle_dots(c, no_cap, st).has_value());
 }

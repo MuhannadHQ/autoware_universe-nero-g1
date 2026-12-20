@@ -106,6 +106,24 @@ public:
     bp.column_max = static_cast<int>(declare_parameter<int64_t>("bloom.column_max", bp.column_max));
     if (bp.enabled) bloom_ = std::make_unique<BloomParams>(bp);
 
+    // [nero 2026-12-17 HANDLEDOTS] off unless handle.enabled (NERO_AIRY_HANDLE_MASK, the right Airy); off = as before
+    HandleParams hp;
+    hp.enabled = declare_parameter<bool>("handle.enabled", false);
+    hp.lidar_x = declare_parameter<double>("handle.lidar_x", hp.lidar_x);
+    hp.lidar_y = declare_parameter<double>("handle.lidar_y", hp.lidar_y);
+    hp.lidar_z = declare_parameter<double>("handle.lidar_z", hp.lidar_z);
+    hp.plane_x = declare_parameter<double>("handle.plane_x", hp.plane_x);
+    hp.min_y = declare_parameter<double>("handle.min_y", hp.min_y);
+    hp.max_y = declare_parameter<double>("handle.max_y", hp.max_y);
+    hp.min_z = declare_parameter<double>("handle.min_z", hp.min_z);
+    hp.max_z = declare_parameter<double>("handle.max_z", hp.max_z);
+    hp.max_x = declare_parameter<double>("handle.max_x", hp.max_x);
+    hp.min_x = declare_parameter<double>("handle.min_x", hp.min_x);
+    hp.max_intensity = declare_parameter<double>("handle.max_intensity", hp.max_intensity);
+    hp.max_returns = static_cast<int>(declare_parameter<int64_t>("handle.max_returns", hp.max_returns));
+    hp.neighbor_radius = declare_parameter<double>("handle.neighbor_radius", hp.neighbor_radius);
+    if (hp.enabled) handle_ = std::make_unique<HandleParams>(hp);
+
     pub_ = create_publisher<PointCloud2>("output", rclcpp::SensorDataQoS().keep_last(5));
     if (publish_removed) {
       pub_removed_ =
@@ -137,6 +155,13 @@ public:
           dp.gate_max_abs_y < 0.0 ? dp.max_abs_y : std::min(dp.gate_max_abs_y, dp.max_abs_y));
       }
     }
+    if (handle_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "[NERO_AIRY_HANDLE_MASK] on: lone returns (<= %d a frame, nothing else within %.2f m, intensity <= %.0f) at x %.2f..%.2f on "
+        "the beams through y %.2f..%.2f z %.2f..%.2f at x %.2f are the door handle's",
+        hp.max_returns, hp.neighbor_radius, hp.max_intensity, hp.min_x, hp.max_x, hp.min_y, hp.max_y, hp.min_z, hp.max_z, hp.plane_x);
+    }
     if (bloom_) {
       RCLCPP_INFO(
         get_logger(),
@@ -150,8 +175,47 @@ public:
   }
 
 private:
-  // [nero 2026-12-03 unkshape] every output goes through here: without the bloom stage exactly the publish as before
+  // [nero 2026-12-17 HANDLEDOTS] every output goes through here: without the handle stage exactly as before
   void emit(const PointCloud2 & cloud)
+  {
+    if (auto kept = without_handle_dots(cloud)) {
+      finish(std::move(kept));
+    } else {
+      finish(cloud);
+    }
+  }
+  void emit(std::unique_ptr<PointCloud2> cloud)
+  {
+    if (auto kept = without_handle_dots(*cloud)) cloud = std::move(kept);
+    finish(std::move(cloud));
+  }
+  // the cloud without the handle's dots; nullptr = nothing to drop
+  std::unique_ptr<PointCloud2> without_handle_dots(const PointCloud2 & cloud)
+  {
+    if (!handle_) return nullptr;
+    if (cloud.header.frame_id != "base_link") {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 10000, "[NERO_AIRY_HANDLE_MASK] the cloud is in '%s', not base_link: passed through",
+        cloud.header.frame_id.c_str());
+      return nullptr;
+    }
+    HandleStats st;
+    const auto dots = find_handle_dots(cloud, *handle_, st);
+    ++handle_frames_;
+    if (dots) ++handle_dot_frames_;
+    if (st.candidates > static_cast<size_t>(std::max(handle_->max_returns, 0))) ++handle_object_frames_;
+    handle_dropped_ += st.dots;
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 10000,
+      "[NERO_AIRY_HANDLE_MASK] dropped %zu handle dots in %zu of %zu frames; a real object on the handle's beams (all kept) in %zu",
+      handle_dropped_, handle_dot_frames_, handle_frames_, handle_object_frames_);
+    if (!dots) return nullptr;
+    if (pub_removed_) pub_removed_->publish(remove_points(cloud, *dots, true));
+    return std::make_unique<PointCloud2>(remove_points(cloud, *dots));
+  }
+
+  // [nero 2026-12-03 unkshape] without the bloom stage exactly the publish as before
+  void finish(const PointCloud2 & cloud)
   {
     if (!bloom_) {
       pub_->publish(cloud);
@@ -159,7 +223,7 @@ private:
     }
     emit_bloom(cloud);
   }
-  void emit(std::unique_ptr<PointCloud2> cloud)
+  void finish(std::unique_ptr<PointCloud2> cloud)
   {
     if (!bloom_) {
       pub_->publish(std::move(cloud));
@@ -266,6 +330,11 @@ private:
   Params params_;
   std::unique_ptr<DustStage> dust_;
   std::unique_ptr<BloomParams> bloom_;
+  std::unique_ptr<HandleParams> handle_;
+  size_t handle_frames_{0};
+  size_t handle_dot_frames_{0};
+  size_t handle_object_frames_{0};
+  size_t handle_dropped_{0};
   size_t bloom_dropped_{0};
   size_t bloom_frames_{0};
   size_t bloom_calls_{0};
