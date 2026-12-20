@@ -4058,15 +4058,24 @@ const NeroAccelCleanCfg & nero_accel_clean_cfg()
     if (const char * e = std::getenv("NERO_LC_ACCEL_CLEAN")) {
       double f[3] = {r.jump, r.agree, r.share};
       const int n = std::sscanf(e, "%lf,%lf,%lf", &f[0], &f[1], &f[2]);
-      if (n >= 1 && f[0] > 0.0) {
+      // a <jump> of 0 with an <agree> given (e.g. 0,1.0,0.2) = the agreement test (2) alone, no history restart (1): the offline replay of
+      // 12-16/17/20 (off_accel_agree/) then delays none of the 78 real launches from behind (the restart (1) delayed 2 and dropped 5 real
+      // speed-ups); "0" alone = off as before
+      if (n >= 1 && (f[0] > 0.0 || (n >= 2 && f[0] == 0.0 && f[1] > 0.0))) {
         r.on = true;
-        r.jump = f[0];
+        r.jump = std::max(0.0, f[0]);
         if (n >= 2 && f[1] > 0.0) r.agree = f[1];
         if (n >= 3 && f[2] >= 0.0) r.share = f[2];
+        char jw[80];
+        if (r.jump > 0.0) {
+          std::snprintf(jw, sizeof(jw), "a speed step > %.1f m/s2 restarts a car's history", r.jump);
+        } else {
+          std::snprintf(jw, sizeof(jw), "no history restart");
+        }
         RCLCPP_INFO(
           rclcpp::get_logger("lane_change"),
-          "[NERO_LC_ACCEL_CLEAN] on: a speed step > %.1f m/s2 restarts a car's history; a rise counts only while the reported speeds agree "
-          "with the car's positions (within %.1f m or %.0f %% over the window)", r.jump, r.agree, 100.0 * r.share);
+          "[NERO_LC_ACCEL_CLEAN] on: %s; a rise counts only while the reported speeds agree with the car's positions (within %.1f m or "
+          "%.0f %% over the window)", jw, r.agree, 100.0 * r.share);
       }
     }
     return r;
@@ -4425,7 +4434,7 @@ void nero_rear_accel_apply(
     if (h.h.empty()) h.first = now;
     // NERO_LC_ACCEL_CLEAN (1): a jump of the reported speed is the tracker re-locking, not acceleration: the history starts again
     const auto & cl = nero_accel_clean_cfg();
-    if (cl.on && !h.h.empty() && now - h.h.back()[0] >= 0.09) {
+    if (cl.on && cl.jump > 0.0 && !h.h.empty() && now - h.h.back()[0] >= 0.09) {
       const double dts = now - h.h.back()[0], dvs = v - h.h.back()[1];
       if (std::abs(dvs) > 1.0 && std::abs(dvs) / dts > cl.jump) {
         if (nero_lc_debug_every("accel_clean_jump_" + uid, 1000)) {
