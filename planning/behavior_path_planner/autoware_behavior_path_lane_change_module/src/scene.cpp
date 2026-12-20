@@ -20351,6 +20351,23 @@ bool NormalLaneChange::is_colliding(
       utils::path_safety_checker::PredictedPathWithPolygon ff_pre, ff_post, rest;
       ff_pre.confidence = ff_post.confidence = rest.confidence = predicted_obj_path.confidence;
       double dt_post = 0.0;
+      // only a car wholly ahead of the robot's nose at its first entry: a car behind or beside that the prediction lets pass the robot
+      // (the robot on a decel sample) is judged as before all along (stress3 surge on lcm6: approved with the closing car 25 m behind,
+      // its passed entries read as "ahead and faster", cancelled 0.6 s later)
+      bool ahead_first = true;
+      {
+        const auto first = lead_shift(predicted_obj_path.path.front());
+        const auto it0 = std::min_element(
+          ego_predicted_path.begin(), ego_predicted_path.end(),
+          [&](const auto & a, const auto & b) { return std::abs(a.time - first.time) < std::abs(b.time - first.time); });
+        const auto nose0 = autoware_utils::calc_offset_pose(it0->pose, bpp_param.vehicle_info.max_longitudinal_offset_m, 0.0, 0.0);
+        for (const auto & p : first.poly.outer()) {
+          if (autoware_utils::calc_longitudinal_deviation(nose0, autoware_utils::create_point(p.x(), p.y(), 0.0)) <= 0.0) {
+            ahead_first = false;
+            break;
+          }
+        }
+      }
       for (const auto & entry : predicted_obj_path.path) {
         const auto shifted = lead_shift(entry);
         const auto it = std::min_element(
@@ -20366,7 +20383,7 @@ bool NormalLaneChange::is_colliding(
         }
         const double v_ego = std::max(static_cast<double>(it->velocity), std::min(v_cap, v0 + a_f * it->time));
         const double v_obj = shifted.velocity;
-        if (!ahead || v_obj <= v_ego + 0.1) {
+        if (!ahead_first || !ahead || v_obj <= v_ego + 0.1) {
           rest.path.push_back(entry);
         } else if (shifted.time < t_out) {
           ff_pre.path.push_back(shifted);
