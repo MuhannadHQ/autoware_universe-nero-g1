@@ -1238,6 +1238,28 @@ bool nero_lean_fresh()
   return on;
 }
 
+// NERO_LC_LEAN_TAKEN_HEADING=1 (lcjerk 2026-12-20, NIGHT.md B.2; drive 12-17 the 'next' starts 18:32:17.2, 18:46:57.4, 19:59:50.1,
+// 20:19:04.7 (and 13:48:00.6, 20:19:47.4); sim s19_roll 1220-030946 42.20 s): the change that follows a finished one is a new wait; its
+// lean is taken (anchor "taken") from the robot's own place with slope 0, while the robot, just in from the first change, still heads
+// 1.3-2.0 deg toward the next lane (the first change's path was turning it back to the lane centre). The first used path thus turns the
+// body back and then out again: +0.19..+0.29 m at 3 m against the path before, with the robot only +0.05..+0.09 m off it. With the switch a
+// lean taken from the robot leaves with the robot's heading toward the level (never away from it, no steeper than the cubic stays
+// monotone, 3 x rise / length, and 0.15), as NERO_LC_LEAN_FRESH draws it. Levels, cars, side caps: all as today. Unset = the car.
+bool nero_lean_taken_heading()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_LEAN_TAKEN_HEADING");
+    const bool v = e != nullptr && std::atoi(e) > 0;
+    if (v) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_LEAN_TAKEN_HEADING] on: a lean taken from the robot leaves with the robot's heading toward the level (not flat)");
+    }
+    return v;
+  }();
+  return on;
+}
+
 // NERO_LC_LEAN_KEEP_OWN=1 (lcjerk 2026-12-20, NIGHT.md B.2; sim s15_roll 1220-025929 24.41 s): a taken held lean keeps the robot from
 // being planned back below where it already is (NERO_LC_WAIT_STEADY=2). That floor is measured from the line, as "ego's offset from its
 // lane's line-relative centre" = ego_lat + (room at the waiting stop - room at the robot), clipped at 0. Where the lane is wider at
@@ -2874,7 +2896,9 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             hl.anc_lat0 = lat0;
             hl.anc_cmd = cmd;
             hl.anc_len = ramp_len(lat0);
-            if (lean_fresh) {
+            // NERO_LC_LEAN_TAKEN_HEADING: a lean taken from the robot (a new wait's first lean) leaves the same way
+            const bool taken_hd = nero_lean_taken_heading() && std::strcmp(why, "taken") == 0;
+            if (lean_fresh || taken_hd) {
               // NERO_LC_LEAN_FRESH: the ramp leaves the robot as it moves: its heading against the path's, toward the level only and no
               // steeper than the ramp can take without passing the level (a cubic stays monotone up to 3 x rise / length)
               const size_t i0 = std::min(ego_idx, path.points.size() - 2);
@@ -2885,11 +2909,19 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               const double slope = sgn * std::tan(std::clamp(dyaw, -0.5, 0.5));
               const double lim = std::min(0.15, 3.0 * std::abs(cmd - lat0) / std::max(hl.anc_len, 1.0));
               m0 = cmd >= lat0 ? std::clamp(slope, 0.0, lim) : std::clamp(slope, -lim, 0.0);
-              fresh_u->redrawn = true;
-              fresh_u->ego_lat = ego_lat;
-              fresh_u->slope = slope;
-              fresh_u->cmd = cmd;
-              fresh_u->len = hl.anc_len;
+              if (fresh_u != nullptr) {
+                fresh_u->redrawn = true;
+                fresh_u->ego_lat = ego_lat;
+                fresh_u->slope = slope;
+                fresh_u->cmd = cmd;
+                fresh_u->len = hl.anc_len;
+              }
+              if (taken_hd) {
+                RCLCPP_INFO(
+                  logger_, "[NERO_LC_LEAN_TAKEN_HEADING] %s lean taken from the robot: %.2f -> %.2f m over %.1f m, robot heading %+.1f deg "
+                  "toward the level, the ramp leaves at %+.3f (the car's 0)",
+                  direction_ == Direction::LEFT ? "L" : "R", lat0, cmd, hl.anc_len, std::atan(slope) * 180.0 / M_PI, m0);
+              }
             }
             hl.anc_m0 = m0;
             s_ego_in = 0.0;
