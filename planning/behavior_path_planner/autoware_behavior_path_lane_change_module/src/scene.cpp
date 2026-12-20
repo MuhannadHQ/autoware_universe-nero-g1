@@ -11321,6 +11321,95 @@ bool nero_gradual_unlikely(
   return true;
 }
 
+// NERO_LC_GRADUAL_STAND=<s>[,<gap m>] (lclate 2026-12-20, DAY order D; sim cut-in f1215_144703 = 15 Dec 14:47, 19 runs of 20 Dec):
+// NERO_LC_GRADUAL's rear rule withholds the gentle shapes (they keep the body astride longer) while a car is behind in the target lane
+// closer than max(<min gap>, <headway> x its speed). It reads target_lane_trailing, and upstream leaves a car standing (<=
+// th_stopped_object_velocity, 1.0 m/s) out of that list altogether. A driver who has just braked to a stand to let the robot in was
+// therefore invisible to it: the change approved at his stand took a 9-11 s gentle shape instead of the car's 5 s one, he started off
+// 0.3-2 s later as the robot pulled ahead, the robot was still inside its lane / at its lean, REAR_ACCEL measured his start (1.8-2.1
+// m/s2, as he really drove) and the RSS refused: abort or LEAN_STAY, ~10-20 s late. All 12 late runs approved the gentle shape, all 7
+// on-time runs the car's shape; set-1218's HOLDER_SETTLE (approval at his low = at his stand) made it 7 of 7, lcjerk's lean switches
+// moved the approval across his stand in 3 of 5. With the switch the rear rule also counts a vehicle standing behind with its centre in
+// the target lanes (or the lanes leading in) within <gap> m (default the rule's <min gap>) of the robot's rear that was in the moving
+// list within the last <s> s. A car standing longer (parked, a long queue) is left as before. Only withholds the gentle shapes (the
+// car's shape, every check unchanged). Unset = the approved package.
+struct NeroGradualStandCfg
+{
+  bool on{false};
+  double s{10.0};
+  double gap{0.0};
+};
+const NeroGradualStandCfg & nero_gradual_stand_cfg()
+{
+  static const NeroGradualStandCfg c = [] {
+    NeroGradualStandCfg r;
+    if (const char * e = std::getenv("NERO_LC_GRADUAL_STAND")) {
+      double f[2] = {0.0, 0.0};
+      const int n = std::sscanf(e, "%lf,%lf", &f[0], &f[1]);
+      if (n >= 1 && f[0] > 0.0) {
+        r.on = true;
+        r.s = f[0];
+        if (n >= 2 && f[1] > 0.0) r.gap = f[1];
+        char wg[64];
+        if (r.gap > 0.0) {
+          std::snprintf(wg, sizeof(wg), "%.1f m", r.gap);
+        } else {
+          std::snprintf(wg, sizeof(wg), "NERO_LC_GRADUAL's min gap");
+        }
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_GRADUAL_STAND] on: a vehicle standing behind in the target lane that was moving within the last %.1f s withholds "
+          "the gentle shapes like a moving one (within %s of the robot's rear)",
+          r.s, wg);
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+// uuid -> the last time it was in the target lane's moving list (target_lane_trailing)
+std::unordered_map<std::string, double> & nero_gradual_stand_last()
+{
+  static std::unordered_map<std::string, double> m;
+  return m;
+}
+void nero_gradual_stand_seen(const ExtendedPredictedObjects & trailing, const double now)
+{
+  auto & m = nero_gradual_stand_last();
+  if (m.size() > 200) {  // forget cars not seen moving for 60 s
+    for (auto it = m.begin(); it != m.end();) it = (now - it->second > 60.0 || now < it->second) ? m.erase(it) : std::next(it);
+  }
+  for (const auto & o : trailing) m[autoware_utils::to_hex_string(o.uuid)] = now;
+}
+// true = a just-stopped vehicle withholds the gentle shapes (gap = its front to the robot's rear, ago = since it was last moving)
+bool nero_gradual_stand_holds(
+  const lane_change::CommonDataPtr & common_data_ptr, const ExtendedPredictedObjects & others, const double rear,
+  const double stopped_th, const double need, const double now, double & gap, double & ago, std::string & who)
+{
+  if (!common_data_ptr || !common_data_ptr->lanes_polygon_ptr) return false;
+  const auto & lp = *common_data_ptr->lanes_polygon_ptr;
+  if (lp.target.empty()) return false;
+  const auto & m = nero_gradual_stand_last();
+  for (const auto & o : others) {
+    if (!utils::path_safety_checker::filter::is_vehicle(o.classification)) continue;
+    if (std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y) > stopped_th) continue;  // standing ones only
+    const double g = -(o.dist_from_ego + 0.5 * o.shape.dimensions.x) - rear;
+    if (o.dist_from_ego >= 0.0 || g >= need) continue;  // behind the robot, within the gap
+    const lanelet::BasicPoint2d c(o.initial_pose.position.x, o.initial_pose.position.y);
+    bool in = boost::geometry::covered_by(c, lp.target);
+    for (const auto & poly : lp.preceding_target) in = in || boost::geometry::covered_by(c, poly);
+    if (!in) continue;
+    const std::string uid = autoware_utils::to_hex_string(o.uuid);
+    const auto it = m.find(uid);
+    if (it == m.end() || now < it->second || now - it->second > nero_gradual_stand_cfg().s) continue;
+    gap = g;
+    ago = now - it->second;
+    who = uid.substr(0, 6);
+    return true;
+  }
+  return false;
+}
+
 // NERO_LC_ADJ_LIMIT=1 (session 5): the distance from ego to the end of the stretch of current lanes (from ego's lanelet
 // on) whose lane-changeable neighbour on the change side is a target lane. A lane change has to end within it — beyond,
 // the two lanes are not side by side for lanelet2 (93612 / 28800 share nodes but not a bound). Infinite = no limit.
@@ -11452,6 +11541,28 @@ std::vector<LaneChangePhaseMetrics> NormalLaneChange::get_lane_changing_metrics(
               autoware_utils::to_hex_string(o.uuid).substr(0, 6).c_str(), gap, v_o, need);
           }
           break;
+        }
+      }
+    }
+    // NERO_LC_GRADUAL_STAND (unset: nothing): a car that has just stopped behind in the target lane counts for the rear rule too
+    if (g[0] > 0.0 && nero_gradual_stand_cfg().on) {
+      const double now_gs = nero_tail_now(clock_);
+      nero_gradual_stand_seen(filtered_objects_.target_lane_trailing, now_gs);
+      if (nero_gentle_ok) {
+        const double rear = common_data_ptr_->bpp_param_ptr->vehicle_info.rear_overhang_m;
+        const double stopped_th = lane_change_parameters_->safety.th_stopped_object_velocity;
+        const double need = nero_gradual_stand_cfg().gap > 0.0 ? nero_gradual_stand_cfg().gap : g[2];
+        double gap = 0.0, ago = 0.0;
+        std::string who;
+        if (nero_gradual_stand_holds(
+              common_data_ptr_, filtered_objects_.others, rear, stopped_th, need, now_gs, gap, ago, who)) {
+          nero_gentle_ok = false;
+          if (nero_lc_debug_every("gradual_stand", 1000)) {
+            RCLCPP_INFO(
+              logger_,
+              "[NERO_LC_GRADUAL_STAND] the car's shape only: %s stands %.1f m behind in the target lane, moving %.1f s ago (gentle "
+              "needs %.1f m)", who.c_str(), gap, ago, need);
+          }
         }
       }
     }
