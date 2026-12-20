@@ -1237,6 +1237,30 @@ bool nero_lean_fresh()
   }();
   return on;
 }
+
+// NERO_LC_LEAN_KEEP_OWN=1 (lcjerk 2026-12-20, NIGHT.md B.2; sim s15_roll 1220-025929 24.41 s): a taken held lean keeps the robot from
+// being planned back below where it already is (NERO_LC_WAIT_STEADY=2). That floor is measured from the line, as "ego's offset from its
+// lane's line-relative centre" = ego_lat + (room at the waiting stop - room at the robot), clipped at 0. Where the lane is wider at
+// the robot than at the waiting stop (lanelet 2096558: 3.69 m at the robot, 3.50 m 295 m on), the robot on its lane centre reads
+// -0.09 m, the clip makes it 0, and the floor puts every path point from the robot on 0.09 m toward the line: the first used path is
+// lifted 0.09 m at the robot (points behind it stay at the robot), 0.13 m at 3 m in the trajectory, also with a fresh ramp. With the
+// switch the floor is the robot's own place (no clip below it): the same rule, only where the robot really is. Above the line-relative
+// centre (a lane narrower at the robot, or the robot already out) it is the car's floor unchanged. Unset = the car.
+bool nero_lean_keep_own()
+{
+  static const bool on = [] {
+    const char * e = std::getenv("NERO_LC_LEAN_KEEP_OWN");
+    const bool v = e != nullptr && std::atoi(e) > 0;
+    if (v) {
+      RCLCPP_INFO(
+        rclcpp::get_logger("lane_change"),
+        "[NERO_LC_LEAN_KEEP_OWN] on: a held lean's 'not back below the robot' floor is the robot's own place (a lane wider at the robot "
+        "than at the waiting stop no longer lifts the path toward the line)");
+    }
+    return v;
+  }();
+  return on;
+}
 struct NeroLeanUse
 {
   unsigned long upd{0};       // updates of this instance (update_transient_data)
@@ -3092,7 +3116,14 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           const double ref_shift_i = room - room_i;                     // the reference path's own shift toward the target here
           const double ego_total = ego_lat + (room - held_room_ego);    // ego's offset from its lane's line-relative centre
           if (held_taken) {
-            const double keep_i = std::min(std::max(0.0, ego_total), cmd) - ref_shift_i;
+            // NERO_LC_LEAN_KEEP_OWN: no clip at the line-relative centre below the robot's own place (unset = the car: clip at 0)
+            const double keep_lo = nero_lean_keep_own() ? std::min(0.0, ego_total) : 0.0;
+            const double keep_i = std::min(std::max(keep_lo, ego_total), cmd) - ref_shift_i;
+            if (nero_lean_keep_own() && i == ego_idx && ego_total < 0.0 && nero_lc_debug_tick("keep_own")) {
+              RCLCPP_INFO(
+                logger_, "[NERO_LC_LEAN_KEEP_OWN] %s floor at the robot %.2f m (the car's %.2f m): lane %.2f m wider at the robot than at the stop",
+                direction_ == Direction::LEFT ? "L" : "R", keep_i, -ref_shift_i, 2.0 * (held_room_ego - room));
+            }
             off = std::max(off, keep_i);
           }
           off = std::min(off, std::max(cap_i, std::min(off, ego_lat)));
