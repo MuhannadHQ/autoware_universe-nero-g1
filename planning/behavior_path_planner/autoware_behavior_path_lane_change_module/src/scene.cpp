@@ -3978,7 +3978,7 @@ struct NeroRearAccelHist
   double first{0.0};                    // when this history (re)started
   double a{0.0};                        // the measured rise while flagged
   double flagged_until{-1.0};
-  std::deque<std::array<double, 4>> hp;  // NERO_LC_ACCEL_CLEAN: time, measured speed, x, y over the last 3.2 s
+  std::deque<std::array<double, 4>> hp;  // NERO_LC_ACCEL_CLEAN / _SUSTAIN: time, measured speed, x, y over the last 3.2 s
 };
 // NERO_LC_ACCEL_CLEAN=<jump m/s2>,<agree m>[,<agree share>] (lcmarks 2026-12-21, ADD1 "tracking jumps feeding NERO_LC_REAR_ACCEL"; BUG
 // class 3 input through an unfiltered estimator): NERO_LC_REAR_ACCEL fits the tracker's reported speed over 1 s, the history's first
@@ -4013,6 +4013,42 @@ const NeroAccelCleanCfg & nero_accel_clean_cfg()
           rclcpp::get_logger("lane_change"),
           "[NERO_LC_ACCEL_CLEAN] on: a speed step > %.1f m/s2 restarts a car's history; a rise counts only while the reported speeds agree "
           "with the car's positions (within %.1f m or %.0f %% over the window)", r.jump, r.agree, 100.0 * r.share);
+      }
+    }
+    return r;
+  }();
+  return c;
+}
+// NERO_LC_ACCEL_SUSTAIN=<win s>,<a m/s2>[,<faster m/s>] (lcmarks 2026-12-21, Ahmed's rule D of 12-20: "speeding up only when it is real":
+// 13:55:35.4 "the speed up was a moment he wasnt faster than us", 14:00:25.0 car 1120 14 m behind at 11 km/h vs our 17, 0.0 (1 s) /
+// 0.6 (3 s) cancelled 1 s later as speeding up; kept: 12:15:56.5 car 248 0.8 (1 s) / 1.05 (3 s), 18 -> 41 km/h. RULE: NERO_LC_REAR_ACCEL
+// flags one 1 s fit >= its threshold and latches it 1 s. With the switch the rise must also hold over the last <win> s (least squares
+// over the samples of that window spanning >= 80 % of it, >= <a> m/s2) and the car must be or become faster than the robot: its speed
+// + the predicted rise over NERO_LC_REAR_ACCEL's 3 s (capped as there) > the robot's speed + <faster>. A shorter history waits (no
+// flag yet). The prediction, its caps, HOLDER_RISE, R79 and the RSS are unchanged. Unset = the car.
+struct NeroAccelSustainCfg
+{
+  bool on{false};
+  double win{2.0};
+  double a{0.5};
+  double faster{0.0};
+};
+const NeroAccelSustainCfg & nero_accel_sustain_cfg()
+{
+  static const NeroAccelSustainCfg c = [] {
+    NeroAccelSustainCfg r;
+    if (const char * e = std::getenv("NERO_LC_ACCEL_SUSTAIN")) {
+      double f[3] = {r.win, r.a, r.faster};
+      const int n = std::sscanf(e, "%lf,%lf,%lf", &f[0], &f[1], &f[2]);
+      if (n >= 1 && f[0] > 0.0) {
+        r.on = true;
+        r.win = std::min(f[0], 3.0);
+        if (n >= 2 && f[1] > 0.0) r.a = f[1];
+        if (n >= 3) r.faster = f[2];
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_ACCEL_SUSTAIN] on: a car behind counts as speeding up only when its rise holds >= %.2f m/s2 over %.1f s and it is or "
+          "becomes faster than the robot (+%.1f m/s)", r.a, r.win, r.faster);
       }
     }
     return r;
@@ -4404,6 +4440,45 @@ void nero_rear_accel_apply(
               "positions %.1f m (the track's speed is not settled)", uid.substr(0, 6).c_str(), -o.dist_from_ego, a, d_rep,
               (*pb)[0] - (*pa)[0], d_pos);
           }
+        }
+      }
+    }
+    // NERO_LC_ACCEL_SUSTAIN: the rise holds over the longer window and makes the car (become) faster than the robot
+    const auto & su = nero_accel_sustain_cfg();
+    if (rising && su.on) {
+      double n2 = 0.0, st2 = 0.0, sv2 = 0.0, stt2 = 0.0, stv2 = 0.0, u0 = 1e18, u1 = -1e18;
+      for (const auto & q : h.hp) {
+        if (now - q[0] > su.win + 1e-6) continue;
+        const double t = q[0] - now;
+        n2 += 1.0;
+        st2 += t;
+        sv2 += q[1];
+        stt2 += t * t;
+        stv2 += t * q[1];
+        u0 = std::min(u0, q[0]);
+        u1 = std::max(u1, q[0]);
+      }
+      double a2 = 0.0;
+      const double den2 = n2 * stt2 - st2 * st2;
+      const bool long_enough = n2 >= 4.0 && u1 - u0 >= 0.8 * su.win && den2 > 1e-9;
+      if (long_enough) a2 = (n2 * stv2 - st2 * sv2) / den2;
+      const double a_pred = std::min(std::max(a, c.a_th), c.a_max);
+      const double v_pred = std::max(v, std::min(v + a_pred * c.t_acc, c.v_max));
+      const bool faster = v_pred > ego_v + su.faster;
+      if (!long_enough || a2 < su.a || !faster) {
+        rising = false;
+        if (nero_lc_debug_every("accel_sustain_" + uid, 1000)) {
+          char why[96];
+          if (!long_enough) {
+            std::snprintf(why, sizeof(why), "history shorter than the window");
+          } else if (a2 < su.a) {
+            std::snprintf(why, sizeof(why), "over the window only %.2f m/s2", a2);
+          } else {
+            std::snprintf(why, sizeof(why), "it stays slower: %.2f m/s in 3 s", v_pred);
+          }
+          RCLCPP_INFO(
+            logger, "[NERO_LC_ACCEL_SUSTAIN] %s %.1f m behind at %.2f m/s: 1 s fit %.2f m/s2 not counted: %s (robot %.2f m/s)",
+            uid.substr(0, 6).c_str(), -o.dist_from_ego, v, a, why, ego_v);
         }
       }
     }
