@@ -3978,7 +3978,47 @@ struct NeroRearAccelHist
   double first{0.0};                    // when this history (re)started
   double a{0.0};                        // the measured rise while flagged
   double flagged_until{-1.0};
+  std::deque<std::array<double, 4>> hp;  // NERO_LC_ACCEL_CLEAN: time, measured speed, x, y over the last 3.2 s
 };
+// NERO_LC_ACCEL_CLEAN=<jump m/s2>,<agree m>[,<agree share>] (lcmarks 2026-12-21, ADD1 "tracking jumps feeding NERO_LC_REAR_ACCEL"; BUG
+// class 3 input through an unfiltered estimator): NERO_LC_REAR_ACCEL fits the tracker's reported speed over 1 s, the history's first
+// 0.2 s skipped, with no check that the speed is real. A new track's speed converges over 2-4 s (12-20 16:18:38 car 755: reported
+// 0 -> 7.5 m/s over 3.9 s while its positions say a steady ~6.2 m/s, fitted 0.9-3.1 m/s2; 18:20:50 car 915: 0, 0, 5.53, then 8.3 while
+// its positions say 7.4-9 m/s), and one jumped sample reads as a launch. With the switch (1) a step between two samples steeper than
+// <jump> m/s2 (and > 1 m/s) starts the car's history again at the new value (it is not acceleration: the tracker re-locked);
+// (2) a rise is counted only while the reported speeds agree with the car's own positions over the fitted window: the distance the
+// reported speeds integrate to differs from the distance moved by at most max(<agree> m, <agree share> x that distance) (a converging
+// track under-reports by metres). HOLDER_RISE and the 3 s prediction are unchanged; a real launch (speeds and positions agree) is flagged
+// as before. Unset = the car.
+struct NeroAccelCleanCfg
+{
+  bool on{false};
+  double jump{4.0};
+  double agree{1.0};
+  double share{0.2};
+};
+const NeroAccelCleanCfg & nero_accel_clean_cfg()
+{
+  static const NeroAccelCleanCfg c = [] {
+    NeroAccelCleanCfg r;
+    if (const char * e = std::getenv("NERO_LC_ACCEL_CLEAN")) {
+      double f[3] = {r.jump, r.agree, r.share};
+      const int n = std::sscanf(e, "%lf,%lf,%lf", &f[0], &f[1], &f[2]);
+      if (n >= 1 && f[0] > 0.0) {
+        r.on = true;
+        r.jump = f[0];
+        if (n >= 2 && f[1] > 0.0) r.agree = f[1];
+        if (n >= 3 && f[2] >= 0.0) r.share = f[2];
+        RCLCPP_INFO(
+          rclcpp::get_logger("lane_change"),
+          "[NERO_LC_ACCEL_CLEAN] on: a speed step > %.1f m/s2 restarts a car's history; a rise counts only while the reported speeds agree "
+          "with the car's positions (within %.1f m or %.0f %% over the window)", r.jump, r.agree, 100.0 * r.share);
+      }
+    }
+    return r;
+  }();
+  return c;
+}
 std::unordered_map<std::string, NeroRearAccelHist> & nero_rear_accel_hist()
 {
   static std::unordered_map<std::string, NeroRearAccelHist> m;
@@ -4272,7 +4312,7 @@ bool nero_abort_now_on()
 void nero_rear_accel_apply(
   ExtendedPredictedObjects & objs, const lanelet::ConstLanelets & current_lanes, const rclcpp::Logger & logger,
   const std::vector<const ExtendedPredictedObjects *> & free_lists = {}, const bool approved = true,
-  const lanelet::ConstLanelets * target_lanes = nullptr)
+  const lanelet::ConstLanelets * target_lanes = nullptr, const double ego_v = 0.0)
 {
   const auto & c = nero_rear_accel_cfg();
   if (!c.on) return;
@@ -4288,10 +4328,32 @@ void nero_rear_accel_apply(
     const std::string uid = autoware_utils::to_hex_string(o.uuid);
     const double v = std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y);
     auto & h = hist[uid];
-    if (!h.h.empty() && (now - h.h.back()[0] > 0.5 || now < h.h.back()[0])) h.h.clear();  // a hole: start again
+    if (!h.h.empty() && (now - h.h.back()[0] > 0.5 || now < h.h.back()[0])) {  // a hole: start again
+      h.h.clear();
+      h.hp.clear();
+    }
     if (h.h.empty()) h.first = now;
-    if (h.h.empty() || now - h.h.back()[0] >= 0.09) h.h.push_back({now, v});
+    // NERO_LC_ACCEL_CLEAN (1): a jump of the reported speed is the tracker re-locking, not acceleration: the history starts again
+    const auto & cl = nero_accel_clean_cfg();
+    if (cl.on && !h.h.empty() && now - h.h.back()[0] >= 0.09) {
+      const double dts = now - h.h.back()[0], dvs = v - h.h.back()[1];
+      if (std::abs(dvs) > 1.0 && std::abs(dvs) / dts > cl.jump) {
+        if (nero_lc_debug_every("accel_clean_jump_" + uid, 1000)) {
+          RCLCPP_INFO(
+            logger, "[NERO_LC_ACCEL_CLEAN] %s %.1f m behind: speed jumped %.2f -> %.2f m/s in %.2f s (%.1f m/s2): history started again",
+            uid.substr(0, 6).c_str(), -o.dist_from_ego, h.h.back()[1], v, dts, dvs / dts);
+        }
+        h.h.clear();
+        h.hp.clear();
+        h.first = now;
+      }
+    }
+    if (h.h.empty() || now - h.h.back()[0] >= 0.09) {
+      h.h.push_back({now, v});
+      h.hp.push_back({now, v, o.initial_pose.position.x, o.initial_pose.position.y});
+    }
     while (h.h.size() > 1 && now - h.h.front()[0] > win + 0.2) h.h.pop_front();
+    while (h.hp.size() > 1 && now - h.hp.front()[0] > 3.2) h.hp.pop_front();
     if (o.dist_from_ego >= 0.0) continue;  // behind the robot only
     if (std::any_of(current_lanes.begin(), current_lanes.end(), [&](const auto & ll) {
           return lanelet::utils::isInLanelet(o.initial_pose, ll);
@@ -4318,6 +4380,31 @@ void nero_rear_accel_apply(
       if (den > 1e-9) {
         a = (n * stv - st * sv) / den;
         rising = a >= c.a_th && a * (t1 - t0) >= c.dv_min;
+      }
+    }
+    // NERO_LC_ACCEL_CLEAN (2): the rise counts only while the reported speeds agree with the car's own positions over the fitted window
+    if (rising && cl.on && h.hp.size() >= 2) {
+      double d_rep = 0.0;
+      const std::array<double, 4> * pa = nullptr;
+      const std::array<double, 4> * pb = nullptr;
+      for (size_t i = 0; i < h.hp.size(); ++i) {
+        const auto & q = h.hp[i];
+        if (q[0] < t0 - 1e-6 || q[0] > t1 + 1e-6) continue;
+        if (pa == nullptr) pa = &q;
+        if (pb != nullptr) d_rep += 0.5 * (q[1] + (*pb)[1]) * (q[0] - (*pb)[0]);
+        pb = &q;
+      }
+      if (pa != nullptr && pb != nullptr && pb != pa) {
+        const double d_pos = std::hypot((*pb)[2] - (*pa)[2], (*pb)[3] - (*pa)[3]);
+        if (std::abs(d_pos - d_rep) > std::max(cl.agree, cl.share * d_pos)) {
+          rising = false;
+          if (nero_lc_debug_every("accel_clean_agree_" + uid, 1000)) {
+            RCLCPP_INFO(
+              logger, "[NERO_LC_ACCEL_CLEAN] %s %.1f m behind: fitted %.2f m/s2 not counted: its reported speeds cover %.1f m in %.2f s, its "
+              "positions %.1f m (the track's speed is not settled)", uid.substr(0, 6).c_str(), -o.dist_from_ego, a, d_rep,
+              (*pb)[0] - (*pa)[0], d_pos);
+          }
+        }
       }
     }
     if (!rising && nero_holder_rise_cfg().on) {  // NERO_LC_HOLDER_RISE (unset: nothing)
@@ -4413,7 +4500,7 @@ void NormalLaneChange::update_filtered_objects()
     }
     nero_rear_accel_apply(
       filtered_objects_.target_lane_trailing, get_current_lanes(), logger_, free_lists, nero_r79_free_approved()[this],
-      &common_data_ptr_->lanes_ptr->target);
+      &common_data_ptr_->lanes_ptr->target, std::max(0.0, common_data_ptr_->get_ego_speed()));
   }
   nero_uptick_update(filtered_objects_.target_lane_trailing);  // NERO_LC_APPROVE_CHECK 5th field (unset: nothing)
 }
