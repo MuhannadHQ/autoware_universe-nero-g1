@@ -790,6 +790,10 @@ double nero_commit_multi_m()
 // acceleration and jerk at both ends), so no point of the plan moves more than 2.19 x rise x 0.1 / t_rise per 0.1 s cycle (<= 0.05 m
 // for a 1 m lean), and the quintic is <stretch> x longer so the product of both keeps the body within <a_y max> / <jerk max>
 // (worst over 1-30 km/h and 0.15-1.5 m rises: 0.29 m/s2, 0.41 m/s3; 90 % of a 1 m lean at 20 km/h in 5.2 s vs the car's 4.1 s).
+// 5th field <ease heading 0|1> (sim r3 s1538 / s1717 1221-0101..0116): NERO_LC_LEAN_FRESH starts the ramp with the robot's own heading
+// (0.9 deg after a change, 4-7 deg after a turn) at once, while the plan of the cycle before (the other module's) was steering it back
+// to the lane centre: the first used plan moved 0.08-0.14 m at 3 / 8 m ahead at 17-20 km/h with the level still 0.02 m. With 1 that
+// start slope rises with the level's share too (0 at the first used cycle: the robot's place, the path's heading, as the plan before).
 struct NeroLeanGentle
 {
   bool on{false};
@@ -797,24 +801,27 @@ struct NeroLeanGentle
   double j{0.5};
   double t_rise{4.5};
   double stretch{1.4};
+  bool ease_heading{false};  // 5th field 1: the start slope taken from the robot's heading rises with the level too
 };
 const NeroLeanGentle & nero_lean_gentle()
 {
   static const NeroLeanGentle g = [] {
     NeroLeanGentle r;
     if (const char * e = std::getenv("NERO_LC_LEAN_GENTLE")) {
-      double f[4] = {r.a, r.j, r.t_rise, r.stretch};
-      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3]);
+      double f[5] = {r.a, r.j, r.t_rise, r.stretch, 0.0};
+      const int n = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf", &f[0], &f[1], &f[2], &f[3], &f[4]);
       if (n >= 1 && f[0] > 0.0) {
         r.on = true;
         r.a = f[0];
         if (n >= 2 && f[1] > 0.0) r.j = f[1];
         if (n >= 3 && f[2] >= 0.0) r.t_rise = f[2];
         if (n >= 4 && f[3] >= 1.0) r.stretch = f[3];
+        r.ease_heading = n >= 5 && f[4] > 0.0;
         RCLCPP_INFO(
           rclcpp::get_logger("lane_change"),
           "[NERO_LC_LEAN_GENTLE] on: the held lean's outward ramp starts and ends with zero sideways acceleration, its level rises over "
-          "%.1f s and it takes %.2f x the time for <= %.2f m/s2 and <= %.2f m/s3", r.t_rise, r.stretch, r.a, r.j);
+          "%.1f s and it takes %.2f x the time for <= %.2f m/s2 and <= %.2f m/s3; the start slope from the robot's heading %s",
+          r.t_rise, r.stretch, r.a, r.j, r.ease_heading ? "rises with the level" : "is used at once");
       }
     }
     return r;
@@ -3198,9 +3205,14 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
             }
             return len_car;
           };
+          // NERO_LC_LEAN_GENTLE 5th field: the start slope rises with the level's share (the car / unset: hl.anc_m0 at once)
+          const auto anc_m0_now = [&]() {
+            if (!hl.anc_q || !nero_lean_gentle().ease_heading) return hl.anc_m0;
+            return hl.anc_m0 * nero_lean_rise_share(std::chrono::duration<double>(now_h - hl.anc_t0).count());
+          };
           const auto profile = [&](const double s, const double lat0, const double c, const double len) {
             // anc_m0: the slope it starts with (NERO_LC_LEAN_BOTH, 0 otherwise)
-            return nero_lean_shape(s / len, lat0, c, hl.anc_m0, len, hl.anc_q);
+            return nero_lean_shape(s / len, lat0, c, anc_m0_now(), len, hl.anc_q);
           };
           const char * why = nullptr;
           double s_ego_in = 0.0;  // ego's arc from the anchor along the path
@@ -3315,7 +3327,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           anc_len = hl.anc_len;
           anc_lat0 = hl.anc_lat0;
           anc_cmd = anc_level();  // NERO_LC_LEAN_GENTLE: the level risen so far (the car: hl.anc_cmd)
-          anc_m0 = hl.anc_m0;
+          anc_m0 = anc_m0_now();  // NERO_LC_LEAN_GENTLE 5th field (the car: hl.anc_m0)
           anc_q = hl.anc_q;
           if (nero_lc_debug_every("lean_anchor", 1000)) {
             RCLCPP_INFO(
