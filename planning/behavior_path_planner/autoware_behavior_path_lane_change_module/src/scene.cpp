@@ -4168,10 +4168,11 @@ bool nero_holder_settle_holds(
 }
 // NERO_LC_SETTLE_STAND=<T s> (lclate 2026-12-20, cut-in f1215_144703; set-1220c 1220-060828 / 061132 late by 18-21 s, the car's code
 // on time 4 of 4): HOLDER_SETTLE waits for a slowing holder's low so that a turn-up after it can be seen (HOLDER_RISE, the uptick
-// hold). When that low is a stand, nothing can be seen there: a car under the module's stopped threshold (1.0 m/s) leaves
-// target_lane_trailing and this preview, so the hold ends at the stand and the approval comes exactly when a yielding driver who
-// has stopped starts off again (replayed field car baf389 m_00029d00: brakes 4 m/s2 for the robot's lean, stands 0.4 m/s, turns up
-// 2.3 m/s2 0.1-0.3 s after the approval -> REAR_ACCEL -> the RSS refuses with the body still in its lane -> LEAN_STAY / abort, the
+// hold). A driver who brakes to a stand for the robot's lean and starts off as soon as the robot is clear of his path has his low
+// and his start within 0.1-0.4 s of each other, and while under the stopped threshold (th_stopped_object_velocity, 0.3 m/s in the
+// car's launch) he is in no rear check at all (not in target_lane_trailing, not in this preview): the hold only moves the approval
+// onto his start (replayed field car baf389 m_00029d00: brakes 4 m/s2 for the robot's lean, low 0.0-0.4 m/s, turns up 1.7-2.3 m/s2
+// 0.1-0.3 s after the approval -> REAR_ACCEL -> the RSS refuses with the body still in its lane -> LEAN_STAY / abort, the
 // next gap 20 s later behind a hovering driver). With this switch a holder whose braking now (SETTLE's own <dv> over <t>) brings it
 // under the stopped threshold within <T> s is not held for its low: the approval goes while it is stopping for the robot, as in the
 // car's code. Holders that slow to a moving low (stress3h hover / hover_l36 / hover_l37: 4.6-5.3 m/s at ~1.5 m/s2, >= 2.4 s from a
@@ -11354,7 +11355,7 @@ bool nero_gradual_unlikely(
 // NERO_LC_GRADUAL_STAND=<s>[,<gap m>] (lclate 2026-12-20, DAY order D; sim cut-in f1215_144703 = 15 Dec 14:47, 19 runs of 20 Dec):
 // NERO_LC_GRADUAL's rear rule withholds the gentle shapes (they keep the body astride longer) while a car is behind in the target lane
 // closer than max(<min gap>, <headway> x its speed). It reads target_lane_trailing, and upstream leaves a car standing (<=
-// th_stopped_object_velocity, 1.0 m/s) out of that list altogether. A driver who has just braked to a stand to let the robot in was
+// th_stopped_object_velocity, 0.3 m/s in the car's launch) out of that list altogether. A driver who has just braked to a stand to let the robot in was
 // therefore invisible to it: the change approved at his stand took a 9-11 s gentle shape instead of the car's 5 s one, he started off
 // 0.3-2 s later as the robot pulled ahead, the robot was still inside its lane / at its lean, REAR_ACCEL measured his start (1.8-2.1
 // m/s2, as he really drove) and the RSS refused: abort or LEAN_STAY, ~10-20 s late. All 12 late runs approved the gentle shape, all 7
