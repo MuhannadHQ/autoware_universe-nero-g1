@@ -827,9 +827,9 @@ const NeroLeanGentle & nero_lean_gentle()
         if (r.lead > 0.0) {
           RCLCPP_INFO(
             rclcpp::get_logger("lane_change"),
-            "[NERO_LC_LEAN_GENTLE] lead %.2f m: a lean drawn from the robot (taken / fresh) is the whole quintic at once, fixed in the "
-            "world, the path's heading at its start, starting far enough ahead that the plan 3 / 8 m ahead moves <= %.2f m",
-            r.lead, r.lead);
+            "[NERO_LC_LEAN_GENTLE] lead %.2f m: a lean drawn from the robot (taken / fresh) is one quintic fixed in the world, the "
+            "path's heading at its start, starting far enough ahead that the plan 3 / 8 m ahead moves <= %.2f m, its level rising "
+            "over %.1f s", r.lead, r.lead, r.t_rise);
         }
       }
     }
@@ -3343,7 +3343,10 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               const double d_a = std::clamp(8.0 - hl.anc_len * xq, 0.0, 8.0);
               const auto pa = d_a > 0.05 ? autoware::motion_utils::calcLongitudinalOffsetPoint(path.points, ego_pose.position, d_a)
                                          : std::nullopt;
-              hl.anc_cfrom = cmd;  // the level at once
+              // its level rises from the robot's place over t_rise (3rd field) while the robot still rolls on the flat part before the
+              // ramp: drawn at once, the motion planner's path smoother carried the far part back (sim lateyield, lcm9: behavior path
+              // 0.038 m at 8 m, trajectory 0.105 m)
+              hl.anc_cfrom = lat0;
               hl.anc_m0 = 0.0;
               hl.anc_m0_hd = false;
               if (pa) {
@@ -3354,7 +3357,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               }
               if (nero_lc_debug_every(std::string("lean_lead_") + why, 1000)) {
                 RCLCPP_INFO(
-                  logger_, "[NERO_LC_LEAN_GENTLE] %s lean %s drawn whole: %.2f -> %.2f m over %.1f m starting %.1f m ahead (v %.2f m/s)",
+                  logger_, "[NERO_LC_LEAN_GENTLE] %s lean %s drawn: %.2f -> %.2f m over %.1f m starting %.1f m ahead (v %.2f m/s)",
                   direction_ == Direction::LEFT ? "L" : "R", why, lat0, cmd, hl.anc_len, pa ? d_a : 0.0,
                   std::abs(common_data_ptr_->get_ego_speed()));
               }
