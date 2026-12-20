@@ -2701,6 +2701,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           double anc_x{0.0}, anc_y{0.0}, anc_lat0{0.0}, anc_cmd{0.0}, anc_len{8.0}, anc_m0{0.0};
           bool anc_q{false};  // NERO_LC_LEAN_GENTLE: this ramp is the quintic
           double anc_cfrom{0.0};  // NERO_LC_LEAN_GENTLE: the level the ramp's own level rises from (over t_rise from anc_t0)
+          bool anc_m0_hd{false};  // NERO_LC_LEAN_GENTLE 5th field: anc_m0 came from the robot's heading (FRESH / TAKEN_HEADING)
           std::chrono::steady_clock::time_point anc_t0{};
           double side_cap{1.0e9};  // NERO_LC_LEAN_BOTH: the lean a car beside allows, and when it last went down / was updated
           std::chrono::steady_clock::time_point side_low{}, side_t{};
@@ -3207,7 +3208,8 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
           };
           // NERO_LC_LEAN_GENTLE 5th field: the start slope rises with the level's share (the car / unset: hl.anc_m0 at once)
           const auto anc_m0_now = [&]() {
-            if (!hl.anc_q || !nero_lean_gentle().ease_heading) return hl.anc_m0;
+            // only a slope taken from the robot's heading is eased; a re-anchor's slope is the running ramp's (no kink)
+            if (!hl.anc_q || !nero_lean_gentle().ease_heading || !hl.anc_m0_hd) return hl.anc_m0;
             return hl.anc_m0 * nero_lean_rise_share(std::chrono::duration<double>(now_h - hl.anc_t0).count());
           };
           const auto profile = [&](const double s, const double lat0, const double c, const double len) {
@@ -3314,6 +3316,7 @@ void NormalLaneChange::update_transient_data(const bool is_approved)
               }
             }
             hl.anc_m0 = m0;
+            hl.anc_m0_hd = lean_fresh || taken_hd;
             s_ego_in = 0.0;
             if (nero_lc_debug_every(std::string("lean_anchor_") + why, 1000)) {
               RCLCPP_INFO(
