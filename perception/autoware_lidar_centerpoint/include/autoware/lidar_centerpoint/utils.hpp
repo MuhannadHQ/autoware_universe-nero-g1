@@ -16,6 +16,7 @@
 #define AUTOWARE__LIDAR_CENTERPOINT__UTILS_HPP_
 
 #include <cstddef>
+#include <stdexcept>
 
 namespace autoware::lidar_centerpoint
 {
@@ -47,7 +48,20 @@ struct Box3D
 };
 
 // cspell: ignore divup
-std::size_t divup(const std::size_t a, const std::size_t b);
+// Inline (nerostation/repair 2026-12-20): the CUDA kernels in ${PROJECT_NAME}_cuda_lib call divup, which was defined only in
+// ${PROJECT_NAME}_lib (utils.cpp); the CUDA library then carried an undefined symbol that only the sibling library resolved at
+// load time, and the car's deploy check (every built library must resolve all its symbols) refused it. Same body as before.
+inline std::size_t divup(const std::size_t a, const std::size_t b)
+{
+  if (a == 0) {
+    throw std::runtime_error("A dividend of divup isn't positive.");
+  }
+  if (b == 0) {
+    throw std::runtime_error("A divisor of divup isn't positive.");
+  }
+
+  return (a + b - 1) / b;
+}
 
 }  // namespace autoware::lidar_centerpoint
 

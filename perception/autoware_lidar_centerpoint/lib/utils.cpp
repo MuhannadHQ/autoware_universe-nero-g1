@@ -18,17 +18,6 @@
 
 namespace autoware::lidar_centerpoint
 {
-// cspell: ignore divup
-std::size_t divup(const std::size_t a, const std::size_t b)  // cppcheck-suppress unusedFunction
-{
-  if (a == 0) {
-    throw std::runtime_error("A dividend of divup isn't positive.");
-  }
-  if (b == 0) {
-    throw std::runtime_error("A divisor of divup isn't positive.");
-  }
-
-  return (a + b - 1) / b;
-}
+// divup is defined inline in utils.hpp (so the CUDA library carries its own copy)
 
 }  // namespace autoware::lidar_centerpoint
