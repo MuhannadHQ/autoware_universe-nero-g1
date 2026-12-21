@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace autoware::near_weak_return_filter
@@ -244,6 +245,57 @@ struct HandleStats
 // true = a handle dot. std::nullopt when there is nothing to drop or the cloud lacks x / y / z as float32.
 std::optional<std::vector<bool>> find_handle_dots(
   const sensor_msgs::msg::PointCloud2 & cloud, const HandleParams & params, HandleStats & stats);
+
+// [nero izpark-17 2026-12-21 HANDLEPARK] Ahmed 12-20: "can the filter be applied only during parking and it lifts off when not
+// in parking because im concerned it will effect lane changing". handle.parking_only (NERO_AIRY_HANDLE_PARK_ONLY): the handle
+// stage acts only while the robot parks INTO a spot; closed, it is skipped before it reads the cloud, so the output is exactly
+// the cloud without the stage. Open when the inputs are fresh (each received within fresh_sec), the route's goal is within
+// goal_radius of the robot, the parking hazard lights are on (NERO_PARK_HAZARD: behavior_path_planner from 30 m before the
+// stop past a registered spot, the parking planner through every parking move until parked; never on a pull-out) and
+//  - the scenario is Parking, or
+//  - it is still LaneDriving at <= approach_max_speed: the last metre into the stop past the spot. The parking planner makes its
+//    first plan the moment Parking starts, from a costmap of clouds 0.1-0.3 s old: opening at the switch would let those dots in.
+// Anything missing or stale = closed at once. Fresh inputs that stop asking for it close it after hold_sec (a flicker).
+struct HandleGateParams
+{
+  bool parking_only{false};
+  double fresh_sec{1.0};
+  double hold_sec{0.5};
+  double goal_radius{20.0};          // [m] the parking moves stay within ~10 m of the spot (lane driving's stop: 4.6 / 9.4 m)
+  double approach_max_speed{1.0};    // [m/s] the scenario selector switches at <= 0.45 m/s (NERO_SCSEL_PARK_ROLL) or stopped
+};
+
+// times on one monotonic clock [s]; < 0 = never received
+struct HandleGateInputs
+{
+  double now{0.0};
+  double scenario_t{-1.0};
+  std::string scenario;
+  double hazard_t{-1.0};
+  bool hazard_on{false};
+  double odom_t{-1.0};
+  double x{0.0};
+  double y{0.0};
+  double speed{0.0};
+  bool has_route{false};
+  double goal_x{0.0};
+  double goal_y{0.0};
+};
+
+class HandleGate
+{
+public:
+  explicit HandleGate(const HandleGateParams & params) : params_(params) {}
+  // true = the handle stage acts on this frame. `change` = "on: <why>" / "off: <why>" when the state changed, else empty.
+  bool update(const HandleGateInputs & in, std::string & change);
+  bool open() const { return open_; }
+  const HandleGateParams & params() const { return params_; }
+
+private:
+  HandleGateParams params_;
+  bool open_{false};
+  double last_want_t_{-1.0};
+};
 
 // The input with the dropped points removed; every kept point's bytes and the order are unchanged.
 sensor_msgs::msg::PointCloud2 remove_points(

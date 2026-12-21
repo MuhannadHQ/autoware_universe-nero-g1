@@ -17,13 +17,19 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
 
+#include <autoware_internal_planning_msgs/msg/scenario.hpp>
+#include <autoware_planning_msgs/msg/lanelet_route.hpp>
+#include <autoware_vehicle_msgs/msg/hazard_lights_command.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/header.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 
 namespace autoware::near_weak_return_filter
 {
@@ -123,6 +129,50 @@ public:
     hp.max_returns = static_cast<int>(declare_parameter<int64_t>("handle.max_returns", hp.max_returns));
     hp.neighbor_radius = declare_parameter<double>("handle.neighbor_radius", hp.neighbor_radius);
     if (hp.enabled) handle_ = std::make_unique<HandleParams>(hp);
+    // [nero izpark-17 2026-12-21 HANDLEPARK] off unless handle.parking_only (NERO_AIRY_HANDLE_PARK_ONLY): false = the handle
+    // stage on every frame (izpark-16)
+    HandleGateParams gp;
+    gp.parking_only = declare_parameter<bool>("handle.parking_only", false);
+    gp.fresh_sec = declare_parameter<double>("handle.gate_fresh_sec", gp.fresh_sec);
+    gp.hold_sec = declare_parameter<double>("handle.gate_hold_sec", gp.hold_sec);
+    gp.goal_radius = declare_parameter<double>("handle.gate_goal_radius", gp.goal_radius);
+    gp.approach_max_speed = declare_parameter<double>("handle.gate_approach_max_speed", gp.approach_max_speed);
+    const auto scenario_topic =
+      declare_parameter<std::string>("handle.gate_scenario_topic", "/planning/scenario_planning/scenario");
+    const auto hazard_topic = declare_parameter<std::string>("handle.gate_hazard_topic", "/planning/hazard_lights_cmd");
+    const auto odometry_topic = declare_parameter<std::string>("handle.gate_odometry_topic", "/localization/kinematic_state");
+    const auto route_topic = declare_parameter<std::string>("handle.gate_route_topic", "/planning/mission_planning/route");
+    if (handle_ && gp.parking_only) {
+      handle_gate_ = std::make_unique<HandleGate>(gp);
+      gate_scenario_sub_ = create_subscription<autoware_internal_planning_msgs::msg::Scenario>(
+        scenario_topic, rclcpp::QoS{1}, [this](autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lk(gate_mutex_);
+          gate_in_.scenario_t = steady_now();
+          gate_in_.scenario = m->current_scenario;
+        });
+      gate_hazard_sub_ = create_subscription<autoware_vehicle_msgs::msg::HazardLightsCommand>(
+        hazard_topic, rclcpp::QoS{1}, [this](autoware_vehicle_msgs::msg::HazardLightsCommand::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lk(gate_mutex_);
+          gate_in_.hazard_t = steady_now();
+          gate_in_.hazard_on = m->command == autoware_vehicle_msgs::msg::HazardLightsCommand::ENABLE;
+        });
+      gate_odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+        odometry_topic, rclcpp::QoS{1}, [this](nav_msgs::msg::Odometry::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lk(gate_mutex_);
+          gate_in_.odom_t = steady_now();
+          gate_in_.x = m->pose.pose.position.x;
+          gate_in_.y = m->pose.pose.position.y;
+          gate_in_.speed = m->twist.twist.linear.x;
+        });
+      gate_route_sub_ = create_subscription<autoware_planning_msgs::msg::LaneletRoute>(
+        route_topic, rclcpp::QoS{1}.transient_local(),
+        [this](autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lk(gate_mutex_);
+          gate_in_.has_route = true;
+          gate_in_.goal_x = m->goal_pose.position.x;
+          gate_in_.goal_y = m->goal_pose.position.y;
+        });
+    }
 
     pub_ = create_publisher<PointCloud2>("output", rclcpp::SensorDataQoS().keep_last(5));
     if (publish_removed) {
@@ -162,6 +212,17 @@ public:
         "the beams through y %.2f..%.2f z %.2f..%.2f at x %.2f are the door handle's",
         hp.max_returns, hp.neighbor_radius, hp.max_intensity, hp.min_x, hp.max_x, hp.min_y, hp.max_y, hp.min_z, hp.max_z, hp.plane_x);
     }
+    if (handle_gate_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "[NERO_AIRY_HANDLE_PARK_ONLY] on: the handle stage acts only while parking into a spot (Parking, or LaneDriving at "
+        "<= %.2f m/s; parking hazard lights on; goal within %.1f m; %s, %s, %s, %s each received within %.1f s; hold %.1f s); "
+        "otherwise the cloud passes as without it",
+        gp.approach_max_speed, gp.goal_radius, scenario_topic.c_str(), hazard_topic.c_str(), odometry_topic.c_str(),
+        route_topic.c_str(), gp.fresh_sec, gp.hold_sec);
+    } else if (gp.parking_only) {
+      RCLCPP_WARN(get_logger(), "[NERO_AIRY_HANDLE_PARK_ONLY] set without the handle stage (handle.enabled false): nothing to gate");
+    }
     if (bloom_) {
       RCLCPP_INFO(
         get_logger(),
@@ -193,6 +254,8 @@ private:
   std::unique_ptr<PointCloud2> without_handle_dots(const PointCloud2 & cloud)
   {
     if (!handle_) return nullptr;
+    // [nero izpark-17 HANDLEPARK] closed = exactly as without the stage (nothing read, nothing counted)
+    if (handle_gate_ && !handle_gate_->open()) return nullptr;
     if (cloud.header.frame_id != "base_link") {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 10000, "[NERO_AIRY_HANDLE_MASK] the cloud is in '%s', not base_link: passed through",
@@ -258,8 +321,29 @@ private:
       bloom_dropped_, bloom_frames_);
   }
 
+  // [nero izpark-17 HANDLEPARK] once per frame, before any stage: open / close the handle stage, one line at each change
+  void update_handle_gate()
+  {
+    HandleGateInputs in;
+    {
+      std::lock_guard<std::mutex> lk(gate_mutex_);
+      in = gate_in_;
+    }
+    in.now = steady_now();
+    std::string change;
+    handle_gate_->update(in, change);
+    if (!change.empty()) {
+      RCLCPP_INFO(get_logger(), "[NERO_AIRY_HANDLE_PARK_ONLY] handle stage %s", change.c_str());
+    }
+  }
+  static double steady_now()
+  {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   void on_cloud(const PointCloud2::ConstSharedPtr & msg)
   {
+    if (handle_gate_) update_handle_gate();
     const auto t0 = std::chrono::steady_clock::now();
     const auto drop = find_dropped(*msg, params_);
     if (!drop) {
@@ -331,6 +415,13 @@ private:
   std::unique_ptr<DustStage> dust_;
   std::unique_ptr<BloomParams> bloom_;
   std::unique_ptr<HandleParams> handle_;
+  std::unique_ptr<HandleGate> handle_gate_;  // [nero izpark-17 HANDLEPARK] nullptr = no gate (izpark-16)
+  std::mutex gate_mutex_;
+  HandleGateInputs gate_in_;
+  rclcpp::Subscription<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr gate_scenario_sub_;
+  rclcpp::Subscription<autoware_vehicle_msgs::msg::HazardLightsCommand>::SharedPtr gate_hazard_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr gate_odom_sub_;
+  rclcpp::Subscription<autoware_planning_msgs::msg::LaneletRoute>::SharedPtr gate_route_sub_;
   size_t handle_frames_{0};
   size_t handle_dot_frames_{0};
   size_t handle_object_frames_{0};

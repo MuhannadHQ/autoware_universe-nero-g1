@@ -18,6 +18,7 @@
 #include <cmath>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <array>
@@ -871,6 +872,69 @@ PointCloud2 remove_points(const PointCloud2 & cloud, const std::vector<bool> & d
   out.width = static_cast<uint32_t>(kept);
   out.row_step = out.width * out.point_step;
   return out;
+}
+
+
+// [nero izpark-17 2026-12-21 HANDLEPARK] see HandleGateParams
+bool HandleGate::update(const HandleGateInputs & in, std::string & change)
+{
+  change.clear();
+  char buf[200];
+  std::string why;
+  const auto age = [&](const double t) { return t < 0.0 ? -1.0 : in.now - t; };
+  const auto stale = [&](const double t, const char * what) {
+    const double a = age(t);
+    if (a >= 0.0 && a <= params_.fresh_sec) return false;
+    if (a < 0.0) {
+      std::snprintf(buf, sizeof(buf), "no %s message", what);
+    } else {
+      std::snprintf(buf, sizeof(buf), "the last %s message is %.1f s old", what, a);
+    }
+    why = buf;
+    return true;
+  };
+  bool missing = stale(in.scenario_t, "scenario") || stale(in.hazard_t, "hazard light") || stale(in.odom_t, "odometry");
+  if (!missing && !in.has_route) {
+    why = "no route";
+    missing = true;
+  }
+  bool want = false;
+  if (!missing) {
+    const double d = std::hypot(in.goal_x - in.x, in.goal_y - in.y);
+    const bool parking = in.scenario == "Parking";
+    const bool lane = in.scenario == "LaneDriving";
+    if (!in.hazard_on) {
+      std::snprintf(buf, sizeof(buf), "%s, the parking hazard lights are off (not parking into a spot, or parked)", in.scenario.c_str());
+    } else if (!(d <= params_.goal_radius)) {
+      std::snprintf(buf, sizeof(buf), "%s, the goal is %.1f m away (> %.1f m)", in.scenario.c_str(), d, params_.goal_radius);
+    } else if (parking) {
+      want = true;
+      std::snprintf(buf, sizeof(buf), "Parking, parking hazard lights on, goal %.1f m away", d);
+    } else if (lane && std::abs(in.speed) <= params_.approach_max_speed) {
+      want = true;
+      std::snprintf(
+        buf, sizeof(buf), "LaneDriving at %.2f m/s into the stop past the spot (parking hazard lights on, goal %.1f m away)",
+        in.speed, d);
+    } else if (lane) {
+      std::snprintf(buf, sizeof(buf), "LaneDriving at %.2f m/s (> %.2f)", in.speed, params_.approach_max_speed);
+    } else {
+      std::snprintf(buf, sizeof(buf), "scenario '%s'", in.scenario.c_str());
+    }
+    why = buf;
+  }
+  if (want) {
+    last_want_t_ = in.now;
+    if (!open_) {
+      open_ = true;
+      change = "on: " + why;
+    }
+  } else if (open_) {
+    if (missing || last_want_t_ < 0.0 || in.now - last_want_t_ > params_.hold_sec) {
+      open_ = false;
+      change = "off: " + why;
+    }
+  }
+  return open_;
 }
 
 }  // namespace autoware::near_weak_return_filter

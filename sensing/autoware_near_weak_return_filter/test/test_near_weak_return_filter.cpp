@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using autoware::near_weak_return_filter::find_dropped;
@@ -669,4 +670,154 @@ TEST(HandleStage, WithoutIntensityTheCapDropsNothing)
   HandleParams no_cap;
   no_cap.max_intensity = -1.0;
   EXPECT_TRUE(find_handle_dots(c, no_cap, st).has_value());
+}
+
+// [nero izpark-17 2026-12-21 HANDLEPARK] the gate: the handle stage only while parking into a spot
+namespace
+{
+using autoware::near_weak_return_filter::HandleGate;
+using autoware::near_weak_return_filter::HandleGateInputs;
+using autoware::near_weak_return_filter::HandleGateParams;
+
+// parking into the spot: Parking, hazard on, goal 5 m away, everything just received
+HandleGateInputs parking_now(const double now)
+{
+  HandleGateInputs in;
+  in.now = now;
+  in.scenario_t = in.hazard_t = in.odom_t = now - 0.05;
+  in.scenario = "Parking";
+  in.hazard_on = true;
+  in.has_route = true;
+  in.x = 0.0;
+  in.y = 0.0;
+  in.goal_x = 3.0;
+  in.goal_y = 4.0;
+  in.speed = -0.4;
+  return in;
+}
+bool gate(HandleGate & g, const HandleGateInputs & in)
+{
+  std::string change;
+  return g.update(in, change);
+}
+}  // namespace
+
+TEST(HandleGate, OpenWhileParkingIntoTheSpot)
+{
+  HandleGate g{HandleGateParams{true}};
+  std::string change;
+  EXPECT_TRUE(g.update(parking_now(100.0), change));
+  EXPECT_EQ(change.rfind("on: Parking", 0), 0u) << change;
+  EXPECT_TRUE(g.update(parking_now(100.1), change));
+  EXPECT_TRUE(change.empty());  // one line per change
+}
+
+TEST(HandleGate, ClosedWhenAnInputIsMissingOrStale)
+{
+  for (int k = 0; k < 4; ++k) {
+    HandleGate g{HandleGateParams{true}};
+    auto in = parking_now(100.0);
+    if (k == 0) in.scenario_t = -1.0;
+    if (k == 1) in.hazard_t = 98.9;  // 1.1 s old
+    if (k == 2) in.odom_t = -1.0;
+    if (k == 3) in.has_route = false;
+    EXPECT_FALSE(gate(g, in)) << k;
+  }
+  // open, then the scenario stops: closed at once once it is older than 1.0 s (no hold for a stale input)
+  HandleGate g{HandleGateParams{true}};
+  ASSERT_TRUE(gate(g, parking_now(100.0)));
+  auto in = parking_now(101.2);
+  in.scenario_t = 100.1;
+  std::string change;
+  EXPECT_FALSE(g.update(in, change));
+  EXPECT_NE(change.find("off: the last scenario message is 1.1 s old"), std::string::npos) << change;
+}
+
+TEST(HandleGate, LaneDrivingOnlyInTheLastMetreIntoTheStopPastTheSpot)
+{
+  HandleGate g{HandleGateParams{true}};
+  auto in = parking_now(100.0);
+  in.scenario = "LaneDriving";
+  in.speed = 4.0;  // driving toward the spot with the hazard lights on
+  EXPECT_FALSE(gate(g, in));
+  in.speed = 1.01;
+  EXPECT_FALSE(gate(g, in));
+  in.speed = 0.6;  // rolling into the stop past the spot
+  EXPECT_TRUE(gate(g, in));
+  // lane driving without the parking hazard (any other stop, a lane change, a turn): closed
+  HandleGate g2{HandleGateParams{true}};
+  in.hazard_on = false;
+  in.speed = 0.0;
+  EXPECT_FALSE(gate(g2, in));
+}
+
+TEST(HandleGate, PullOutAndParkedAreClosed)
+{
+  // pull-out: Parking scenario, the goal = the trip's destination far away (no parking hazard either)
+  HandleGate g{HandleGateParams{true}};
+  auto in = parking_now(100.0);
+  in.goal_x = 400.0;
+  EXPECT_FALSE(gate(g, in));
+  in.hazard_on = false;
+  EXPECT_FALSE(gate(g, in));
+  // a backward lane-driving move with hazards (start_planner) far from the goal: closed
+  in = parking_now(100.0);
+  in.scenario = "LaneDriving";
+  in.speed = -0.5;
+  in.goal_x = 150.0;
+  EXPECT_FALSE(gate(g, in));
+  // parked: the parking planner turns the hazard lights off -> closed after the hold
+  HandleGate p{HandleGateParams{true}};
+  ASSERT_TRUE(gate(p, parking_now(100.0)));
+  in = parking_now(100.2);
+  in.hazard_on = false;
+  EXPECT_TRUE(gate(p, in));  // within the 0.5 s hold
+  in = parking_now(100.6);
+  in.hazard_on = false;
+  std::string change;
+  EXPECT_FALSE(p.update(in, change));
+  EXPECT_EQ(change.rfind("off: Parking, the parking hazard lights are off", 0), 0u) << change;
+  // an unknown scenario string: closed
+  HandleGate u{HandleGateParams{true}};
+  in = parking_now(100.0);
+  in.scenario = "";
+  EXPECT_FALSE(gate(u, in));
+}
+
+TEST(HandleGate, AFlickerIsBridgedAndTheHandoverStaysOpen)
+{
+  HandleGate g{HandleGateParams{true}};
+  auto in = parking_now(100.0);
+  in.scenario = "LaneDriving";
+  in.speed = 0.4;
+  ASSERT_TRUE(gate(g, in));
+  // the switch: Parking; behavior_path_planner's last hazard 0.3 s old, the parking planner's first one not yet in: open
+  in = parking_now(100.3);
+  in.hazard_t = 100.0;
+  EXPECT_TRUE(gate(g, in));
+  // one frame where the speed reads over the limit while still LaneDriving: held
+  HandleGate h{HandleGateParams{true}};
+  in = parking_now(100.0);
+  in.scenario = "LaneDriving";
+  in.speed = 0.9;
+  ASSERT_TRUE(gate(h, in));
+  in.now = 100.1;
+  in.speed = 1.2;
+  EXPECT_TRUE(gate(h, in));
+  in.now = 100.2;
+  in.speed = 0.8;
+  EXPECT_TRUE(gate(h, in));
+  // still asking for it 0.6 s later: closed
+  in.now = 100.8;
+  in.speed = 1.2;
+  in.scenario_t = in.hazard_t = in.odom_t = 100.75;
+  EXPECT_FALSE(gate(h, in));
+}
+
+TEST(HandleGate, NotParkingOnlyIsNotUsed)
+{
+  // the node builds no gate without handle.parking_only; the default parameters say so
+  EXPECT_FALSE(HandleGateParams{}.parking_only);
+  EXPECT_DOUBLE_EQ(HandleGateParams{}.fresh_sec, 1.0);
+  EXPECT_DOUBLE_EQ(HandleGateParams{}.approach_max_speed, 1.0);
 }
