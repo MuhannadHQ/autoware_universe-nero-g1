@@ -535,6 +535,36 @@ bool LaneChangeInterface::canTransitSuccessState()
     isWaitingApproval() && nlc_kru_wait != nullptr &&
     (nlc_kru_wait->nero_kru_waiting() || (nlc_kru_wait->nero_reg_hold() && nlc_kru_wait->is_near_regulatory_element()));
 
+  // NERO_LC_ABORT_HOLDS=1 (dgx/lcmarks-3 2026-12-21, mac/app-2c's "ABORT_CLOSER -> success race"): an abort under way ends only by its
+  // own finish (hasFinishedAbort -> canTransitFailureState "Aborted"), never by the change's "finished" test. Stock reads
+  // hasFinishedLaneChange() here every cycle, also while aborting: an abort started near the end of the change (ABORT_CLOSER from
+  // 3.06 m, its return swinging out to 3.16 m first) passes that test 0.5 s later, the module exits SUCCEEDED (RTC: "cannot transit
+  // from ABORTING to SUCCEEDED"), and the robot stays in the target lane with the closer it turned back for coming on (DGX sim
+  // stress3b1 farpassin_q on lcmarks2_I-GKD: success 29.36 s after the abort at 28.85, the car hit at 31.2; farpass_q2: success
+  // 29.67 after 29.27, the car passed at 0.20 m). Unset = stock.
+  static const bool nero_abort_holds = [this] {
+    const char * e = std::getenv("NERO_LC_ABORT_HOLDS");
+    const bool on = e != nullptr && std::atoi(e) > 0;
+    if (on) {
+      RCLCPP_INFO(
+        getLogger(),
+        "[NERO_LC_ABORT_HOLDS] on: an abort under way ends only when the robot has finished its return (the change's 'finished' test "
+        "is not read while aborting)");
+    }
+    return on;
+  }();
+  if (nero_abort_holds && !nero_kru_wait && module_type_->isAbortState()) {
+    static std::chrono::steady_clock::time_point last_log{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_log > std::chrono::seconds(1) && module_type_->hasFinishedLaneChange()) {
+      last_log = now;
+      RCLCPP_INFO(
+        getLogger(), "[NERO_LC_ABORT_HOLDS] %s: the change reads finished while its abort is under way: the abort goes on (stock: SUCCEEDED here)",
+        name().c_str());
+    }
+    return false;
+  }
+
   if (!nero_kru_wait && module_type_->hasFinishedLaneChange()) {
     if (const auto * nlc = dynamic_cast<const NormalLaneChange *>(module_type_.get())) {
       nlc->nero_note_finished();  // streamjoin: NERO_LC_SIGNALLED_PREPARE (the next change in this direction continues it)
