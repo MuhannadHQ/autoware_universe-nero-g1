@@ -20,6 +20,7 @@
 
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware/route_handler/route_handler.hpp>
+#include <autoware_lanelet2_extension/regulatory_elements/speed_bump.hpp>  // NERO_MISSION_SPOT_EXIT_TIME
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
@@ -40,6 +41,7 @@
 #include <lanelet2_core/LaneletMap.h>
 #include <lanelet2_core/geometry/BoundingBox.h>
 #include <lanelet2_core/geometry/Lanelet.h>
+#include <lanelet2_core/geometry/LineString.h>  // NERO_MISSION_SPOT_EXIT_TIME
 #include <lanelet2_core/geometry/Polygon.h>
 #include <lanelet2_routing/RoutingCost.h>  // NERO_MISSION_LC_ROOM
 #include <lanelet2_routing/RoutingGraph.h>  // NERO_MISSION_UTURN_INNER
@@ -1073,6 +1075,272 @@ std::optional<double> nero_spot_exit_m()
   return m;
 }
 
+// NERO_MISSION_SPOT_EXIT_TIME=<margin_s>[,<park_mps>,<exit_along_m>,<cross_wait_s>,<lc_s>,<v_max>,<a_lat>,<acc>,<route_scale>]
+// (izpark-18 2026-12-21; Ahmed: "make sure autoware chooses the shortest one meaning the direction that yields the shortest
+// trip with minimal time between pullout and the goal"). With NERO_MISSION_SPOT_EXIT the two ways out of a registered spot
+// (to the robot's right / left) each get a route as before; this picks the one whose estimated TIME from leaving the spot to
+// arriving is shorter, instead of the shorter length. plan() plans the whole route out of each side (every later switch
+// applied: the room-priced road, the keep-right goal, the U-turn rule) and estimates the time on that route:
+//   - the pull-out: the distance along the spot's axis to the lane crossing, then the first <exit_along_m> of the route (the
+//     parking move ends there, NERO_FREESPACE_EXIT), at the parking speed <park_mps>;
+//   - lane driving: a speed profile along the route's centre lines built like the velocity smoother's: the lanelet speed limit
+//     or <v_max> (common max_vel), curves at <a_lat> (max_lateral_accel, never under min_curve_velocity 2.0 m/s), speed bumps at
+//     their slow_down_speed (or the speed_bump module's height line) from 1.3 m before them, accelerate / brake at <acc>,
+//     standing at the goal; <lc_s> more per lane change (the change itself where the neighbour begins beside the lanelet);
+//     all of it times <route_scale> (default 1; the car's 9 clean trips from home 12-08..12-20 took 1.18-1.31 x the profile:
+//     same metres, slower cruising and short stops);
+//   - <cross_wait_s> more for a way out that first crosses a lane of the other direction (the left pull-out across the near
+//     lane: the expected wait for a gap in it).
+// Within <margin_s> of each other the shorter route wins as before. One log line per way out and one for the pick. Unset or
+// 0 = the shorter route as before. NERO_MISSION_SPOT_EXIT_FORCE=right|left (tests: drive the other way out) takes that way
+// out whenever it has a route. Both work only with NERO_MISSION_SPOT_EXIT.
+struct NeroSpotExitTime
+{
+  double margin_s{5.0};
+  double park_mps{1.0};
+  double exit_along_m{8.0};
+  double cross_wait_s{3.0};
+  double lc_s{4.0};
+  double v_max{5.56};
+  double a_lat{1.0};
+  double acc{1.0};
+  double route_scale{1.0};  // the car drives a route this much slower than the profile (its own trips: 1.18-1.31)
+};
+const std::optional<NeroSpotExitTime> & nero_spot_exit_time()
+{
+  static const std::optional<NeroSpotExitTime> p = []() -> std::optional<NeroSpotExitTime> {
+    const char * v = std::getenv("NERO_MISSION_SPOT_EXIT_TIME");
+    if (!v || !*v || std::string(v) == "0") return std::nullopt;
+    NeroSpotExitTime q;
+    double * f[9] = {&q.margin_s, &q.park_mps, &q.exit_along_m, &q.cross_wait_s, &q.lc_s,
+                     &q.v_max,    &q.a_lat,    &q.acc,          &q.route_scale};
+    const double lo[9] = {0.0, 0.2, 0.0, 0.0, 0.0, 1.0, 0.2, 0.2, 0.5};
+    const double hi[9] = {60.0, 3.0, 20.0, 60.0, 30.0, 20.0, 5.0, 5.0, 3.0};
+    std::stringstream ss(v);
+    std::string item;
+    int k = 0;
+    while (std::getline(ss, item, ',') && k < 9) {
+      if (!item.empty()) {
+        char * end = nullptr;
+        const double d = std::strtod(item.c_str(), &end);
+        if (end == item.c_str() || !std::isfinite(d) || d < lo[k] || d > hi[k]) return std::nullopt;
+        *f[k] = d;
+      }
+      ++k;
+    }
+    return q;
+  }();
+  return p;
+}
+// 0: right, 1: left, -1: not forced
+int nero_spot_exit_force()
+{
+  const char * v = std::getenv("NERO_MISSION_SPOT_EXIT_FORCE");
+  if (!v) return -1;
+  const std::string s(v);
+  return s == "right" ? 0 : (s == "left" ? 1 : -1);
+}
+
+struct NeroExitTime
+{
+  double move_s{0.0};   // spot -> lane crossing at the parking speed
+  double route_s{0.0};  // lane crossing -> goal (the parking move's last part included)
+  double wait_s{0.0};   // expected wait to cross the other direction's lane
+  double total_s{0.0};
+  double route_m{0.0};  // driven length lane crossing -> goal (lane changes counted once)
+  int bumps{0};
+  int lane_changes{0};
+  double slow_s{0.0};   // seconds planned under 2.0 m/s in lane driving (turns, bumps, 7 km/h lanelets)
+};
+
+// what the way-out search (nero_plan_from_parking_lot) found for the plan in progress; plan() reads it for the time pick
+struct NeroExitInfo
+{
+  bool valid{false};               // a start in a registered spot with NERO_MISSION_SPOT_EXIT
+  bool found[2]{false, false};     // the lane per side (0: traffic to the robot's right, 1: to its left)
+  bool routed[2]{false, false};    // ... with a route from it
+  double t[2]{0.0, 0.0};           // the lane's distance along the robot's axis
+  lanelet::Id ll[2]{lanelet::InvalId, lanelet::InvalId};
+  geometry_msgs::msg::Pose pose[2];  // the crossing on the lane
+  double len_m[2]{-1.0, -1.0};     // the stock route length (today's pick: the shorter)
+};
+NeroExitInfo g_nero_exit;
+int g_nero_exit_force = -1;  // plan()'s time pick: plan this way out (-1: the search's own pick)
+
+bool nero_inside(const lanelet::BasicPolygon2d & poly, const double x, const double y)
+{
+  bool in = false;
+  for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++) {
+    const auto & a = poly[i];
+    const auto & b = poly[j];
+    if (((a.y() > y) != (b.y() > y)) && (x < (b.x() - a.x()) * (y - a.y()) / (b.y() - a.y()) + a.x())) in = !in;
+  }
+  return in;
+}
+
+// the time of the route lls from `from` (on lls.front(), the lane crossing) to `goal` (on lls.back()), see above
+NeroExitTime nero_route_time(
+  const route_handler::RouteHandler & rh, const lanelet::ConstLanelets & lls, const geometry_msgs::msg::Pose & from,
+  const geometry_msgs::msg::Pose & goal, const double cross_m, const bool crosses, const NeroSpotExitTime & p)
+{
+  NeroExitTime out;
+  out.move_s = cross_m / p.park_mps;
+  out.wait_s = crosses ? p.cross_wait_s : 0.0;
+  constexpr double ds = 0.5;
+  struct Pt
+  {
+    double x, y, cap;
+    bool cut;  // a lane change starts here: no curvature across it
+  };
+  std::vector<Pt> pts;
+  const auto graph = rh.getRoutingGraphPtr();
+  const auto rules = rh.getTrafficRulesPtr();
+  auto arc_of = [](const lanelet::ConstLanelet & ll, const geometry_msgs::msg::Pose & q) {
+    return lanelet::utils::getArcCoordinates({ll}, q).length;
+  };
+  double s_entry = arc_of(lls.front(), from);
+  bool cut_next = false;
+  for (size_t i = 0; i < lls.size(); ++i) {
+    const auto & ll = lls[i];
+    const auto c = ll.centerline2d();
+    const double len = lanelet::geometry::length(c);
+    const double s0 = std::clamp(s_entry, 0.0, len);
+    double cap = p.v_max;
+    if (rules) {
+      const double lim = rules->speedLimit(ll).speedLimit.value();
+      if (std::isfinite(lim) && lim > 0.1) cap = std::min(cap, lim);
+    }
+    if (i + 1 < lls.size()) {
+      bool follows = false;
+      if (graph) {
+        for (const auto & f : graph->following(ll)) follows = follows || f.id() == lls[i + 1].id();
+      }
+      if (!follows) {
+        // a lane change: along this lanelet to where the neighbour begins beside it (the lanes' lanelets are split at
+        // different places: g45 sim 12-21, jumping at once lost 338 m over 6 changes), then onto the neighbour there
+        ++out.lane_changes;
+        const auto nb0 = lls[i + 1].centerline2d().front();
+        geometry_msgs::msg::Pose np;
+        np.position.x = nb0.x();
+        np.position.y = nb0.y();
+        const double s_ch = std::clamp(arc_of(ll, np), s0, len);
+        for (double s = s0; s < s_ch - 1e-6; s += ds) {
+          const auto q = lanelet::geometry::interpolatedPointAtDistance(c, s);
+          pts.push_back({q.x(), q.y(), cap, cut_next});
+          cut_next = false;
+        }
+        const auto q = lanelet::geometry::interpolatedPointAtDistance(c, s_ch);
+        geometry_msgs::msg::Pose qp;
+        qp.position.x = q.x();
+        qp.position.y = q.y();
+        s_entry = arc_of(lls[i + 1], qp);
+        cut_next = true;
+        continue;
+      }
+    }
+    const double s1 = (i + 1 == lls.size()) ? std::clamp(arc_of(ll, goal), s0, len) : len;
+    for (double s = s0; s < s1 - 1e-6; s += ds) {
+      const auto q = lanelet::geometry::interpolatedPointAtDistance(c, s);
+      pts.push_back({q.x(), q.y(), cap, cut_next});
+      cut_next = false;
+    }
+    if (i + 1 == lls.size()) {
+      const auto q = lanelet::geometry::interpolatedPointAtDistance(c, s1);
+      pts.push_back({q.x(), q.y(), cap, cut_next});
+    }
+    s_entry = 0.0;
+  }
+  if (pts.size() < 2) {
+    out.total_s = out.move_s + out.wait_s;
+    return out;
+  }
+  const size_t n = pts.size();
+  std::vector<double> s(n, 0.0);
+  for (size_t i = 1; i < n; ++i) {
+    s[i] = s[i - 1] + (pts[i].cut ? 0.0 : std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+  }
+  out.route_m = s.back();
+  std::vector<double> cap(n);
+  for (size_t i = 0; i < n; ++i) cap[i] = pts[i].cap;
+  // curves: three points 2 m apart (curvature_calculation_distance), never across a lane change; the smoother slows 3.5 m
+  // before and 2.0 m after (decel_distance_before / after_curve)
+  {
+    const size_t k = 4;  // 2.0 m / ds
+    std::vector<double> vc(n, p.v_max);
+    size_t seg0 = 0;
+    for (size_t i = 0; i < n; ++i) {
+      if (pts[i].cut) seg0 = i;
+      size_t seg1 = i;
+      while (seg1 + 1 < n && !pts[seg1 + 1].cut && seg1 < i + k) ++seg1;
+      if (i < seg0 + k || seg1 < i + k) continue;
+      const auto & a = pts[i - k];
+      const auto & b = pts[i];
+      const auto & c = pts[i + k];
+      const double ab = std::hypot(b.x - a.x, b.y - a.y), bc = std::hypot(c.x - b.x, c.y - b.y),
+                   ca = std::hypot(a.x - c.x, a.y - c.y);
+      const double cross = std::abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+      if (ab * bc * ca < 1e-9) continue;
+      const double kappa = 2.0 * cross / (ab * bc * ca);
+      if (kappa < 1e-4) continue;
+      vc[i] = std::max(2.0, std::sqrt(p.a_lat / kappa));
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (vc[i] >= p.v_max) continue;
+      for (size_t j = i + 1; j-- > 0 && s[j] >= s[i] - 3.5;) cap[j] = std::min(cap[j], vc[i]);
+      for (size_t j = i + 1; j < n && s[j] <= s[i] + 2.0; ++j) cap[j] = std::min(cap[j], vc[i]);
+    }
+  }
+  // speed bumps on the route's lanelets: from 1.3 m before (slow_start_margin) to the end of the bump
+  {
+    std::vector<lanelet::Id> seen;
+    for (const auto & ll : lls) {
+      for (const auto & sb : ll.regulatoryElementsAs<lanelet::autoware::SpeedBump>()) {
+        if (std::find(seen.begin(), seen.end(), sb->id()) != seen.end()) continue;
+        seen.push_back(sb->id());
+        const auto poly3 = sb->speedBump();
+        double v = 0.0;
+        if (poly3.hasAttribute("slow_down_speed")) {
+          v = poly3.attribute("slow_down_speed").asDouble().get_value_or(5.0) / 3.6;
+        } else {
+          // speed_bump.param.yaml (car 12-20): 6 km/h at <= 0.05 m, 2 km/h at >= 0.25 m
+          const double h = std::clamp(poly3.attributeOr("height", 0.5), 0.05, 0.25);
+          v = (6.0 + (h - 0.05) * (2.0 - 6.0) / 0.20) / 3.6;
+        }
+        lanelet::BasicPolygon2d poly;
+        for (const auto & q : poly3) poly.emplace_back(q.x(), q.y());
+        if (poly.size() < 3) continue;
+        double s_in = -1.0, s_out = -1.0;
+        for (size_t i = 0; i < n; ++i) {
+          if (nero_inside(poly, pts[i].x, pts[i].y)) {
+            if (s_in < 0.0) s_in = s[i];
+            s_out = s[i];
+          }
+        }
+        if (s_in < 0.0) continue;
+        ++out.bumps;
+        for (size_t i = 0; i < n; ++i) {
+          if (s[i] >= s_in - 1.3 && s[i] <= s_out + 0.01) cap[i] = std::min(cap[i], v);
+        }
+      }
+    }
+  }
+  // the parking move's last part: the first exit_along_m at the parking speed
+  for (size_t i = 0; i < n && s[i] <= p.exit_along_m; ++i) cap[i] = std::min(cap[i], p.park_mps);
+  std::vector<double> v(n);
+  v[0] = std::min(cap[0], p.park_mps);
+  for (size_t i = 1; i < n; ++i) v[i] = std::min(cap[i], std::sqrt(v[i - 1] * v[i - 1] + 2.0 * p.acc * (s[i] - s[i - 1])));
+  v[n - 1] = 0.0;
+  for (size_t i = n - 1; i-- > 0;) v[i] = std::min(v[i], std::sqrt(v[i + 1] * v[i + 1] + 2.0 * p.acc * (s[i + 1] - s[i])));
+  for (size_t i = 1; i < n; ++i) {
+    const double dt = (s[i] - s[i - 1]) / std::max(0.05, 0.5 * (v[i] + v[i - 1]));
+    out.route_s += dt;
+    if (s[i] > p.exit_along_m && 0.5 * (v[i] + v[i - 1]) < 2.0) out.slow_s += dt;
+  }
+  out.route_s = (out.route_s + out.lane_changes * p.lc_s) * p.route_scale;
+  out.total_s = out.move_s + out.route_s + out.wait_s;
+  return out;
+}
+
 // false = not a start in a parking lot off the lanes, or no route from any lane next to it (the caller plans as upstream)
 bool nero_plan_from_parking_lot(
   const route_handler::RouteHandler & route_handler, const geometry_msgs::msg::Pose & start,
@@ -1148,7 +1416,8 @@ bool nero_plan_from_parking_lot(
         s.ok = true;
       }
     }
-    double best_exit_m = std::numeric_limits<double>::max();
+    lanelet::ConstLanelets cand[2];
+    double len_m[2] = {-1.0, -1.0};
     for (int k = 0; k < 2; ++k) {
       const auto & s = side[k];
       if (!s.ok) continue;
@@ -1168,15 +1437,43 @@ bool nero_plan_from_parking_lot(
       RCLCPP_INFO(
         logger, "[NERO_MISSION_SPOT_EXIT] way out to the %s onto lanelet %ld (%.1f m ahead): route %.1f m",
         k ? "left" : "right", candidate.front().id(), s.t, length_m);
-      if (length_m < best_exit_m) {
-        best_exit_m = length_m;
-        *path = candidate;
-      }
+      cand[k] = candidate;
+      len_m[k] = length_m;
     }
-    if (best_exit_m < std::numeric_limits<double>::max()) {
+    // today's pick: the shorter route
+    int pick = -1;
+    for (int k = 0; k < 2; ++k) {
+      if (len_m[k] >= 0.0 && (pick < 0 || len_m[k] < len_m[pick])) pick = k;
+    }
+    // NERO_MISSION_SPOT_EXIT_TIME (izpark-18): plan() plans the route out of each side in full and takes the faster one
+    g_nero_exit.valid = true;
+    for (int k = 0; k < 2; ++k) {
+      g_nero_exit.found[k] = side[k].ok;
+      g_nero_exit.routed[k] = len_m[k] >= 0.0;
+      g_nero_exit.t[k] = side[k].ok ? side[k].t : 0.0;
+      g_nero_exit.ll[k] = len_m[k] >= 0.0 ? cand[k].front().id() : lanelet::InvalId;
+      g_nero_exit.pose[k] = side[k].pose;
+      g_nero_exit.len_m[k] = len_m[k];
+    }
+    if (g_nero_exit_force >= 0) {
+      if (len_m[g_nero_exit_force] >= 0.0 && g_nero_exit_force != pick) {
+        RCLCPP_INFO(
+          logger, "[NERO_MISSION_SPOT_EXIT_TIME] planning the way out to the %s too (the shorter route leaves to the %s)",
+          g_nero_exit_force ? "left" : "right", pick ? "left" : "right");
+        pick = g_nero_exit_force;
+      }
+    } else if (const int f = nero_spot_exit_force(); !nero_spot_exit_time() && f >= 0 && len_m[f] >= 0.0 && f != pick) {
+      // (with the time switch the test knob acts on plan()'s pick, after both full routes)
+      RCLCPP_WARN(
+        logger, "[NERO_MISSION_SPOT_EXIT] NERO_MISSION_SPOT_EXIT_FORCE=%s: leaving to the %s instead of the %s (test)",
+        f ? "left" : "right", f ? "left" : "right", pick ? "left" : "right");
+      pick = f;
+    }
+    if (pick >= 0) {
+      *path = cand[pick];
       RCLCPP_INFO(
         logger, "[NERO_MISSION_SPOT_EXIT] start in the registered spot: leaving onto lanelet %ld (route %.1f m)",
-        path->front().id(), best_exit_m);
+        path->front().id(), len_m[pick]);
       return true;
     }
     RCLCPP_INFO(logger, "[NERO_MISSION_SPOT_EXIT] no way out along the robot's axis: the lanes next to it as before");
@@ -1628,6 +1925,87 @@ bool nero_loop_guard_enabled() { return nero_loop_guard_level() > 0; }
 PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
 {
   const auto logger = node_->get_logger();
+
+  // NERO_MISSION_SPOT_EXIT_TIME (izpark-18): from a registered spot, the route out of each side is planned IN FULL (every switch
+  // after the way out applies: NERO_MISSION_LC_ROOM's road, NERO_KEEP_RIGHT's goal lane, the U-turn rule, ...; the sim's g45 12-21
+  // drove 2110 m where the stock path between the way out and the goal said 1772 m) and its time is estimated on that route; the
+  // faster wins, within <margin_s> the shorter stock route as before. The chosen route is planned last, so the route handler
+  // holds it. A start anywhere else plans once, as before.
+  static int nero_depth = 0;
+  if (const auto & et = nero_spot_exit_time(); et && nero_depth == 0 && points.size() >= 2) {
+    nero_depth = 1;
+    struct Done
+    {
+      ~Done()
+      {
+        nero_depth = 0;
+        g_nero_exit_force = -1;
+      }
+    } done;
+    {
+      NeroExitInfo fresh;
+      g_nero_exit = fresh;
+    }
+    g_nero_exit_force = -1;
+    auto first = plan(points);  // the search's own pick (the shorter stock route)
+    const NeroExitInfo info = g_nero_exit;
+    if (!info.valid || !info.routed[0] || !info.routed[1] || first.segments.empty()) return first;
+    const auto side_of = [&info](const LaneletRoute & r) {
+      if (r.segments.empty()) return -1;
+      const auto id = r.segments.front().preferred_primitive.id;
+      return id == info.ll[0] ? 0 : (id == info.ll[1] ? 1 : -1);
+    };
+    const int by_length = side_of(first);
+    if (by_length < 0) return first;
+    const int other = 1 - by_length;
+    g_nero_exit_force = other;
+    auto second = plan(points);
+    g_nero_exit_force = -1;
+    if (side_of(second) != other) {
+      RCLCPP_WARN(
+        logger, "[NERO_MISSION_SPOT_EXIT_TIME] no full route out to the %s: the %s as before", other ? "left" : "right",
+        by_length ? "left" : "right");
+      return plan(points);
+    }
+    NeroExitTime t[2];
+    const LaneletRoute * r[2] = {nullptr, nullptr};
+    r[by_length] = &first;
+    r[other] = &second;
+    for (int k = 0; k < 2; ++k) {
+      lanelet::ConstLanelets lls;
+      for (const auto & seg : r[k]->segments) lls.push_back(route_handler_.getLaneletsFromId(seg.preferred_primitive.id));
+      const bool crosses = info.found[1 - k] && info.t[1 - k] < info.t[k];
+      t[k] = nero_route_time(route_handler_, lls, info.pose[k], r[k]->goal_pose, info.t[k], crosses, *et);
+      RCLCPP_INFO(
+        logger,
+        "[NERO_MISSION_SPOT_EXIT_TIME] way out to the %s onto lanelet %ld: %.1f s = pull-out %.1f s (%.1f m to the lane "
+        "at %.1f m/s) + route %.1f s (%.0f m, %d speed bumps, %d lane changes, %.1f s under 2 m/s) + wait to cross %.1f s",
+        k ? "left" : "right", info.ll[k], t[k].total_s, t[k].move_s, info.t[k], et->park_mps, t[k].route_s, t[k].route_m,
+        t[k].bumps, t[k].lane_changes, t[k].slow_s, t[k].wait_s);
+    }
+    const int by_time = t[0].total_s <= t[1].total_s ? 0 : 1;
+    const double gap = std::abs(t[0].total_s - t[1].total_s);
+    int pick = gap < et->margin_s ? by_length : by_time;
+    std::ostringstream why;
+    if (gap < et->margin_s) {
+      why << std::fixed << std::setprecision(1) << gap << " s apart (< " << et->margin_s << " s): the shorter route as before";
+    } else {
+      why << (by_time == by_length ? "the faster way out is also the shorter route"
+                                   : "the faster way out, NOT the shorter route");
+    }
+    RCLCPP_INFO(
+      logger, "[NERO_MISSION_SPOT_EXIT_TIME] pick %s: right %.1f s (%.0f m) vs left %.1f s (%.0f m); %s", pick ? "left" : "right",
+      t[0].total_s, t[0].route_m, t[1].total_s, t[1].route_m, why.str().c_str());
+    if (const int f = nero_spot_exit_force(); f >= 0 && f != pick) {
+      RCLCPP_WARN(
+        logger, "[NERO_MISSION_SPOT_EXIT] NERO_MISSION_SPOT_EXIT_FORCE=%s: leaving to the %s instead of the %s (test)",
+        f ? "left" : "right", f ? "left" : "right", pick ? "left" : "right");
+      pick = f;
+    }
+    if (pick == other) return second;  // planned last: the route handler holds it
+    g_nero_exit_force = pick;
+    return plan(points);
+  }
 
   std::stringstream log_ss;
   for (const auto & point : points) {
