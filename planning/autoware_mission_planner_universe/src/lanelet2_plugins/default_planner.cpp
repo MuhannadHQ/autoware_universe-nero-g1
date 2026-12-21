@@ -1930,9 +1930,11 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
   // after the way out applies: NERO_MISSION_LC_ROOM's road, NERO_KEEP_RIGHT's goal lane, the U-turn rule, ...; the sim's g45 12-21
   // drove 2110 m where the stock path between the way out and the goal said 1772 m) and its time is estimated on that route; the
   // faster wins, within <margin_s> the shorter stock route as before. The chosen route is planned last, so the route handler
-  // holds it. A start anywhere else plans once, as before.
+  // holds it. A start anywhere else plans once, as before. Only a plain goal (start + goal): a checkpoint already says which way
+  // out (the bridge's blocked-side fallback puts one on the other side's step-out; timing "the other side" through it re-routed the
+  // sim's g30_blocked 12-21 out the blocked side and it stood).
   static int nero_depth = 0;
-  if (const auto & et = nero_spot_exit_time(); et && nero_depth == 0 && points.size() >= 2) {
+  if (const auto & et = nero_spot_exit_time(); et && nero_depth == 0 && points.size() == 2) {
     nero_depth = 1;
     struct Done
     {
