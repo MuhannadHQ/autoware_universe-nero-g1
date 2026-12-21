@@ -27,6 +27,7 @@
 #include <lanelet2_core/geometry/Lanelet.h>
 #include <lanelet2_core/geometry/Polygon.h>
 #include <magic_enum.hpp>
+#include <tf2/utils.h>  // NERO_BPP_EXIT_LANE
 
 #include <boost/geometry.hpp>
 #include <boost/scope_exit.hpp>
@@ -41,6 +42,7 @@
 #include <sstream>  // NERO_BPP_OFFROUTE_NEAR
 #include <iostream>
 #include <memory>
+#include <mutex>  // NERO_BPP_EXIT_LANE
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -561,9 +563,103 @@ void PlannerManager::generateCombinedDrivableArea(
   utils::extractObstaclesFromDrivableArea(output.path, di.obstacles);
 }
 
+namespace
+{
+// NERO_BPP_EXIT_LANE=1 (izpark-18 2026-12-21): on a route out of a registered parking spot (start inside a nero_spot, goal
+// not; needs NERO_PARK_SPOT_OFFLANE=1) whose first lane does not cover the start, the current route lanelet is the route's
+// FIRST lanelet until the robot is on it and heading along it (within ego_nearest_yaw_threshold). Upstream takes the route
+// lanelet closest to the robot, by distance alone: at Izdihar home a left pull-out onto 2185222 on a route that comes back
+// north past the spot (sim 12-21, g30 out the left) got 2185223, the lane that covers the spot. Lane driving then planned on
+// 2185223, 5.5 m off, against the robot's heading; at the take-over the planning validator's yaw deviation and the lane
+// departure checker's trajectory deviation -> MRM, standing 860 s. A route whose first lane covers the start (the right way
+// out there) and every other route: upstream. Unset = upstream.
+bool nero_exit_lane_on()
+{
+  static const bool on = [] {
+    const char * v = std::getenv("NERO_BPP_EXIT_LANE");
+    const char * o = std::getenv("NERO_PARK_SPOT_OFFLANE");
+    return v && *v && std::string(v) != "0" && o && *o && std::string(o) != "0";
+  }();
+  return on;
+}
+bool nero_exit_in_spot(const lanelet::LaneletMapConstPtr & map, const double x, const double y)
+{
+  if (!map) return false;
+  static std::mutex mtx;
+  static const lanelet::LaneletMap * cached = nullptr;
+  static std::vector<lanelet::BasicPolygon2d> spots;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (cached != map.get()) {
+    cached = map.get();
+    spots.clear();
+    for (const auto & ls : lanelet::utils::query::getAllParkingSpaces(map)) {
+      if (!ls.hasAttribute("nero_spot")) continue;
+      lanelet::ConstPolygon3d poly;
+      if (!lanelet::utils::lineStringWithWidthToPolygon(ls, &poly)) continue;
+      spots.push_back(lanelet::utils::to2D(poly).basicPolygon());
+    }
+  }
+  const lanelet::BasicPoint2d p(x, y);
+  for (const auto & sp : spots) {
+    if (boost::geometry::distance(sp, p) < 1e-6) return true;
+  }
+  return false;
+}
+// true: *current is the route's first lanelet and the stock update is skipped this cycle
+bool nero_exit_lane_hold(
+  const std::shared_ptr<PlannerData> & data, std::optional<lanelet::ConstLanelet> & current,
+  const rclcpp::Logger & logger)
+{
+  if (!nero_exit_lane_on()) return false;
+  const auto & rh = data->route_handler;
+  if (!rh || !rh->isHandlerReady() || !data->self_odometry) return false;
+  static std::string done;  // the route whose first lane the robot has joined (or that needs no hold)
+  const auto u = rh->getRouteUuid();
+  const std::string uuid(u.uuid.begin(), u.uuid.end());
+  if (uuid == done) return false;
+  const auto map = rh->getLaneletMapPtr();
+  const auto s = rh->getStartPose().position;
+  const auto g = rh->getGoalPose().position;
+  const auto pref = rh->getPreferredLanelets();
+  if (!nero_exit_in_spot(map, s.x, s.y) || nero_exit_in_spot(map, g.x, g.y) || pref.empty()) {
+    done = uuid;
+    return false;
+  }
+  const auto & first = pref.front();
+  const auto first_poly = first.polygon2d().basicPolygon();
+  if (boost::geometry::distance(first_poly, lanelet::BasicPoint2d(s.x, s.y)) < 1e-6) {
+    done = uuid;  // the first lane covers the start: upstream's closest lanelet is that lane
+    return false;
+  }
+  const auto & pose = data->self_odometry->pose.pose;
+  const bool on = boost::geometry::distance(first_poly, lanelet::BasicPoint2d(pose.position.x, pose.position.y)) < 1e-6;
+  const double dyaw =
+    std::abs(std::remainder(tf2::getYaw(pose.orientation) - lanelet::utils::getLaneletAngle(first, pose.position), 2.0 * M_PI));
+  const bool was = current.has_value() && current->id() == first.id();
+  current = first;
+  if (on && dyaw < data->parameters.ego_nearest_yaw_threshold) {
+    done = uuid;
+    RCLCPP_INFO(
+      logger, "[NERO_BPP_EXIT_LANE] on the way out's lane %ld (%.0f deg off it): the current route lanelet follows the robot again",
+      first.id(), dyaw * 180.0 / M_PI);
+    return false;
+  }
+  if (!was) {
+    RCLCPP_INFO(
+      logger,
+      "[NERO_BPP_EXIT_LANE] route out of the spot: the current route lanelet is its first lane %ld until the robot is on it "
+      "(%s, %.0f deg off it)",
+      first.id(), on ? "on it" : "not on it yet", dyaw * 180.0 / M_PI);
+  }
+  return true;
+}
+}  // namespace
+
 void PlannerManager::updateCurrentRouteLanelet(
   const std::shared_ptr<PlannerData> & data, const bool is_any_approved_module_running)
 {
+  if (nero_exit_lane_hold(data, *current_route_lanelet_, logger_)) return;  // NERO_BPP_EXIT_LANE
+
   const auto & route_handler = data->route_handler;
   const auto & pose = data->self_odometry->pose.pose;
   const auto p = data->parameters;
