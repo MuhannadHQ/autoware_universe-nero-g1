@@ -354,26 +354,33 @@ double calc_room_before_next_change(
   return end - transient_data.next_dist_buffer.min - station_of(lc_start_pose);
 }
 
-double calc_limit(const CommonDataPtr & common_data_ptr, const Pose & lc_end_pose)
+/// [m] on the target lanes from `pose` to their end, or to the goal
+double calc_distance_to_target_end(const CommonDataPtr & common_data_ptr, const Pose & pose)
 {
-  const auto dist_to_target_end = std::invoke([&]() {
-    if (common_data_ptr->lanes_ptr->target_lane_in_goal_section) {
-      return autoware::motion_utils::calcSignedArcLength(
-        common_data_ptr->target_lanes_path.points, lc_end_pose.position,
-        common_data_ptr->route_handler_ptr->getGoalPose().position);
-    }
-    return autoware::motion_utils::calcSignedArcLength(
-      common_data_ptr->target_lanes_path.points, lc_end_pose.position,
-      common_data_ptr->target_lanes_path.points.back().point.pose.position);
-  });
+  const auto & points = common_data_ptr->target_lanes_path.points;
+  const auto end = common_data_ptr->lanes_ptr->target_lane_in_goal_section
+                     ? common_data_ptr->route_handler_ptr->getGoalPose().position
+                     : points.back().point.pose.position;
+  return autoware::motion_utils::calcSignedArcLength(points, pose.position, end);
+}
 
-  // v2 = u2 + 2ad
-  // u = sqrt(2ad)
-  return std::clamp(
-    std::sqrt(
-      std::abs(2.0 * common_data_ptr->bpp_param_ptr->min_acc * std::max(dist_to_target_end, 0.0))),
-    common_data_ptr->lc_param_ptr->trajectory.min_lane_changing_velocity,
-    common_data_ptr->bpp_param_ptr->max_vel);
+/// No point of a change is driven faster than the robot can still stop from there before the target
+/// lane ends. Each point has its own way to go: the speed of the end is no limit for the start.
+void limit_to_target_end(const CommonDataPtr & common_data_ptr, TrajectoryGroup & group)
+{
+  auto & change = group.lane_changing;
+  if (change.poses.empty()) return;
+  const double from_end = calc_distance_to_target_end(common_data_ptr, change.poses.back());
+  const double brake = std::abs(common_data_ptr->bpp_param_ptr->min_acc);
+  const double slowest = common_data_ptr->lc_param_ptr->trajectory.min_lane_changing_velocity;
+  const double fastest = common_data_ptr->bpp_param_ptr->max_vel;
+  const double end = change.frenet_points.back().s;
+  for (auto && [speed, point] :
+       ranges::views::zip(change.longitudinal_velocities, change.frenet_points)) {
+    const double left = std::max(0.0, from_end + end - point.s);
+    const double limit = std::clamp(std::sqrt(2.0 * brake * left), slowest, fastest);
+    speed = std::clamp(speed, 0.0, limit);
+  }
 }
 
 };  // namespace
@@ -682,14 +689,7 @@ std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
     }
   }
 
-  const auto limit_vel = [&](TrajectoryGroup & group) {
-    const auto max_vel = calc_limit(common_data_ptr, group.lane_changing.poses.back());
-    for (auto & vel : group.lane_changing.longitudinal_velocities) {
-      vel = std::clamp(vel, 0.0, max_vel);
-    }
-  };
-
-  ranges::for_each(trajectory_groups, limit_vel);
+  for (auto & group : trajectory_groups) limit_to_target_end(common_data_ptr, group);
 
   ranges::sort(trajectory_groups, [&](const auto & p1, const auto & p2) {
     return calc_average_curvature(p1.lane_changing.curvatures) <
@@ -751,12 +751,6 @@ std::optional<LaneChangePath> get_candidate_path(
     return std::nullopt;
   }
 
-  for (auto & point : shifted_path.path.points) {
-    point.point.longitudinal_velocity_mps = std::min(
-      point.point.longitudinal_velocity_mps,
-      static_cast<float>(shifted_path.path.points.back().point.longitudinal_velocity_mps));
-  }
-
   const auto th_yaw_diff_deg = common_data_ptr->lc_param_ptr->frenet.th_yaw_diff_deg;
   if (
     const auto yaw_diff_opt = exceed_yaw_threshold(
@@ -788,7 +782,7 @@ std::optional<LaneChangePath> get_candidate_path(
   sl.end_idx = shifted_path.shift_length.size() - 1;
 
   info.shift_line = sl;
-  info.speed_limit = lane_changing_candidate.longitudinal_velocities.back();
+  info.speed_limit = ranges::max(lane_changing_candidate.longitudinal_velocities);
   info.lateral_acceleration = lane_changing_candidate.lateral_accelerations.front();
 
   LaneChangePath candidate_path;

@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <string>
@@ -596,6 +597,51 @@ TEST_F(TestNormalLaneChange, aChangeThatStillRunsNeverEndsBehindTheRobot)
   EXPECT_GT(normal_lane_change_->end_of_change_on(path), ego + 1.0);
   station = plan.ramp.end_station() + 2.0;
   EXPECT_GE(normal_lane_change_->end_of_change_on(path), ego);
+}
+
+TEST_F(TestNormalLaneChange, theSpeedOfItsEndIsNoLimitForTheStartOfAChange)
+{
+  // 13:59 on 20 December in the simulator, build k37: near its last place the robot speeded up until
+  // the go and then slowed down on a free road, a cyclist came closer from behind, and the change was
+  // taken back. The whole path had the speed that its end allows.
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  lc_param_ptr_ = parameters;
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  constexpr double speed = 4.5;
+  constexpr double left = 23.0;  // [m] to the last place
+  const auto stand_at = [&](const double x) {
+    ego_pose_ = autoware::test_utils::createPose(x, 1.75, 0.0, 0.0, 0.0, 0.0);
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = speed;
+    planner_data_->self_odometry = odometry;
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+  };
+  stand_at(1.0);
+  stand_at(1.0 + get_common_data_ptr()->transient_data.dist_to_terminal_start - left);
+  normal_lane_change_->observe_cars();
+  normal_lane_change_->updateLaneChangeStatus();
+  const auto & status = normal_lane_change_->getLaneChangeStatus();
+  ASSERT_TRUE(status.is_valid_path);
+  const auto & points = status.lane_change_path.shifted_path.path.points;
+  ASSERT_GT(points.size(), 3u);
+  const auto speed_of = [](const auto & p) { return p.point.longitudinal_velocity_mps; };
+  EXPECT_GT(speed_of(points.front()), speed - 0.1);
+  EXPECT_LT(speed_of(points.back()), 0.7 * speed);  // it has to stop soon after
+  const double brake = std::abs(planner_data_->parameters.min_acc);
+  double to_end = 0.0;
+  for (auto p = std::next(points.rbegin()); p != points.rend(); ++p) {
+    to_end += std::hypot(
+      std::prev(p)->point.pose.position.x - p->point.pose.position.x,
+      std::prev(p)->point.pose.position.y - p->point.pose.position.y);
+    const double end = speed_of(points.back());
+    EXPECT_LT(speed_of(*p), std::sqrt(end * end + 2.0 * brake * to_end) + 0.1) << to_end;
+  }
 }
 
 TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
