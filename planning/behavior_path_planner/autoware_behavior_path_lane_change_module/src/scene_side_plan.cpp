@@ -285,7 +285,12 @@ double NormalLaneChange::latest_start_of_next_on(const PathWithLaneId & path) co
 
 void NormalLaneChange::stop_while_staying(PathWithLaneId & path)
 {
-  if (is_body_in_target_lane()) return;  // it drives on beside the centre of its new lane
+  if (is_body_in_target_lane()) {
+    // It drives on beside the centre of its new lane and owes no stop. A place from the way out would
+    // lie right in front of it, or behind, when it leaves the lane again for a car.
+    stop_place_.reset();
+    return;
+  }
   const auto & vehicle = common_data_ptr_->bpp_param_ptr->vehicle_info;
   const double speed = std::abs(common_data_ptr_->get_ego_speed());
   const double front = vehicle.max_longitudinal_offset_m;

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "autoware/behavior_path_lane_change_module/decision/stop_place.hpp"
 #include "autoware/behavior_path_lane_change_module/manager.hpp"
 #include "autoware/behavior_path_lane_change_module/scene.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
@@ -76,6 +77,7 @@ public:
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
   using NormalLaneChange::rear_view_;
+  using NormalLaneChange::stop_place_;
   using NormalLaneChange::update_phase;
   using NormalLaneChange::way_back_closed_by_;
 };
@@ -722,6 +724,65 @@ TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
     EXPECT_NEAR(
       normal_lane_change_->keeps_place(change), is_won ? line + half_width : stood, 0.1);
   }
+}
+
+TEST_F(TestNormalLaneChange, inALaneThatIsWonNoStopIsKept)
+{
+  // 13:40 on 20 December in the simulator, builds k37 and k38: the stop that was set on the way out was
+  // kept while the robot's body was in the new lane. Four seconds later it moved back a little for a
+  // car, the old place was 0.8 m in front of it, and it braked with 2.5 m/s2.
+  using autoware::behavior_path_planner::lane_change::decision::Answer;
+  using autoware::behavior_path_planner::lane_change::decision::gentle_stop_way;
+  using autoware::behavior_path_planner::lane_change::decision::PhaseInput;
+  constexpr double centre = 1.75;
+  constexpr double across = 3.0;  // [m] to the right: the whole body is over the line
+  constexpr double speed = 2.3;
+  ego_pose_ = autoware::test_utils::createPose(1.0, centre, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->updateLaneChangeStatus();
+  ASSERT_TRUE(normal_lane_change_->getLaneChangeStatus().is_valid_path);
+  const auto planned = normal_lane_change_->getLaneChangePath().path;
+  const auto here = std::find_if(planned.points.begin(), planned.points.end(), [](const auto & p) {
+    return p.point.pose.position.y <= centre - across;
+  });
+  ASSERT_NE(here, planned.points.end());
+  ego_pose_.position.x = here->point.pose.position.x;
+  ego_pose_.position.y = centre - across;
+  const auto drive_at = [&](const int32_t second) {
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = speed;
+    odometry->header.stamp = rclcpp::Time(second, 0);
+    planner_data_->self_odometry = odometry;
+    normal_lane_change_->setData(planner_data_);
+    normal_lane_change_->update_transient_data(true);
+    set_previous_approved_path();
+    normal_lane_change_->observe_cars();
+  };
+  drive_at(100);
+  auto driven = create_previous_approved_path();
+  for (auto & point : driven.points) point.point.pose.position.y -= across;
+  normal_lane_change_->begin_change();
+  normal_lane_change_->note_path(driven);
+  PhaseInput now;
+  now.is_approved = true;
+  now.over_line = 1.0;
+  now.answer = Answer::stay;
+  normal_lane_change_->update_phase(now);
+  ASSERT_TRUE(normal_lane_change_->is_body_in_target_lane());
+  normal_lane_change_->generateOutput();
+
+  auto & stop = normal_lane_change_->stop_place_;
+  const double station = normal_lane_change_->memory_->station;
+  stop.update({station, speed, 5.0, 30.0});  // on the way out, 5 m ahead
+  normal_lane_change_->generateOutput();
+  const auto later = stop.update({station + 4.2, speed, 1.0, 26.0});
+  ASSERT_TRUE(later.has_value());
+  EXPECT_GE(*later, gentle_stop_way(speed));
 }
 
 TEST_F(TestNormalLaneChange, theStoryOfAChangeGoesOnInTheNextInstance)
