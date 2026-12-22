@@ -390,6 +390,19 @@ TEST(Across, aCarThatComesTowardTheRobotInTheTargetLaneIsANo)
     ask({{"other side", car_at(40.0, -5.0, 2.0 * lane_width)}}, crossing(1.3)).answer, Answer::yes);
 }
 
+TEST(Across, theOtherDirectionOfTheRoadIsNoReasonToGoBack)
+{
+  // 12:03 on 17 December in the simulator: 1.2 m across, a car came by on the other carriageway at
+  // 66 km/h, 20 m to the left. Where the target lane bends its way seemed to lead to the robot: "a
+  // car comes toward the robot", the change was taken back and missed.
+  auto car = car_at(38.0, -18.0, -7.0);
+  car.lateral_speed = 3.0;
+  EXPECT_EQ(ask({{"a", car}}, crossing(1.2)).answer, Answer::yes);
+  car.lateral = lane_width;  // in the target lane it is one
+  car.lateral_speed = 0.0;
+  EXPECT_EQ(ask({{"a", car}}, crossing(1.2)).answer, Answer::no);
+}
+
 TEST(Across, whatIsAheadIsNeverANo)
 {
   // the change goes on and stops behind it

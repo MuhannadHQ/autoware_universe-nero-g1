@@ -158,6 +158,8 @@ AcrossAnswer judge_across(
   const bool comes_toward = car.speed <= -p.standing;
   const bool is_ahead = car.x - car.length / 2.0 > ego.front + (is_standing ? 0.0 : p.margin);
   if (is_ahead && !comes_toward) return {};  // the change goes on behind it
+  // the other direction of the road, on the side the robot leaves
+  if (comes_toward && car.lateral + car.width / 2.0 < ego.lateral - ego.half_width) return {};
   if (is_far_and_new(car)) return {};
   // On the side the robot leaves, and it stays there: to finish only makes more room for it. In the
   // target lane that is one that swings around the robot, its body clear of the robot's.
