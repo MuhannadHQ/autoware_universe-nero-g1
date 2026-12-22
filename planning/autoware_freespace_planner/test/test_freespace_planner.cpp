@@ -17,6 +17,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <autoware_test_utils/autoware_test_utils.hpp>
+#include <autoware_utils/geometry/geometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <autoware_planning_msgs/msg/trajectory.hpp>
@@ -25,6 +26,7 @@
 #include <geometry_msgs/msg/pose.h>
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -36,6 +38,13 @@ using autoware_planning_msgs::msg::TrajectoryPoint;
 using geometry_msgs::msg::Pose;
 using nav_msgs::msg::OccupancyGrid;
 using nav_msgs::msg::Odometry;
+
+namespace
+{
+// The node reads this once per process, when the first one is made: every node's first search finds nothing. Only
+// testReparkWithoutPlanKeepsTheFinishedPlan searches.
+const bool search_finds_nothing = setenv("NERO_FREESPACE_SEARCH_HOLD_TEST", "1", 1) == 0;
+}  // namespace
 
 class TestFreespacePlanner : public ::testing::Test
 {
@@ -187,6 +196,36 @@ public:
     return {freespace_planner_->prev_target_index_, freespace_planner_->target_index_};
   }
 
+  // Finished at the end of the plan, yaw_off away from its heading, with the search for "parking once more" finding
+  // nothing (NERO_FREESPACE_SEARCH_HOLD_TEST). Then what onTimer() does next: cut the current piece out of the plan.
+  Trajectory test_repark_without_plan(const double yaw_off)
+  {
+    auto & node = *freespace_planner_;
+    node.set_parameter(rclcpp::Parameter("time_limit", 1.0));
+    node.trajectory_ = trajectory_;
+    node.reversing_indices_ = reversing_indices;
+    node.prev_target_index_ = reversing_indices.back();
+    node.target_index_ = trajectory_.points.size() - 1;
+    node.partial_trajectory_ = autoware::freespace_planner::utils::get_partial_trajectory(
+      trajectory_, node.prev_target_index_, node.target_index_, node.get_clock());
+
+    Odometry odom;
+    odom.pose.pose = trajectory_.points.back().pose;
+    odom.pose.pose.orientation = autoware_utils::create_quaternion_from_yaw(yaw_off);
+    node.odom_buffer_.clear();
+    node.odom_ = std::make_shared<Odometry>(odom);
+    node.odom_buffer_.push_back(node.odom_);
+    node.current_pose_.pose = odom.pose.pose;
+
+    node.updateTargetIndex();
+    EXPECT_TRUE(search_finds_nothing);
+    EXPECT_EQ(node.nero_reparks_, 1);
+    EXPECT_EQ(node.nero_search_forced_, 1);
+    EXPECT_TRUE(node.is_completed_);
+    return autoware::freespace_planner::utils::get_partial_trajectory(
+      node.trajectory_, node.prev_target_index_, node.target_index_, node.get_clock());
+  }
+
   void TearDown() override
   {
     freespace_planner_ = nullptr;
@@ -230,4 +269,19 @@ TEST_F(TestFreespacePlanner, testUpdateTargetIndex)
   std::tie(prev_target_index, target_index) = test_update_target_index(true, true);
   EXPECT_EQ(prev_target_index, reversing_indices.front());
   EXPECT_EQ(target_index, *std::next(reversing_indices.begin()));
+}
+
+// Car 12-22 16:15:46: parked 17.5 deg off, no plan for parking once more: the plan was gone but its index (94) was not,
+// so the next line of onTimer() threw std::out_of_range and parking_container died.
+TEST_F(TestFreespacePlanner, testReparkWithoutPlanKeepsTheFinishedPlan)
+{
+  setenv("NERO_FREESPACE_STRAIGHT_IN", "1.2", 1);
+  setenv("NERO_FREESPACE_REPARK_DEG", "8", 1);
+  Trajectory piece;
+  EXPECT_NO_THROW(piece = test_repark_without_plan(17.5 * M_PI / 180.0));
+  unsetenv("NERO_FREESPACE_STRAIGHT_IN");
+  unsetenv("NERO_FREESPACE_REPARK_DEG");
+  ASSERT_EQ(piece.points.size(), trajectory_.points.size() - reversing_indices.back());
+  EXPECT_EQ(piece.points.back().pose, trajectory_.points.back().pose);
+  EXPECT_DOUBLE_EQ(piece.points.back().longitudinal_velocity_mps, 0.0);
 }

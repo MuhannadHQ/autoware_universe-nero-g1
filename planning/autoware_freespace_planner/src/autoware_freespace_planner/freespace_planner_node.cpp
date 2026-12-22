@@ -1214,10 +1214,23 @@ void FreespacePlannerNode::updateTargetIndex()
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_REPARK_DEG] %.1f deg off the planned heading: parking once more",
           dyaw * 180.0 / M_PI);
+        // A search that finds nothing clears the plan (reset()); the finished one is what staying needs: onTimer() cuts
+        // its piece out of it right after this, and the stop trajectory of a finished parking is made from that piece
+        // (car 12-22 16:15: point 94 of an empty plan, parking_container aborted, every trip refused until a restart)
+        const auto finished = trajectory_;
+        const auto finished_partial = partial_trajectory_;
+        const auto finished_reversing = reversing_indices_;
+        const auto finished_prev = prev_target_index_;
+        const auto finished_target = target_index_;
         nero_repark_now_ = true;
         neroPlanWithHold();  // NERO_FREESPACE_SEARCH_HOLD
         nero_repark_now_ = false;
         if (trajectory_.points.size() > 1) return;
+        trajectory_ = finished;
+        partial_trajectory_ = finished_partial;
+        reversing_indices_ = finished_reversing;
+        prev_target_index_ = finished_prev;
+        target_index_ = finished_target;
         RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_REPARK_DEG] no plan: staying");
       }
     }
