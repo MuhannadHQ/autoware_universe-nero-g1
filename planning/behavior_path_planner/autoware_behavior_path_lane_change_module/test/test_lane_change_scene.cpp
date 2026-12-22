@@ -20,11 +20,13 @@
 #include "autoware_test_utils/mock_data_parser.hpp"
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <autoware/motion_utils/trajectory/trajectory.hpp>
 
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
@@ -47,6 +49,21 @@ using autoware_map_msgs::msg::LaneletMapBin;
 using autoware_perception_msgs::msg::PredictedObjects;
 using autoware_planning_msgs::msg::LaneletRoute;
 using geometry_msgs::msg::Pose;
+
+namespace
+{
+/// The lane change with what the way back is drawn from.
+class OpenLaneChange : public NormalLaneChange
+{
+public:
+  using NormalLaneChange::lean_while_waiting;
+  using NormalLaneChange::may_feel_out;
+  using NormalLaneChange::memory_;
+  using NormalLaneChange::update_phase;
+  using NormalLaneChange::NormalLaneChange;
+  using NormalLaneChange::prev_module_output_;
+};
+}  // namespace
 
 class TestNormalLaneChange : public ::testing::Test
 {
@@ -80,7 +97,7 @@ public:
   void init_module()
   {
     normal_lane_change_ =
-      std::make_shared<NormalLaneChange>(lc_param_ptr_, lc_type_, lc_direction_);
+      std::make_shared<OpenLaneChange>(lc_param_ptr_, lc_type_, lc_direction_);
     normal_lane_change_->setData(planner_data_);
     set_previous_approved_path();
   }
@@ -149,6 +166,20 @@ public:
     return normal_lane_change_->filtered_objects_;
   }
 
+  /// The plan of the first cycle after a change that stayed across the lanes was given up.
+  [[nodiscard]] PathWithLaneId draw_way_back(const PathWithLaneId & last_plan) const
+  {
+    using autoware::behavior_path_planner::lane_change::SidePlan;
+    auto & module = *normal_lane_change_;
+    auto & plan = module.memory_->side_plan;
+    plan.beside = SidePlan::Beside::lanes;
+    plan.last_time = rclcpp::Time(planner_data_->self_odometry->header.stamp);
+    plan.way_back = lc_param_ptr_->cancel.firm_return;
+    module.note_path(last_plan);
+    module.lean_while_waiting();
+    return module.prev_module_output_.path;
+  }
+
   void set_previous_approved_path()
   {
     normal_lane_change_->prev_module_output_.path = create_previous_approved_path();
@@ -179,7 +210,7 @@ public:
   }
 
   LCParamPtr lc_param_ptr_;
-  std::shared_ptr<NormalLaneChange> normal_lane_change_;
+  std::shared_ptr<OpenLaneChange> normal_lane_change_;
   std::shared_ptr<PlannerData> planner_data_ = std::make_shared<PlannerData>();
   LaneChangeModuleType lc_type_{LaneChangeModuleType::NORMAL};
   Direction lc_direction_{Direction::RIGHT};
@@ -271,4 +302,126 @@ TEST_F(TestNormalLaneChange, testGetPathWhenValid)
   const auto & lc_status = normal_lane_change_->getLaneChangeStatus();
 
   ASSERT_TRUE(lc_status.is_valid_path);
+}
+
+TEST_F(TestNormalLaneChange, theWayBackFromAcrossTheLanesNeverGoesOnTowardTheTargetLane)
+{
+  // 14:38:50 in the simulator: the robot held 1.75 m across for a car that passed. The way back
+  // began on the change as it was planned, 1 m farther out, and the robot drove into the car.
+  constexpr double centre = 1.75;
+  constexpr double held = 1.2;  // [m] to the right
+  ego_pose_ = autoware::test_utils::createPose(1.0, centre, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->updateLaneChangeStatus();
+  ASSERT_TRUE(normal_lane_change_->getLaneChangeStatus().is_valid_path);
+
+  // the place where the planned change is as far across as the robot is held
+  const auto planned = normal_lane_change_->getLaneChangePath().path;
+  const auto place = std::find_if(planned.points.begin(), planned.points.end(), [](const auto & p) {
+    return p.point.pose.position.y <= centre - held;
+  });
+  ASSERT_NE(place, planned.points.end());
+  ego_pose_.position.x = place->point.pose.position.x;
+  ego_pose_.position.y = centre - held;
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 3.3;
+  planner_data_->self_odometry = odometry;
+  normal_lane_change_->setData(planner_data_);
+  normal_lane_change_->update_transient_data(true);
+  set_previous_approved_path();
+
+  auto driven = create_previous_approved_path();
+  for (auto & point : driven.points) point.point.pose.position.y -= held;
+  const auto way_back = draw_way_back(driven);
+  double farthest = 0.0;
+  for (const auto & point : way_back.points) {
+    farthest = std::max(farthest, centre - point.point.pose.position.y);
+  }
+  EXPECT_NEAR(farthest, held, 0.05);
+  EXPECT_LT(centre - way_back.points.back().point.pose.position.y, held);
+}
+
+TEST_F(TestNormalLaneChange, theNextInstanceGoesOnWithThePlanInTheCycleInWhichAChangeIsTakenBack)
+{
+  // 16:27 in the simulator: back inside its own lane the change ended, and the next instance drew no
+  // lean in that cycle, because a change still ran in it. The plan jumped by 1.2 m to the centre of
+  // the lane, and the robot stopped hard.
+  constexpr double centre = 1.75;
+  constexpr double leaned = 0.7;  // [m] to the right
+  ego_pose_ = autoware::test_utils::createPose(1.0, centre, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->updateLaneChangeStatus();
+  ASSERT_TRUE(normal_lane_change_->getLaneChangeStatus().is_valid_path);
+
+  const auto planned = normal_lane_change_->getLaneChangePath().path;
+  const auto place = std::find_if(planned.points.begin(), planned.points.end(), [](const auto & p) {
+    return p.point.pose.position.y <= centre - leaned;
+  });
+  ASSERT_NE(place, planned.points.end());
+  ego_pose_.position.x = place->point.pose.position.x;
+  ego_pose_.position.y = centre - leaned;
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 1.6;
+  odometry->header.stamp = rclcpp::Time(100, 0);
+  planner_data_->self_odometry = odometry;
+  normal_lane_change_->setData(planner_data_);
+  normal_lane_change_->update_transient_data(true);
+  set_previous_approved_path();
+  auto driven = create_previous_approved_path();
+  for (auto & point : driven.points) point.point.pose.position.y -= leaned;
+  normal_lane_change_->note_path(driven);
+
+  using autoware::behavior_path_planner::lane_change::decision::Answer;
+  using autoware::behavior_path_planner::lane_change::decision::PhaseInput;
+  normal_lane_change_->begin_change();
+  normal_lane_change_->note_path(normal_lane_change_->generateOutput().path);
+  PhaseInput now;
+  now.is_approved = true;
+  now.over_line = -0.4;
+  now.answer = Answer::no;
+  now.is_danger = true;
+  normal_lane_change_->update_phase(now);
+  ASSERT_FALSE(normal_lane_change_->phase().is_running());
+  normal_lane_change_->leave_plan();
+
+  const auto before = normal_lane_change_;
+  init_module();
+  normal_lane_change_->share_memory(before->memory_);
+  normal_lane_change_->setData(planner_data_);
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);  // it draws the lean
+  const auto & path = normal_lane_change_->prev_module_output_.path;
+  const auto offset =
+    autoware::motion_utils::calcLateralOffset(path.points, ego_pose_.position);
+  EXPECT_NEAR(offset, 0.0, 0.05);
+}
+
+TEST_F(TestNormalLaneChange, atWalkingPaceItFeelsItsWayIntoAHiddenLaneAtOnce)
+{
+  // Ahmed's labels of 22 December, 13:40: "Go now", three times. The robot rolled at 0.8 m/s and
+  // waited 6 s for its lean before it moved out to see.
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  for (const double speed : {0.0, 0.8, 1.5, 3.0, 5.5}) {
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = speed;
+    planner_data_->self_odometry = odometry;
+    normal_lane_change_->setData(planner_data_);
+    set_previous_approved_path();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+    normal_lane_change_->observe_cars();
+    EXPECT_EQ(normal_lane_change_->may_feel_out(), speed <= 1.5) << speed;
+  }
 }
