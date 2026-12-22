@@ -52,6 +52,7 @@ void NormalLaneChange::plan_waiting_speed(PathWithLaneId & path)
   situation.to_last_place = stop && !situation.goes_on
                               ? mu::calcSignedArcLength(path.points, position, stop->pose.position)
                               : distance_to_waiting_place();
+  situation.reserve = lane_change_parameters_->stop_before_last_place;
 
   auto & planner = memory_->wait_planner;
   planner.set_parameters(lane_change_parameters_->waiting);
@@ -61,8 +62,7 @@ void NormalLaneChange::plan_waiting_speed(PathWithLaneId & path)
   if (plan.stops && situation.goes_on) {
     const double to_ego = mu::calcSignedArcLength(path.points, size_t{0}, position);
     set_stop_pose(
-      to_ego + std::max(0.0, situation.to_last_place), path,
-      "waits for a car to pass at the last place");
+      to_ego + std::max(0.0, plan.to_stop), path, "waits for a gap at the last place");
   }
   for (auto i = ego_index; i < path.points.size(); ++i) {
     const double distance = std::max(0.0, mu::calcSignedArcLength(path.points, position, i));
@@ -74,7 +74,7 @@ void NormalLaneChange::plan_waiting_speed(PathWithLaneId & path)
     auto & wait = decision_trace_.cycle().wait;
     wait.why = decision::to_string(plan.waiting);
     wait.speed = plan.speed;
-    wait.to_last_place = situation.to_last_place;
+    wait.to_last_place = plan.to_stop;
     wait.to_line = situation.to_line;
     wait.gap_in = plan.gap_in;
     wait.behind = plan.gap_behind.substr(0, 8);

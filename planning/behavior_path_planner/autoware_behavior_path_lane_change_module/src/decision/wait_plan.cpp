@@ -43,6 +43,18 @@ FilteredCar later(
   car.known_for += seconds;
   return car;
 }
+
+/// A go that was taken back has used the reserve: from there on it waits at the last place itself.
+WaitSituation at_place_that_is_left(WaitSituation situation)
+{
+  constexpr double passed = 0.5;  // [m] more than a stop is off its place
+  if (
+    situation.goes_on && situation.to_last_place < -passed &&
+    situation.to_last_place + situation.reserve > 0.0) {
+    situation.to_last_place += situation.reserve;
+  }
+  return situation;
+}
 }  // namespace
 
 const char * to_string(const Waiting waiting)
@@ -85,7 +97,7 @@ void WaitPlanner::reset()
   speed_.reset();
   last_time_.reset();
   stood_ = 0.0;
-  waits_for_passer_ = false;
+  waits_for_gap_ = false;
 }
 
 void WaitPlanner::note_stand(const WaitSituation & situation)
@@ -94,7 +106,7 @@ void WaitPlanner::note_stand(const WaitSituation & situation)
   if (step < 0.0 || step > max_pause) reset();
   last_time_ = situation.time;
   // a stand at a red light or in a queue on the way there is not the wait for the car that passes
-  const bool is_there = waits_for_passer_ && situation.to_last_place < at_last_place;
+  const bool is_there = waits_for_gap_ && situation.to_last_place < at_last_place;
   if (is_there && step > 0.0 && step <= max_pause && situation.ego_speed < stand_speed) {
     stood_ += step;
   }
@@ -199,10 +211,11 @@ double WaitPlanner::slowest(
 }
 
 WaitPlan WaitPlanner::plan(
-  const WaitSituation & situation, const std::map<std::string, FilteredCar> & cars,
+  const WaitSituation & now, const std::map<std::string, FilteredCar> & cars,
   const GapDecisionParameters & gap)
 {
   const auto & p = parameters_;
+  const auto situation = at_place_that_is_left(now);
   note_stand(situation);
   const auto moments = look_ahead(situation, cars, gap);
   const double free = std::max(situation.free_speed, p.min_speed);
@@ -223,18 +236,20 @@ WaitPlan WaitPlanner::plan(
   if (kept && best && kept->loss < best->loss + p.another_gap) best = kept;
 
   WaitPlan plan;
+  plan.to_stop = situation.to_last_place;
   plan.stops = !situation.goes_on;
-  if (situation.goes_on && !(best && best->gap_in <= 0.0)) {
+  const bool is_here = best && best->gap_in <= 0.0;
+  if (situation.goes_on) {
     constexpr double spare = 1.0;  // [s], [m] once decided it is not given up for a little
     const double v = situation.ego_speed;
     const double to_stop = v * v / (2.0 * p.firmest_brake);
-    const double more = waits_for_passer_ ? spare : 0.0;
-    waits_for_passer_ = best && best->gap_in <= p.passer_time + more && stood_ < p.max_stand &&
-                        to_stop <= situation.to_last_place + more;
-    if (!waits_for_passer_) best.reset();
-    plan.stops = waits_for_passer_;
+    const double more = waits_for_gap_ ? spare : 0.0;
+    waits_for_gap_ = best && best->gap_in <= p.passer_time + more && stood_ < p.max_stand &&
+                     to_stop <= situation.to_last_place + more;
+    if (!waits_for_gap_ && !is_here) best.reset();
+    plan.stops = waits_for_gap_;
   }
-  if (best && best->gap_in <= 0.0) {
+  if (is_here) {
     speed_.reset();
     plan.waiting = Waiting::for_go;
     plan.speed = free;
@@ -270,7 +285,7 @@ double WaitPlanner::speed_at(
   };
   const double rolling = std::max(plan.speed, braked(p.brake));
   if (!plan.stops) return rolling;
-  const double left = std::max(0.0, situation.to_last_place - distance);
+  const double left = std::max(0.0, plan.to_stop - distance);
   return std::min(rolling, std::max(std::sqrt(2.0 * p.brake * left), braked(p.firmest_brake)));
 }
 }  // namespace autoware::behavior_path_planner::lane_change::decision

@@ -176,6 +176,54 @@ TEST(WaitPlan, theRoadGoesOnTheLastCarIsWaitedForButNotLongerThanTenSeconds)
   EXPECT_LE(stopped, 101);
 }
 
+TEST(WaitPlan, theRoadGoesOnItDoesNotPassTheLastPlaceWhileItsGapIsThere)
+{
+  // 13:59 on 20 December in the simulator, build k37: the gap was there and its second was being
+  // counted, the robot rolled on over the last place, and the U-turn was lost.
+  auto s = rolling(1.0, 1.0);
+  s.goes_on = true;
+  s.reserve = 2.5;
+  WaitPlanner planner;
+  const auto plan = planner.plan(s, {}, {});
+  EXPECT_EQ(plan.waiting, Waiting::for_go);
+  EXPECT_TRUE(plan.stops);
+  EXPECT_LT(planner.speed_at(1.0, plan, s), 0.05);
+  // too fast for a gentle stop there: it rolls on
+  auto fast = rolling(5.5, 1.0);
+  fast.goes_on = true;
+  EXPECT_FALSE(WaitPlanner{}.plan(fast, {}, {}).stops);
+  // a gap that is there and still not taken holds it for ten seconds
+  s.ego_speed = 0.0;
+  s.to_last_place = 0.0;
+  int stopped = 0;
+  WaitPlan last;
+  for (s.time = 0.1; s.time < 20.0; s.time += 0.1) {
+    last = planner.plan(s, {}, {});
+    if (last.stops) ++stopped;
+  }
+  EXPECT_FALSE(last.stops);
+  EXPECT_GT(stopped, 90);
+  EXPECT_LE(stopped, 101);
+}
+
+TEST(WaitPlan, theRoadGoesOnAGoThatWasTakenBackDoesNotMeanThatTheLastPlaceIsPassed)
+{
+  // the same drive, a second before: a go was taken back 0.7 m past the waiting place, 1.8 m before
+  // the last place, for a car that came up beside
+  auto s = rolling(0.9, -0.7);
+  s.goes_on = true;
+  s.reserve = 2.5;
+  const Cars cars{{"beside", car_at(-3.0, 3.5)}};
+  WaitPlanner planner;
+  const auto plan = planner.plan(s, cars, {});
+  EXPECT_EQ(plan.waiting, Waiting::for_gap);
+  EXPECT_TRUE(plan.stops);
+  EXPECT_NEAR(plan.to_stop, 1.8, 1e-9);
+  // the last place itself is behind it
+  s.to_last_place = -2.6;
+  EXPECT_EQ(WaitPlanner{}.plan(s, cars, {}).waiting, Waiting::passing_on);
+}
+
 TEST(WaitPlan, aStandAtARedLightIsNotTheWaitAtTheLastPlace)
 {
   auto s = rolling(0.0, 40.0);

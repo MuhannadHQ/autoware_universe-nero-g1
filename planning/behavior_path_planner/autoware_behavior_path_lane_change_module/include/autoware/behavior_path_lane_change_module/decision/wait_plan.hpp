@@ -53,7 +53,8 @@ struct WaitSituation
   double ego_lateral{0.0};     ///< [m] from the ego lane's centre, + towards the target lane
   double ego_half_width{0.6};  ///< [m]
   double to_line{7.0};         ///< [m] to drive until the body is on the line, when it goes now
-  double to_last_place{0.0};   ///< [m] ahead: the last place where the change can start
+  double to_last_place{0.0};   ///< [m] ahead: where it waits, `reserve` before the last place
+  double reserve{0.0};         ///< [m] from there the change can still start
   double free_speed{0.0};      ///< [m/s] what the road ahead allows
   bool goes_on{false};         ///< the change may be missed: the map has another way
 };
@@ -72,6 +73,7 @@ struct WaitPlan
   Waiting waiting{Waiting::for_any};
   double speed{0.0};         ///< [m/s] to aim for
   bool stops{false};         ///< it must not roll past the last place
+  double to_stop{0.0};       ///< [m] ahead: where it stops then
   double gap_in{0.0};        ///< [s] until the gap that is waited for
   std::string gap_behind{};  ///< the car that opens it
 };
@@ -114,8 +116,8 @@ private:
   WaitPlanParameters parameters_;
   std::optional<double> speed_;  // [m/s] of the last plan that was timed to a gap
   std::optional<double> last_time_;
-  double stood_{0.0};             // [s] at the last place, in this wait
-  bool waits_for_passer_{false};  // the road goes on, but it stops for a gap that comes soon
+  double stood_{0.0};          // [s] at the last place, in this wait
+  bool waits_for_gap_{false};  // the road goes on, but it stops for a gap that is there or soon
 };
 }  // namespace autoware::behavior_path_planner::lane_change::decision
 
