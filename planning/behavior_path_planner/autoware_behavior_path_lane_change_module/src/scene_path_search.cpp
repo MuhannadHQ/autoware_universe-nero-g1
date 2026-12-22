@@ -242,12 +242,15 @@ bool NormalLaneChange::get_path_using_frenet(
 
       try {
         if (check_candidate_path_safety(*candidate_path_opt, target_objects)) {
-          RCLCPP_DEBUG(
-            logger_, "Found safe path. Total time: %2.2f[us]", stop_watch_.toc(__func__));
+          auto whole = *candidate_path_opt;
           utils::lane_change::append_target_ref_to_candidate(
-            *candidate_path_opt, common_data_ptr_->lc_param_ptr->frenet.th_curvature_smoothing);
-          candidate_paths.push_back(*candidate_path_opt);
-          return found_safe_path;
+            whole, common_data_ptr_->lc_param_ptr->frenet.th_curvature_smoothing);
+          if (may_go_on_along(whole, target_objects)) {
+            RCLCPP_DEBUG(
+              logger_, "Found safe path. Total time: %2.2f[us]", stop_watch_.toc(__func__));
+            candidate_paths.push_back(whole);
+            return found_safe_path;
+          }
         }
         decision_trace_.event("candidate", "not clear");
       } catch (const std::exception & e) {
@@ -371,7 +374,9 @@ bool NormalLaneChange::get_path_using_path_shifter(
       debug_metrics.lc_metrics.back().second = static_cast<int>(candidate_paths.size()) - 1;
 
       try {
-        if (check_candidate_path_safety(candidate_path, target_objects)) {
+        if (
+          check_candidate_path_safety(candidate_path, target_objects) &&
+          may_go_on_along(candidate_path, target_objects)) {
           debug_print_lat("ACCEPT!!!: it is valid and safe!");
           return true;
         }

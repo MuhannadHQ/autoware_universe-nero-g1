@@ -442,6 +442,16 @@ protected:
   bool check_candidate_path_safety(
     const LaneChangePath & candidate_path, const lane_change::TargetObjects & target_objects) const;
 
+  /// Who starts has to be able to go on: the question of the running change, asked before the go
+  /// about the whole path, with what follows the change.
+  bool may_go_on_along(
+    const LaneChangePath & change, const lane_change::TargetObjects & target_objects) const;
+
+  /// The robot drives on along the path of a change from where it is: does it stay clear?
+  PathSafetyStatus check_drive_on(
+    const LaneChangePath & path, const lane_change::TargetObjects & target_objects,
+    CollisionCheckDebugMap & debug_data) const;
+
   std::optional<PathWithLaneId> compute_terminal_lane_change_path() const;
 
   bool isValidPath(const PathWithLaneId & path) const override;

@@ -261,6 +261,38 @@ bool NormalLaneChange::check_candidate_path_safety(
   return is_safe_with(safety.rss_params) || (is_stuck && is_safe_with(safety.rss_params_for_stuck));
 }
 
+bool NormalLaneChange::may_go_on_along(
+  const LaneChangePath & change, const lane_change::TargetObjects & target_objects) const
+{
+  CollisionCheckDebugMap checked;
+  if (check_drive_on(change, target_objects, checked).is_safe) return true;
+  decision_trace_.event("candidate", "it could start on it, but not go on");
+  return false;
+}
+
+PathSafetyStatus NormalLaneChange::check_drive_on(
+  const LaneChangePath & path, const lane_change::TargetObjects & target_objects,
+  CollisionCheckDebugMap & debug_data) const
+{
+  const auto decel_sampling_num =
+    static_cast<size_t>(lane_change_parameters_->cancel.deceleration_sampling_num);
+  auto ego_predicted_paths = utils::lane_change::convert_to_predicted_paths(
+    common_data_ptr_, path, decel_sampling_num, true);
+  double prepare_time = path.info.duration.prepare;
+  if (
+    path.type == lane_change::PathType::FrenetPlanner && path.path.points.size() > 1 &&
+    !ego_predicted_paths.empty() && !ego_predicted_paths.front().empty()) {
+    const auto drive = drive_on(
+      path, getEgoPose(), getEgoVelocity(), ego_predicted_paths.front().back().time,
+      lane_change_parameters_->safety.collision_check.prediction_time_resolution);
+    ego_predicted_paths = {drive.path};
+    prepare_time = drive.prepare_time;
+  }
+  return isLaneChangePathSafe(
+    path, ego_predicted_paths, target_objects, lane_change_parameters_->safety.rss_params_for_abort,
+    prepare_time, debug_data, true);
+}
+
 /// Whoever it is, a bicycle too: to wait for it across the lanes gives it nothing, the robot is in its
 /// lane already.
 bool NormalLaneChange::is_follower_in_won_lane(const unique_identifier_msgs::msg::UUID & id) const
@@ -302,23 +334,7 @@ PathSafetyStatus NormalLaneChange::isApprovedPathSafe() const
     return status;
   }
 
-  const auto decel_sampling_num =
-    static_cast<size_t>(lane_change_parameters_->cancel.deceleration_sampling_num);
-  auto ego_predicted_paths = utils::lane_change::convert_to_predicted_paths(
-    common_data_ptr_, path, decel_sampling_num, true);
-  double prepare_time = path.info.duration.prepare;
-  if (
-    path.type == lane_change::PathType::FrenetPlanner && path.path.points.size() > 1 &&
-    !ego_predicted_paths.empty() && !ego_predicted_paths.front().empty()) {
-    const auto drive = drive_on(
-      path, getEgoPose(), getEgoVelocity(), ego_predicted_paths.front().back().time,
-      lane_change_parameters_->safety.collision_check.prediction_time_resolution);
-    ego_predicted_paths = {drive.path};
-    prepare_time = drive.prepare_time;
-  }
-  auto safety_status = isLaneChangePathSafe(
-    path, ego_predicted_paths, target_objects, lane_change_parameters_->safety.rss_params_for_abort,
-    prepare_time, debug_data, true);
+  auto safety_status = check_drive_on(path, target_objects, debug_data);
   const double front = common_data_ptr_->bpp_param_ptr->vehicle_info.max_longitudinal_offset_m;
   safety_status.goes_on_over_line = !safety_status.is_safe;
   for (const auto & [uuid, checked] : debug_data) {

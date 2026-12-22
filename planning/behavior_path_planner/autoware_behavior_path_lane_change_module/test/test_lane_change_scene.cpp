@@ -70,6 +70,7 @@ public:
   using NormalLaneChange::memory_;
   using NormalLaneChange::needed_view_;
   using NormalLaneChange::NormalLaneChange;
+  using NormalLaneChange::path_search_;
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
   using NormalLaneChange::rear_view_;
@@ -496,6 +497,74 @@ TEST_F(TestNormalLaneChange, intoAHiddenLaneItGoesBriskly)
   EXPECT_NE(normal_lane_change_->gentle_shapes(shift, 1.5), GentleShapes::none);
   normal_lane_change_->rear_view_->length = 21.0;
   EXPECT_EQ(normal_lane_change_->gentle_shapes(shift, 1.5), GentleShapes::none);
+}
+
+TEST_F(TestNormalLaneChange, aStandingTruckDoesNotTakeBackAGoInTheNextCycle)
+{
+  // 19:40:20 on 22 December in the simulator, build k37: beside a truck that stood in the turn lane
+  // the change was approved and taken back three and four times, each time within a second.
+  using autoware_perception_msgs::msg::ObjectClassification;
+  using autoware_perception_msgs::msg::Shape;
+  const auto look = [&] {
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+  };
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  init_module();
+  look();
+  const double to_last_place = get_common_data_ptr()->transient_data.dist_to_terminal_start;
+  int goes = 0;
+  int holds = 0;
+  for (const auto & [speed, left] :
+       {std::pair{2.0, 5.0}, std::pair{2.0, 15.0}, std::pair{4.0, 15.0}, std::pair{4.0, 30.0}}) {
+    // so near its last place it does not wait until it has passed the truck
+    const double x = 1.0 + to_last_place - left;
+    ego_pose_ = autoware::test_utils::createPose(x, 1.75, 0.0, 0.0, 0.0, 0.0);
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = speed;
+    planner_data_->self_odometry = odometry;
+    for (double ahead = 5.0; ahead < 90.0; ahead += 1.0) {
+      autoware_perception_msgs::msg::PredictedObject truck;
+      truck.object_id.uuid.fill(7);
+      truck.existence_probability = 1.0;
+      ObjectClassification label;
+      label.label = ObjectClassification::TRUCK;
+      label.probability = 1.0;
+      truck.classification = {label};
+      truck.shape.type = Shape::BOUNDING_BOX;
+      truck.shape.dimensions.x = 5.7;
+      truck.shape.dimensions.y = 2.1;
+      truck.shape.dimensions.z = 2.5;
+      const auto pose = autoware::test_utils::createPose(
+        ego_pose_.position.x + ahead, -1.75, 0.0, 0.0, 0.0, 0.0);
+      truck.kinematics.initial_pose_with_covariance.pose = pose;
+      autoware_perception_msgs::msg::PredictedPath stands;
+      stands.confidence = 1.0;
+      stands.time_step = rclcpp::Duration::from_seconds(0.5);
+      stands.path.assign(21, pose);
+      truck.kinematics.predicted_paths = {stands};
+      auto objects = std::make_shared<PredictedObjects>();
+      objects->header.stamp = odometry->header.stamp;
+      objects->objects = {truck};
+      planner_data_->dynamic_object = objects;
+      init_module();
+      look();
+      normal_lane_change_->observe_cars();
+      normal_lane_change_->updateLaneChangeStatus();
+      if (!normal_lane_change_->path_search_.safe_since) {  // no path is clear
+        ++holds;
+        continue;
+      }
+      ++goes;
+      EXPECT_TRUE(normal_lane_change_->isApprovedPathSafe().is_safe)
+        << "truck " << ahead << " m ahead, " << speed << " m/s, " << left << " m to the last place";
+    }
+  }
+  EXPECT_GT(goes, 10);
+  EXPECT_GT(holds, 10);
 }
 
 TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
