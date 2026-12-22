@@ -86,8 +86,8 @@ struct Stay
 };
 
 /// For a passing car's room the robot goes back, but not out of a lane it has won. Out of that one
-/// only when the car would have too little room to pass, and when the way is free. For a car that
-/// lets it in it does not go back at all.
+/// only when the car would have too little room to pass, no farther than that takes, and when the way
+/// is free. For a car that lets it in it does not go back at all.
 Stay find_stay(
   const Pass & pass, const bool lets_in, const EgoAcross & ego, const AcrossParameters & p)
 {
@@ -98,11 +98,14 @@ Stay find_stay(
     const double farthest = ego.lateral_staying(place, firmly, way(pass.begin), way(pass.end));
     return Stay{place, pass.near_side - ego.half_width - farthest, firmly};
   };
-  const double place = pass.near_side - (lets_in ? p.least_room : p.side_room) - ego.half_width;
-  if (lets_in) return stay_at(std::max(place, ego.lateral), false);
-  const auto keeps = stay_at(std::max(place, ego.keeps), false);
+  const auto place_for = [&](const double room) {
+    return pass.near_side - room - ego.half_width;
+  };
+  if (lets_in) return stay_at(std::max(place_for(p.least_room), ego.lateral), false);
+  const auto keeps = stay_at(std::max(place_for(p.side_room), ego.keeps), false);
   if (keeps.room >= p.least_room || !ego.evades_to) return keeps;
-  const auto evades = stay_at(std::max(place, *ego.evades_to), true);
+  const double needed = std::max(place_for(p.least_room), *ego.evades_to);
+  const auto evades = stay_at(std::min(keeps.place, needed), true);
   return evades.room > keeps.room ? evades : keeps;
 }
 

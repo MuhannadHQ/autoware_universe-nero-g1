@@ -736,7 +736,8 @@ TEST(Across, onlyToAvoidATouchItLeavesALaneThatIsWon)
   ego.evades_to = inside_own_lane;
   answer = ask({{"a", car}}, ego);
   EXPECT_TRUE(answer.is_evading);
-  EXPECT_NEAR(*answer.place, std::max(inside_own_lane, ego.keeps + 0.3 - parameters.side_room), 1e-9);
+  // no farther than it takes: for its whole room the robot would be back in its own lane (13:40)
+  EXPECT_NEAR(*answer.place, ego.keeps + 0.3 - parameters.least_room, 1e-9);
 }
 
 TEST(Across, itMovesAwayFromACarThatSwingsIn)
