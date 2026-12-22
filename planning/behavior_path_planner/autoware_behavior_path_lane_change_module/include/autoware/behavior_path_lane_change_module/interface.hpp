@@ -128,13 +128,14 @@ protected:
   bool is_change_finished();
   bool is_change_failed();
 
+  [[nodiscard]] std::string attempt() const;  ///< the id of this instance in log and record
 
   void begin_decision_trace();
 
   /// Closes this cycle's record and publishes it; transition: what the interface decided.
   void publish_decision_trace(std::string_view transition);
 
-  bool decision_trace_published_{false};  ///< this attempt has published a record
+  bool has_decided_{false};  ///< this attempt has closed a record: it waited or ran for a cycle
   bool went_back_{false};  // in the last cycle: the trace tells the beginning of a way back once
   double decision_trace_cost_ms_{lane_change::trace::unknown};
 

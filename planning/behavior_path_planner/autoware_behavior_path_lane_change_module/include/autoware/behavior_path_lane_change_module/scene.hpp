@@ -81,10 +81,12 @@ public:
   std::string_view update_waiting_phase();
   [[nodiscard]] const lane_change::decision::ChangePhase & phase() const { return phase_; }
   [[nodiscard]] bool is_in_own_lane() const { return !is_body_over_line(); }
-  /// Why it goes back or ends, when `gate` says that it does. Never empty.
-  [[nodiscard]] lane_change::trace::Reason end_reason(std::string_view gate) const;
-  void note_made() const { memory_->approach.reset(); }
-  void note_drop() const;  ///< the planner manager took it out: past its last place it is missed
+  /// It ends ("cancel") or goes back ("abort"), and `gate` says so.
+  void note_end(std::string_view what, std::string_view gate, bool is_waiting) const;
+  void note_made() const;
+  void note_drop();  ///< the planner manager took it out: past its last place it is missed
+  /// The id of this instance in the log and in the decision trace.
+  void set_attempt(std::string id) { attempt_ = std::move(id); }
   /// The change is over: another one to this side may draw the plan in this cycle.
   void leave_plan() const
   {
@@ -310,6 +312,22 @@ protected:
   [[nodiscard]] std::optional<std::string> obstacle_on_way_back() const;
   void note_missed() const;                  ///< once per place, with what held it on the way there
   void note_approach(bool waiting) const;    ///< for the two above
+
+  // one line in the log for every step, and what decided in this cycle (scene_log.cpp)
+  std::string attempt_;
+  std::optional<double> phase_since_;  ///< [s] it is in this phase, or stays
+  /// of the last cycle that planned it
+  mutable std::optional<builtin_interfaces::msg::Time> planned_route_;
+  [[nodiscard]] lane_change::Moment moment() const;
+  void tell(lane_change::Step step, const lane_change::trace::Reason & reason) const;
+  void tell_wanted() const;
+  void tell_approved() const;
+  void tell_staying(bool stayed) const;  ///< it begins to stay across the lanes, or goes on
+  void tell_missing_input() const;       ///< for a change that runs
+  /// Why it goes back or ends, when `gate` says that it does. Never empty.
+  [[nodiscard]] lane_change::trace::Reason end_reason(std::string_view gate) const;
+  [[nodiscard]] lane_change::trace::Reason what_decides(bool is_waiting) const;
+  void note_decision(const lane_change::trace::Reason & decides) const;
   [[nodiscard]] bool fits_way_back() const;  ///< before the own lane ends
   void update_target_frames();
   void look_back();  ///< how far the target lane behind is seen, for this cycle

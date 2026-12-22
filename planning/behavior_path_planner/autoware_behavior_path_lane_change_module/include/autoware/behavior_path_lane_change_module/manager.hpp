@@ -17,6 +17,7 @@
 
 #include "autoware/behavior_path_lane_change_module/structs/change_memory.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/health_publisher.hpp"
 #include "autoware/behavior_path_planner_common/interface/scene_module_manager_interface.hpp"
 #include "autoware/route_handler/route_handler.hpp"
 
@@ -54,6 +55,8 @@ protected:
   std::shared_ptr<LaneChangeParameters> parameters_;
 
   std::shared_ptr<lane_change::ChangeMemory> memory_{std::make_shared<lane_change::ChangeMemory>()};
+
+  std::unique_ptr<lane_change::HealthPublisher> health_publisher_;
 
   Direction direction_;
 

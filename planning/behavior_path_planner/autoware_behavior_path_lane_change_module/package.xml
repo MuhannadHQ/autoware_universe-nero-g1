@@ -28,6 +28,7 @@
   <depend>autoware_motion_utils</depend>
   <depend>autoware_rtc_interface</depend>
   <depend>autoware_utils</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>fmt</depend>
   <depend>pluginlib</depend>
   <depend>range-v3</depend>

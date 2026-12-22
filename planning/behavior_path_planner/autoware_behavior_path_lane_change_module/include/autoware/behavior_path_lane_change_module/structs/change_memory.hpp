@@ -18,6 +18,7 @@
 #include "autoware/behavior_path_lane_change_module/decision/lean.hpp"
 #include "autoware/behavior_path_lane_change_module/decision/side_ramp.hpp"
 #include "autoware/behavior_path_lane_change_module/decision/wait_plan.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/change_log.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/decision_trace.hpp"
 
 #include <rclcpp/time.hpp>
@@ -55,6 +56,7 @@ struct ChangeMemory
   std::optional<rclcpp::Time> station_time;
   SidePlan side_plan;
   trace::Approach approach;  ///< what held the change on the way to its last place
+  ChangeLog change_log;      ///< tells and counts every step of the changes to this side
   std::optional<double> drove_itself;  ///< [s] the last cycle in which nobody had taken over
   std::optional<rclcpp::Time> running_time;  ///< a change to this side runs in this cycle
   decision::LeanLevel lean_level;

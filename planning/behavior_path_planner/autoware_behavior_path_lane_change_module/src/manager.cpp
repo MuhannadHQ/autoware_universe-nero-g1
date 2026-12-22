@@ -167,6 +167,11 @@ void LaneChangeModuleManager::init(rclcpp::Node * node)
   // init manager interface
   initInterface(node, {""});
   initParams(node);
+  // the memory of the changes that the route asks for; the other types keep none here
+  if (type_ == LaneChangeModuleType::NORMAL) {
+    health_publisher_ = std::make_unique<lane_change::HealthPublisher>(
+      *node, direction_ == Direction::LEFT ? "left" : "right", memory_);
+  }
 }
 
 LCParamPtr LaneChangeModuleManager::set_params(rclcpp::Node * node, const std::string & node_name)

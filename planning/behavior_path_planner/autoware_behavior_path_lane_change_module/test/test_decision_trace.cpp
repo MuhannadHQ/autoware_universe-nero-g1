@@ -119,6 +119,26 @@ TEST(DecisionTrace, jsonLeavesUnknownNumbersOut)
     "\"events\":[{\"what\":\"cancel\",\"why\":\"SafeToCancel\",\"id\":\"a500000f\",\"x\":14.20,\"lim\":19.00}]}");
 }
 
+TEST(DecisionTrace, jsonSaysThePhaseAndWhatDecided)
+{
+  trace::Cycle cycle;
+  cycle.stamp = 12.0;
+  cycle.module = "lane_change_left";
+  cycle.state = "approved";
+  cycle.gate = "StaysAcross";
+  cycle.phase = "commit";
+  cycle.stays = 1;
+  cycle.phase_s = 2.34;
+  cycle.decides = trace::Reason{"a car passes beside", "b7000001", 1.31, 1.25};
+  cycle.to_last_start = 45.0;
+  EXPECT_EQ(
+    trace::to_json(cycle),
+    "{\"v\":1,\"t\":12.000,\"module\":\"lane_change_left\",\"state\":\"approved\","
+    "\"gate\":\"StaysAcross\",\"phase\":\"commit\",\"stays\":1,\"phase_s\":2.3,"
+    "\"decides\":{\"why\":\"a car passes beside\",\"id\":\"b7000001\",\"x\":1.31,\"lim\":1.25},"
+    "\"to_last_start\":45.0,\"path_valid\":0}");
+}
+
 TEST(DecisionTrace, anEndAlwaysSaysWhy)
 {
   // also in a cycle in which the path search has filled its share

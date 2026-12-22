@@ -34,6 +34,7 @@ namespace
 {
 namespace decision = lane_change::decision;
 using decision::Answer;
+using lane_change::Step;
 using PhaseState = decision::State;
 }  // namespace
 
@@ -42,10 +43,13 @@ void NormalLaneChange::update_phase(const decision::PhaseInput & now)
   const auto before = phase_.state();
   const bool stayed = phase_.is_staying();
   phase_.update(now);
+  if (!phase_since_) phase_since_ = now.time;
   if (before == phase_.state() && stayed == phase_.is_staying()) return;
+  phase_since_ = now.time;
   decision_trace_.event(
     "state", phase_.is_staying() ? "stays across" : decision::to_string(phase_.state()),
     across_.car.substr(0, 8), now.over_line, across_.room);
+  tell_staying(stayed);
 }
 
 void NormalLaneChange::begin_change()
@@ -57,6 +61,7 @@ void NormalLaneChange::begin_change()
   now.is_lane_hidden = is_view_short();
   now.over_line = body_over_line();
   update_phase(now);
+  tell_approved();
   stop_place_.reset();
   memory_->side_plan.way_back.reset();
 }
@@ -65,6 +70,7 @@ std::string_view NormalLaneChange::update_waiting_phase()
 {
   const auto why = phase_.is_ending() ? "GivesItsLeanBack" : why_not_due(true);
   if (!phase_.is_ending() && !why.empty()) end_reason_.emplace(why);
+  if (!phase_.is_ending()) why.empty() ? tell_wanted() : tell(Step::withdrawn, *end_reason_);
   decision::PhaseInput now;
   now.time = data_time();
   now.is_due = why.empty();
@@ -76,6 +82,7 @@ std::string_view NormalLaneChange::update_waiting_phase()
 
 void NormalLaneChange::update_running_phase()
 {
+  tell_missing_input();
   decision::PhaseInput now;
   now.time = data_time();
   now.is_approved = true;
@@ -173,20 +180,14 @@ void NormalLaneChange::note_missed() const
   decision_trace_.event(
     "missed", approach.text(), std::to_string(get_current_lanes().back().id()),
     common_data_ptr_->transient_data.dist_to_terminal_start, approach.seconds());
-}
-
-void NormalLaneChange::note_drop() const
-{
-  constexpr double at_place = 0.05;  // [m]
-  if (!phase_.is_running() && common_data_ptr_ && common_data_ptr_->is_data_available() &&
-      common_data_ptr_->transient_data.dist_to_terminal_start <= at_place) {
-    note_missed();
-  }
+  tell(Step::missed, lane_change::trace::Reason{approach.text()});
 }
 
 /// What holds the change in this cycle, and whether somebody takes over from it.
 void NormalLaneChange::note_approach(const bool waiting) const
 {
+  const auto decides = what_decides(waiting);
+  note_decision(decides);
   if (!common_data_ptr_->is_lanes_available()) return;
   using autoware_adapi_v1_msgs::msg::OperationModeState;
   const auto & mode = planner_data_->operation_mode;
@@ -194,12 +195,7 @@ void NormalLaneChange::note_approach(const bool waiting) const
                              mode->is_autoware_control_enabled;
   auto & memory = *memory_;
   const double now = data_time();
-  const auto & events = decision_trace_.cycle().events;
-  const auto hold = std::find_if(
-    events.begin(), events.end(), [](const auto & event) { return event.what == "hold"; });
-  const std::string why = !drives_itself         ? "somebody else drives"
-                          : hold != events.end() ? hold->why
-                                                 : "nothing holds it, the go is under way";
+  const std::string why = drives_itself ? decides.rule : "somebody else drives";
   if (waiting) memory.approach.held(now, get_current_lanes().back().id(), why);
 
   constexpr double last_cycle = 0.5;  // [s]
@@ -213,6 +209,7 @@ void NormalLaneChange::note_approach(const bool waiting) const
     decision_trace_.event(
       "takeover", state, "", common_data_ptr_->transient_data.dist_to_terminal_start,
       ego_place_ ? ego_lateral() : lane_change::trace::unknown);
+    tell(Step::takeover, lane_change::trace::Reason{state});
   }
 }
 

@@ -59,20 +59,21 @@ LaneChangeInterface::LaneChangeInterface(
 {
   module_type_->setTimeKeeper(getTimeKeeper());
   logger_ = utils::lane_change::getLogger(module_type_->getModuleTypeStr());
+  if (auto * lane_change = normal_lane_change()) lane_change->set_attempt(attempt());
 }
 
 void LaneChangeInterface::processOnExit()
 {
   // without a transition of its own the planner manager dropped it: a new route, another module
   if (
-    decision_trace_published_ && getCurrentStatus() != ModuleStatus::SUCCESS &&
+    has_decided_ && getCurrentStatus() != ModuleStatus::SUCCESS &&
     getCurrentStatus() != ModuleStatus::FAILURE) {
     module_type_->decision_trace().begin();
     module_type_->decision_trace().event("exit", "dropped by the planner manager");
-    if (const auto * lane_change = normal_lane_change()) lane_change->note_drop();
+    if (auto * lane_change = normal_lane_change()) lane_change->note_drop();
     publish_decision_trace("Dropped");
   }
-  decision_trace_published_ = false;
+  has_decided_ = false;
   if (const auto * lane_change = normal_lane_change()) lane_change->leave_plan();
   module_type_->resetParameters();
   debug_marker_.markers.clear();
@@ -82,6 +83,11 @@ void LaneChangeInterface::processOnExit()
 NormalLaneChange * LaneChangeInterface::normal_lane_change() const
 {
   return dynamic_cast<NormalLaneChange *>(module_type_.get());
+}
+
+std::string LaneChangeInterface::attempt() const
+{
+  return uuid_map_.empty() ? "" : lane_change::trace::short_id(uuid_map_.begin()->second.uuid);
 }
 
 bool LaneChangeInterface::isExecutionRequested() const
@@ -101,25 +107,28 @@ bool LaneChangeInterface::isExecutionReady() const
 void LaneChangeInterface::begin_decision_trace()
 {
   auto & trace = module_type_->decision_trace();
-  // an idle instance (no change wanted) records nothing
-  trace.enable(
-    parameters_->enable_decision_trace && parameters_->decision_trace_publisher &&
-    getCurrentStatus() != ModuleStatus::IDLE);
+  // An idle instance (no change wanted) records nothing. The others always do: the log lines and
+  // the health output take their reasons from the record, also when nobody wants it published.
+  trace.enable(getCurrentStatus() != ModuleStatus::IDLE);
   trace.begin();
 }
 
 void LaneChangeInterface::publish_decision_trace(const std::string_view transition)
 {
   auto & trace = module_type_->decision_trace();
-  if (!trace.on() || !parameters_->decision_trace_publisher) return;
+  if (!trace.on()) return;
   const auto start = std::chrono::steady_clock::now();
   module_type_->complete_decision_trace(isWaitingApproval());
+  has_decided_ = true;
+  if (!parameters_->enable_decision_trace || !parameters_->decision_trace_publisher) {
+    trace.end();
+    return;
+  }
   auto & cycle = trace.cycle();
   const auto stamp = clock_->now();
   cycle.stamp = stamp.seconds();
   cycle.module = name();
-  if (!uuid_map_.empty())
-    cycle.attempt = lane_change::trace::short_id(uuid_map_.begin()->second.uuid);
+  cycle.attempt = attempt();
   cycle.state =
     module_type_->isAbortState() ? "aborting" : (isWaitingApproval() ? "waiting" : "approved");
   cycle.gate = transition;
@@ -129,7 +138,6 @@ void LaneChangeInterface::publish_decision_trace(const std::string_view transiti
   msg.data = lane_change::trace::to_json(cycle);
   parameters_->decision_trace_publisher->publish(msg);
   trace.end();
-  decision_trace_published_ = true;
   decision_trace_cost_ms_ =
     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
@@ -325,14 +333,15 @@ bool LaneChangeInterface::canTransitFailureState()
   interface_debug_.failing_reason =
     "ForceActivated";  // is_change_failed names the reason unless the operator forces the change
   const bool failed = is_change_failed();
-  auto & trace = module_type_->decision_trace();
   const bool goes_back = !failed && module_type_->isAbortState();
   if (failed || (goes_back && !went_back_)) {
     const auto & gate = interface_debug_.failing_reason;
-    const auto * lane_change = normal_lane_change();
-    trace.ends(
-      failed ? "cancel" : "abort", gate,
-      lane_change != nullptr ? lane_change->end_reason(gate) : lane_change::trace::Reason{gate});
+    const auto what = failed ? "cancel" : "abort";
+    if (const auto * lane_change = normal_lane_change()) {
+      lane_change->note_end(what, gate, isWaitingApproval());
+    } else {
+      module_type_->decision_trace().ends(what, gate, lane_change::trace::Reason{gate});
+    }
   }
   went_back_ = goes_back;
   publish_decision_trace(interface_debug_.failing_reason);

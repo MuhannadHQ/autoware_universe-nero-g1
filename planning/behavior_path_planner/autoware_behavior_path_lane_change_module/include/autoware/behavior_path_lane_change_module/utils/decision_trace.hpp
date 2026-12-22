@@ -34,15 +34,17 @@ namespace autoware::behavior_path_planner::lane_change
  * without a node, and its cost is a few microseconds per cycle.
  *
  * Published as one line of JSON on ~/debug/lane_change/decision_trace
- * (autoware_internal_debug_msgs/StringStamped), switched by the ROS parameter
- * lane_change.decision_trace.enable (default true). tools/lc_report.py (vehicle-enhancement kit)
- * turns a bag of them into one row per attempt. Unknown numbers are left out of the JSON.
+ * (autoware_internal_debug_msgs/StringStamped). The ROS parameter lane_change.decision_trace.enable
+ * (default true) switches the topic; the record itself is always made, the log lines and the health
+ * output (utils/change_log.hpp) take their reasons from it. tools/lc_report.py (vehicle-enhancement
+ * kit) turns a bag of them into one row per attempt. Unknown numbers are left out of the JSON.
  */
 namespace trace
 {
 using ObjectId = std::array<std::uint8_t, 16>;
 
 constexpr double unknown = 1.0e9;
+[[nodiscard]] bool is_known(double value);
 
 /// Where the object is, seen from the change.
 enum class Relation : std::uint8_t {
@@ -144,6 +146,10 @@ struct Cycle
   std::string attempt;  ///< the module instance: the same for all cycles of one attempt
   std::string state;    ///< "waiting", "approved", "aborting"
   std::string gate;     ///< the interface's transition verdict, e.g. "SafeToCancel"
+  std::string phase;    ///< of the decision (decision/change_phase.hpp): "lean", "merge", ...
+  int stays{-1};        ///< 1: it waits at its place across the lanes; -1 none
+  double phase_s{unknown};        ///< [s] in this phase, staying or not
+  std::optional<Reason> decides;  ///< the rule that decided in this cycle, and about whom
   double ego_speed{unknown};
   double ego_accel{unknown};
   double to_last_start{unknown};  ///< [m] to the last place this change can start

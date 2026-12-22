@@ -13,6 +13,7 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/scene_approval.cpp
   src/scene_gap_decision.cpp
   src/scene_lean.cpp
+  src/scene_log.cpp
   src/scene_path_check.cpp
   src/scene_path_search.cpp
   src/scene_request.cpp
@@ -34,7 +35,9 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/decision/rear_view.cpp
   src/decision/wait_plan.cpp
   src/utils/calculation.cpp
+  src/utils/change_log.cpp
   src/utils/decision_trace.cpp
+  src/utils/health_publisher.cpp
   src/utils/markers.cpp
   src/utils/utils.cpp
   src/utils/path.cpp
@@ -44,6 +47,7 @@ if(BUILD_TESTING)
   ament_add_ros_isolated_gmock(test_${PROJECT_NAME}
     test/test_behavior_path_planner_node_interface.cpp
     test/test_angled_change.cpp
+    test/test_change_log.cpp
     test/test_decision_trace.cpp
     test/test_gap_decision.cpp
     test/test_lane_frame.cpp

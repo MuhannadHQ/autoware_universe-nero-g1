@@ -209,6 +209,9 @@ void NormalLaneChange::update_way_on()
     lane_change_parameters_->new_route_publisher->publish(way_on_.request);
   }
   decision_trace_.event("way on", "the last place is passed: asks for a new route");
+  tell(
+    lane_change::Step::asks_route,
+    lane_change::trace::Reason{"the last place is passed [m]", "", to_last, reached});
 }
 
 NormalLaneChange::WayOn NormalLaneChange::find_way_on(const lanelet::ConstLanelet & from) const

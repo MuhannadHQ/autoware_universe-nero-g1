@@ -24,13 +24,13 @@
 
 namespace autoware::behavior_path_planner::lane_change::trace
 {
-namespace
-{
 bool is_known(const double value)
 {
   return std::isfinite(value) && std::abs(value) < 0.5 * unknown;
 }
 
+namespace
+{
 /// Writes `"key":value` pairs into one string, commas included.
 class Writer
 {
@@ -147,6 +147,17 @@ std::string to_json(const Cycle & c)
   w.text("attempt", c.attempt);
   w.text("state", c.state);
   w.text("gate", c.gate);
+  w.text("phase", c.phase);
+  if (c.stays >= 0) w.integer("stays", c.stays);
+  w.number("phase_s", c.phase_s, "%.1f");
+  if (c.decides) {
+    w.open("decides", '{');
+    w.text("why", c.decides->rule);
+    w.text("id", c.decides->object);
+    w.number("x", c.decides->value);
+    w.number("lim", c.decides->limit);
+    w.close('}');
+  }
   w.number("ego_v", c.ego_speed);
   w.number("ego_a", c.ego_accel);
   w.number("to_last_start", c.to_last_start, "%.1f");

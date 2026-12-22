@@ -59,6 +59,7 @@ public:
   using NormalLaneChange::across_;
   using NormalLaneChange::body_over_line;
   using NormalLaneChange::ego_lateral;
+  using NormalLaneChange::end_reason_;
   using NormalLaneChange::evades_to;
   using NormalLaneChange::gap_lane_width_;
   using NormalLaneChange::is_body_in_target_lane;
@@ -66,10 +67,10 @@ public:
   using NormalLaneChange::lean_while_waiting;
   using NormalLaneChange::may_feel_out;
   using NormalLaneChange::memory_;
-  using NormalLaneChange::update_phase;
   using NormalLaneChange::NormalLaneChange;
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
+  using NormalLaneChange::update_phase;
   using NormalLaneChange::way_back_closed_by_;
 };
 }  // namespace
@@ -546,4 +547,87 @@ TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
     EXPECT_NEAR(
       normal_lane_change_->keeps_place(change), is_won ? line + half_width : stood, 0.1);
   }
+}
+
+TEST_F(TestNormalLaneChange, theStoryOfAChangeGoesOnInTheNextInstance)
+{
+  // every step has its reason, and the counters outlive the instance that a take-back ends
+  using autoware::behavior_path_planner::lane_change::decision::Answer;
+  using autoware::behavior_path_planner::lane_change::decision::PhaseInput;
+  using autoware::behavior_path_planner::lane_change::trace::Reason;
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  double time = 100.0;
+  const auto next_cycle = [&]() {
+    time += 0.1;
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = 3.0;
+    odometry->header.stamp = rclcpp::Time(static_cast<int64_t>(time * 1e9));
+    planner_data_->self_odometry = odometry;
+    auto & module = *normal_lane_change_;
+    module.setData(planner_data_);
+    set_previous_approved_path();
+    module.decision_trace().enable(true);
+    module.decision_trace().begin();
+    module.update_lanes(false);
+    module.update_filtered_objects();
+    module.update_transient_data(false);
+    module.observe_cars();
+    module.updateLaneChangeStatus();
+  };
+  const auto wait_and_start = [&]() {
+    for (int i = 0; i < 10; ++i) {
+      next_cycle();
+      EXPECT_EQ(normal_lane_change_->update_waiting_phase(), "");
+      normal_lane_change_->complete_decision_trace(true);
+    }
+    next_cycle();
+    normal_lane_change_->begin_change();
+  };
+  const auto count_told = [&](const std::string & step) {
+    const auto & events = normal_lane_change_->decision_trace().cycle().events;
+    return std::count_if(events.begin(), events.end(), [&](const auto & event) {
+      return event.what == "told" && event.why.rfind(step + ": ", 0) == 0;
+    });
+  };
+
+  normal_lane_change_->set_attempt("364263c6");
+  next_cycle();
+  normal_lane_change_->update_waiting_phase();
+  EXPECT_EQ(count_told("wanted"), 1);
+  normal_lane_change_->complete_decision_trace(true);
+  const auto cycle = normal_lane_change_->decision_trace().cycle();
+  EXPECT_EQ(cycle.phase, "lean");
+  EXPECT_EQ(cycle.stays, 0);
+  ASSERT_TRUE(cycle.decides.has_value());
+  EXPECT_FALSE(cycle.decides->rule.empty());
+  next_cycle();
+  normal_lane_change_->update_waiting_phase();
+  EXPECT_EQ(count_told("wanted"), 0);
+  wait_and_start();
+  EXPECT_EQ(count_told("approved"), 1);
+
+  PhaseInput now;
+  now.time = time;
+  now.is_approved = true;
+  now.over_line = -0.4;
+  now.answer = Answer::no;
+  now.is_danger = true;
+  normal_lane_change_->end_reason_ = Reason{"a car behind would have to brake", "a5", 3.2, 2.5};
+  normal_lane_change_->update_phase(now);
+  normal_lane_change_->note_end("cancel", "BackInItsLane", false);
+  EXPECT_EQ(count_told("taken back"), 1);
+
+  const auto before = normal_lane_change_;
+  init_module();
+  normal_lane_change_->share_memory(before->memory_);
+  normal_lane_change_->set_attempt("b7359f01");
+  wait_and_start();
+  normal_lane_change_->note_made();
+  EXPECT_EQ(count_told("made"), 1);
+
+  const auto health = normal_lane_change_->memory_->change_log.health(time);
+  EXPECT_EQ(health.counts.taken_back, 1U);
+  EXPECT_EQ(health.counts.made, 1U);
+  EXPECT_EQ(health.counts.without_reason, 0U);
+  EXPECT_FALSE(health.is_wanted);
 }
