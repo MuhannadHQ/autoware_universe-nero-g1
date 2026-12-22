@@ -202,6 +202,7 @@ protected:
   struct AngledChange
   {
     bool is_on{false};            ///< in this cycle
+    double later{0.0};            ///< [m] it may start so much later, known before it is on
     std::optional<bool> started;  ///< the running change started while it was on
     lanelet::Id turn{lanelet::InvalId};
   };

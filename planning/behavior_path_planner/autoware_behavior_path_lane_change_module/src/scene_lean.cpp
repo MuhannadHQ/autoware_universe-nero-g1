@@ -233,7 +233,10 @@ void NormalLaneChange::lean_while_waiting()
 
 double NormalLaneChange::distance_to_waiting_place() const
 {
-  return common_data_ptr_->transient_data.dist_to_terminal_start -
+  // A last change that may end at an angle starts later. That is known on the way to its last place,
+  // not only once the usual one is reached: or the robot would brake for that one first.
+  const double later = angled_.is_on ? 0.0 : angled_.later;  // the last place has it already
+  return common_data_ptr_->transient_data.dist_to_terminal_start + later -
          lane_change_parameters_->stop_before_last_place;
 }
 

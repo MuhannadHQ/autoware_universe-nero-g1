@@ -59,8 +59,10 @@ class OpenLaneChange : public NormalLaneChange
 {
 public:
   using NormalLaneChange::across_;
+  using NormalLaneChange::angled_;
   using NormalLaneChange::body_over_line;
   using NormalLaneChange::ego_lateral;
+  using NormalLaneChange::distance_to_waiting_place;
   using NormalLaneChange::end_of_change_on;
   using NormalLaneChange::end_reason_;
   using NormalLaneChange::evades_to;
@@ -724,6 +726,30 @@ TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
     EXPECT_NEAR(
       normal_lane_change_->keeps_place(change), is_won ? line + half_width : stood, 0.1);
   }
+}
+
+TEST_F(TestNormalLaneChange, theWaitingPlaceDoesNotJumpWhenTheChangeMayEndAtAnAngle)
+{
+  // 19:40:34 on 22 December, Ahmed: "stop was unnescessary". In the simulator, build k38, the robot
+  // braked to 0.3 m/s for a waiting place 3.3 m ahead; then the last change before the turn was
+  // allowed to end at an angle, the place was 5.3 m ahead, and it had to start again.
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  auto & data = get_common_data_ptr()->transient_data;
+  auto & angled = normal_lane_change_->angled_;
+  EXPECT_DOUBLE_EQ(angled.later, 0.0);  // no turn follows here
+  const double usual = normal_lane_change_->distance_to_waiting_place();
+  angled.later = 2.1;  // as before a turn: known, the usual last place is not reached yet
+  const double before = normal_lane_change_->distance_to_waiting_place();
+  EXPECT_NEAR(before, usual + angled.later, 1e-9);
+  angled.is_on = true;  // reached: the last place itself moves on
+  data.dist_to_terminal_start += angled.later;
+  EXPECT_NEAR(normal_lane_change_->distance_to_waiting_place(), before, 1e-9);
 }
 
 TEST_F(TestNormalLaneChange, inALaneThatIsWonNoStopIsKept)

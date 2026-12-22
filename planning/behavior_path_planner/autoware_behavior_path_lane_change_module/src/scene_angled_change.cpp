@@ -80,6 +80,7 @@ double NormalLaneChange::later_start_if_angled(const bool is_approved)
   auto & data = common_data_ptr_->transient_data;
   const bool was_on = angled_.is_on;
   angled_.is_on = false;
+  angled_.later = 0.0;
   if (!p.enable || type_ != LaneChangeModuleType::NORMAL) return 0.0;
   if (!is_approved) {
     angled_.started.reset();
@@ -111,6 +112,7 @@ double NormalLaneChange::later_start_if_angled(const bool is_approved)
   constexpr double worth = 0.1;    // [m]
   constexpr double reached = 0.5;  // [m]
   if (later < worth) return 0.0;
+  angled_.later = later;
   const bool is_running = angled_.started.has_value();
   if (
     !is_running &&
