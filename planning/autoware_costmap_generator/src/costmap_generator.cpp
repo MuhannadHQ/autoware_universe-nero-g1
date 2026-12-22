@@ -238,6 +238,8 @@ void CostmapGenerator::onLaneletMapBin(
   lanelet_map_ = std::make_shared<lanelet::LaneletMap>();
   lanelet::utils::conversion::fromBinMsg(*msg, lanelet_map_);
 
+  // from this map only: the areas of an earlier map must not stay drivable
+  primitives_polygons_.clear();
   if (param_->use_wayarea) {
     loadRoadAreasFromLaneletMap(lanelet_map_, primitives_polygons_);
   }
