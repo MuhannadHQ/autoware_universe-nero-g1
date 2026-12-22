@@ -664,18 +664,12 @@ void PlannerManager::updateCurrentRouteLanelet(
   const auto & pose = data->self_odometry->pose.pose;
   const auto p = data->parameters;
 
-  // NERO_BPP_FIX_12576=1: port of upstream #12576: while NOT in autonomous mode with autoware control (manual driving /
-  // override), a current route lanelet that leaves ego out of route is snapped to the closest route lanelet within the
-  // whole route (or reset when none and no approved module runs), so the route lanelet is recovered when ego was driven
-  // by hand to another lane of the route. Unset = the car (the lambda returns at once).
-  static const bool fix_12576 = [] {
-    const char * v = std::getenv("NERO_BPP_FIX_12576");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
+  // Port of upstream #12576. The route lanelet follows the robot along its lane only, and a lane
+  // change moves it to another one. Whoever drives the robot by hand changes lanes without that:
+  // outside of autonomous mode it is taken from the whole route again when the robot has left it.
   const bool skip_global_route_snap =
-    !fix_12576 ||
-    (data->operation_mode && data->operation_mode->mode == OperationModeState::AUTONOMOUS &&
-     data->operation_mode->is_autoware_control_enabled);
+    data->operation_mode && data->operation_mode->mode == OperationModeState::AUTONOMOUS &&
+    data->operation_mode->is_autoware_control_enabled;
 
   const auto snap_to_global_route_if_ego_out = [&]() {
     if (skip_global_route_snap) {
