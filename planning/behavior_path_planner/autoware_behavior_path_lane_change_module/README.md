@@ -2,6 +2,45 @@
 
 The Lane Change module is activated when lane change is needed (Ego is not on preferred lane), and activation requirements are satisfied.
 
+## What is different from upstream
+
+Upstream decides a lane change by asking whether a candidate path is safe (RSS distances) in this cycle. On busy streets that
+starts late, turns back for cars that are no danger, and stands at the end of the lane. In this version the decision, the lean
+and the speed while waiting are small classes without ROS in `src/decision/`, each with its own tests. The `scene_*.cpp` files
+feed them from the planner's data, one job per file. Everything else (path generation, regulations, turn signal) is upstream's.
+
+A change goes through these steps:
+
+| Step                         | What happens                                                                                                                                                                                                 | Files                                                   |
+| :--------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------ |
+| It is due                    | From `start_zone` before the lane leaves the route the change waits: lamp on, and the robot leans toward the target lane.                                                                                    | `scene_request`, `decision/start_zone`                  |
+| It leans                     | One smooth ramp until the body is `lean.inside_line` from the line. It is held until the change is made. Only a car alongside takes it back, in time.                                                        | `scene_lean`, `decision/lean`, `decision/side_ramp`     |
+| It waits                     | The robot looks 10 s ahead and takes the speed that opens a gap soonest. It keeps rolling. At the last place it stops for a car that passes within 8 s, for at most 10 s.                                    | `scene_wait`, `decision/wait_plan`, `scene_stop_point`  |
+| May it go?                   | One question per moving car: how hard does somebody have to brake if the robot goes now? Go after `safe_time` without an objection.                                                                          | `scene_gap_decision`, `decision/gap_decision`           |
+| The target lane is hidden    | It goes all the same, at `hidden_lane.speed`: moving out uncovers the lane. A car that appears sends it back to its lean.                                                                                    | `decision/rear_view`, `scene_wait`                      |
+| It moves over                | The gentlest shape that fits. Moving vehicles are the gap decision's; people, bicycles, unknown and standing objects are checked with upstream's path check.                                                 | `scene_path_search`, `scene_path_check`                 |
+| A car beside, over the line  | Three moves: finish when every car has its room or can follow gently; stay at its place across the lanes when a car passes with the full `passing_car.side_room`; else a no.                                 | `decision/across`                                       |
+| After a no                   | One rule: back to its lean, never farther, when the way back is free and it helps; else it stays across the lanes until the answer is yes again.                                                             | `decision/change_phase`, `scene_phase`                  |
+| Before a turn                | The last change may end angled toward the turn, when nobody is near it. Never into a U-turn lane.                                                                                                            | `scene_angled_change`, `decision/angled_change`         |
+| It does not fit any more     | The robot drives past the last place and asks the mission planner for a new route (topic `/planning/nero/lane_change_giveup`).                                                                               | `scene_way_on`                                          |
+
+A change is in one of five states (`decision/change_phase`): lean, look, merge, commit (the body is over the line) and give back.
+Another answer counts when it has lasted 0.6 s; a car to wait for and a danger count at once. Every sideways move is one ramp
+that goes on from cycle to cycle (`scene_side_plan`), every stop is one place that stays where it was put (`decision/stop_place`).
+
+What is known about the other cars comes from one filter (`decision/car_filter`): speed, acceleration and side movement over the
+last second. `ChangeMemory` keeps the lean, the gap decision and the last plan while the planner manager replaces the instance.
+
+Every cycle of a waiting or running change is published as one line of JSON on `~/debug/lane_change/decision_trace`: the
+verdict, the car it is about, the lean, the waiting speed. A change that is taken back, missed or taken over by the operator says
+why (`because`, `missed`, `takeover`). `test/test_recorded_moments.cpp` holds moments of real drives where
+the right answer is known.
+
+The parameters of these steps, all under `lane_change.`, are described where they are set, in the `lane_change.param.yaml` of
+the launch package: `start_zone`, `lean`, `waiting`, `gap_decision`, `rear_view`, `hidden_lane`, `gentle_shape`, `passing_car`,
+`cancel.gentle_return`, `cancel.firm_return`, `angled_before_turn`, `missed_change`, `standing_car_margin`,
+`parked_car_margin`, `passed_object_margin`. A yaml without them gets the defaults of `structs/parameters.hpp`.
+
 ## Lane Change Requirements
 
 ### Prerequisites
@@ -994,6 +1033,8 @@ The following figure illustrates when the lane is blocked in multiple lane chang
 
 ### Aborting Lane Change
 
+> This section describes upstream. Here `decision/change_phase` decides what follows an unsafe answer, see [What is different from upstream](#what-is-different-from-upstream); the hysteresis count and the overhang tolerance are gone.
+
 Once the lane change path is approved, there are several situations where we may need to abort the maneuver. The abort process is triggered when any of the following conditions is met
 
 1. The ego vehicle is near a traffic light, crosswalk, or intersection, and it is possible to complete the lane change after the ego vehicle passes these areas.
@@ -1377,9 +1418,6 @@ The following parameters are configurable in `lane_change.param.yaml`.
 | `cancel.enable_on_lane_changing_phase` | [-]     | boolean | Enable abort lane change.                                                                                        | false         |
 | `cancel.delta_time`                    | [s]     | double  | The time taken to start steering to return to the center line.                                                   | 3.0           |
 | `cancel.duration`                      | [s]     | double  | The time taken to complete returning to the center line.                                                         | 3.0           |
-| `cancel.max_lateral_jerk`              | [m/sss] | double  | The maximum lateral jerk for abort path                                                                          | 1000.0        |
-| `cancel.overhang_tolerance`            | [m]     | double  | Lane change cancel is prohibited if the vehicle head exceeds the lane boundary more than this tolerance distance | 0.0           |
-| `cancel.unsafe_hysteresis_threshold`   | [-]     | int     | threshold that helps prevent frequent switching between safe and unsafe decisions                                | 10            |
 | `cancel.deceleration_sampling_num`     | [-]     | int     | Number of deceleration patterns to check safety to cancel lane change                                            | 5             |
 
 ### Debug
