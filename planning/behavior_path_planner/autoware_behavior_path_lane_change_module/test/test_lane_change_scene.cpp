@@ -62,14 +62,17 @@ public:
   using NormalLaneChange::end_reason_;
   using NormalLaneChange::evades_to;
   using NormalLaneChange::gap_lane_width_;
+  using NormalLaneChange::gentle_shapes;
   using NormalLaneChange::is_body_in_target_lane;
   using NormalLaneChange::keeps_place;
   using NormalLaneChange::lean_while_waiting;
   using NormalLaneChange::may_feel_out;
   using NormalLaneChange::memory_;
+  using NormalLaneChange::needed_view_;
   using NormalLaneChange::NormalLaneChange;
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
+  using NormalLaneChange::rear_view_;
   using NormalLaneChange::update_phase;
   using NormalLaneChange::way_back_closed_by_;
 };
@@ -467,6 +470,32 @@ TEST_F(TestNormalLaneChange, atWalkingPaceItFeelsItsWayIntoAHiddenLaneAtOnce)
     normal_lane_change_->observe_cars();
     EXPECT_EQ(normal_lane_change_->may_feel_out(), speed <= 1.5) << speed;
   }
+}
+
+TEST_F(TestNormalLaneChange, intoAHiddenLaneItGoesBriskly)
+{
+  // 19:29:51 on 22 December in the simulator, build k34: into a lane it saw 21 m far the robot took
+  // a gentle shape of 10 s. After 7 s it was 0.3 m over; then a car came, and the change was taken
+  // back.
+  using autoware::behavior_path_planner::lane_change::GentleShapes;
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 1.5;
+  planner_data_->self_odometry = odometry;
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->observe_cars();
+  ASSERT_TRUE(normal_lane_change_->rear_view_.has_value());
+  constexpr double shift = 3.5;
+  normal_lane_change_->needed_view_ = 36.0;
+  normal_lane_change_->rear_view_->length = 60.0;
+  EXPECT_NE(normal_lane_change_->gentle_shapes(shift, 1.5), GentleShapes::none);
+  normal_lane_change_->rear_view_->length = 21.0;
+  EXPECT_EQ(normal_lane_change_->gentle_shapes(shift, 1.5), GentleShapes::none);
 }
 
 TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)

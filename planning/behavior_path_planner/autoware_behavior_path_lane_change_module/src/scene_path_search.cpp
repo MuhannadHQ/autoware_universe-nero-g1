@@ -91,9 +91,9 @@ lane_change::GentleShapes NormalLaneChange::gentle_shapes(
     return car.in_target_lane && car.x < 0.0 &&
            gap < std::max(gentle.min_gap_behind, gentle.min_time_behind * car.speed);
   };
-  if (ranges::any_of(memory_->gap_decision.filter().cars(), is_close_behind)) {
-    return GentleShapes::none;
-  }
+  const auto & cars = memory_->gap_decision.filter().cars();
+  // where the lane is hidden nobody knows who is close, and moving over is what uncovers it
+  if (is_view_short() || ranges::any_of(cars, is_close_behind)) return GentleShapes::none;
   // and not where the road ends soon
   const double room = common_data_ptr_->transient_data.dist_to_terminal_start;
   if (!is_followed_by_change()) {
