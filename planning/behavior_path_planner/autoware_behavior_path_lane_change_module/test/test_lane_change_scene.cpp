@@ -313,6 +313,29 @@ TEST_F(TestNormalLaneChange, testGetPathWhenValid)
   ASSERT_TRUE(lc_status.is_valid_path);
 }
 
+TEST_F(TestNormalLaneChange, aChangePlannedFromAStandIsNotHeldAtItsFirstSpeed)
+{
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 0.0;
+  planner_data_->self_odometry = odometry;
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->updateLaneChangeStatus();
+  const auto & status = normal_lane_change_->getLaneChangeStatus();
+  ASSERT_TRUE(status.is_valid_path);
+  const auto & change = status.lane_change_path;
+  const double drawn_for = change.info.velocity.lane_changing +
+                           change.info.longitudinal_acceleration.lane_changing *
+                             change.info.duration.lane_changing;
+  const double shortest = 4.7;  // [s] of a change by one lane, at 1 m/s2 and 1 m/s3 sideways
+  ASSERT_GT(change.info.duration.lane_changing, 1.5 * shortest);  // long, for a low first speed
+  EXPECT_GT(change.info.speed_limit, 1.3 * drawn_for);
+}
+
 TEST_F(TestNormalLaneChange, theWayBackFromAcrossTheLanesNeverGoesOnTowardTheTargetLane)
 {
   // 14:38:50 in the simulator: the robot held 1.75 m across for a car that passed. The way back

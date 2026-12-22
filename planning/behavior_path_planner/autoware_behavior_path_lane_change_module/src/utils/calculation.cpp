@@ -750,6 +750,16 @@ double calc_length_for_slow_shape(
   return std::max(0.0, slow - usual) * velocity;
 }
 
+double calc_speed_limit_on_change(
+  const LaneChangeParameters & p, const double shift_length, const double length,
+  const double drawn_for_speed)
+{
+  const auto max_lateral_acc = p.trajectory.lat_acc_map.find(drawn_for_speed).second;
+  const double shortest = autoware::motion_utils::calc_shift_time_from_jerk(
+    std::abs(shift_length), p.trajectory.lateral_jerk, max_lateral_acc);
+  return shortest > eps ? std::max(drawn_for_speed, length / shortest) : drawn_for_speed;
+}
+
 double calc_length_for_heading(const double shift_length, const double max_heading_deg)
 {
   constexpr double peak_to_mean = 1.75;  // the sideways speed of the shifted path, measured

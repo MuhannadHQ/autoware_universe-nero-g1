@@ -113,7 +113,7 @@ struct Info
   ShiftLine shift_line;
 
   double lateral_acceleration{0.0};
-  double terminal_lane_changing_velocity{0.0};
+  double speed_limit{0.0};  ///< [m/s] on the sideways part: faster it would not be comfortable
 
   Info() = default;
   Info(
@@ -128,7 +128,7 @@ struct Info
     lane_changing_start = _lc_start_pose;
     lane_changing_end = _lc_end_pose;
     lateral_acceleration = _lc_metrics.lat_accel;
-    terminal_lane_changing_velocity = _lc_metrics.velocity;
+    speed_limit = _lc_metrics.velocity;
     shift_line = _shift_line;
   }
 

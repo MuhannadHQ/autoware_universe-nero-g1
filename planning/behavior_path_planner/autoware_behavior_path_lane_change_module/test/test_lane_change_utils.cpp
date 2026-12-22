@@ -147,6 +147,22 @@ TEST(BehaviorPathPlanningLaneChangeUtilsTest, theSlowShapeCostsLittleRoadAtWalki
   EXPECT_GT(longer(5.5), p.gentle_shape.max_share_before_next * 32.0);
 }
 
+TEST(BehaviorPathPlanningLaneChangeUtilsTest, aLongChangeFromAStandIsDrivenAsFastAsTheRoad)
+{
+  // 17:17 in the simulator, build k30: planned from a stand over 57 m and 18 s. The robot stayed at
+  // 4.2 m/s on a free road until the change was done, the speed the path was drawn for.
+  autoware::behavior_path_planner::lane_change::Parameters p;
+  p.trajectory.lateral_jerk = 1.0;
+  p.trajectory.lat_acc_map.add(0.0, 0.5, 1.0);
+  p.trajectory.lat_acc_map.add(10.0, 0.5, 1.0);
+  using autoware::behavior_path_planner::utils::lane_change::calculation::calc_speed_limit_on_change;
+  EXPECT_GT(calc_speed_limit_on_change(p, 3.16, 57.0, 4.2), 5.56);
+  EXPECT_GT(calc_speed_limit_on_change(p, -3.16, 57.0, 4.2), 5.56);
+  // the shortest one is as firm as it may get: no faster than it was drawn for
+  EXPECT_DOUBLE_EQ(calc_speed_limit_on_change(p, 3.16, 9.0, 2.0), 2.0);
+  EXPECT_DOUBLE_EQ(calc_speed_limit_on_change(p, 0.0, 9.0, 2.0), 2.0);
+}
+
 TEST(BehaviorPathPlanningLaneChangeUtilsTest, aStopOfTheModuleBeforeIsNotBuiltIntoTheChange)
 {
   // 22 December, 18:18 in the simulator: static avoidance waited 0.3 m ahead, the change was

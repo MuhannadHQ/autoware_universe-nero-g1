@@ -428,30 +428,27 @@ std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
   predicted_path.reserve(static_cast<size_t>(std::ceil(duration / resolution)));
   const auto curr_acc = std::max(common_data_ptr->get_current_accel(), 0.0);
 
-  auto prev_vel = initial_velocity;
-  const auto calc_velocity = [&](const auto dt) {
-    auto vel = prev_vel + curr_acc * dt;
-    if (ego_arc_length < lc_start_arc_length) {
-      vel = std::clamp(vel, 0.0, lane_change_path.info.velocity.prepare);
-    } else {
-      vel = std::clamp(
-        vel, lc_param_ptr->trajectory.min_lane_changing_velocity,
-        lane_change_path.info.velocity.lane_changing);
-    }
-    return vel;
+  // on the sideways part it may get as fast as the road and the shape allow
+  const auto min_speed = lc_param_ptr->trajectory.min_lane_changing_velocity;
+  const auto & info = lane_change_path.info;
+  const auto top_speed = std::max(
+    {min_speed, info.velocity.lane_changing,
+     std::min(info.speed_limit, common_data_ptr->transient_data.current_path_velocity)});
+  const auto limited = [&](const double speed, const double arc_length) {
+    return arc_length < lc_start_arc_length ? std::clamp(speed, 0.0, info.velocity.prepare)
+                                            : std::clamp(speed, min_speed, top_speed);
   };
 
+  auto arc_length = ego_arc_length;
+  auto velocity = limited(initial_velocity, arc_length);
   for (double t = 0.0; t < duration; t += resolution) {
-    const auto velocity = calc_velocity(t);
-    const auto length = velocity * t + 0.5 * curr_acc * t * t;
-    const auto offset = std::min(ego_arc_length + length, lc_end_arc_length);
-    const auto pose = autoware::motion_utils::calcInterpolatedPose(path.points, offset);
-
+    const auto pose = autoware::motion_utils::calcInterpolatedPose(
+      path.points, std::min(arc_length, lc_end_arc_length));
     predicted_path.emplace_back(t, pose, velocity);
-    if (offset + std::numeric_limits<double>::epsilon() > lc_end_arc_length) {
-      break;
-    }
-    prev_vel = velocity;
+    if (arc_length + std::numeric_limits<double>::epsilon() > lc_end_arc_length) break;
+    const auto next = limited(velocity + curr_acc * resolution, arc_length);
+    arc_length += 0.5 * (velocity + next) * resolution;
+    velocity = next;
   }
 
   return predicted_path;

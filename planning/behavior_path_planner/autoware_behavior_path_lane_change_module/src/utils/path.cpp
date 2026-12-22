@@ -508,6 +508,8 @@ LaneChangePath get_candidate_path(
     lc_start_pose, lc_end_pose, target_lane_reference_path, shift_length);
 
   LaneChangeInfo lane_change_info{prep_metric, lc_metric, lc_start_pose, lc_end_pose, shift_line};
+  lane_change_info.speed_limit = calculation::calc_speed_limit_on_change(
+    *common_data_ptr->lc_param_ptr, shift_length, lc_metric.length, lc_metric.velocity);
 
   if (
     lane_change_info.length.sum() + common_data_ptr->transient_data.next_dist_buffer.min >
@@ -525,7 +527,7 @@ LaneChangePath construct_candidate_path(
   const std::vector<std::vector<int64_t>> & sorted_lane_ids)
 {
   const auto & shift_line = lane_change_info.shift_line;
-  const auto terminal_lane_changing_velocity = lane_change_info.terminal_lane_changing_velocity;
+  const auto speed_limit = static_cast<float>(lane_change_info.speed_limit);
 
   auto shifted_path = get_shifted_path(target_lane_reference_path, lane_change_info);
 
@@ -552,8 +554,8 @@ LaneChangePath construct_candidate_path(
       const auto & current_ids = point.lane_ids;
       point.lane_ids =
         replace_with_sorted_ids(current_ids, sorted_lane_ids, prev_ids, prev_sorted_ids);
-      point.point.longitudinal_velocity_mps = std::min(
-        point.point.longitudinal_velocity_mps, static_cast<float>(terminal_lane_changing_velocity));
+      point.point.longitudinal_velocity_mps =
+        std::min(point.point.longitudinal_velocity_mps, speed_limit);
       continue;
     }
     const auto nearest_idx = autoware::motion_utils::findNearestIndex(
@@ -786,7 +788,7 @@ std::optional<LaneChangePath> get_candidate_path(
   sl.end_idx = shifted_path.shift_length.size() - 1;
 
   info.shift_line = sl;
-  info.terminal_lane_changing_velocity = lane_changing_candidate.longitudinal_velocities.back();
+  info.speed_limit = lane_changing_candidate.longitudinal_velocities.back();
   info.lateral_acceleration = lane_changing_candidate.lateral_accelerations.front();
 
   LaneChangePath candidate_path;

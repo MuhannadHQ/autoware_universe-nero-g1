@@ -183,6 +183,13 @@ std::vector<PhaseMetrics> calc_prepare_phase_metrics(
 /// `max_heading_deg`
 double calc_length_for_heading(const double shift_length, const double max_heading_deg);
 
+/// [m/s] How fast a change of `shift_length` over `length` may be driven: as if it was drawn for
+/// that speed, with the lateral acceleration and jerk of the firmest shape. A change that starts
+/// from a stand is long for its first speed, the robot need not stay that slow until it ends.
+double calc_speed_limit_on_change(
+  const LaneChangeParameters & p, const double shift_length, const double length,
+  const double drawn_for_speed);
+
 /// [m] more road that the slow gentle shape takes than the longest usual one
 double calc_length_for_slow_shape(
   const LaneChangeParameters & p, const double shift_length, const double velocity);
