@@ -264,15 +264,16 @@ bool NormalLaneChange::check_candidate_path_safety(
 bool NormalLaneChange::may_go_on_along(
   const LaneChangePath & change, const lane_change::TargetObjects & target_objects) const
 {
+  constexpr bool first_is_enough = true;
   CollisionCheckDebugMap checked;
-  if (check_drive_on(change, target_objects, checked).is_safe) return true;
+  if (check_drive_on(change, target_objects, checked, first_is_enough).is_safe) return true;
   decision_trace_.event("candidate", "it could start on it, but not go on");
   return false;
 }
 
 PathSafetyStatus NormalLaneChange::check_drive_on(
   const LaneChangePath & path, const lane_change::TargetObjects & target_objects,
-  CollisionCheckDebugMap & debug_data) const
+  CollisionCheckDebugMap & debug_data, const bool first_is_enough) const
 {
   const auto decel_sampling_num =
     static_cast<size_t>(lane_change_parameters_->cancel.deceleration_sampling_num);
@@ -290,7 +291,7 @@ PathSafetyStatus NormalLaneChange::check_drive_on(
   }
   return isLaneChangePathSafe(
     path, ego_predicted_paths, target_objects, lane_change_parameters_->safety.rss_params_for_abort,
-    prepare_time, debug_data, true);
+    prepare_time, debug_data, true, first_is_enough);
 }
 
 /// Whoever it is, a bicycle too: to wait for it across the lanes gives it nothing, the robot is in its
@@ -334,7 +335,7 @@ PathSafetyStatus NormalLaneChange::isApprovedPathSafe() const
     return status;
   }
 
-  auto safety_status = check_drive_on(path, target_objects, debug_data);
+  auto safety_status = check_drive_on(path, target_objects, debug_data, false);
   const double front = common_data_ptr_->bpp_param_ptr->vehicle_info.max_longitudinal_offset_m;
   safety_status.goes_on_over_line = !safety_status.is_safe;
   for (const auto & [uuid, checked] : debug_data) {
@@ -375,7 +376,8 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   const LaneChangePath & lane_change_path,
   const std::vector<std::vector<PoseWithVelocityStamped>> & ego_predicted_paths,
   const lane_change::TargetObjects & collision_check_objects, const RSSparams & rss_params,
-  const double prepare_time, CollisionCheckDebugMap & debug_data, const bool is_approved) const
+  const double prepare_time, CollisionCheckDebugMap & debug_data, const bool is_approved,
+  const bool first_is_enough) const
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   constexpr auto is_safe = true;
@@ -403,13 +405,13 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     is_behind_moving =
       is_behind_moving || utils::lane_change::is_moving_object(common_data_ptr_, object);
   }
-  if (is_behind_colliding && !is_approved) return {!is_safe, is_behind_moving};
+  if (is_behind_colliding && first_is_enough) return {!is_safe, is_behind_moving};
 
   // A running change asks about everybody: over the line it goes on for some of them.
   const auto is_ahead_colliding = ranges::all_of(ego_predicted_paths, [&](const auto & ego_path) {
     bool is_any = false;
     for (const auto & object : collision_check_objects.leading) {
-      if (is_any && !is_approved) break;
+      if (is_any && first_is_enough) break;
       is_any = collides(object, ego_path) || is_any;
     }
     return is_any;

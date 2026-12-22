@@ -450,7 +450,7 @@ protected:
   /// The robot drives on along the path of a change from where it is: does it stay clear?
   PathSafetyStatus check_drive_on(
     const LaneChangePath & path, const lane_change::TargetObjects & target_objects,
-    CollisionCheckDebugMap & debug_data) const;
+    CollisionCheckDebugMap & debug_data, bool first_is_enough) const;
 
   std::optional<PathWithLaneId> compute_terminal_lane_change_path() const;
 
@@ -461,7 +461,8 @@ protected:
     const std::vector<std::vector<PoseWithVelocityStamped>> & ego_predicted_paths,
     const lane_change::TargetObjects & collision_check_objects,
     const utils::path_safety_checker::RSSparams & rss_params, double prepare_time,
-    CollisionCheckDebugMap & debug_data, bool is_approved = false) const;
+    CollisionCheckDebugMap & debug_data, bool is_approved = false,
+    bool first_is_enough = true) const;
 
   bool is_colliding(
     const LaneChangePath & lane_change_path, const ExtendedPredictedObject & obj,
