@@ -319,6 +319,9 @@ void NormalLaneChange::choose_changing_speed(const bool is_approved)
   slow_parameters_ = std::make_shared<LaneChangeParameters>(*usual_parameters_);
   slow_parameters_->trajectory.min_lane_changing_velocity = slow_speed;
   use(slow_parameters_);
+  decision_trace_.event(
+    "path", "slower: it does not fit at the usual speed", "",
+    calculation::calc_window_of_changes(common_data_ptr_, lanes), needed);
 }
 
 void NormalLaneChange::start_later(const bool is_approved)
