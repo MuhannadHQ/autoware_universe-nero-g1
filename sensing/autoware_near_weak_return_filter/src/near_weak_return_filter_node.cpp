@@ -164,6 +164,10 @@ public:
           gate_in_.y = m->pose.pose.position.y;
           gate_in_.speed = m->twist.twist.linear.x;
         });
+      // The lidar container loads this node with intra-process comms, which rclcpp allows for volatile topics only: a
+      // transient_local subscription there throws in the constructor (car start 2026-12-22 11:20, right Airy without a cloud).
+      rclcpp::SubscriptionOptions route_options;
+      route_options.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
       gate_route_sub_ = create_subscription<autoware_planning_msgs::msg::LaneletRoute>(
         route_topic, rclcpp::QoS{1}.transient_local(),
         [this](autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr m) {
@@ -171,7 +175,7 @@ public:
           gate_in_.has_route = true;
           gate_in_.goal_x = m->goal_pose.position.x;
           gate_in_.goal_y = m->goal_pose.position.y;
-        });
+        }, route_options);
     }
 
     pub_ = create_publisher<PointCloud2>("output", rclcpp::SensorDataQoS().keep_last(5));
