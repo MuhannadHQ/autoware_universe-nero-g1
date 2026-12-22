@@ -131,8 +131,7 @@ std::optional<lane_change::trace::Reason> NormalLaneChange::answer_for_running(
     no.emplace(
       decision::to_string(verdict.reason), verdict.car.substr(0, 8), verdict.brake, verdict.limit);
   }
-  // a car that stands ahead may never leave: over the line the change goes on and stops behind it
-  if (!path_check.is_safe && !(is_over_line && path_check.is_only_car_ahead)) {
+  if (!path_check.is_safe && !(is_over_line && path_check.goes_on_over_line)) {
     now.is_pressed = now.is_pressed || path_check.is_trailing_object;
     if (!no) no.emplace(path_check.rule, path_check.object.substr(0, 8));
   }

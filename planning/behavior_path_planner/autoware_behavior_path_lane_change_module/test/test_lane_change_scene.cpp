@@ -315,7 +315,8 @@ TEST_F(TestNormalLaneChange, testGetPathWhenValid)
 
 TEST_F(TestNormalLaneChange, aChangePlannedFromAStandIsNotHeldAtItsFirstSpeed)
 {
-  auto parameters = std::make_shared<LaneChangeParameters>(*lc_param_ptr_);
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
   parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
   parameters->trajectory.min_lane_changing_velocity = 2.0;
   lc_param_ptr_ = parameters;

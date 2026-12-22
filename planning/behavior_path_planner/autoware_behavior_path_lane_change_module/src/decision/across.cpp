@@ -106,18 +106,23 @@ Stay find_stay(
   return evades.room > keeps.room ? evades : keeps;
 }
 
-/// [m/s2] of a car behind that cannot pass
+/// [m/s2] of somebody `gap` [m] behind who comes closer at `closing` [m/s]
 double brake_to_follow(
-  const FilteredCar & car, const EgoAcross & ego, const double reaction_time, const double kept)
+  const double gap, const double closing, const double reaction_time, const double kept)
 {
-  const double closing = car.speed - ego.speed;
-  const double gap = -ego.rear - (car.x + car.length / 2.0);
   if (gap <= 0.0) return none;
   if (closing <= 0.0) return 0.0;
   const double room = gap - kept - closing * reaction_time;
   return room > 0.0 ? closing * closing / (2.0 * room) : none;
 }
 }  // namespace
+
+bool can_follow_gently(
+  const double gap, const double speed, const double ego_speed, const AcrossParameters & p)
+{
+  return brake_to_follow(gap, speed - ego_speed, p.follower_reaction_time, p.follower_gap) <=
+         p.gentle_brake;
+}
 
 std::optional<double> speed_to_finish_before(
   const double to_next_change, const double way_to_finish, const double speed)
@@ -171,8 +176,11 @@ AcrossAnswer judge_across(
   const double room_now = car.lateral - car.width / 2.0 - ego.lateral - ego.half_width;
   // The change is made but for a few centimetres: who drives behind the robot follows it.
   if (ego.is_in_target_lane && is_behind && room_now < 0.0) return {};
+  const double gap_behind = -ego.rear - (car.x + car.length / 2.0);
+  const double closing = car.speed - ego.speed;
   const double brake =
-    comes_toward ? none : brake_to_follow(car, ego, p.follower_reaction_time, p.follower_gap);
+    comes_toward ? none
+                 : brake_to_follow(gap_behind, closing, p.follower_reaction_time, p.follower_gap);
   if (brake <= (is_waited_for ? p.gentle_brake / 2.0 : p.gentle_brake)) return {};
 
   auto pass = find_pass(car, ego, p);
@@ -205,7 +213,7 @@ AcrossAnswer judge_across(
     return answer;
   }
   const double to_avoid_touch =
-    comes_toward ? none : brake_to_follow(car, ego, p.follower_reaction_time, 0.0);
+    comes_toward ? none : brake_to_follow(gap_behind, closing, p.follower_reaction_time, 0.0);
   answer.answer = Answer::no;
   answer.is_danger = to_avoid_touch > p.hard_brake;
   answer.why = comes_toward ? AcrossWhy::comes_toward

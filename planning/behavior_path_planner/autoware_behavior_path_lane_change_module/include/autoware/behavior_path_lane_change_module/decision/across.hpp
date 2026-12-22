@@ -106,6 +106,11 @@ struct AcrossAnswer
 [[nodiscard]] AcrossAnswer judge_across(
   const FilteredCar & car, const EgoAcross & ego, bool is_waited_for, const AcrossParameters & p);
 
+/// Somebody `gap` [m] behind the robot can stay there with no harder a brake than at the start of a
+/// change.
+[[nodiscard]] bool can_follow_gently(
+  double gap, double speed, double ego_speed, const AcrossParameters & p);
+
 class Across
 {
 public:

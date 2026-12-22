@@ -304,6 +304,8 @@ protected:
     const PredictedObject & object) const;
   /// A car standing beyond the target lane, with room for the change beside it.
   [[nodiscard]] bool stands_beside_change(const PredictedObject & object) const;
+  /// behind the robot whose whole body is in the target lane, and able to follow it gently
+  [[nodiscard]] bool is_follower_in_won_lane(const unique_identifier_msgs::msg::UUID & id) const;
   /// something standing, or no car, where a return over the line would go
   [[nodiscard]] std::optional<std::string> obstacle_on_way_back() const;
   void note_missed() const;                  ///< once per place, with what held it on the way there

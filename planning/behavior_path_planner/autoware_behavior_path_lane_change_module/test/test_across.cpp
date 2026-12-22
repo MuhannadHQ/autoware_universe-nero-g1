@@ -469,6 +469,17 @@ TEST(Across, aFarCarCountsOnceTheTrackerKnowsIt)
   EXPECT_EQ(ask({{"a", car}}, crossing(1.3)).answer, Answer::no);
 }
 
+TEST(Across, somebodyFarBehindInTheWonLaneFollows)
+{
+  // 16:14 on 22 December in the simulator: the robot stayed across for 14 s, its whole body in the
+  // new lane, for a bicycle 37 m behind at 23 km/h
+  using decision::can_follow_gently;
+  EXPECT_TRUE(can_follow_gently(36.9, 6.4, 3.5, parameters));
+  EXPECT_TRUE(can_follow_gently(15.2, 3.9, 1.8, parameters));
+  EXPECT_FALSE(can_follow_gently(4.0, 6.4, 3.5, parameters));  // it may come beside
+  EXPECT_FALSE(can_follow_gently(-0.5, 2.0, 3.5, parameters));  // it is beside
+}
+
 TEST(Across, inItsNewLaneACarBehindIsAnOrdinaryFollower)
 {
   // 13:40 in the simulator: 3.05 of 3.19 m across, and a car came up behind. It was a no, the

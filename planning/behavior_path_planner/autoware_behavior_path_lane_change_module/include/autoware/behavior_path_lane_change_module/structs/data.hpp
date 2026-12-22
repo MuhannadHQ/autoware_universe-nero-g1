@@ -193,7 +193,9 @@ struct PathSafetyStatus
 {
   bool is_safe{true};
   bool is_trailing_object{false};
-  bool is_only_car_ahead{false};  ///< unsafe, and only cars that stand ahead are in the way
+  /// Unsafe, but over the line the change goes on all the same: it stops behind a car that stands
+  /// ahead, and in the lane it has won somebody far behind is a follower.
+  bool goes_on_over_line{false};
   std::string rule{};             ///< unsafe: which check ...
   std::string object{};           ///< ... about whom
 

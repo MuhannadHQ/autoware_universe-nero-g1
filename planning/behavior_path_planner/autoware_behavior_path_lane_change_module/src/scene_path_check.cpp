@@ -261,6 +261,23 @@ bool NormalLaneChange::check_candidate_path_safety(
   return is_safe_with(safety.rss_params) || (is_stuck && is_safe_with(safety.rss_params_for_stuck));
 }
 
+/// Whoever it is, a bicycle too: to wait for it across the lanes gives it nothing, the robot is in its
+/// lane already.
+bool NormalLaneChange::is_follower_in_won_lane(const unique_identifier_msgs::msg::UUID & id) const
+{
+  if (!is_body_in_target_lane()) return false;
+  const auto & objects = planner_data_->dynamic_object->objects;
+  const auto object = std::find_if(
+    objects.begin(), objects.end(), [&](const auto & o) { return o.object_id.uuid == id.uuid; });
+  const auto place = object != objects.end() ? place_across(*object) : std::nullopt;
+  if (!place) return false;
+  const double gap =
+    -common_data_ptr_->bpp_param_ptr->vehicle_info.rear_overhang_m - (place->x + place->half_length);
+  return gap > 0.0 && lane_change::decision::can_follow_gently(
+                        gap, place->speed, common_data_ptr_->get_ego_speed(),
+                        lane_change_parameters_->across);
+}
+
 PathSafetyStatus NormalLaneChange::isApprovedPathSafe() const
 {
   const auto & path = status_.lane_change_path;
@@ -303,17 +320,18 @@ PathSafetyStatus NormalLaneChange::isApprovedPathSafe() const
     path, ego_predicted_paths, target_objects, lane_change_parameters_->safety.rss_params_for_abort,
     prepare_time, debug_data, true);
   const double front = common_data_ptr_->bpp_param_ptr->vehicle_info.max_longitudinal_offset_m;
-  safety_status.is_only_car_ahead = !safety_status.is_safe;
+  safety_status.goes_on_over_line = !safety_status.is_safe;
   for (const auto & [uuid, checked] : debug_data) {
     if (safety_status.is_safe || checked.is_safe) continue;
     unique_identifier_msgs::msg::UUID id;
     std::copy(uuid.begin(), uuid.end(), id.uuid.begin());
     safety_status.object = autoware_utils::to_hex_string(id);
     safety_status.rule = "the path check: " + checked.unsafe_reason;
-    // a car the gap decision does not judge: it stands, or nearly
+    // a car the gap decision does not judge: it stands, or nearly, and may never leave
     const auto * car = memory_->gap_decision.filter().find(safety_status.object);
     const bool is_car_ahead = car != nullptr && car->x - car->length / 2.0 > front;
-    safety_status.is_only_car_ahead = safety_status.is_only_car_ahead && is_car_ahead;
+    safety_status.goes_on_over_line =
+      safety_status.goes_on_over_line && (is_car_ahead || is_follower_in_won_lane(id));
   }
   note_checked_objects(debug_data);
   {
@@ -367,14 +385,18 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
     is_behind_moving =
       is_behind_moving || utils::lane_change::is_moving_object(common_data_ptr_, object);
   }
-  if (is_behind_colliding) return {!is_safe, is_behind_moving};
+  if (is_behind_colliding && !is_approved) return {!is_safe, is_behind_moving};
 
+  // A running change asks about everybody: over the line it goes on for some of them.
   const auto is_ahead_colliding = ranges::all_of(ego_predicted_paths, [&](const auto & ego_path) {
-    return ranges::any_of(collision_check_objects.leading, [&](const auto & object) {
-      return collides(object, ego_path);
-    });
+    bool is_any = false;
+    for (const auto & object : collision_check_objects.leading) {
+      if (is_any && !is_approved) break;
+      is_any = collides(object, ego_path) || is_any;
+    }
+    return is_any;
   });
-  return {!is_ahead_colliding, !is_moving_object_behind_ego};
+  return {!is_behind_colliding && !is_ahead_colliding, is_behind_moving};
 }
 
 bool NormalLaneChange::is_colliding(
