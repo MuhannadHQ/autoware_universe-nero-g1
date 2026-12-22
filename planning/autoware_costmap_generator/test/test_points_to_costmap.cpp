@@ -221,4 +221,21 @@ TEST_F(PointsToCostmapTest, TestMakeCostmapFromPoints_invalidPoints_outOfGrid)
 
   EXPECT_EQ(nonempty_grid_cell_num, 0);
 }
+
+// a cell whose only points are too high is free, whatever it was in the last cycle
+TEST_F(PointsToCostmapTest, TestMakeCostmapFromPoints_noMemoryOfTheLastCycle)
+{
+  pointcloud in_sensor_points;
+  in_sensor_points.push_back(pcl::PointXYZ(0.7, 1.0, 3.0));  // above maximum_height_thres
+  in_sensor_points.push_back(pcl::PointXYZ(4.7, 1.0, 1.0));
+
+  grid_map::GridMap gridmap = construct_gridmap();
+  gridmap["points"].setConstant(1.0);  // everything was occupied
+
+  PointsToCostmap point2costmap;
+  const auto costmap =
+    point2costmap.makeCostmapFromPoints(2.5, 0.0, 0.0, 1.0, gridmap, "points", in_sensor_points);
+  EXPECT_EQ((costmap.array() == 1.0F).count(), 1);
+  EXPECT_EQ((costmap.array() == 0.0F).count(), costmap.size() - 1);
+}
 }  // namespace autoware::costmap_generator

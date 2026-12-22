@@ -17,6 +17,8 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
 #include <tf2/utils.h>
 
 #include <memory>
@@ -248,6 +250,41 @@ TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_PolygonType)
   for (int i = index_x_min; i < index_x_max; i++) {
     for (int j = index_y_min; j < index_y_max; j++) {
       EXPECT_DOUBLE_EQ(objects_costmap(i, j), object.classification.at(0).probability);
+    }
+  }
+}
+
+// the cost around the objects is the mean over the kernel, at the grid's edge over its part inside
+TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_ExpansionKernel)
+{
+  auto objs = std::make_shared<PredictedObjects>();
+  geometry_msgs::msg::Vector3 dimension;
+  dimension.x = 5;
+  dimension.y = 3;
+  dimension.z = 2;
+  for (const double x : {1.0, -8.0}) {  // in the middle and at the edge of the grid
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = x;
+    pose.position.y = 2;
+    pose.orientation.w = 1;
+    objs->objects.push_back(get_object(pose, dimension));
+  }
+
+  const grid_map::GridMap gridmap = construct_gridmap();
+  ObjectsToCostmap objects_to_costmap;
+  const auto plain = objects_to_costmap.makeCostmapFromObjects(gridmap, 0.0, 1, objs);
+  const auto expanded = objects_to_costmap.makeCostmapFromObjects(gridmap, 0.0, 5, objs);
+  for (int i = 0; i < plain.rows(); ++i) {
+    for (int j = 0; j < plain.cols(); ++j) {
+      double sum = 0.0;
+      int n = 0;
+      for (int k = std::max(0, i - 2); k <= std::min<int>(plain.rows() - 1, i + 2); ++k) {
+        for (int l = std::max(0, j - 2); l <= std::min<int>(plain.cols() - 1, j + 2); ++l) {
+          sum += plain(k, l);
+          ++n;
+        }
+      }
+      EXPECT_NEAR(expanded(i, j), std::max<double>(plain(i, j), sum / n), 1e-6);
     }
   }
 }

@@ -50,7 +50,6 @@
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <string>
-#include <vector>
 
 namespace autoware::costmap_generator
 
@@ -93,28 +92,6 @@ private:
   /// \param[in] point: one of subscribed pointcloud
   /// \param[out] index in gridmap
   grid_map::Index fetchGridIndexFromPoint(const pcl::PointXYZ & point);
-
-  /// \brief Assign pointcloud to appropriate cell in gridmap
-  /// \param[in] in_sensor_points: subscribed pointcloud
-  /// \param[out] grid-x-length x grid-y-length size grid stuffed with point's height in
-  /// corresponding grid cell
-  std::vector<std::vector<std::vector<double>>> assignPoints2GridCell(
-    const pcl::PointCloud<pcl::PointXYZ> & in_sensor_points);
-
-  /// \brief calculate costmap from subscribed pointcloud
-  /// \param[in] maximum_height_thres: Maximum height threshold for pointcloud data
-  /// \param[in] minimum_height_thres: Minimum height threshold for pointcloud data
-  /// \param[in] grid_min_value: Minimum cost for costmap
-  /// \param[in] grid_max_value: Maximum cost fot costmap
-  /// \param[in] gridmap: costmap based on gridmap
-  /// \param[in] gridmap_layer_name: gridmap layer name for gridmap
-  /// \param[in] grid_vec: grid-x-length x grid-y-length size grid stuffed with point's height in
-  /// corresponding grid cell \param[out] calculated costmap in grid_map::Matrix format
-  grid_map::Matrix calculateCostmap(
-    const double maximum_height_thres, const double minimum_lidar_height_thres,
-    const double grid_min_value, const double grid_max_value, const grid_map::GridMap & gridmap,
-    const std::string & gridmap_layer_name,
-    const std::vector<std::vector<std::vector<double>>> grid_vec);
 };
 }  // namespace autoware::costmap_generator
 

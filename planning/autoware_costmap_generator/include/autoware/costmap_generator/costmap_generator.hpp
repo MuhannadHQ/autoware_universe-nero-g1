@@ -45,6 +45,7 @@
 #ifndef AUTOWARE__COSTMAP_GENERATOR__COSTMAP_GENERATOR_HPP_
 #define AUTOWARE__COSTMAP_GENERATOR__COSTMAP_GENERATOR_HPP_
 
+#include "autoware/costmap_generator/utils/object_map_utils.hpp"
 #include "autoware/costmap_generator/utils/objects_to_costmap.hpp"
 #include "autoware/costmap_generator/utils/points_to_costmap.hpp"
 #include "costmap_generator_node_parameters.hpp"
@@ -115,7 +116,7 @@ private:
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;
 
-  std::vector<geometry_msgs::msg::Polygon> primitives_polygons_;
+  std::vector<object_map::BoundedArea> primitives_areas_;
 
   PointsToCostmap points2costmap_{};
   ObjectsToCostmap objects2costmap_;

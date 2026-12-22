@@ -81,7 +81,7 @@ public:
     for (int i = 0; i < n; ++i) {
       costmap_generator_->onLaneletMapBin(map);
     }
-    return costmap_generator_->primitives_polygons_.size();
+    return costmap_generator_->primitives_areas_.size();
   }
 
   size_t test_load_road_areas()
