@@ -115,11 +115,12 @@ void ChangePhase::from_give_back(const PhaseInput & now)
 
 void ChangePhase::after_no(const PhaseInput & now)
 {
+  // inside its own lane it waits again at once, from where it is
+  const bool is_inside = now.over_line < 0.0;
   const bool is_free = now.is_own_lane_free && !now.is_bound_to_turn && !now.is_lane_won;
-  if (is_free && (now.may_try_again || now.is_pressed)) {
+  if (is_inside || (is_free && (now.may_try_again || now.is_pressed))) {
     state_ = State::give_back;
     is_staying_ = false;
-    // inside its own lane it waits again at once, from where it is
     from_give_back(now);
     return;
   }

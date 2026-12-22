@@ -90,7 +90,8 @@ private:
   void from_give_back(const PhaseInput & now);
   /// Until another answer counts what was begun goes on. Over the line it never goes on out for a no.
   void follow_answer(const PhaseInput & now);
-  /// Go back when the way is free and it helps, else stay across.
+  /// Before the line it waits again. Over the line it goes back when the way is free and it helps,
+  /// else it stays across.
   void after_no(const PhaseInput & now);
   /// The answer of this cycle has lasted long enough.
   [[nodiscard]] bool counts(const PhaseInput & now) const;

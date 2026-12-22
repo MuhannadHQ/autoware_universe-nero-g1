@@ -228,46 +228,61 @@ TEST(ChangePhase, afterANoItGoesBackWhenSomebodyPressesFromBehind)
   }
 }
 
+TEST(ChangePhase, beforeTheLineANoMeansToWaitAgainWhateverElseIsTrue)
+{
+  // 19:40 on 22 December in the simulator, build k34: the change was bound to end angled into the
+  // turn. 0.24 m before the line it "stayed across the lanes", stopped where its lane ends and
+  // stood there for good, beside a truck. A waiting change waits ten seconds there, then takes a
+  // new route.
+  for (const auto state : {State::look, State::merge}) {
+    for (int reason = 0; reason < 4; ++reason) {
+      auto change = running(state);
+      change.now.is_bound_to_turn = reason == 0;
+      change.now.may_try_again = reason != 1;
+      change.now.is_own_lane_free = reason != 2;
+      change.now.is_lane_won = reason == 3;
+      change.now.is_danger = true;
+      EXPECT_EQ(change.step(Answer::no), State::lean) << reason;
+      EXPECT_FALSE(change.phase.is_staying()) << reason;
+      EXPECT_FALSE(change.phase.is_running()) << reason;
+    }
+  }
+}
+
 TEST(ChangePhase, afterANoItStaysWhenGoingBackDoesNotHelp)
 {
-  for (const auto state : {State::look, State::merge, State::commit}) {
-    auto change = running(state);
-    change.now.may_try_again = false;
-    change.now.is_pressed = false;
-    change.almost_a_no();
-    for (int i = 0; i < 50; ++i) {
-      EXPECT_EQ(change.step(), state);
-      EXPECT_TRUE(change.phase.is_staying());
-    }
+  auto change = running(State::commit);
+  change.now.may_try_again = false;
+  change.now.is_pressed = false;
+  change.almost_a_no();
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_EQ(change.step(), State::commit);
+    EXPECT_TRUE(change.phase.is_staying());
   }
 }
 
 TEST(ChangePhase, afterANoItStaysWhenItsOwnLaneIsNotFree)
 {
-  for (const auto state : {State::look, State::merge, State::commit}) {
-    auto change = running(state);
-    change.now.is_own_lane_free = false;
-    change.now.is_pressed = true;
-    change.now.is_danger = true;
-    for (int i = 0; i < 50; ++i) {
-      EXPECT_EQ(change.step(Answer::no), state);
-      EXPECT_TRUE(change.phase.is_staying());
-    }
-    change.now.is_own_lane_free = true;  // the way back is free now, and the no still counts
-    EXPECT_EQ(change.step(), state == State::commit ? State::give_back : State::lean);
+  auto change = running(State::commit);
+  change.now.is_own_lane_free = false;
+  change.now.is_pressed = true;
+  change.now.is_danger = true;
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_EQ(change.step(Answer::no), State::commit);
+    EXPECT_TRUE(change.phase.is_staying());
   }
+  change.now.is_own_lane_free = true;  // the way back is free now, and the no still counts
+  EXPECT_EQ(change.step(), State::give_back);
 }
 
 TEST(ChangePhase, afterANoItStaysWhenItIsBoundToATurn)
 {
-  for (const auto state : {State::look, State::merge, State::commit}) {
-    auto change = running(state);
-    change.now.is_bound_to_turn = true;
-    change.now.is_pressed = true;
-    change.now.is_danger = true;
-    EXPECT_EQ(change.step(Answer::no), state);
-    EXPECT_TRUE(change.phase.is_staying());
-  }
+  auto change = running(State::commit);
+  change.now.is_bound_to_turn = true;
+  change.now.is_pressed = true;
+  change.now.is_danger = true;
+  EXPECT_EQ(change.step(Answer::no), State::commit);
+  EXPECT_TRUE(change.phase.is_staying());
 }
 
 TEST(ChangePhase, aLaneThatIsWonIsNotGivenBack)
@@ -301,22 +316,20 @@ TEST(ChangePhase, overTheLineItStaysUntilANoCounts)
 
 TEST(ChangePhase, itGoesOnWhenTheAnswerIsYesAgain)
 {
-  for (const auto state : {State::look, State::merge, State::commit}) {
-    auto change = running(state);
-    change.now.is_own_lane_free = false;
-    change.now.is_danger = true;
-    change.step(Answer::no);
-    ASSERT_TRUE(change.phase.is_staying());
-    change.now.is_danger = false;
-    change.almost_a_yes();
-    EXPECT_TRUE(change.phase.is_staying());
-    EXPECT_EQ(change.step(Answer::yes), state);
-    EXPECT_FALSE(change.phase.is_staying());
-    // and the next no has to last again
-    change.now.is_own_lane_free = true;
-    change.almost_a_no();
-    EXPECT_EQ(change.phase.state(), state);
-  }
+  auto change = running(State::commit);
+  change.now.is_own_lane_free = false;
+  change.now.is_danger = true;
+  change.step(Answer::no);
+  ASSERT_TRUE(change.phase.is_staying());
+  change.now.is_danger = false;
+  change.almost_a_yes();
+  EXPECT_TRUE(change.phase.is_staying());
+  EXPECT_EQ(change.step(Answer::yes), State::commit);
+  EXPECT_FALSE(change.phase.is_staying());
+  // and the next no has to last again
+  change.now.is_own_lane_free = true;
+  change.almost_a_no();
+  EXPECT_EQ(change.phase.state(), State::commit);
 }
 
 TEST(ChangePhase, itStaysForACarThatPassesAndThenFinishes)
@@ -567,6 +580,7 @@ TEST(ChangePhase, itIsCalmWhateverItIsTold)
     if (!is_back(before.state()) && is_back(phase.state())) {
       ++times_back;
       ASSERT_EQ(now.answer, Answer::no) << i;
+      if (now.over_line < 0.0) continue;
       ASSERT_TRUE(now.is_own_lane_free) << i;
       ASSERT_FALSE(now.is_bound_to_turn) << i;
       ASSERT_FALSE(now.is_lane_won) << i;
