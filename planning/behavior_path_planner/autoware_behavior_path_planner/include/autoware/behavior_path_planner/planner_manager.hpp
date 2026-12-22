@@ -165,10 +165,16 @@ public:
     const std::shared_ptr<PlannerData> & planner_data, const SlotOutput & previous_slot_output);
 
   /**
-   * @brief delete approved/candidate modules and just forward upstream output
+   * @brief delete approved/candidate modules, because what they were planned on is gone
    * @post candidate_module and approved_module get empty
    */
-  void propagateWithFailedApproved();
+  void endModules();
+
+  /**
+   * @brief whether a change of this slot has ended in its last run and has put the robot into
+   * another lane of the route. True once per change.
+   */
+  bool takeRouteLaneletReset() { return std::exchange(nero_root_reset_, false); }
 
   /**
    * @pre previous_slot_output.is_upstream_waiting_approved is true
@@ -365,8 +371,8 @@ private:
   std::vector<SceneModulePtr> candidate_module_ptrs_;
 
   ModuleUpdateInfo & debug_info_;
-  // NERO_BPP_ROOT_RESET_HOLD (ixfinish, QUEUE BSPASS-1130): set by runApprovedModules when a succeeded lane change reset the root
-  // lanelet in this propagateFull call (the slot's upstream reference path is still the old lane's)
+  // Set by runApprovedModules when a succeeded lane change reset the root lanelet in this cycle: the slot's upstream reference path
+  // is still the old lane's (NERO_BPP_ROOT_RESET_HOLD), and so is what the slots before it run (takeRouteLaneletReset)
   bool nero_root_reset_{false};
 };
 
@@ -387,6 +393,11 @@ public:
    * @param plugin name.
    */
   void launchScenePlugin(rclcpp::Node & node, const std::string & name);
+
+  /**
+   * @brief add an initialized manager to those a slot can be configured with.
+   */
+  void registerSceneModuleManager(const SceneModuleManagerPtr & manager);
 
   void configureModuleSlot(const std::vector<std::vector<std::string>> & slot_configuration);
 
@@ -531,6 +542,14 @@ private:
    */
   void updateCurrentRouteLanelet(
     const std::shared_ptr<PlannerData> & data, const bool is_any_approved_module_running);
+
+  /**
+   * @brief A change that has ended puts the robot into another lane of the route. What the slots
+   * before it still run was planned for the lane that was left: it ends in the same cycle, before
+   * its path becomes the output with nothing on top of it.
+   * @param the slot whose change has ended.
+   */
+  void endModulesOfTheLaneLeft(const SubPlannerManager & changed_slot);
 
   void generateCombinedDrivableArea(
     BehaviorModuleOutput & output, const std::shared_ptr<PlannerData> & data) const;

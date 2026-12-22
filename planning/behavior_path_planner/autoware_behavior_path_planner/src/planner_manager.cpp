@@ -78,12 +78,31 @@ void PlannerManager::launchScenePlugin(rclcpp::Node & node, const std::string & 
       }
     }
 
-    // register
-    manager_ptrs_.push_back(plugin);
-    processing_time_.emplace(plugin->name(), 0.0);
+    registerSceneModuleManager(plugin);
     RCLCPP_DEBUG_STREAM(node.get_logger(), "The scene plugin '" << name << "' is loaded.");
   } else {
     RCLCPP_ERROR_STREAM(node.get_logger(), "The scene plugin '" << name << "' is not available.");
+  }
+}
+
+void PlannerManager::registerSceneModuleManager(const SceneModuleManagerPtr & manager)
+{
+  manager_ptrs_.push_back(manager);
+  processing_time_.emplace(manager->name(), 0.0);
+}
+
+void PlannerManager::endModulesOfTheLaneLeft(const SubPlannerManager & changed_slot)
+{
+  for (auto & slot : planner_manager_slots_) {
+    if (&slot == &changed_slot) {
+      return;
+    }
+    for (const auto & module : slot.approved_modules()) {
+      RCLCPP_INFO(
+        logger_, "%s ends: a lane change has ended, and it was planned for the lane that was left",
+        module->name().c_str());
+    }
+    slot.endModules();
   }
 }
 
@@ -460,7 +479,7 @@ BehaviorModuleOutput PlannerManager::run(const std::shared_ptr<PlannerData> & da
     }
     if (result_output.is_upstream_failed_approved) {
       // clear all candidate/approved modules of all subsequent slots, and keep result_output as is
-      planner_manager_slot.propagateWithFailedApproved();
+      planner_manager_slot.endModules();
       debug_info_.slot_status.push_back(SlotStatus::UPSTREAM_APPROVED_FAILED);
     } else if (result_output.is_upstream_waiting_approved) {
       result_output = planner_manager_slot.propagateWithWaitingApproved(data, result_output);
@@ -471,6 +490,9 @@ BehaviorModuleOutput PlannerManager::run(const std::shared_ptr<PlannerData> & da
     } else {
       result_output = planner_manager_slot.propagateFull(data, result_output);
       debug_info_.slot_status.push_back(SlotStatus::NORMAL);
+    }
+    if (planner_manager_slot.takeRouteLaneletReset()) {
+      endModulesOfTheLaneLeft(planner_manager_slot);
     }
   }
 
@@ -1740,7 +1762,7 @@ SlotOutput SubPlannerManager::propagateWithExclusiveCandidate(
     approved_module_output, true, is_failed_approved_slot, is_waiting_approved_slot};
 }
 
-void SubPlannerManager::propagateWithFailedApproved()
+void SubPlannerManager::endModules()
 {
   clearCandidateModules();
   clearApprovedModules();
