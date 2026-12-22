@@ -32,6 +32,7 @@
   <depend>fmt</depend>
   <depend>pluginlib</depend>
   <depend>range-v3</depend>
+  <depend>rcl_interfaces</depend>
   <depend>rclcpp</depend>
   <depend>visualization_msgs</depend>
 

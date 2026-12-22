@@ -39,6 +39,7 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/utils/decision_trace.cpp
   src/utils/health_publisher.cpp
   src/utils/markers.cpp
+  src/utils/tunable.cpp
   src/utils/utils.cpp
   src/utils/path.cpp
 )
@@ -55,6 +56,7 @@ if(BUILD_TESTING)
     test/test_stop_place.cpp
     test/test_side_ramp.cpp
     test/test_start_zone.cpp
+    test/test_tunable.cpp
     test/test_across.cpp
     test/test_change_phase.cpp
     test/test_rear_view.cpp
