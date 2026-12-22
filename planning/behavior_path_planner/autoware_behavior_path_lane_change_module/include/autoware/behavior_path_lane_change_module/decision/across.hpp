@@ -19,6 +19,7 @@
 #include "autoware/behavior_path_lane_change_module/decision/change_phase.hpp"
 
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -53,11 +54,17 @@ struct EgoAcross
 {
   double speed{0.0};
   double lateral{0.0};
-  double lateral_stop{0.0};  ///< [m] where the sideways move that runs can end
   double half_width{0.0};
   double front{0.0};                              ///< [m] base link to front bumper
   double rear{0.0};                               ///< [m] base link to rear bumper
   std::function<double(double)> lateral_ahead{};  ///< of the way to finish, so many metres ahead
+  /// It stays and goes to `place` for that, firmly or not: the farthest across it is between so
+  /// many metres ahead.
+  std::function<double(double place, bool firmly, double from, double to)> lateral_staying{};
+  /// [m] so far back it goes for a passing car's room: a lane that is won is not given back for it
+  double keeps{std::numeric_limits<double>::lowest()};
+  /// [m] so far back it goes to avoid a touch. Nothing when the way back is closed.
+  std::optional<double> evades_to{};
   double acceleration{0.0};                       ///< [m/s2]
   bool is_in_target_lane{false};                  ///< the whole body
 };
@@ -79,8 +86,11 @@ struct AcrossAnswer
   Answer answer{Answer::yes};
   AcrossWhy why{AcrossWhy::none};
   std::string car{};          ///< who it is about
-  double place{0.0};          ///< [m] stay: the robot's centre stays below this
-  double room{0.0};           ///< [m] beside that car, where the sideways move can end
+  /// [m] where the robot stays while cars pass: what the tightest of them leaves, as far back as it
+  /// may go. Nothing when nobody passes.
+  std::optional<double> place{};
+  bool is_evading{false};     ///< it goes there firmly, or a car would touch it
+  double room{0.0};           ///< [m] beside that car, when the robot stays
   double brake{0.0};          ///< [m/s2] what that car needs to stay behind; 99 = it cannot
   bool is_danger{false};      ///< a no that counts at once
   [[nodiscard]] bool is_let_in() const { return why == AcrossWhy::lets_in; }

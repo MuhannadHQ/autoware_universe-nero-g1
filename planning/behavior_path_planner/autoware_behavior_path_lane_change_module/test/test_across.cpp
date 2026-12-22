@@ -53,6 +53,7 @@ constexpr double car_width = 1.9;
 const decision::AcrossParameters parameters;
 const SideRampLimits stay_limits{0.8, 3.0, 0.2, 4.0, 0.0, 0.0, 0.04, 0.0};
 const SideRampLimits finish_limits{0.7, 1.5, 0.2, 6.0, 0.0, 3.0, 0.04, 0.0};
+const SideRampLimits firm_limits{1.5, 4.0, 0.2, 4.0, 1.5, 0.0, 0.04, 0.0};
 
 FilteredCar car_at(const double x, const double speed, const double lateral)
 {
@@ -66,13 +67,20 @@ FilteredCar car_at(const double x, const double speed, const double lateral)
   return car;
 }
 
+/// It cannot get out of there while the car is beside.
+void stays_at(EgoAcross & ego, const double lateral)
+{
+  ego.lateral_staying = [lateral](double, bool, double, double) { return lateral; };
+}
+
 /// over the line, on the way to the centre of the target lane: 0.1 m sideways per metre
 EgoAcross crossing(const double lateral, const double speed = 5.5)
 {
-  EgoAcross ego{speed, lateral, lateral, half_width, front, rear, {}};
+  EgoAcross ego{speed, lateral, half_width, front, rear, {}, {}};
   ego.lateral_ahead = [lateral](const double ahead) {
     return std::min(lane_width, lateral + 0.1 * ahead);
   };
+  stays_at(ego, lateral);
   return ego;
 }
 
@@ -97,8 +105,8 @@ AcrossAnswer ask(const Cars & cars, const EgoAcross & ego)
 Across waiting_for_a(const EgoAcross & ego)
 {
   Across across;
-  const double stop = std::max(ego.lateral, ego.lateral_stop);
-  const auto car = car_at(-2.0, ego.speed + 3.0, lateral_with_room(stop, 1.3));
+  const double stays = ego.lateral_staying(ego.lateral, false, 0.0, 0.0);
+  const auto car = car_at(-2.0, ego.speed + 3.0, lateral_with_room(stays, 1.3));
   EXPECT_EQ(across.ask({{"a", car}}, ego, parameters).answer, Answer::stay);
   return across;
 }
@@ -113,7 +121,7 @@ TEST(Across, itStaysForACarHalfInTheLaneBeyond)
   const auto answer = ask(cars, crossing(1.3));
   ASSERT_EQ(answer.answer, Answer::stay);
   EXPECT_EQ(answer.car, "294");
-  const double room = 1.5 * lane_width - car_width / 2.0 - (answer.place + half_width);
+  const double room = 1.5 * lane_width - car_width / 2.0 - (*answer.place + half_width);
   EXPECT_NEAR(room, parameters.side_room, 1e-9);
   EXPECT_GE(room, 1.18);  // measured that day, when the robot turned back
 }
@@ -184,8 +192,8 @@ TEST(Across, aCarThatBrakesBehindTheRobotLetsItIn)
   const auto lets_in = waiting_for_a(ego).ask({{"a", car}}, ego, parameters);
   EXPECT_TRUE(lets_in.is_let_in());
   EXPECT_NEAR(
-    lateral - car_width / 2.0 - lets_in.place - half_width, parameters.least_room, 1e-9);
-  EXPECT_GT(lets_in.place, ego.lateral + 0.9);
+    lateral - car_width / 2.0 - *lets_in.place - half_width, parameters.least_room, 1e-9);
+  EXPECT_GT(*lets_in.place, ego.lateral + 0.9);
   car.speed = ego.speed;
   EXPECT_EQ(waiting_for_a(ego).ask({{"a", car}}, ego, parameters).answer, Answer::yes);
   // not hard enough: it is beside the robot before it is as slow as the robot
@@ -284,23 +292,24 @@ TEST(Across, aCarThatStopsBesideTheRobotLetsItIn)
   ASSERT_EQ(standing.answer, Answer::stay);
   EXPECT_FALSE(passing.is_let_in());
   EXPECT_TRUE(standing.is_let_in());
-  EXPECT_NEAR(standing.place - passing.place, parameters.side_room - parameters.least_room, 1e-9);
+  EXPECT_LT(*passing.place, ego.lateral);
+  EXPECT_DOUBLE_EQ(*standing.place, ego.lateral);  // it does not go back from a car that stands
   // when finishing leaves that room the change goes on
   const double beside_centre = lateral_with_room(lane_width, 0.6);
   EXPECT_EQ(ask({{"a", car_at(0.5, 0.0, beside_centre)}}, ego).answer, Answer::yes);
   EXPECT_EQ(ask({{"a", car_at(0.5, 7.0, beside_centre)}}, ego).answer, Answer::stay);
 }
 
-TEST(Across, theRoomIsLookedAtWhereTheSidewaysMoveCanEnd)
+TEST(Across, theRoomIsLookedAtWhereTheRobotIsWhenTheCarIsBeside)
 {
-  // 1.3 m now, but the move that runs ends 0.4 m closer
+  // 1.3 m now, but the move that runs carries the robot 0.4 m closer until then
   const Cars cars{{"car", car_at(-10.0, 9.0, lateral_with_room(1.3, 1.3))}};
   auto ego = crossing(1.3);
   EXPECT_EQ(ask(cars, ego).answer, Answer::stay);
-  ego.lateral_stop = 1.7;
+  stays_at(ego, 1.7);
   EXPECT_EQ(ask(cars, ego).answer, Answer::no);
   // with less than 0.5 m it cannot pass: it follows
-  ego.lateral_stop = 2.2;
+  stays_at(ego, 2.2);
   EXPECT_EQ(ask(cars, ego).answer, Answer::yes);
 }
 
@@ -309,7 +318,7 @@ TEST(Across, itDoesNotStayWithLittleRoomWhenItCouldGoBack)
   // 16:27 in the simulator: just over the line, a car 8 m behind and 6 m/s faster. The robot stayed
   // with 0.65 m, the car came closer on its way and passed at 0.31 m.
   auto ego = crossing(1.28, 3.3);
-  ego.lateral_stop = 1.64;
+  stays_at(ego, 1.64);
   const auto car = car_at(-rear - 8.15 - car_length / 2.0, 9.4, lateral_with_room(1.64, 0.65));
   const auto answer = ask({{"a", car}}, ego);
   EXPECT_EQ(answer.answer, Answer::no);
@@ -325,11 +334,11 @@ TEST(Across, fromOneMetreOnItIsEnoughToStay)
   // Ahmed's labels of 22 December: 47 m behind and half in the lane, room for 1.1 m where the move
   // can end: "go", "commit while monitoring him". 6 m behind and room for 0.98 m: back was right.
   auto ego = crossing(2.09, 5.2);
-  ego.lateral_stop = 2.24;
+  stays_at(ego, 2.24);
   const auto far = car_at(-rear - 47.0 - car_length / 2.0, 15.0, lateral_with_room(2.24, 1.09));
   EXPECT_EQ(ask({{"a", far}}, ego).answer, Answer::stay);
   ego = crossing(1.4, 3.3);
-  ego.lateral_stop = 1.7;
+  stays_at(ego, 1.7);
   const auto near = car_at(-rear - 6.4 - car_length / 2.0, 7.9, lateral_with_room(1.7, 0.98));
   EXPECT_EQ(ask({{"a", near}}, ego).answer, Answer::no);
 }
@@ -541,19 +550,29 @@ TEST(Across, itIsSlowerOnlyWhenTheChangeWouldEndTooLate)
 
 namespace
 {
-/// The robot stays at 1.3 m, on a ramp as the module draws it. `drive` moves the car for a cycle.
-/// The least room [m] between the two while the car is beside the robot.
-double least_room_when_it_passes(
-  const double ego_speed, FilteredCar car,
-  const std::function<void(double time, FilteredCar & car)> & drive)
+/// [m] across: the robot goes no farther back than this for a passing car's room.
+double keeps_at(const double lateral)
+{
+  constexpr double line = lane_width / 2.0;
+  return lateral - half_width >= line ? line + half_width : line - half_width;
+}
+constexpr double inside_own_lane = lane_width / 2.0 - half_width;
+
+/// The robot on its way across, on a ramp as the module draws it.
+struct Driven
+{
+  double least_room{1e3};  ///< [m] between the two while the car is beside the robot
+  bool was_no{false};
+  double farthest_back{1e3};  ///< [m] across the lanes
+};
+
+/// `drive` moves the car for a cycle. The own lane is free, or not.
+Driven drive_past(
+  Across across, SideRamp ramp, const double ego_speed, FilteredCar car,
+  const std::function<void(double time, FilteredCar & car)> & drive, const bool is_free = true)
 {
   constexpr double cycle = 0.1;
-  constexpr double stays_at = 1.3;
-  SideRamp ramp;
-  ramp.start(0.0, {stays_at, 0.0, 0.0});
-  ramp.aim(0.0, stays_at, ego_speed, stay_limits);
-  auto across = waiting_for_a(crossing(stays_at, ego_speed));
-  double least = 1e3;
+  Driven driven;
   double station = 0.0;
   for (double time = 0.0; car.x < 4.0 && time < 20.0; time += cycle) {
     drive(time, car);
@@ -561,19 +580,50 @@ double least_room_when_it_passes(
     car.lateral += car.lateral_speed * cycle;
     station += ego_speed * cycle;
     const auto now = ramp.at(station);
+    const auto staying = [&](const double place, const bool firmly) {
+      auto stays = ramp;
+      stays.aim(
+        station, std::min(place, ramp.target()), ego_speed, firmly ? firm_limits : stay_limits);
+      return stays;
+    };
     auto ego = crossing(now.offset, ego_speed);
-    ego.lateral_stop = ramp.soonest_end(station, ego_speed, stay_limits);
+    ego.keeps = keeps_at(now.offset);
+    if (is_free) ego.evades_to = inside_own_lane;
+    ego.lateral_staying = [&](
+                            const double place, const bool firmly, const double from,
+                            const double to) {
+      const auto stays = staying(place, firmly);
+      double farthest = stays.at(station + from).offset;
+      for (double s = from; s < to; s += 0.5) {
+        farthest = std::max(farthest, stays.at(station + s).offset);
+      }
+      return farthest;
+    };
     const auto answer = across.ask({{"a", car}}, ego, parameters);
+    driven.was_no = driven.was_no || answer.answer == Answer::no;
     if (answer.answer == Answer::yes) {
       ramp.aim(station, lane_width, ego_speed, finish_limits);
-    } else {
-      const double place = std::min(std::max(answer.place, ego.lateral_stop), lane_width);
-      ramp.aim(station, place, ego_speed, stay_limits);
+    } else if (answer.place) {
+      ramp = staying(*answer.place, answer.is_evading);
     }
+    driven.farthest_back = std::min(driven.farthest_back, ramp.at(station).offset);
     if (car.x + car.length / 2.0 < -rear || car.x - car.length / 2.0 > front) continue;
-    least = std::min(least, car.lateral - car.width / 2.0 - now.offset - half_width);
+    driven.least_room =
+      std::min(driven.least_room, car.lateral - car.width / 2.0 - now.offset - half_width);
   }
-  return least;
+  return driven;
+}
+
+/// The robot stays at 1.3 m already.
+double least_room_when_it_passes(
+  const double ego_speed, const FilteredCar & car,
+  const std::function<void(double time, FilteredCar & car)> & drive)
+{
+  constexpr double at = 1.3;
+  SideRamp ramp;
+  ramp.start(0.0, {at, 0.0, 0.0});
+  ramp.aim(0.0, at, ego_speed, stay_limits);
+  return drive_past(waiting_for_a(crossing(at, ego_speed)), ramp, ego_speed, car, drive).least_room;
 }
 
 /// It brakes with 3.5 m/s2 after half a second, for so long, and comes on.
@@ -603,4 +653,94 @@ TEST(Across, whoBrakesForAMomentStillGetsItsRoom)
   // a longer brake: it has to be remembered until it comes on
   const auto car = car_at(-11.0, 8.5, lateral_with_room(1.3, 0.55));
   EXPECT_GT(least_room_when_it_passes(4.0, car, brakes_for(0.8, 8.5)), 0.4);
+}
+
+TEST(Across, itEasesBackToThePlaceThatLeavesTheRoom)
+{
+  // farpass and farpass_in in the simulator, build k30: 2 m across and moving over at 0.5 m/s, a car
+  // comes from 52 m behind at 54 km/h, half in the target lane. The move ended 2.5 m across. The
+  // robot stood there for 5 s, 0.4 m too far out, and the car passed at 0.89 and 0.46 m.
+  constexpr double ego_speed = 5.56;
+  SideRamp ramp;
+  ramp.start(0.0, {1.99, 0.09, 0.0});
+  ramp.aim(0.0, lane_width, ego_speed, finish_limits);
+  ASSERT_GT(ramp.soonest_end(0.0, ego_speed, stay_limits), 2.2);
+  auto car = car_at(-rear - 52.6 - car_length / 2.0, 15.0, lateral_with_room(2.1, 1.25));
+  const auto keeps_on = [](double, FilteredCar &) {};
+  auto driven = drive_past(Across{}, ramp, ego_speed, car, keeps_on);
+  EXPECT_FALSE(driven.was_no);
+  EXPECT_GT(driven.least_room, 1.2);
+  // so near that the robot cannot be back in time: a no, and it goes there all the same
+  car.x = -rear - 14.0 - car_length / 2.0;
+  driven = drive_past(Across{}, ramp, ego_speed, car, keeps_on);
+  EXPECT_TRUE(driven.was_no);
+  EXPECT_GT(driven.least_room, 0.75);
+}
+
+TEST(Across, aLaneThatIsWonIsNotGivenBackForRoom)
+{
+  // Ahmed, 22 December 16:11:31: "we were already well in the lane he was too far". trip_drift in
+  // the simulator, build k31: 3.26 of 3.30 m across the robot eased back for a car, as far as the
+  // line, and stood between the lanes.
+  auto ego = crossing(lane_width - 0.1);
+  ego.is_in_target_lane = true;
+  ego.keeps = keeps_at(ego.lateral);
+  ego.evades_to = inside_own_lane;
+  ego.lateral_staying = [](const double place, bool, double, double) { return place; };
+  const auto rides = [&](const double room) {
+    return car_at(-14.0, 12.0, lateral_with_room(ego.keeps, room));
+  };
+  // on the line beyond: it gets what the target lane leaves, not more
+  const auto answer = ask({{"a", rides(0.9)}}, ego);
+  ASSERT_TRUE(answer.place.has_value());
+  EXPECT_DOUBLE_EQ(*answer.place, ego.keeps);
+  EXPECT_FALSE(answer.is_evading);
+  EXPECT_NEAR(answer.room, 0.9, 1e-9);
+  // who comes from behind in that lane follows
+  EXPECT_EQ(ask({{"a", car_behind(31.0, 14.0)}}, ego).answer, Answer::yes);
+}
+
+TEST(Across, onlyToAvoidATouchItLeavesALaneThatIsWon)
+{
+  auto ego = crossing(lane_width - 0.6);
+  ego.keeps = keeps_at(ego.lateral);
+  ego.lateral_staying = [](const double place, bool, double, double) { return place; };
+  const auto car = car_at(-14.0, 12.0, lateral_with_room(ego.keeps, 0.3));
+  auto answer = ask({{"a", car}}, ego);
+  EXPECT_DOUBLE_EQ(*answer.place, ego.keeps);  // somebody is in its own lane
+  EXPECT_FALSE(answer.is_evading);
+  ego.evades_to = inside_own_lane;
+  answer = ask({{"a", car}}, ego);
+  EXPECT_TRUE(answer.is_evading);
+  EXPECT_NEAR(*answer.place, std::max(inside_own_lane, ego.keeps + 0.3 - parameters.side_room), 1e-9);
+}
+
+TEST(Across, itMovesAwayFromACarThatSwingsIn)
+{
+  // farpass_in, build k30: a car half in the target lane at 54 km/h swings 1.1 m toward the robot
+  // when it is 13 m behind. The robot held its place, 2.45 m across, and was touched.
+  constexpr double ego_speed = 5.56;
+  constexpr double swing = 1.1;  // [m] in one second
+  SideRamp ramp;
+  ramp.start(0.0, {1.97, 0.09, 0.0});
+  ramp.aim(0.0, lane_width, ego_speed, finish_limits);
+  const auto car = car_at(-rear - 45.0 - car_length / 2.0, 15.0, lateral_with_room(2.1, 1.25));
+  const auto swings_in_at = [&](const double begin) {
+    return [=](const double time, FilteredCar & car) {
+      // the filter sees the side speed 0.6 s later; the car moves all the same
+      const bool is_swinging = time >= begin && time < begin + 1.0;
+      if (is_swinging) car.lateral -= swing * 0.1;
+      car.lateral_speed = time >= begin + 0.6 && time < begin + 1.3 ? -swing : 0.0;
+      if (car.lateral_speed < 0.0) car.lateral += swing * 0.1;  // drive_past moves it by that
+    };
+  };
+  constexpr double beside_at = 45.0 / (15.0 - ego_speed);
+  // it would be 0.15 m at the place that left 1.25 m before the swing
+  for (const auto & [before, room] :
+       {std::pair{2.0, 0.7}, std::pair{1.4, 0.35}, std::pair{1.0, 0.2}}) {
+    const auto driven =
+      drive_past(Across{}, ramp, ego_speed, car, swings_in_at(beside_at - before));
+    EXPECT_GT(driven.least_room, room) << before;
+    EXPECT_GE(driven.farthest_back, inside_own_lane - 0.05) << before;
+  }
 }

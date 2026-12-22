@@ -41,7 +41,6 @@ constexpr double cycle = 0.1;                // [s]
 constexpr double answer_time = 0.6;              // [s]
 constexpr double inside = -0.3;              // [m] over the line: the body is in its own lane
 constexpr double across = 0.3;               // [m]
-constexpr double too_far_over = 1.05;        // [m]
 constexpr double start_time = 1766411400.0;  // [s] a clock as the robot has it
 
 /// One change, cycle by cycle. `now` keeps what the last cycle was told.
@@ -271,17 +270,19 @@ TEST(ChangePhase, afterANoItStaysWhenItIsBoundToATurn)
   }
 }
 
-TEST(ChangePhase, afterANoItStaysMoreThanAMetreOverTheLine)
+TEST(ChangePhase, aLaneThatIsWonIsNotGivenBack)
 {
+  // Ahmed, 22 December 16:11:31: "we were already well in the lane"
   auto change = running(State::commit);
-  change.now.over_line = too_far_over;
+  change.now.over_line = 0.85;
+  change.now.is_lane_won = true;
   change.now.is_pressed = true;
   change.now.is_danger = true;
   EXPECT_EQ(change.step(Answer::no), State::commit);
   EXPECT_TRUE(change.phase.is_staying());
 
   change = running(State::commit);
-  change.now.over_line = 0.95;
+  change.now.over_line = 0.75;
   change.now.is_danger = true;
   EXPECT_EQ(change.step(Answer::no), State::give_back);
 }
@@ -364,31 +365,24 @@ TEST(ChangePhase, aCarThatPassesInBetweenEndsTheNo)
   EXPECT_TRUE(change.phase.is_staying());
 }
 
-TEST(ChangePhase, aChangeThatIsMadeIsOver)
+TEST(ChangePhase, aChangeThatIsMadeIsOverWhateverACarDoes)
 {
-  auto change = running(State::commit);
-  change.now.over_line = 2.4;
-  EXPECT_EQ(change.step(), State::commit);
-  EXPECT_FALSE(change.phase.is_over());
-  change.now.is_settled = true;
-  change.step(Answer::stay);  // a car still passes beside
-  EXPECT_FALSE(change.phase.is_over());
-  change.step(Answer::yes);
-  EXPECT_TRUE(change.phase.is_over());
-  EXPECT_FALSE(change.phase.is_ending());  // it is made, not given up
-}
-
-TEST(ChangePhase, aNoDoesNotKeepAChangeThatIsMade)
-{
-  auto change = running(State::commit);
-  change.now.over_line = 2.4;
-  change.now.is_danger = true;
-  change.step(Answer::no);
-  EXPECT_TRUE(change.phase.is_staying());
-  change.now.is_settled = true;  // nothing is left that a no could stop
-  change.step(Answer::no);
-  EXPECT_TRUE(change.phase.is_over());
-  EXPECT_FALSE(change.phase.is_staying());
+  // trip_drift in the simulator, build k31: 3.32 of 3.30 m across, a car came up behind and swung
+  // out. The change stayed "across the lanes" for it and never ended.
+  for (const auto answer : {Answer::yes, Answer::stay, Answer::no}) {
+    auto change = running(State::commit);
+    change.now.over_line = 2.0;
+    change.now.is_lane_won = true;
+    change.now.is_danger = answer == Answer::no;
+    EXPECT_EQ(change.step(answer), State::commit);
+    EXPECT_FALSE(change.phase.is_over());
+    EXPECT_EQ(change.phase.is_staying(), answer != Answer::yes);
+    change.now.is_settled = true;
+    change.step(answer);
+    EXPECT_TRUE(change.phase.is_over());
+    EXPECT_FALSE(change.phase.is_staying());
+    EXPECT_FALSE(change.phase.is_ending());  // it is made, not given up
+  }
 }
 
 TEST(ChangePhase, giveBackEndsInLeanOnceTheBodyIsInsideItsOwnLane)
@@ -533,6 +527,7 @@ TEST(ChangePhase, itIsCalmWhateverItIsTold)
     if (chance(0.1)) now.is_approved = chance(0.7);
     if (chance(0.1)) now.is_lane_hidden = chance(0.3);
     if (chance(0.2)) now.over_line = place(random);
+    now.is_lane_won = now.over_line >= 0.82;
     if (chance(0.2))
       now.answer = static_cast<Answer>(std::uniform_int_distribution<>(0, 2)(random));
     if (chance(0.1)) now.is_danger = chance(0.2);
@@ -574,7 +569,7 @@ TEST(ChangePhase, itIsCalmWhateverItIsTold)
       ASSERT_EQ(now.answer, Answer::no) << i;
       ASSERT_TRUE(now.is_own_lane_free) << i;
       ASSERT_FALSE(now.is_bound_to_turn) << i;
-      ASSERT_LE(now.over_line, 1.0) << i;
+      ASSERT_FALSE(now.is_lane_won) << i;
       ASSERT_TRUE(now.may_try_again || now.is_pressed) << i;
     }
   }

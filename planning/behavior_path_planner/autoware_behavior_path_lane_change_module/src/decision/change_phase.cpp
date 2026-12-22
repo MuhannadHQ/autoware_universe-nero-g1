@@ -83,8 +83,8 @@ void ChangePhase::from_merge(const PhaseInput & now)
 
 void ChangePhase::from_commit(const PhaseInput & now)
 {
-  if (now.is_settled && now.answer != Answer::stay) {
-    is_over_ = true;  // nothing is left that a no could stop
+  if (now.is_settled) {
+    is_over_ = true;  // nothing is left that a no could stop, or that a car beside has to be given
     is_staying_ = false;
     return;
   }
@@ -115,8 +115,7 @@ void ChangePhase::from_give_back(const PhaseInput & now)
 
 void ChangePhase::after_no(const PhaseInput & now)
 {
-  const bool is_free = now.is_own_lane_free && !now.is_bound_to_turn &&
-                       now.over_line <= parameters_.max_over_line;
+  const bool is_free = now.is_own_lane_free && !now.is_bound_to_turn && !now.is_lane_won;
   if (is_free && (now.may_try_again || now.is_pressed)) {
     state_ = State::give_back;
     is_staying_ = false;

@@ -182,6 +182,41 @@ double NormalLaneChange::side_move_end(const PathWithLaneId & path) const
   return decision::end_of_move(last_plan_beside(Beside::lanes, path), speed, limits);
 }
 
+double NormalLaneChange::keeps_place(const PathWithLaneId & path) const
+{
+  const double half_width = 0.5 * common_data_ptr_->bpp_param_ptr->vehicle_info.vehicle_width_m;
+  const double line = 0.5 * gap_lane_width_;
+  if (is_body_in_target_lane()) return line + half_width;
+  return way_back_closed_by_ ? side_move_end(path) : line - half_width;
+}
+
+std::optional<double> NormalLaneChange::evades_to() const
+{
+  if (way_back_closed_by_) return {};
+  const double half_width = 0.5 * common_data_ptr_->bpp_param_ptr->vehicle_info.vehicle_width_m;
+  return 0.5 * gap_lane_width_ - half_width;
+}
+
+decision::SideRamp NormalLaneChange::staying_ramp(
+  const std::optional<double> place, const bool firmly, const PathWithLaneId & path) const
+{
+  const double at = memory_->station;
+  const double speed = std::abs(common_data_ptr_->get_ego_speed());
+  const auto & p = *lane_change_parameters_;
+  auto ramp = memory_->side_plan.ramp;
+  if (!is_beside(Beside::lanes)) ramp.start(at, last_plan_beside(Beside::lanes, path));
+  const double here = ramp.at(at).offset;
+  double target = place.value_or(side_move_end(path));
+  // a car that has more room than before does not draw the robot after it, one that lets it in does
+  if (ramp.is_aimed() && !across_.is_let_in()) target = std::min(target, ramp.target());
+  target = std::min(target, std::max(gap_lane_width_, here));
+  const auto & limits = firmly                               ? p.cancel.firm_return
+                        : across_.is_let_in() && target > here ? p.passing_car_finish
+                                                               : p.lean_back;
+  ramp.aim(at, target, speed, limits);
+  return ramp;
+}
+
 decision::SideRamp NormalLaneChange::finishing_ramp() const
 {
   auto ramp = memory_->side_plan.ramp;
@@ -204,17 +239,7 @@ void NormalLaneChange::draw_across(PathWithLaneId & path, const bool stays)
   const bool has_started = go_on_beside(Beside::lanes, path);
   if (has_started) stop_place_.reset();
   if (stays) {
-    // the car's place is measured anew in every cycle: only a tighter one moves the plan,
-    // or one that lets the robot in
-    constexpr double worth = 0.05;  // [m]
-    const double here = ramp.at(at).offset;
-    const double place = std::min(
-      std::max(across_.place, side_move_end(path)), std::max(gap_lane_width_, here));
-    const bool is_kept =
-      !has_started && !across_.is_let_in() && place >= ramp.target() - worth;
-    ramp.aim(
-      at, is_kept ? ramp.target() : place, speed,
-      across_.is_let_in() && place > here ? p.passing_car_finish : p.lean_back);
+    ramp = staying_ramp(across_.place, across_.is_evading, path);
   } else {
     ramp.aim(at, gap_lane_width_, speed, p.passing_car_finish);
     // brisk, not sharp, where the next change needs the road; as steep as from a stand before a stop,

@@ -56,12 +56,21 @@ namespace
 class OpenLaneChange : public NormalLaneChange
 {
 public:
+  using NormalLaneChange::across_;
+  using NormalLaneChange::body_over_line;
+  using NormalLaneChange::ego_lateral;
+  using NormalLaneChange::evades_to;
+  using NormalLaneChange::gap_lane_width_;
+  using NormalLaneChange::is_body_in_target_lane;
+  using NormalLaneChange::keeps_place;
   using NormalLaneChange::lean_while_waiting;
   using NormalLaneChange::may_feel_out;
   using NormalLaneChange::memory_;
   using NormalLaneChange::update_phase;
   using NormalLaneChange::NormalLaneChange;
+  using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
+  using NormalLaneChange::way_back_closed_by_;
 };
 }  // namespace
 
@@ -423,5 +432,85 @@ TEST_F(TestNormalLaneChange, atWalkingPaceItFeelsItsWayIntoAHiddenLaneAtOnce)
     normal_lane_change_->update_transient_data(false);
     normal_lane_change_->observe_cars();
     EXPECT_EQ(normal_lane_change_->may_feel_out(), speed <= 1.5) << speed;
+  }
+}
+
+TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
+{
+  // farpass in the simulator, build k30: the robot stood 2.46 m across, where its move had ended. A
+  // car came up for 5 s, 2.1 m would have left it 1.25 m, and it passed at 0.89 m.
+  using autoware::behavior_path_planner::lane_change::decision::Answer;
+  using autoware::behavior_path_planner::lane_change::decision::PhaseInput;
+  using autoware::behavior_path_planner::lane_change::trace::Reason;
+  constexpr double centre = 1.75;
+  constexpr double stood = 2.45;  // [m] to the right
+  for (const auto & [place, ends_at] :
+       {std::pair{std::optional<double>{2.1}, 2.1}, std::pair{std::optional<double>{}, stood}}) {
+    init_module();
+    ego_pose_ = autoware::test_utils::createPose(1.0, centre, 0.0, 0.0, 0.0, 0.0);
+    planner_data_->self_odometry = set_odometry(ego_pose_);
+    normal_lane_change_->setData(planner_data_);
+    set_previous_approved_path();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+    normal_lane_change_->updateLaneChangeStatus();
+    ASSERT_TRUE(normal_lane_change_->getLaneChangeStatus().is_valid_path);
+
+    const auto planned = normal_lane_change_->getLaneChangePath().path;
+    const auto here = std::find_if(
+      planned.points.begin(), planned.points.end(),
+      [](const auto & p) { return p.point.pose.position.y <= centre - stood; });
+    ASSERT_NE(here, planned.points.end());
+    ego_pose_.position.x = here->point.pose.position.x;
+    ego_pose_.position.y = centre - stood;
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = 5.5;
+    odometry->header.stamp = rclcpp::Time(100, 0);
+    planner_data_->self_odometry = odometry;
+    normal_lane_change_->setData(planner_data_);
+    normal_lane_change_->update_transient_data(true);
+    set_previous_approved_path();
+    auto driven = create_previous_approved_path();
+    for (auto & point : driven.points) point.point.pose.position.y -= stood;
+    normal_lane_change_->observe_cars();
+    normal_lane_change_->begin_change();
+    normal_lane_change_->note_path(driven);
+
+    PhaseInput now;
+    now.is_approved = true;
+    now.over_line = 1.0;
+    now.answer = Answer::stay;
+    normal_lane_change_->update_phase(now);
+    ASSERT_TRUE(normal_lane_change_->phase_.is_staying());
+    normal_lane_change_->across_.place = place;
+    const auto path = normal_lane_change_->generateOutput().path;
+    double farthest = 0.0;
+    double at_end = stood;
+    for (const auto & point : path.points) {
+      const double ahead = point.point.pose.position.x - ego_pose_.position.x;
+      if (ahead < 0.0 || ahead > 40.0) continue;
+      at_end = centre - point.point.pose.position.y;
+      farthest = std::max(farthest, at_end);
+    }
+    EXPECT_LT(farthest, stood + 0.05);
+    EXPECT_NEAR(at_end, ends_at, 0.05);
+
+    // how far back it may go: not out of a lane it has won, and nowhere when the way back is closed
+    const double line = 0.5 * normal_lane_change_->gap_lane_width_;
+    const double half_width =
+      normal_lane_change_->body_over_line() - normal_lane_change_->ego_lateral() + line;
+    const bool is_won = normal_lane_change_->is_body_in_target_lane();
+    const auto & change = normal_lane_change_->getLaneChangePath().path;
+    normal_lane_change_->way_back_closed_by_.reset();
+    EXPECT_NEAR(
+      normal_lane_change_->keeps_place(change), is_won ? line + half_width : line - half_width,
+      1e-6);
+    ASSERT_TRUE(normal_lane_change_->evades_to().has_value());
+    EXPECT_NEAR(*normal_lane_change_->evades_to(), line - half_width, 1e-6);
+    normal_lane_change_->way_back_closed_by_ = Reason{"a car is beside"};
+    EXPECT_FALSE(normal_lane_change_->evades_to().has_value());
+    EXPECT_NEAR(
+      normal_lane_change_->keeps_place(change), is_won ? line + half_width : stood, 0.1);
   }
 }

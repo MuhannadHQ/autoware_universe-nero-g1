@@ -41,8 +41,7 @@ struct ChangePhaseParameters
 {
   // [s] another answer counts when it lasts this long, a stay and a danger at once
   double answer_time{0.6};
-  double look_ends{0.5};      // [m] of the body over the line: nothing hides the lane any more
-  double max_over_line{1.0};  // [m] farther over the line there is no way back
+  double look_ends{0.5};  // [m] of the body over the line: nothing hides the lane any more
 };
 
 struct PhaseInput
@@ -54,6 +53,7 @@ struct PhaseInput
   double over_line{-1.0};         ///< [m] of the body over the line, negative before it
   Answer answer{Answer::yes};     ///< for a change that runs
   bool is_danger{false};          ///< a no that counts at once
+  bool is_lane_won{false};        ///< the whole body is in the target lane: that is not given back
   bool is_own_lane_free{true};    ///< nobody is where the way back goes
   bool is_bound_to_turn{false};   ///< it ends angled into a turn: there is no way back
   bool may_try_again{true};       ///< another start fits after the way back

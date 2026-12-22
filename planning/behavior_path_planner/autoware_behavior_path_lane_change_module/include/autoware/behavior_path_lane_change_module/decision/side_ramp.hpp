@@ -128,6 +128,7 @@ public:
   [[nodiscard]] double soonest_end(
     double station, double speed, const SideRampLimits & limits) const;
   [[nodiscard]] double target() const { return target_; }
+  [[nodiscard]] bool is_aimed() const { return !is_started_; }  ///< not only begun on a plan
   [[nodiscard]] double end_station() const { return begin_ + length_; }
 
 private:

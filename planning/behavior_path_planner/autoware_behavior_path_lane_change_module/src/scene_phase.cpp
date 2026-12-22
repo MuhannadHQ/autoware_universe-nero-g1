@@ -24,7 +24,6 @@
 #include <autoware_adapi_v1_msgs/msg/operation_mode_state.hpp>
 
 #include <algorithm>
-#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,8 +35,6 @@ namespace
 namespace decision = lane_change::decision;
 using decision::Answer;
 using PhaseState = decision::State;
-
-constexpr double as_near_as_it_ends = std::numeric_limits<double>::lowest();  // [m]
 }  // namespace
 
 void NormalLaneChange::update_phase(const decision::PhaseInput & now)
@@ -111,7 +108,9 @@ std::optional<lane_change::trace::Reason> NormalLaneChange::answer_for_running(
   const bool is_over_line = now.over_line >= 0.0;
   std::optional<Reason> no;  // a no and its reason are one thing
   across_ = {};
+  way_back_closed_by_.reset();
   if (is_over_line) {
+    way_back_closed_by_ = what_closes_way_back();
     across_ = ask_across();
     now.answer = across_.answer;
     now.is_danger = across_.is_danger;
@@ -143,12 +142,15 @@ std::optional<lane_change::trace::Reason> NormalLaneChange::answer_for_running(
   }
   if (no) {
     now.answer = Answer::no;
-    now.is_own_lane_free = !is_over_line || is_way_back_free();
+    now.is_own_lane_free = !way_back_closed_by_;
+    if (const auto & by = way_back_closed_by_) {
+      decision_trace_.event("no way back", by->rule, by->object, by->value, by->limit);
+    }
   }
-  if (now.answer != Answer::stay) across_.place = as_near_as_it_ends;
 
   now.is_lane_hidden = is_view_short();
   now.is_bound_to_turn = is_committed_into_turn();
+  now.is_lane_won = is_body_in_target_lane();
   // before the sideways move begins nothing of the road for another try is used up
   now.may_try_again = !is_near_terminal() || isEgoOnPreparePhase();
   now.is_settled = hasFinishedLaneChange();
@@ -224,7 +226,6 @@ decision::AcrossAnswer NormalLaneChange::ask_across()
   decision::EgoAcross ego;
   ego.speed = common_data_ptr_->get_ego_speed();
   ego.lateral = ego_lateral();
-  ego.lateral_stop = side_move_end(path);
   ego.half_width = 0.5 * vehicle.vehicle_width_m;
   ego.front = vehicle.max_longitudinal_offset_m;
   ego.rear = vehicle.rear_overhang_m;
@@ -236,6 +237,19 @@ decision::AcrossAnswer NormalLaneChange::ask_across()
       autoware::motion_utils::calcLongitudinalOffsetPoint(path.points, getEgoPosition(), ahead);
     return point ? across(*point) : gap_lane_width_;
   };
+  ego.keeps = keeps_place(path);
+  ego.evades_to = evades_to();
+  ego.lateral_staying = [&](
+                          const double place, const bool firmly, const double from,
+                          const double to) {
+    const auto staying = staying_ramp(place, firmly, path);
+    double farthest = staying.at(memory_->station + from).offset;
+    constexpr double step = 0.5;  // [m]
+    for (double ahead = from + step; ahead < to; ahead += step) {
+      farthest = std::max(farthest, staying.at(memory_->station + ahead).offset);
+    }
+    return std::max(farthest, staying.at(memory_->station + to).offset);
+  };
   const auto answer = across_question_.ask(
     memory_->gap_decision.filter().cars(), ego, lane_change_parameters_->across);
   if (answer.answer != Answer::yes) {
@@ -243,33 +257,28 @@ decision::AcrossAnswer NormalLaneChange::ask_across()
       answer.answer == Answer::no ? "take back" : "watch",
       answer.answer == Answer::no ? "a car beside or behind cannot stay clear" : "a car passes beside",
       answer.car.substr(0, 8), answer.answer == Answer::no ? answer.brake : answer.room,
-      answer.place);
+      answer.place.value_or(lane_change::trace::unknown));
   }
   return answer;
 }
 
-bool NormalLaneChange::is_way_back_free()
+std::optional<lane_change::trace::Reason> NormalLaneChange::what_closes_way_back() const
 {
-  if (!ego_place_) return false;
+  using lane_change::trace::Reason;
+  if (!ego_place_) return Reason{"the place of the robot is not known"};
   decision::Situation situation;
   situation.ego_speed = common_data_ptr_->get_ego_speed();
   situation.lane_width = gap_lane_width_;
-  auto verdict = memory_->gap_decision.may_return(situation);
-  if (verdict.go && !fits_way_back()) {
-    verdict.go = false;
-    verdict.reason = decision::Reason::no_road;
-  }
-  if (const auto obstacle = verdict.go ? obstacle_on_way_back() : std::nullopt) {
-    verdict.go = false;
-    verdict.reason = decision::Reason::lane_blocked;
-    verdict.car = *obstacle;
-  }
+  const auto verdict = memory_->gap_decision.may_return(situation);
   if (!verdict.go) {
-    decision_trace_.event(
-      "no way back", decision::to_string(verdict.reason), verdict.car.substr(0, 8), verdict.brake,
-      verdict.limit);
+    return Reason{
+      decision::to_string(verdict.reason), verdict.car.substr(0, 8), verdict.brake, verdict.limit};
   }
-  return verdict.go;
+  if (!fits_way_back()) return Reason{decision::to_string(decision::Reason::no_road)};
+  if (const auto obstacle = obstacle_on_way_back()) {
+    return Reason{decision::to_string(decision::Reason::lane_blocked), obstacle->substr(0, 8)};
+  }
+  return {};
 }
 
 bool NormalLaneChange::fits_way_back() const
@@ -285,7 +294,11 @@ bool NormalLaneChange::fits_way_back() const
   ramp.aim(
     0.0, std::max(0.0, driven.offset - body_over_line() - p.lean.inside_line),
     std::abs(common_data_ptr_->get_ego_speed()), p.cancel.firm_return);
-  return ramp.end_station() <= to_lane_end - before_end;
+  // out of the target lane it owes its own one a stop again
+  const double least = is_body_in_target_lane()
+                         ? decision::gentle_stop_way(std::abs(common_data_ptr_->get_ego_speed()))
+                         : 0.0;
+  return std::max(ramp.end_station(), least) <= to_lane_end - before_end;
 }
 
 std::optional<std::string> NormalLaneChange::obstacle_on_way_back() const

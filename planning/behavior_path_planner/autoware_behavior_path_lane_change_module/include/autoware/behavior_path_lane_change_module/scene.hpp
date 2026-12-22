@@ -318,7 +318,9 @@ protected:
   /// The reason when the answer is a no.
   std::optional<lane_change::trace::Reason> answer_for_running(lane_change::decision::PhaseInput & now);
   lane_change::decision::AcrossAnswer ask_across();
-  [[nodiscard]] bool is_way_back_free();  ///< although the body is over the line
+  /// Although the body is over the line, it could go back.
+  [[nodiscard]] std::optional<lane_change::trace::Reason> what_closes_way_back() const;
+  std::optional<lane_change::trace::Reason> way_back_closed_by_;  ///< in this cycle, over the line
 
   // the one sideways plan (scene_side_plan.cpp)
   void update_station();
@@ -334,6 +336,12 @@ protected:
   void draw_change(PathWithLaneId & path);  ///< a running change that does not go back
   void draw_across(PathWithLaneId & path, bool stays);
   [[nodiscard]] double side_move_end(const PathWithLaneId & path) const;  ///< [m] across
+  /// [m] across: how far back it goes for the room of a car that passes, and to avoid a touch
+  [[nodiscard]] double keeps_place(const PathWithLaneId & path) const;
+  [[nodiscard]] std::optional<double> evades_to() const;
+  /// The ramp when it stays and goes to `place`, out or back; without one the move that runs ends.
+  [[nodiscard]] lane_change::decision::SideRamp staying_ramp(
+    std::optional<double> place, bool firmly, const PathWithLaneId & path) const;
   /// The ramp when it finishes from here.
   [[nodiscard]] lane_change::decision::SideRamp finishing_ramp() const;
   /// [m] ahead of the ego: from there on the next change does not fit on `path` any more

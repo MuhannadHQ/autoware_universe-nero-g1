@@ -49,6 +49,7 @@ Motion moved_on(
 struct Pass
 {
   double begin{0.0};         // [s]
+  double end{0.0};           // [s]
   double near_side{0.0};     // [m] across the lanes, its nearest place
   double room_finish{0.0};   // [m] when the robot finishes
 };
@@ -68,11 +69,41 @@ std::optional<Pass> find_pass(
     const double lateral = car.lateral + car.lateral_speed * std::min(t, p.side_move_time);
     const double near_side = lateral - car.width / 2.0;
     const double finishing = std::max(ego.lateral, ego.lateral_ahead(robot.way));
-    if (!pass) pass = Pass{t, farthest, farthest};
+    if (!pass) pass = Pass{t, t, farthest, farthest};
+    pass->end = t;
     pass->near_side = std::min(pass->near_side, near_side);
     pass->room_finish = std::min(pass->room_finish, near_side - finishing - ego.half_width);
   }
   return pass;
+}
+
+/// Where the robot stays while a car passes, and the room between the two then.
+struct Stay
+{
+  double place{0.0};  // [m] across the lanes
+  double room{0.0};   // [m]
+  bool is_evading{false};
+};
+
+/// For a passing car's room the robot goes back, but not out of a lane it has won. Out of that one
+/// only when the car would have too little room to pass, and when the way is free. For a car that
+/// lets it in it does not go back at all.
+Stay find_stay(
+  const Pass & pass, const bool lets_in, const EgoAcross & ego, const AcrossParameters & p)
+{
+  const auto way = [&](const double seconds) {
+    return moved_on(ego.speed, ego.acceleration, p.acceleration_time, seconds).way;
+  };
+  const auto stay_at = [&](const double place, const bool firmly) {
+    const double farthest = ego.lateral_staying(place, firmly, way(pass.begin), way(pass.end));
+    return Stay{place, pass.near_side - ego.half_width - farthest, firmly};
+  };
+  const double place = pass.near_side - (lets_in ? p.least_room : p.side_room) - ego.half_width;
+  if (lets_in) return stay_at(std::max(place, ego.lateral), false);
+  const auto keeps = stay_at(std::max(place, ego.keeps), false);
+  if (keeps.room >= p.least_room || !ego.evades_to) return keeps;
+  const auto evades = stay_at(std::max(place, *ego.evades_to), true);
+  return evades.room > keeps.room ? evades : keeps;
 }
 
 /// [m/s2] of a car behind that cannot pass
@@ -154,22 +185,23 @@ AcrossAnswer judge_across(
   if (!pass || pass->room_finish >= wanted) return {};
 
   AcrossAnswer answer;
-  const double stop = std::max(ego.lateral, ego.lateral_stop);
+  const auto stay = find_stay(*pass, lets_in, ego, p);
   answer.brake = brake;
-  answer.room = pass->near_side - stop - ego.half_width;
-  answer.place = pass->near_side - wanted - ego.half_width;
+  answer.room = stay.room;
   // A new car is judged by where it will be. One the robot waits for already is judged by where it
   // is: it is on its way past, and to go back right before that helps nobody.
   const double enough = is_behind ? 0.0 : p.pressing;
   const bool may_stay =
     is_waited_for ? room_now >= enough : answer.room >= (lets_in ? p.least_room : p.enough_room);
+  const bool can_pass = !is_waited_for && answer.room >= p.least_room;
+  if (!may_stay && !can_pass && brake <= p.follower_brake) return {};  // it follows
+  answer.place = stay.place;
+  answer.is_evading = stay.is_evading;
   if (may_stay) {
     answer.answer = Answer::stay;
     answer.why = lets_in ? AcrossWhy::lets_in : AcrossWhy::passes;
     return answer;
   }
-  const bool can_pass = !is_waited_for && answer.room >= p.least_room;
-  if (!can_pass && brake <= p.follower_brake) return {};  // it follows
   const double to_avoid_touch =
     comes_toward ? none : brake_to_follow(car, ego, p.follower_reaction_time, 0.0);
   answer.answer = Answer::no;
@@ -186,7 +218,8 @@ AcrossAnswer Across::ask(
   const AcrossParameters & p)
 {
   AcrossAnswer worst;
-  worst.place = std::numeric_limits<double>::max();
+  std::optional<double> tightest;  // [m] the place that leaves every one of them its room
+  bool is_evading = false;
   std::set<std::string> waits_for;
   bool is_danger = false;
   for (const auto & [id, car] : cars) {
@@ -196,14 +229,18 @@ AcrossAnswer Across::ask(
     answer.car = id;
     if (is_waited_for || answer.answer == Answer::stay) waits_for.insert(id);
     is_danger = is_danger || answer.is_danger;
+    is_evading = is_evading || answer.is_evading;
+    if (answer.place) tightest = std::min(*answer.place, tightest.value_or(*answer.place));
     if (answer.answer == Answer::yes || worst.answer > answer.answer) continue;
     // a no counts more than a stay; then the hardest brake, or the tightest place
     const bool is_worse = answer.answer > worst.answer ||
                           (answer.answer == Answer::no ? answer.brake > worst.brake
-                                                       : answer.place < worst.place);
+                                                       : *answer.place < *worst.place);
     if (is_worse) worst = answer;
   }
   worst.is_danger = is_danger;
+  worst.is_evading = is_evading;
+  worst.place = tightest;
   waits_for_ = std::move(waits_for);
   return worst;
 }
