@@ -140,7 +140,7 @@ std::optional<lane_change::trace::Reason> NormalLaneChange::answer_for_running(
   }
   if (!path_check.is_safe && !(is_over_line && path_check.goes_on_over_line)) {
     now.is_pressed = now.is_pressed || path_check.is_trailing_object;
-    if (!no) no.emplace(path_check.rule, path_check.object.substr(0, 8));
+    if (!no) no = path_check.reason ? path_check.reason : Reason{"the path check"};
   }
   if (!isCancelEnabled() || !isAbortEnabled()) {
     no.reset();

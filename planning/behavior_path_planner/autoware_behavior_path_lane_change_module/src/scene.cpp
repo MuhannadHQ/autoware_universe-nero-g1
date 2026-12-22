@@ -398,10 +398,28 @@ double NormalLaneChange::data_time() const
   return rclcpp::Time(planner_data_->self_odometry->header.stamp).seconds();
 }
 
+/// What a failed check found: in words, the gap it expects [m] and the one it wants.
+lane_change::trace::Reason NormalLaneChange::what_check_found(
+  const CollisionCheckDebug & check) const
+{
+  const auto & vehicle = common_data_ptr_->bpp_param_ptr->vehicle_info;
+  const double half = 0.5 * check.obj_shape.dimensions.x;
+  const double along = autoware_utils::calc_longitudinal_deviation(
+    check.expected_ego_pose, check.expected_obj_pose.position);
+  const double gap = along >= 0.0 ? along - half - vehicle.max_longitudinal_offset_m
+                                  : -along - half - vehicle.rear_overhang_m;
+  using lane_change::trace::Reason;
+  if (check.unsafe_reason == "overlap_polygon") {
+    return Reason{"the bodies would touch", "", std::max(0.0, gap)};
+  }
+  return Reason{
+    check.is_front ? "too close behind it" : "too close in front of it", "", std::max(0.0, gap),
+    std::max(check.rss_longitudinal, check.inter_vehicle_distance)};
+}
+
 void NormalLaneChange::note_checked_objects(const CollisionCheckDebugMap & checked) const
 {
   if (!decision_trace_.on()) return;
-  const auto & vehicle = common_data_ptr_->bpp_param_ptr->vehicle_info;
   for (const auto & [uuid, check] : checked) {
     lane_change::trace::ObjectId id{};
     std::copy(uuid.begin(), uuid.end(), id.begin());
@@ -409,17 +427,10 @@ void NormalLaneChange::note_checked_objects(const CollisionCheckDebugMap & check
     object.checked = true;
     object.safe = check.is_safe;
     if (check.is_safe) continue;  // a passed check leaves no numbers
-    const double half = 0.5 * check.obj_shape.dimensions.x;
-    const double along = autoware_utils::calc_longitudinal_deviation(
-      check.expected_ego_pose, check.expected_obj_pose.position);
-    object.pred_gap = along >= 0.0 ? std::max(0.0, along - half - vehicle.max_longitudinal_offset_m)
-                                   : std::max(0.0, -along - half - vehicle.rear_overhang_m);
-    if (check.unsafe_reason != "overlap_polygon") {
-      object.need = std::max(check.rss_longitudinal, check.inter_vehicle_distance);
-    }
-    object.rule = check.unsafe_reason == "overlap_polygon" ? "unsafe: the bodies would touch"
-                  : check.is_front                         ? "unsafe: too close behind it"
-                                                           : "unsafe: too close in front of it";
+    const auto found = what_check_found(check);
+    object.pred_gap = found.value;
+    object.need = found.limit;
+    object.rule = "unsafe: " + found.rule;
   }
 }
 

@@ -395,6 +395,8 @@ protected:
   /// [m] the offset of the plan `distance` ahead of the ego
   [[nodiscard]] double lean_offset(double distance) const;
   // decision trace (utils/decision_trace.hpp): observe only, no decision reads what they write
+  [[nodiscard]] lane_change::trace::Reason what_check_found(
+    const CollisionCheckDebug & check) const;
   void note_checked_objects(const CollisionCheckDebugMap & checked) const;
 
   lanelet::ConstLanelets get_lane_change_lanes(const lanelet::ConstLanelets & current_lanes) const;

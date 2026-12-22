@@ -297,8 +297,8 @@ PathSafetyStatus NormalLaneChange::isApprovedPathSafe() const
 
   if (has_overtaking_object) {
     PathSafetyStatus status{false, true};
-    status.rule = "an overtaking car near a turn lane";
-    decision_trace_.event("check", status.rule);
+    status.reason.emplace("an overtaking car near a turn lane");
+    decision_trace_.event("check", status.reason->rule);
     return status;
   }
 
@@ -325,10 +325,12 @@ PathSafetyStatus NormalLaneChange::isApprovedPathSafe() const
     if (safety_status.is_safe || checked.is_safe) continue;
     unique_identifier_msgs::msg::UUID id;
     std::copy(uuid.begin(), uuid.end(), id.uuid.begin());
-    safety_status.object = autoware_utils::to_hex_string(id);
-    safety_status.rule = "the path check: " + checked.unsafe_reason;
+    const auto object = autoware_utils::to_hex_string(id);
+    const auto found = what_check_found(checked);
+    safety_status.reason.emplace(
+      "the path check: " + found.rule + " [m]", object.substr(0, 8), found.value, found.limit);
     // a car the gap decision does not judge: it stands, or nearly, and may never leave
-    const auto * car = memory_->gap_decision.filter().find(safety_status.object);
+    const auto * car = memory_->gap_decision.filter().find(object);
     const bool is_car_ahead = car != nullptr && car->x - car->length / 2.0 > front;
     safety_status.goes_on_over_line =
       safety_status.goes_on_over_line && (is_car_ahead || is_follower_in_won_lane(id));

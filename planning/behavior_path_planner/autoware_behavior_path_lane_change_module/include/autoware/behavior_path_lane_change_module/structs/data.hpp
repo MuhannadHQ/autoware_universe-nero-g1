@@ -15,6 +15,7 @@
 #define AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__STRUCTS__DATA_HPP_
 
 #include "autoware/behavior_path_lane_change_module/structs/parameters.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/decision_trace.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/path_safety_checker_parameters.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_shifter/path_shifter.hpp"
 
@@ -196,8 +197,7 @@ struct PathSafetyStatus
   /// Unsafe, but over the line the change goes on all the same: it stops behind a car that stands
   /// ahead, and in the lane it has won somebody far behind is a follower.
   bool goes_on_over_line{false};
-  std::string rule{};             ///< unsafe: which check ...
-  std::string object{};           ///< ... about whom
+  std::optional<trace::Reason> reason{};  ///< unsafe: which check, about whom
 
   PathSafetyStatus() = default;
   PathSafetyStatus(const bool is_safe, const bool is_trailing_object)
