@@ -53,11 +53,16 @@ double calc_stopping_distance(const LCParamPtr & lc_param_ptr);
 
 /**
  * @brief Do all changes that are due before the end of `lanes` fit beside the target lane when they
- * are driven at `min_lane_changing_velocity`? A single change always does.
+ * are driven at `min_lane_changing_velocity`?
  */
 bool do_changes_fit(
   const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes,
   const double min_lane_changing_velocity);
+
+/// [m] The stretch in which the changes that are due have to be made: beside the target lane, up to
+/// the end of `lanes`.
+double calc_window_of_changes(
+  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes);
 
 /**
  * @brief Calculates the distance to last fit width position along the lane

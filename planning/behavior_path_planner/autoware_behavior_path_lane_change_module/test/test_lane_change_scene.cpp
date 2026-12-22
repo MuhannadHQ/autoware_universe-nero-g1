@@ -315,6 +315,11 @@ TEST_F(TestNormalLaneChange, testGetPathWhenValid)
 
 TEST_F(TestNormalLaneChange, aChangePlannedFromAStandIsNotHeldAtItsFirstSpeed)
 {
+  auto parameters = std::make_shared<LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  lc_param_ptr_ = parameters;
+  init_module();
   ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
   auto odometry = set_odometry(ego_pose_);
   odometry->twist.twist.linear.x = 0.0;
@@ -331,9 +336,13 @@ TEST_F(TestNormalLaneChange, aChangePlannedFromAStandIsNotHeldAtItsFirstSpeed)
   const double drawn_for = change.info.velocity.lane_changing +
                            change.info.longitudinal_acceleration.lane_changing *
                              change.info.duration.lane_changing;
-  const double shortest = 4.7;  // [s] of a change by one lane, at 1 m/s2 and 1 m/s3 sideways
-  ASSERT_GT(change.info.duration.lane_changing, 1.5 * shortest);  // long, for a low first speed
+  EXPECT_LT(drawn_for, 8.0);
   EXPECT_GT(change.info.speed_limit, 1.3 * drawn_for);
+  const auto fastest = std::max_element(
+    change.path.points.begin(), change.path.points.end(), [](const auto & a, const auto & b) {
+      return a.point.longitudinal_velocity_mps < b.point.longitudinal_velocity_mps;
+    });
+  EXPECT_GT(fastest->point.longitudinal_velocity_mps, 1.3 * drawn_for);
 }
 
 TEST_F(TestNormalLaneChange, theWayBackFromAcrossTheLanesNeverGoesOnTowardTheTargetLane)

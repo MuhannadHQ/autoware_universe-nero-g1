@@ -189,7 +189,10 @@ protected:
   double borrowed_length_{0.0};  ///< [m] taken from the reserve behind the last place in this cycle
   void choose_changing_speed(bool is_approved);
   void start_later(bool is_approved);
+  void use_reserve_in_short_stretch();
   [[nodiscard]] double length_to_borrow() const;
+  /// Why the search found no path in this cycle.
+  [[nodiscard]] lane_change::trace::Reason why_no_path() const;
   /// [m] a robot that stands so far past the last place can still start
   [[nodiscard]] double latest_start_after_last_place() const;
 

@@ -15,6 +15,7 @@
 // else has to be true, and the search for a path.
 
 #include "autoware/behavior_path_lane_change_module/scene.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/calculation.hpp"
 
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware_utils/geometry/boost_geometry.hpp>
@@ -72,7 +73,10 @@ void NormalLaneChange::updateLaneChangeStatus()
     status_.is_valid_path = is_valid;
     if (!is_safe) path_search_.safe_since.reset();
     if (is_safe && !path_search_.safe_since) path_search_.safe_since = now;
-    if (!is_valid) decision_trace_.event("hold", "no valid path");
+    if (!is_valid) {
+      const auto why = why_no_path();
+      decision_trace_.event("hold", why.rule, why.object, why.value, why.limit);
+    }
   }
 
   constexpr double tolerance = 0.05;  // [s] of a cycle
@@ -91,6 +95,38 @@ void NormalLaneChange::updateLaneChangeStatus()
     cycle.safe = status_.is_safe ? 1 : 0;
   }
   status_.lane_change_path.path.header = getRouteHeader();
+}
+
+lane_change::trace::Reason NormalLaneChange::why_no_path() const
+{
+  namespace calculation = utils::lane_change::calculation;
+  using lane_change::trace::Reason;
+  if (!common_data_ptr_->is_lanes_available()) return Reason{"no path: the lanes are not known"};
+  const auto & data = common_data_ptr_->transient_data;
+  const auto & lanes = *common_data_ptr_->lanes_ptr;
+  const double to_target =
+    calculation::calc_ego_dist_to_lanes_start(common_data_ptr_, lanes.current, lanes.target);
+  const double prepare = lane_change_parameters_->trajectory.max_prepare_duration *
+                         std::max(
+                           common_data_ptr_->get_ego_speed(),
+                           lane_change_parameters_->trajectory.min_lane_changing_velocity);
+  if (to_target > prepare) {
+    return Reason{"no path: the target lane begins farther ahead", "", to_target, prepare};
+  }
+  const double stretch = calculation::calc_window_of_changes(common_data_ptr_, lanes.current);
+  if (stretch < data.lane_changing_length.min) {
+    return Reason{
+      "no path: the target lane is beside for too short a stretch", "", stretch,
+      data.lane_changing_length.min};
+  }
+  const auto & events = decision_trace_.cycle().events;
+  const auto last = std::find_if(events.rbegin(), events.rend(), [](const auto & event) {
+    return event.what == "candidate";
+  });
+  if (last != events.rend()) return Reason{"no path: " + last->why, last->object};
+  return Reason{
+    "no path: no shape fits before the lane ends", "", data.dist_to_terminal_end,
+    data.lane_changing_length.min};
 }
 
 bool NormalLaneChange::is_held_by_place()

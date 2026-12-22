@@ -332,10 +332,27 @@ void NormalLaneChange::start_later(const bool is_approved)
     borrowed_length_ = 0.0;
     return;
   }
+  use_reserve_in_short_stretch();
   borrowed_length_ = is_approved ? 0.0 : length_to_borrow();
   data.current_dist_buffer.min -= borrowed_length_;
   data.dist_to_terminal_start += borrowed_length_;
   if (data.next_dist_buffer.min > calculation::eps) data.next_dist_buffer.min -= borrowed_length_;
+}
+
+void NormalLaneChange::use_reserve_in_short_stretch()
+{
+  // After a junction the target lane may begin only a few metres before the own lane ends (12:19 on
+  // 22 December: 8.5 m, a U-turn behind it). With its reserve the last place to start would lie
+  // before the lane has begun: the change could not start anywhere.
+  auto & data = common_data_ptr_->transient_data;
+  if (type_ != LaneChangeModuleType::NORMAL || !is_due_from_here()) return;
+  if (data.next_dist_buffer.min > calculation::eps) return;
+  const double stretch =
+    calculation::calc_window_of_changes(common_data_ptr_, get_current_lanes());
+  if (stretch >= data.current_dist_buffer.min || stretch < data.lane_changing_length.min) return;
+  const double reserve = lane_change_parameters_->lane_change_finish_judge_buffer;
+  data.current_dist_buffer.min -= reserve;
+  data.dist_to_terminal_start += reserve;
 }
 
 double NormalLaneChange::length_to_borrow() const

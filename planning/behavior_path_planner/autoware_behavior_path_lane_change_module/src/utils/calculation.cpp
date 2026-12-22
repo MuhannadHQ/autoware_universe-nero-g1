@@ -426,9 +426,12 @@ bool do_changes_fit(
   parameters->trajectory.min_lane_changing_velocity = min_lane_changing_velocity;
   const auto lengths =
     calc_min_lane_change_lengths(parameters, calc_shift_intervals(common_data_ptr, lanes));
-  if (lengths.size() < 2 || !common_data_ptr->is_lanes_available()) return true;
-  const auto need =
-    calc_shortest_buffer(parameters, calc_distance_buffer(parameters, lengths), lengths.size());
+  if (lengths.empty() || !common_data_ptr->is_lanes_available()) return true;
+  // a single change has to fit as it is, its reserve may be used up
+  const auto need = lengths.size() < 2 ? lengths.front()
+                                       : calc_shortest_buffer(
+                                           parameters, calc_distance_buffer(parameters, lengths),
+                                           lengths.size());
   return calc_window_of_changes(common_data_ptr, lanes) >= need;
 }
 
