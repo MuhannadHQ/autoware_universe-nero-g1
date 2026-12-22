@@ -139,9 +139,6 @@
         enable_on_lane_changing_phase: true
         delta_time: 1.0                     # [s]
         duration: 5.0                       # [s]
-        max_lateral_jerk: 100.0            # [m/s3]
-        overhang_tolerance: 0.0             # [m]
-        unsafe_hysteresis_threshold: 5     # [/]
         deceleration_sampling_num: 5 # [/]
 
       lane_change_finish_judge_buffer: 2.0      # [m]
@@ -150,3 +147,51 @@
 
       # debug
       publish_debug_marker: true
+
+      # one line of JSON per planning cycle while a lane change waits or runs: every check, hold, cancel and lean change with its
+      # numbers, on ~/debug/lane_change/decision_trace (it only observes)
+      decision_trace:
+        enable: true
+
+      # the gap decision: may I start, may I go on? One question per moving car around the change: how hard does somebody have to
+      # brake when the robot goes now? (src/decision/ in the lane change module)
+      gap_decision:
+        filter:
+          window: 1.0                    # [s] speed, acceleration and side movement of a car come from this much history
+          lost_track_time: 1.0           # [s] a car whose track drops out is kept this long
+        start:                           # before the change starts
+          follower_brake: 1.0            # [m/s2] the car behind may have to brake this hard ...
+          follower_reaction_time: 1.5    # [s] ... after this time to react ...
+          time_gap: 1.0                  # [s] ... and ends this far behind (at least 2 m)
+          ego_brake: 1.0                 # [m/s2] the robot may have to brake this hard for the car ahead
+        continue:                        # until the body is over the line
+          follower_brake: 2.5
+          follower_reaction_time: 1.0
+          time_gap: 0.5
+          ego_brake: 2.0
+        hard_brake: 2.5                  # [m/s2] a car would have to brake more than this only to avoid a touch: take a running change back at once
+        safe_time: 0.5                   # [s] nothing in the way for this long: go
+        unsafe_time: 0.6                 # [s] something in the way for this long: take the change back
+        retry_time: 1.0                  # [s] nothing in the way for this long after a change was taken back
+        moving_in:                       # a car of the lane beyond counts only when it moves into the target lane
+          speed: 0.5                     # [m/s] sideways
+          look_ahead: 2.0                # [s]
+        speeding_up:                     # a car behind that really speeds up does not let the robot in
+          acceleration: 0.6              # [m/s2] over the window
+          speed_gain: 0.7                # [m/s] within the window
+          arrival_time: 8.0              # [s] here within this time: do not start (a running change asks only how hard he has to brake)
+      lean:                              # the lean while a change waits (how far = body 0.25 m inside the line, less for a car alongside)
+        out:                             # toward the line, and back when nobody is alongside
+          lateral_acceleration: 0.3      # [m/s2]
+          lateral_jerk: 0.5              # [m/s3]
+          mean_slope: 0.035              # [m/m] sideways per metre driven
+          min_length: 8.0                # [m]
+          view_distance: 8.0             # [m] the ramp starts so far ahead ...
+          view_step: 0.04                # [m] ... that the plan at this distance moves this much in one cycle
+        back_for_car:                    # back for a car alongside: firm, and over before the car is there
+          lateral_acceleration: 0.8
+          lateral_jerk: 3.0
+          mean_slope: 0.2
+          min_length: 4.0
+          view_distance: 0.0
+          view_step: 0.04

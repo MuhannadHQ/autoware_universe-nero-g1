@@ -17,6 +17,7 @@
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/debug.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/path.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/decision_trace.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/utils.hpp"
 #include "autoware/behavior_path_planner_common/data_manager.hpp"
 #include "autoware/behavior_path_planner_common/interface/scene_module_interface.hpp"
@@ -74,6 +75,9 @@ public:
 
   virtual void update_filtered_objects() = 0;
 
+  /// The cars around the change for the gap decision. Every cycle, also while nothing is wanted.
+  virtual void observe_cars() {}
+
   virtual void updateLaneChangeStatus() = 0;
 
   virtual std::pair<bool, bool> getSafePath(LaneChangePath & safe_path) const = 0;
@@ -90,18 +94,11 @@ public:
 
   virtual TurnSignalInfo updateOutputTurnSignal() const = 0;
 
-  // NERO_LC_FIX_12280 (port of upstream #12280): used by LaneChangeInterface only when the switch is set.
-  virtual bool hasMissedLaneChangePath() const = 0;
-
   virtual bool hasFinishedLaneChange() const = 0;
-
-  virtual bool hasFinishedAbort() const = 0;
 
   virtual bool isLaneChangeRequired() = 0;
 
   virtual bool isAbortState() const = 0;
-
-  virtual bool isAbleToReturnCurrentLane() const = 0;
 
   virtual bool is_near_terminal() const = 0;
 
@@ -111,16 +108,9 @@ public:
 
   virtual bool isEgoOnPreparePhase() const = 0;
 
-  virtual bool isRequiredStop(const bool is_trailing_object) = 0;
-
   virtual PathSafetyStatus isApprovedPathSafe() const = 0;
 
-  virtual PathSafetyStatus evaluateApprovedPathWithUnsafeHysteresis(
-    PathSafetyStatus approve_path_safety_status) = 0;
-
   virtual bool isStoppedAtRedTrafficLight() const = 0;
-
-  virtual bool calcAbortPath() = 0;
 
   virtual bool specialRequiredCheck() const { return false; }
 
@@ -142,6 +132,12 @@ public:
   const LaneChangeStatus & getLaneChangeStatus() const { return status_; }
 
   const lane_change::Debug & getDebugData() const { return lane_change_debug_; }
+
+  lane_change::trace::Recorder & decision_trace() const { return decision_trace_; }
+
+  /// Fills this cycle's record with the robot's state, the path and the objects of the last safety
+  /// check.
+  virtual void complete_decision_trace([[maybe_unused]] const bool waiting) const {}
 
   const Pose & getEgoPose() const { return planner_data_->self_odometry->pose.pose; }
 
@@ -167,8 +163,6 @@ public:
 
   bool isSafe() const { return status_.is_safe; }
 
-  bool isStopState() const { return current_lane_change_state_ == LaneChangeStates::Stop; }
-
   bool isValidPath() const { return status_.is_valid_path; }
 
   void setData(const std::shared_ptr<const PlannerData> & data)
@@ -192,7 +186,7 @@ public:
     common_data_ptr_->lc_param_ptr = lane_change_parameters_;
     common_data_ptr_->lc_type = type_;
     common_data_ptr_->direction = direction_;
-    common_data_ptr_->current_acceleration = data->self_acceleration;  // NERO_LC_FIX_11360 (#11360)
+    common_data_ptr_->current_acceleration = data->self_acceleration;
   }
 
   void setTimeKeeper(const std::shared_ptr<autoware_utils::TimeKeeper> & time_keeper)
@@ -201,8 +195,6 @@ public:
   }
 
   void toNormalState() { current_lane_change_state_ = LaneChangeStates::Normal; }
-
-  void toStopState() { current_lane_change_state_ = LaneChangeStates::Stop; }
 
   void toCancelState() { current_lane_change_state_ = LaneChangeStates::Cancel; }
 
@@ -238,13 +230,8 @@ public:
 
   virtual bool is_near_regulatory_element() const = 0;
 
-  // NERO_LC_FIX_11599 (port of upstream #11599): used by LaneChangeInterface only when the switch is set.
-  virtual bool is_ego_in_current_or_target_lanes() const = 0;
-
 protected:
   virtual bool isValidPath(const PathWithLaneId & path) const = 0;
-
-  virtual bool isAbleToStopSafely() const = 0;
 
   virtual TurnSignalInfo get_terminal_turn_signal_info() const = 0;
 
@@ -286,7 +273,6 @@ protected:
   LaneChangeStates current_lane_change_state_{};
 
   std::shared_ptr<LaneChangeParameters> lane_change_parameters_;
-  std::shared_ptr<LaneChangePath> abort_path_;
   std::shared_ptr<const PlannerData> planner_data_;
   lane_change::CommonDataPtr common_data_ptr_;
   FilteredLanesObjects filtered_objects_{};
@@ -294,9 +280,6 @@ protected:
   PoseWithDetailOpt lane_change_stop_pose_{std::nullopt};
   mutable std::optional<LaneChangePath> terminal_lane_change_path_{std::nullopt};
 
-  int unsafe_hysteresis_count_{0};
-  bool is_abort_path_approved_{false};
-  bool is_abort_approval_requested_{false};
   bool is_activated_{false};
 
   Direction direction_{Direction::NONE};
@@ -304,6 +287,7 @@ protected:
 
   mutable StopWatch<std::chrono::milliseconds> stop_watch_;
   mutable lane_change::Debug lane_change_debug_;
+  mutable lane_change::trace::Recorder decision_trace_;
   mutable std::optional<rclcpp::Time> signal_activation_time_{std::nullopt};
 
   rclcpp::Logger logger_ = utils::lane_change::getLogger(getModuleTypeStr());

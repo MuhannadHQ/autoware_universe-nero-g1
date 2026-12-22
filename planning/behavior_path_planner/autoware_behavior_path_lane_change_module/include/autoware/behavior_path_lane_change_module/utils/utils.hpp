@@ -15,6 +15,7 @@
 #ifndef AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__UTILS__UTILS_HPP_
 #define AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__UTILS__UTILS_HPP_
 
+#include "autoware/behavior_path_lane_change_module/decision/lane_frame.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/path.hpp"
 #include "autoware/behavior_path_planner_common/parameters.hpp"
@@ -106,12 +107,6 @@ bool path_footprint_exceeds_target_lane_bound(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
   const double margin = 0.1);
 
-// NERO_LC_TAIL_LAZY (nero_tail_lazy.hpp): the test above for the points [first, last) of the path; with `each` every point
-// of the range is tested and flagged (no early return)
-bool nero_path_footprint_exceeds_bound_range(
-  const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
-  const size_t first, const size_t last, std::vector<char> * each = nullptr, const double margin = 0.1);
-
 std::vector<DrivableLanes> generateDrivableLanes(
   const RouteHandler & route_handler, const lanelet::ConstLanelets & current_lanes,
   const lanelet::ConstLanelets & lane_change_lanes);
@@ -124,21 +119,9 @@ CandidateOutput assignToCandidate(
 std::optional<lanelet::ConstLanelet> get_lane_change_target_lane(
   const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & current_lanes);
 
-// NERO_LC_FIX_12039 (port of upstream #12039): the target lane from the first current lane not behind ego.
-std::optional<lanelet::ConstLanelet> get_target_lane(
-  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & current_lanes,
-  const bool is_mandatory_lc = false);
-
 std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
   const CommonDataPtr & common_data_ptr, const LaneChangePath & lane_change_path,
   const double lane_changing_acceleration);
-
-// NERO_LC_FIX_11360 (port of upstream #11360): the approved path's ego prediction at ego's measured acceleration,
-// clipped at the lane changing end.
-std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
-  const CommonDataPtr & common_data_ptr, const LaneChangePath & lane_change_path);
-
-bool nero_lc_fix_11360();
 
 bool isParkedObject(
   const PathWithLaneId & path, const RouteHandler & route_handler,
@@ -272,19 +255,22 @@ bool is_same_lane_with_prev_iteration(
   const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & current_lanes,
   const lanelet::ConstLanelets & target_lanes);
 
-bool is_ahead_of_ego(
-  const CommonDataPtr & common_data_ptr, const PathWithLaneId & path,
-  const ExtendedPredictedObject & object);
-
-// NERO_LC_FIX_11342 (port of upstream #11342): used only when the switch is set.
-bool nero_lc_fix_11342();
-
+/// How far the corners of `polygon` are from the end of `path` (upstream #11342).
 MinMaxValue calc_polygon_dist_range_from_terminal_end(
   const PathWithLaneId & path, const Polygon2d & polygon);
 
+/// Is `object` ahead of the ego with its whole length, or beside it?
 EgoObjectProximity calc_ego_object_proximity(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & path,
   const ExtendedPredictedObject & object);
+
+/// a car, truck, bus, trailer or motorcycle by its most likely class
+bool is_vehicle(const PredictedObject & object);
+
+/// The corners of an object on the map, each once. They are a copy, so a loop may run over the call
+/// itself; the polygon inside `to_polygon2d(...).outer()` is gone before such a loop begins.
+std::vector<behavior_path_planner::lane_change::decision::Point> corners_on_map(
+  const PredictedObject & object);
 
 bool is_moving_object(
   const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object);
@@ -411,16 +397,11 @@ bool has_overtaking_turn_lane_object(
  *
  * @return true if the object is classified as either leading or trailing, false otherwise.
  */
-// NERO_LC_NEXT_LANE_SLOW (mainlc-26): true = a slow vehicle of the lane beyond the target lane that is not a target-lane object
-// (utils.cpp). Unset switch = always false.
-bool nero_next_lane_slow_skip(const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object);
-
 bool filter_target_lane_objects(
   const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object,
   const double dist_ego_to_current_lanes_center, const bool ahead_of_ego,
   const bool before_terminal, TargetLaneLeadingObjects & leading_objects,
-  ExtendedPredictedObjects & trailing_objects,
-  const bool overlapping_with_ego = false);  // NERO_LC_FIX_11342: EgoObjectProximity::is_overlapping()
+  ExtendedPredictedObjects & trailing_objects, const bool overlapping_with_ego = false);
 
 /**
  * @brief Retrieves the preceding lanes for the target lanes while removing overlapping and
@@ -472,8 +453,7 @@ bool object_path_overlaps_lanes(
  */
 std::vector<std::vector<PoseWithVelocityStamped>> convert_to_predicted_paths(
   const CommonDataPtr & common_data_ptr, const LaneChangePath & lane_change_path,
-  const size_t deceleration_sampling_num,
-  const bool is_approved = false);  // NERO_LC_FIX_11360: only read when the switch is set
+  const size_t deceleration_sampling_num, const bool is_approved = false);
 
 /**
  * @brief Validates whether a given pose is a valid starting point for a lane change.
@@ -507,18 +487,5 @@ bool is_valid_start_point(const lane_change::CommonDataPtr & common_data_ptr, co
 std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
   const CommonDataPtr & common_data_ptr, const lane_change::TrajectoryGroup & frenet_candidate,
   [[maybe_unused]] const size_t deceleration_sampling_num);
-
-/**
- * @brief Check whether a given lanelet exists in a specified collection of lanelets.
- *        (NERO_LC_FIX_11599: port of upstream #11599)
- *
- * @param lanelet_collections  Lanelets that define the lookup range.
- * @param lanelet          Lanelet to check for membership in the target set.
- * @return true            The lanelet is an element of target_lanelets.
- *
- * @note Comparison is performed by lanelet ID, not by geometric or semantic equality.
- */
-bool is_lanelet_in_lanelet_collections(
-  const lanelet::ConstLanelets & lanelet_collections, const lanelet::ConstLanelet & lanelet);
 }  // namespace autoware::behavior_path_planner::utils::lane_change
 #endif  // AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__UTILS__UTILS_HPP_

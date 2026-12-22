@@ -15,18 +15,22 @@
 #define AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__SCENE_HPP_
 
 #include "autoware/behavior_path_lane_change_module/base_class.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/across.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/change_phase.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/gap_decision.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/lane_frame.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/stop_place.hpp"
+#include "autoware/behavior_path_lane_change_module/structs/change_memory.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
+
+#include <geometry_msgs/msg/pose_array.hpp>
 
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
-
-namespace autoware::behavior_path_planner::nero_kr
-{
-struct Fit;  // utils/nero_kr.hpp (KRUTURN ku4: the junction test of the lean + crossing)
-}  // namespace autoware::behavior_path_planner::nero_kr
 
 namespace autoware::behavior_path_planner
 {
@@ -65,6 +69,38 @@ public:
 
   void update_filtered_objects() final;
 
+  void observe_cars() final;
+  /// The speed of `path` while the change waits (decision/wait_plan.hpp), wired in scene_wait.cpp.
+  void plan_waiting_speed(PathWithLaneId & path);
+
+  // which state the change is in (decision/change_phase.hpp), wired in scene_phase.cpp
+  void begin_change();  ///< it is approved: call before its first plan
+  /// Once per cycle while it runs, with the answers of this cycle.
+  void update_running_phase();
+  /// Once per cycle while it waits. Says why it is not due any more; empty while it is.
+  std::string_view update_waiting_phase();
+  [[nodiscard]] const lane_change::decision::ChangePhase & phase() const { return phase_; }
+  [[nodiscard]] bool is_in_own_lane() const { return !is_body_over_line(); }
+  /// Why it goes back or ends, when `gate` says that it does. Never empty.
+  [[nodiscard]] lane_change::trace::Reason end_reason(std::string_view gate) const;
+  void note_made() const { memory_->approach.reset(); }
+  void note_drop() const;  ///< the planner manager took it out: past its last place it is missed
+  /// The change is over: another one to this side may draw the plan in this cycle.
+  void leave_plan() const
+  {
+    if (drawn_time_ && memory_->running_time == drawn_time_) memory_->running_time.reset();
+  }
+
+  /// What this module puts out in this cycle: it is the plan, so the ramp may go on from it.
+  void note_path(const PathWithLaneId & path) const;
+
+  void share_memory(std::shared_ptr<lane_change::ChangeMemory> memory)
+  {
+    memory_ = std::move(memory);
+  }
+
+  void complete_decision_trace(bool waiting) const override;
+
   void updateLaneChangeStatus() override;
 
   std::pair<bool, bool> getSafePath(LaneChangePath & safe_path) const override;
@@ -92,229 +128,46 @@ public:
 
   TurnSignalInfo updateOutputTurnSignal() const override;
 
-  bool calcAbortPath() override;
-
   PathSafetyStatus isApprovedPathSafe() const override;
 
-  bool nero_in_hold_mode() const;  // NERO hold (non-virtual: no layout change)
+  /// The lamp was on for a change that has no path any more: the next one counts from its own
+  /// start.
+  void reset_signal_time() const { set_signal_activation_time(true); }
 
-  // NERO_LC_YIELD_FRONT (session 4): the speed cap while waiting (< 0: none). Non-virtual: no layout change.
-  double nero_yield_cap() const;
+  /// Another change to the same side is due before the lane ends.
+  /// [m], [rad] beside the centre of the new lane: the change is done
+  [[nodiscard]] std::pair<double, double> finish_tolerance() const;
+  [[nodiscard]] bool is_followed_by_change() const;
 
-  // NERO_LC_FIX_10819 (routelc job): upstream #10819's blinker-time reset on a cycle with no valid path, kept out of
-  // resetParameters() (also called on exit / success) so the car is unchanged with the switch unset. Non-virtual.
-  void nero_reset_signal_time() const { set_signal_activation_time(true); }
+  /// It goes on waiting with lamp and lean although a junction is near.
+  [[nodiscard]] bool stands_through_junction() const;
+  /// This instance is new, but its change waited or ran a moment ago: it starts on that plan.
+  [[nodiscard]] bool goes_on_waiting() const;
+  // the last change before a turn (decision/angled_change.hpp), wired in scene_angled_change.cpp
+  /// It started so late that it ends at an angle: no way back once the body moves.
+  [[nodiscard]] bool is_committed_into_turn() const;
 
-  // NERO_LC_MULTI_STOP_OFFSET (routelc job): the waiting stop's offset before the terminal start. Non-virtual.
-  double nero_stop_offset() const;
-  bool nero_two_or_more_due() const;  // the distance buffer holds two or more changes (non-virtual)
-  // NERO_LC_ABORT_ROOM=<margin m>,<stall s> (mainlane-6): A) a reason string when an abort should be refused (the NERO hold is
-  // latched, something stands in the current lane within the abort's return length + margin, the hold can stop the robot on its
-  // approved path with the footprint still in the current lanes); B) true when an abort has stalled (robot standing >= stall s,
-  // abort not finished, footprint inside the current lanes) -> cancel. Both empty / false when the switch is unset (non-virtual).
-  std::optional<std::string> nero_abort_room_refuse(bool decide = true);  // decide false: record positions only (every cycle)
-  bool nero_abort_stalled();
-  // NERO_LC_ABORT_RESUME=<safe s>,<min abort s>,<max offset m>[,<debug>] (mainpass, 12-14 #15): true when an abort of a NORMAL change
-  // should end before its return is done because the change is approvable again (-> cancel, a new change). False when unset (non-virtual).
-  bool nero_abort_resume();
-  // NERO_LC_CANCEL_CLEAR (abortsoa v12c): true = refuse a prepare-phase cancel whose line squeezes a standing current-lane car
-  bool nero_cancel_squeeze_refuse();
-  // NERO_LC_ABORT_CLEAR=<gap m>[,<mode>] (abortsoa): at the approval, the path an abort would return to (the previous module's output)
-  // must clear every parked vehicle beside it by <gap>, else the approval waits (safe_count reset). Non-virtual.
-  void nero_abort_clear_check(int & safe_count);
-  void nero_stuck_clear(lane_change::TargetObjects & objs) const;  // NERO_LC_STUCK_CLEAR (abortsoa v12)
-  // NERO_LC_STUCK_CLEAR 3rd field (abortsoa v12b): log the stand-start candidates around the held standing cars (log only)
-  void nero_stand_probe(
-    const lane_change::TargetObjects & objs, const ExtendedPredictedObjects & held_objs, double gap_need) const;
-  // NERO_LC_STAND_OUT (abortsoa v12b): held stuck on an approved change that squeezes a standing car, a stand-start change around it
-  // replaces the approved path (called by the interface before the approved path's safety check; approved_safe = the last verdict)
-  void nero_stand_out(bool approved_safe);
-  std::optional<LaneChangePath> nero_stand_out_pick(
-    const lane_change::TargetObjects & objs, const ExtendedPredictedObjects & standing, double gap_need, double max_head_deg,
-    std::string & why) const;
-  // NERO_LC_RUN_CLEAR (abortsoa v12d): while the change is approved and moving, an approved path that passes a standing car of the
-  // current lanes closer than the trigger is bumped sideways toward the target lane (same change, same end; called by the interface
-  // before the approved path's safety check; approved_safe = the last verdict). Non-virtual.
-  void nero_run_clear(bool approved_safe);
-  // NERO_LC_ABORT_CLEAR v6: the least footprint gap of the path an abort returns to from a standing object (len m from the robot)
-  double nero_return_clearance(const ExtendedPredictedObject & o, double len) const;
-  // NERO_LC_ABORT_CLEAR v7: the same on the path an abort decided now would drive (calcAbortPath's NERO_LC_ABORT_SMOOTH return);
-  // d0 / L / firm = the return's start offset, length and limits
-  double nero_abort_return_clearance(
-    const ExtendedPredictedObject & o, double len, double & d0, double & L, bool & firm, bool force_firm = false,
-    double v_plan = -1.0, double extra_lag = 0.0) const;
-  bool nero_smooth_return_possible() const;  // NERO_LC_ABORT_SMOOTH: the smooth return keeps the body inside the current lanes
-  bool nero_return_fits(double extra_lag, bool log, double * peak_out = nullptr) const;  // NERO_LC_ABORT_SMOOTH: the firm return after lag + extra_lag fits (peak_out: its peak offset, -1 = not judged)
-  // NERO_LC_ABORT_CLOSER (mainlc-6): this cycle's closer (false = none, state cleared); a closer seen within 0.35 s; its firm
-  // return clears it from its arrival on and no current-lane car is close behind. Non-virtual.
-  bool nero_closer_update(bool unsafe);
-  bool nero_closer_active() const;
-  bool nero_closer_return_possible(bool log) const;
-  bool nero_closer_past_terminal() const;  // mainlc-10: a closer near the change's terminal needing >= a_end (9th field)
-  // NERO_LC_TURN_ANGLED_R / _L (lcmissed 2026-12-20, scene.cpp): the last change before a same-side turn may end angled.
-  // apply: this cycle's credit to the last start (0 = none), from update_transient_data; acting: applied this cycle;
-  // committed: approved while acting (no take-back after the prepare phase); corner_clear: the go gate. Non-virtual.
-  double nero_turn_angled_apply(bool is_approved);
-  bool nero_turn_angled_acting() const;
-  bool nero_turn_angled_committed() const;
-  bool nero_turn_angled_corner_clear() const;
-  // NERO_LC_GIVEUP (scene.cpp): true while a held route change near the lane end is given up (ego carries on, re-route asked)
-  bool nero_lc_giveup();
-  // NERO_LC_PERSIST (lc-persist 2026-12-15): no give-up, the new route is asked for once the last start is passed. Non-virtual.
-  void nero_lc_persist();
-  // NERO_LC_LEAN_BOTH: the side room to the cars beside; where a change taken back ends. Non-virtual.
-  // by: NERO_LC_LEAN_AHEAD, the seconds the way back may take for the car that sets the cap (0 = as the car); ahead: the held lean's
-  // call (NERO_LC_LEAN_AHEAD judges a car moving out where it will be beside the robot)
-  double nero_lean_side_cap(
-    double room, double side, double horizon, std::string & id, double * by = nullptr, bool ahead = false) const;
-  double nero_abort_lean_offset(const std::vector<autoware_internal_planning_msgs::msg::PathPointWithLaneId> & base) const;
-  // lcturn 2026-11-29 C1 (src/nero_c1.cpp). Non-virtual: no layout change.
-  // NERO_LC_SIGHT_BESIDE=1: NERO_LC_SIGHT's lanes cut to the target lanelets that begin at or behind ego (+ the lanes leading in).
-  void nero_c1_sight_lanes(lanelet::ConstLanelets & tl) const;
-  // NERO_LC_SLOW_CHANGE: the plan of a route change behind the standing vehicles of the target lane (evaluated once a cycle);
-  // the waiting path's speed cap (false: none; v_w reached d_slow ahead braking at b, never more than b_max from ego's speed);
-  // the give-up gate: 0 = the car, 1 = such a change still fits: no give-up, 2 = it no longer fits: the give-up at any speed.
-  void nero_c1_update() const;
-  bool nero_c1_slow_cap(double & v_w, double & d_slow, double & b, double & b_max) const;
-  bool nero_persist_speed(double & to_last, double & v_floor, double & decel) const;  // NERO_LC_PERSIST (interface.cpp)
-  bool nero_busy_lamp_off() const;  // NERO_LC_BUSY_CLEAR (lclate): no lamp while the early change waits for an avoidance shift ahead
-  int nero_c1_giveup_gate() const;
-  // NERO_LC_COMMIT_ROUTE=<walk>[,<recheck>] (lcearly 2026-11-24, scene.cpp): NERO_LC_COMMIT_ZONE decided from where ego's own
-  // lane leaves the route (walked along the route from ego's lanelet), not from current_lanes.back(); recheck: a change still
-  // waiting for approval is cancelled while the zone holds it. Non-virtual: no layout change.
-  struct NeroCommitRouteParam
-  {
-    bool walk{false};
-    bool recheck{false};
-    bool free{false};
-  };
-  static const NeroCommitRouteParam & nero_commit_route_param();
-  bool nero_commit_zone_holds(const char * where);
-  bool nero_busy_shift_ahead(double lookahead, double & shift, double & shift_at, double & over, double & over_at) const;
-  bool nero_busy_shift_toward() const;  // NERO_LC_BUSY_TOWARD (lcfinish-3)
-  double nero_busy_own_hold() const;    // NERO_LC_BUSY_OWN (lczone): the last change holding its own lean waits for the base zone
-  bool nero_commit_zone_recheck();
-  // NERO_LC_GAP_AHEAD (mainlane-7): a candidate check dropped a passer coming from behind within the last 0.5 s (a gap is planned). Non-virtual.
-  bool nero_gap_picked() const;
-  // NERO_LC_LEAN_CARRY 2nd field = 1 (lc2check, LCLEANCONT-1201): this instance carried a held lean into its first cycles and holds it in
-  // this cycle's path (set by update_transient_data every cycle)
-  bool nero_lean_first_out() const;
-  // NERO_LC_LEAN_FRESH (lcjerk 2026-12-20): called by the interface each cycle this instance's output is returned as the plan
-  // (planWaitingApproval / a non-IDLE plan); unset = nothing stored. Non-virtual, no data members.
-  void nero_lean_output_used() const;
-  // NERO_LC_APPROVE_CHECK (lc2check, LC2CHECK-1201): isApprovedPathSafe() run on the path about to be approved (status_.lane_change_path
-  // = the chosen candidate), its queue bookkeeping restored; true = unsafe, why = the first unsafe object (no data members: the
-  // avoidance_by_lane_change module derives from this class)
-  bool nero_approve_check_unsafe(std::string & why) const;
-  // NERO_LC_APPROVE_CHECK preview (Fable research/fable_lc2check): true = a moving car behind in the target lane fails both the approved
-  // form of R79's S_crit at the speed it can read within the next second and the abort RSS at the end of the change
-  bool nero_approve_preview_refuses(const LaneChangePath & path, std::string & why) const;
-  bool nero_lead_approve_refuses(std::string & why) const;  // NERO_LC_LEAD_APPROVE
-  double nero_pace_cap(double & s_leave, double & s_lc, double & v_lat) const;  // NERO_LC_GAP_AHEAD_PACE: speed cap up to the leave (-1 none)
-  // streamjoin job: the car's rolling wait acts for this direction; this change starts from the robot standing at its
-  // waiting stop with two or more changes due (NERO_LC_MULTI_STAND_*). Non-virtual.
-  bool nero_rolling_wait_dir() const;
-  bool nero_stand_start() const;
-  void nero_note_finished() const;      // this change finished (time per direction)
-  bool nero_continues_change() const;   // a change in the same direction finished just before this one started
-  // NERO_LC_MULTI_ROLL: the speed at which ego reaches its waiting stop when the passing target-lane cars are the change's
-  // gap ahead of it (-1: none). Non-virtual.
-  double nero_roll_arrival_cap(const double dist_to_stop) const;
-  // streamjoin2: the time ego needs so that the passing target-lane cars are the change's front gap ahead of its nose at
-  // a stop dist_to_stop ahead (0: none passing); and "this change waits for a gap in a passing stream" (latched per module
-  // instance: unsafe while such cars pass). Non-virtual.
-  double nero_passing_need(const double dist_to_stop) const;
-  bool nero_gap_wait() const;
-  std::string nero_passing_behind() const;  // streamjoin2: passing cars not yet past ego's nose (ids, "" = none)
-
-  // NERO_LC_STOP_COMFORT (routelc job): a terminal stop never closer than v^2 / 2a ahead of the moving robot. Non-virtual.
-  // latch (mainlc-11, NERO_LC_STOP_COMFORT 2nd field): the terminal stop it placed keeps its place on the map while it is used.
-  // arc_reach (mainlc-13, 3rd field a_reach): the last change's latest stop place the overrun borrow still reaches (+inf = none).
-  double nero_comfort_stop_arc(
-    const double arc_length_to_stop, const PathWithLaneId & path, const double arc_length_hard_end,
-    const bool latch = false, const double arc_reach = std::numeric_limits<double>::infinity()) const;
-
-  // NERO_LC_KEEP_RIGHT_GATE="<min_end_m>,<lead_dv>,<lead_m>,<lead_t>" (trips job 2026-10-24): a change to the RIGHT that
-  // the route does not need soon (ego's current lanes go on > min_end_m: a keep-right change of NERO_KEEP_RIGHT_LANES) is
-  // not requested while (a) a car ahead in the target lane slower than ego's maximum by > lead_dv is within lead_m, or
-  // (moving) would be reached within lead_t s (stay left and pass it), or (b) UN R79 5.6.4.7 / R157 5.2.6.7.2.2 do not hold: a car at the speed limit + 30 km/h at
-  // the edge of the rear view (40 m; a car behind ego does not shorten it: side / top lidars) or any seen car behind in the target
-  // lane closer than S_crit = dv 0.4 + dv^2 / 6 + v_e 1.0. Only blocks; unset = upstream. Non-virtual: no layout change.
-  bool nero_keep_right_discretionary() const;
-  bool nero_keep_right_gate_blocks() const;
-  // keepright-3 (2026-12-08, KEEPRIGHT_DESIGN.md; NERO_LC_KEEP_RIGHT_GATE field 5 = 1): the rear view meter's gate verdict of this
-  // cycle ("" = passes; cached per cycle), this keep-right change's drift state (utils/nero_kr.hpp), the approval hold (the crossing
-  // waits until the drift was held <lean s> at the line) and the waiting change's cancel once a given-back drift is back. Non-virtual.
-  bool nero_kr_instance() const;
-  std::string nero_kr_gate_why() const;
-  // KRVIEW-1210 (NERO_LC_KEEP_RIGHT_GATE 13th field): the gate's verdict for a lean that is out: "" while a rear view (meter) block is
-  // younger than <view hold s> (lean_out false or the field unset: the verdict itself)
-  std::string nero_kr_gate_why_lean(bool lean_out) const;
-  bool nero_kr_hold_approval() const;
-  bool nero_kr_cancel_ready() const;
-  // KRUTURN-1209 (NERO_LC_KR_UTURN, utils/nero_kr.hpp): the window after a U-turn. nero_kru_tick: once per cycle, is the robot in a
-  // U-turn lanelet / has it left one (opens the window); nero_kru_lamp_first: this keep-right change may be requested lamp first now;
-  // nero_kru_waiting: a lamp-first request stands (lamp on, lane centre, the crossing on the gate); nero_kru_pending: the window is
-  // open and its wait not spent (a lean is started only after the gate's steady time, also by the idle instance). Non-virtual.
-  void nero_kru_tick() const;
-  bool nero_kru_lamp_first() const;
-  bool nero_kru_waiting() const;
-  bool nero_kru_pending() const;
-  // KRUTURN ku4 / ku5 (kruturn/DESIGN.md section 9). nero_kr_fit_on: the junction test acts for this keep-right change now
-  // (NERO_LC_KEEP_RIGHT_GATE 12th field, or NERO_LC_KR_UTURN inside its window / while its wait stands); nero_kr_fit: can the lean
-  // still become a crossing before the next regulatory element, with <margin s> of driving to spare (nero_kr::Fit; as_new: a lean
-  // started now from where the robot is, whatever this instance's lean state says); nero_kr_reg_cancel_waits: the stock cancel of
-  // a waiting change near a regulatory element waits (a lamp-first wait stands, or this change's lean is still out and
-  // nero_kr_cancel_ready is giving it back). Non-virtual.
-  bool nero_kr_fit_on() const;
-  nero_kr::Fit nero_kr_fit(double margin_s, bool as_new) const;
-  bool nero_kr_reg_cancel_waits() const;
-  // NERO_LC_REG_HOLD (lcmust 2026-12-16): a waiting route change keeps its lamp and lean through a junction / crosswalk / traffic light
-  // (the crossing waits for its end). nero_reg_hold: it acts for this change; nero_reg_hold_note: the change stands (every cycle, any state);
-  // nero_reg_hold_request: a re-created instance, or one right after a U-turn, may be requested with the junction ahead. Non-virtual.
-  bool nero_reg_hold() const;
-  void nero_reg_hold_note(bool waiting) const;
-  bool nero_reg_hold_request() const;
-  // NERO_LC_LEAN_STAY (lcmust): an approved change found unsafe while the robot is still at its lean: nothing to return from. Non-virtual.
-  bool nero_lean_stay() const;
-
-  // NERO_LC_QUEUE (mainlane-19, LCQUEUE step 1, option A; scene.cpp): a change at the lane end beside a slow target-lane queue.
-  // nero_queue_on: the switch is set (static); nero_queue_eval: the per-cycle evaluation (lead L, follower F, histories, phase) and
-  // whether the queue mode is ACTIVE; nero_queue_path_check: the queue verdict of one path (nullopt = not active: the car's check);
-  // the rest: the candidates' log, the approved path's hold, the output speed cap. Non-virtual / static: no layout change.
-  static bool nero_queue_on();
-  bool nero_queue_eval() const;
-  std::optional<PathSafetyStatus> nero_queue_path_check(
-    const LaneChangePath & path, const lane_change::TargetObjects & objects, const bool approved,
-    CollisionCheckDebugMap & debug_data, double * s_stop_out = nullptr) const;
-  void nero_queue_note_candidate() const;
-  void nero_queue_flush_candidates() const;
-  std::optional<PathSafetyStatus> nero_queue_hysteresis(const PathSafetyStatus & approved_path_safety_status);
-  bool nero_queue_hold_latched() const;
-  void nero_queue_cap_output(PathWithLaneId & path) const;
-  // NERO_LC_QUEUE_PACE (mainlc-16, scene.cpp NeroQueuePaceCfg): the waiting output's speed cap beside a slow moving target-lane queue
-  // (called by LaneChangeInterface::planWaitingApproval; returns at once with the switch unset). Non-virtual: no layout change.
-  void nero_queue_pace_output(PathWithLaneId & path) const;
-
-  PathSafetyStatus evaluateApprovedPathWithUnsafeHysteresis(
-    PathSafetyStatus approved_path_safety_status) override;
-
-  bool isRequiredStop(const bool is_trailing_object) override;
-
+  // a change that is missed (scene_way_on.cpp)
+  /// It was missed and the new route is there: the change is over. Also asks for that route.
+  bool ends_with_new_route();
+  /// Why the route wants no change from here, asked for the request and in every waiting cycle; empty
+  /// when it does.
+  std::string_view why_not_due(bool is_waiting);
+  /// No lean to give back, or the next request goes on with it.
+  [[nodiscard]] bool ends_at_once() const;
+  [[nodiscard]] bool has_lean() const;
+  /// The new route wants a change to the other side, and it may begin now.
+  [[nodiscard]] bool is_due_to_other_side() const;
+  [[nodiscard]] bool has_way_on() const;  ///< the change may be missed: the map has another route
+  /// The place where the ego's lane leaves the route is so far away that a change to the left would
+  /// only keep the robot out of the right lane (decision/start_zone.hpp), wired in
+  /// scene_request.cpp.
+  bool is_before_start_zone(bool is_waiting);
   bool hasFinishedLaneChange() const override;
-
-  // NERO_LC_FIX_12280 (port of upstream #12280)
-  bool hasMissedLaneChangePath() const override;
-
-  bool isAbleToReturnCurrentLane() const override;
 
   bool is_near_terminal() const final;
 
   bool isEgoOnPreparePhase() const override;
-
-  bool isAbleToStopSafely() const override;
-
-  bool hasFinishedAbort() const override;
 
   bool isAbortState() const override;
 
@@ -327,6 +180,192 @@ public:
   TurnSignalInfo get_current_turn_signal_info() const final;
 
 protected:
+  [[nodiscard]] double data_time() const;  ///< [s] of the odometry of this cycle
+
+  // the last place to start (update_transient_data)
+  std::shared_ptr<LaneChangeParameters> usual_parameters_;
+  /// for a stretch too short for its changes
+  std::shared_ptr<LaneChangeParameters> slow_parameters_;
+  double borrowed_length_{0.0};  ///< [m] taken from the reserve behind the last place in this cycle
+  void choose_changing_speed(bool is_approved);
+  void start_later(bool is_approved);
+  [[nodiscard]] double length_to_borrow() const;
+  /// [m] a robot that stands so far past the last place can still start
+  [[nodiscard]] double latest_start_after_last_place() const;
+
+  // the last change before a turn may end at an angle
+  struct AngledChange
+  {
+    bool is_on{false};            ///< in this cycle
+    std::optional<bool> started;  ///< the running change started while it was on
+    lanelet::Id turn{lanelet::InvalId};
+  };
+  AngledChange angled_;
+  /// [m] the change may start so much later
+  double later_start_if_angled(bool is_approved);
+  [[nodiscard]] bool is_angled_into_turn() const;
+  /// Nothing is there that would stop the robot while it stands across the line.
+  [[nodiscard]] bool is_corner_clear() const;
+
+  // the way straight on when the change is missed
+  struct WayOn
+  {
+    lanelet::Id from{lanelet::InvalId};  ///< the ego's lane
+    builtin_interfaces::msg::Time route{};
+    bool exists{false};
+    geometry_msgs::msg::PoseArray request{};  ///< for the mission planner
+    lanelet::Id target{lanelet::InvalId};     ///< of the missed change
+    std::optional<double> asked;              ///< [s] the last time
+    std::optional<double> waits_since;        ///< [s] a car passes where the robot goes back to
+  };
+  WayOn way_on_;
+  void update_way_on();
+  [[nodiscard]] WayOn find_way_on(const lanelet::ConstLanelet & from) const;
+  [[nodiscard]] double distance_from_lane_end_to_goal() const;
+  bool waits_for_car_on_way_back();
+
+  /// The next junction where its own lanes turn; nothing when the ego's lane is not known.
+  [[nodiscard]] std::optional<lane_change::decision::TurnAhead> turn_ahead(
+    Direction direction) const;
+  [[nodiscard]] bool fits_before_junction(Direction direction, double length) const;
+  /// [m] more than this to the last place says that there is none: nothing is due from this lane
+  static constexpr double no_last_place = 1.0e5;
+  [[nodiscard]] bool is_due_from_here() const;
+
+  // where it stops (scene_stop_point.cpp)
+  lane_change::decision::StopPlace stop_place_;
+  /// [m] along `path`, where the approved change is finished
+  [[nodiscard]] double end_of_change_on(const PathWithLaneId & path) const;
+  /// [m] along `path`, the last place where the change after this one can begin
+  [[nodiscard]] double last_place_for_next_on(const PathWithLaneId & path) const;
+  /// `stop`, or where a comfortable braking ends when that is farther, up to `farthest`. All [m]
+  /// along `path`.
+  [[nodiscard]] double comfortable_stop(
+    double stop, const PathWithLaneId & path, double farthest) const;
+  /// `stop` for the waiting change and for the way back; one too near stays where it was put.
+  double keep_stop(double stop, const PathWithLaneId & path, double lane_end);
+
+  /// Each element of `lanes` gets the lanes that `before` had beside it on the side of the change.
+  void keep_width_of(
+    const std::vector<DrivableLanes> & before, std::vector<DrivableLanes> & lanes) const;
+
+  /// The ego's lane along the route until it leaves it.
+  struct WayOut
+  {
+    lanelet::Id from{lanelet::InvalId};  ///< the ego's lane
+    builtin_interfaces::msg::Time route{};
+    bool leaves_route{false};
+    double beyond_ego_lane{0.0};  ///< [m] after the end of the ego's lane
+    int changes_due{1};
+    std::vector<lane_change::decision::Junction> junctions;
+  };
+  WayOut way_out_;
+  void update_way_out(const lanelet::ConstLanelet & ego_lane);
+
+  // may the waiting change start? wired in scene_approval.cpp
+  struct PathSearch
+  {
+    std::optional<double> asked;       ///< [s] last cycle that wanted a path
+    std::optional<double> safe_since;  ///< [s] every search since then found a safe path
+    int skipped{0};                    ///< cycles since the last search
+  };
+  PathSearch path_search_;
+  struct StandingCar
+  {
+    std::string id;
+    double room;  ///< [m] between it and the body on the way
+  };
+  /// Something about the place, not the traffic, keeps the change from starting.
+  [[nodiscard]] bool is_held_by_place();
+  [[nodiscard]] std::vector<const ExtendedPredictedObject *> standing_cars_in_own_lanes(
+    double max_speed) const;
+  /// The path of the change comes too close to a car that stands in the ego's own lanes.
+  [[nodiscard]] std::optional<StandingCar> standing_car_beside_path(
+    const LaneChangePath & change) const;
+  /// Taken back, the robot would drive onto a car parked in its own lane.
+  [[nodiscard]] std::optional<StandingCar> parked_car_on_way_back() const;
+  /// the path of the module before, without the lean this change writes into it
+  std::vector<geometry_msgs::msg::Pose> path_before_lean_;
+
+  [[nodiscard]] double ego_lateral() const;     // [m] from its lane's centre, + to the target lane
+  [[nodiscard]] double body_over_line() const;  // [m] of the body over the line to the target lane
+  /// From here on only the change itself can uncover a hidden lane: the lean is out, or the road
+  /// ends.
+  [[nodiscard]] bool may_feel_out() const;
+  [[nodiscard]] bool is_body_over_line() const;       // the one definition of "over the line"
+  [[nodiscard]] bool is_body_in_target_lane() const;  // with its whole width
+  [[nodiscard]] double distance_to_line() const;  // [m] to drive until the body touches the line
+  [[nodiscard]] bool is_judged_by_gap_decision(const std::string & id) const;
+  /// Where an object is across the lanes, counted from the ego.
+  [[nodiscard]] std::optional<lane_change::decision::Obstacle> place_across(
+    const PredictedObject & object) const;
+  /// A car standing beyond the target lane, with room for the change beside it.
+  [[nodiscard]] bool stands_beside_change(const PredictedObject & object) const;
+  /// something standing, or no car, where a return over the line would go
+  [[nodiscard]] std::optional<std::string> obstacle_on_way_back() const;
+  void note_missed() const;                  ///< once per place, with what held it on the way there
+  void note_approach(bool waiting) const;    ///< for the two above
+  [[nodiscard]] bool fits_way_back() const;  ///< before the own lane ends
+  void update_target_frames();
+  void look_back();  ///< how far the target lane behind is seen, for this cycle
+  [[nodiscard]] bool is_view_short() const;
+  lane_change::decision::Verdict decide_gap(lane_change::decision::Phase phase);
+
+  lane_change::decision::ChangePhase phase_;
+  lane_change::decision::Across across_question_;
+  lane_change::decision::AcrossAnswer across_;  ///< of the last cycle of a running change
+  void update_phase(const lane_change::decision::PhaseInput & now);
+  /// The reason when the answer is a no.
+  std::optional<lane_change::trace::Reason> answer_for_running(lane_change::decision::PhaseInput & now);
+  lane_change::decision::AcrossAnswer ask_across();
+  [[nodiscard]] bool is_way_back_free();  ///< although the body is over the line
+
+  // the one sideways plan (scene_side_plan.cpp)
+  void update_station();
+  [[nodiscard]] bool is_recent(const std::optional<rclcpp::Time> & time) const;
+  [[nodiscard]] bool is_beside(lane_change::SidePlan::Beside beside) const;
+  /// [m] from the centre of the ego lane toward the target lane, whose centre is gap_lane_width_
+  [[nodiscard]] double across(const geometry_msgs::msg::Point & point) const;
+  /// The plan of the last cycle at the ego, beside `path` or counted across the lanes.
+  [[nodiscard]] lane_change::decision::SideState last_plan_beside(
+    lane_change::SidePlan::Beside beside, const PathWithLaneId & path) const;
+  /// Go on with the ramp, or start it on the last plan. True when it started.
+  bool go_on_beside(lane_change::SidePlan::Beside beside, const PathWithLaneId & path);
+  void draw_change(PathWithLaneId & path);  ///< a running change that does not go back
+  void draw_across(PathWithLaneId & path, bool stays);
+  [[nodiscard]] double side_move_end(const PathWithLaneId & path) const;  ///< [m] across
+  /// The ramp when it finishes from here.
+  [[nodiscard]] lane_change::decision::SideRamp finishing_ramp() const;
+  /// [m] ahead of the ego: from there on the next change does not fit on `path` any more
+  [[nodiscard]] double latest_start_of_next_on(const PathWithLaneId & path) const;
+  void stop_while_staying(PathWithLaneId & path);
+  /// No faster than `speed`, braking gently from the ego's own.
+  void slow_down_to(double speed, PathWithLaneId & path) const;
+
+
+  // the lean while a change waits (decision/lean.hpp, decision/side_ramp.hpp), wired in
+  // scene_lean.cpp
+  /// Writes the lean into the path of the module before, so that everything starts from there.
+  void lean_while_waiting();
+  [[nodiscard]] bool may_lean() const;
+  [[nodiscard]] double beyond_line(const lanelet::BasicPoint2d & point) const;
+  [[nodiscard]] double distance_to_own_line(const geometry_msgs::msg::Point & point) const;
+  [[nodiscard]] std::vector<lane_change::decision::SideObject> objects_on_change_side() const;
+  /// [m] to the place where the waiting robot stops at the latest
+  [[nodiscard]] double distance_to_waiting_place() const;
+  struct LeanRequest
+  {
+    double target{0.0};      // [m] from the path toward the target lane
+    bool is_for_car{false};  // a car alongside limits it: firm limits
+    double time_left{0.0};   // [s] until that car is alongside, 0 = now
+  };
+  /// Move the lean on by one cycle. Its offsets are read with lean_offset() afterwards.
+  void update_lean(const PathWithLaneId & path, const LeanRequest & request);
+  /// [m] the offset of the plan `distance` ahead of the ego
+  [[nodiscard]] double lean_offset(double distance) const;
+  // decision trace (utils/decision_trace.hpp): observe only, no decision reads what they write
+  void note_checked_objects(const CollisionCheckDebugMap & checked) const;
+
   lanelet::ConstLanelets get_lane_change_lanes(const lanelet::ConstLanelets & current_lanes) const;
 
   TurnSignalInfo get_terminal_turn_signal_info() const final;
@@ -340,25 +379,32 @@ protected:
   void filterOncomingObjects(PredictedObjects & objects) const;
 
   std::vector<LaneChangePhaseMetrics> get_prepare_metrics() const;
-  double nero_lead_follow_cap(double path_velocity, double current_velocity) const;  // NERO_LC_LEAD_FOLLOW
+  lane_change::GentleShapes gentle_shapes(const double shift_length, const double velocity) const;
   std::vector<LaneChangePhaseMetrics> get_lane_changing_metrics(
     const PathWithLaneId & prep_segment, const LaneChangePhaseMetrics & prep_metrics,
     const double shift_length, const double dist_to_reg_element,
     lane_change::MetricsDebug & debug_metrics) const;
 
+  /// The path a change starts from: the module before may stand on it, the change does not wait for
+  /// that.
+  PathWithLaneId path_without_stops() const;
+
   bool get_lane_change_paths(LaneChangePaths & candidate_paths) const;
 
   bool get_path_using_frenet(
-    const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
+    const PathWithLaneId & approach, const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
     const lane_change::TargetObjects & target_objects,
     const std::vector<std::vector<int64_t>> & sorted_lane_ids,
     LaneChangePaths & candidate_paths) const;
 
   bool get_path_using_path_shifter(
-    const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
+    const PathWithLaneId & approach, const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
     const lane_change::TargetObjects & target_objects,
     const std::vector<std::vector<int64_t>> & sorted_lane_ids,
     LaneChangePaths & candidate_paths) const;
+
+  /// Something stands beside the path of the change with less than the margin.
+  bool passes_standing_object_closely(const LaneChangePath & path) const;
 
   bool check_candidate_path_safety(
     const LaneChangePath & candidate_path, const lane_change::TargetObjects & target_objects) const;
@@ -371,16 +417,13 @@ protected:
     const LaneChangePath & lane_change_path,
     const std::vector<std::vector<PoseWithVelocityStamped>> & ego_predicted_paths,
     const lane_change::TargetObjects & collision_check_objects,
-    const utils::path_safety_checker::RSSparams & rss_params,
-    CollisionCheckDebugMap & debug_data,
-    const bool is_approved = false,  // NERO_LC_FIX_11360: only read when the switch is set
-    // NERO_LC_FIX_11360: the predictions the NERO_LC_R79_* block judges on (nullptr = ego_predicted_paths)
-    const std::vector<std::vector<PoseWithVelocityStamped>> * r79_ego_predicted_paths = nullptr) const;
+    const utils::path_safety_checker::RSSparams & rss_params, double prepare_time,
+    CollisionCheckDebugMap & debug_data, bool is_approved = false) const;
 
   bool is_colliding(
     const LaneChangePath & lane_change_path, const ExtendedPredictedObject & obj,
     const std::vector<PoseWithVelocityStamped> & ego_predicted_path,
-    const RSSparams & selected_rss_param, const bool check_prepare_phase,
+    const RSSparams & selected_rss_param, const bool check_prepare_phase, double prepare_time,
     CollisionCheckDebugMap & debug_data) const;
 
   double get_max_velocity_for_safety_check() const;
@@ -403,17 +446,19 @@ protected:
 
   void update_dist_from_intersection();
 
-  /**
-   * @brief Check whether the ego vehicle is currently located in either the
-   *        current lanes or the target lanes used for lane change planning.
-   *        (NERO_LC_FIX_11599: port of upstream #11599)
-   *
-   * @return true   ego vehicle is on one of the current or target lanelets.
-   */
-  bool is_ego_in_current_or_target_lanes() const final;
-
   std::vector<PathPointWithLaneId> path_after_intersection_;
   double stop_time_{0.0};
+
+  std::vector<lanelet::Id> target_frame_ids_;
+  std::vector<lane_change::decision::LaneFrame> target_frames_;  // one for each way into it
+  std::vector<lane_change::decision::LaneFrame> target_ways_;    // those that lead past the robot
+  std::optional<lane_change::decision::LanePlace> ego_place_;    // in the target frame
+  double gap_lane_width_{3.0};
+  std::optional<lane_change::decision::RearView> rear_view_;
+  double needed_view_{0.0};
+  std::shared_ptr<lane_change::ChangeMemory> memory_{std::make_shared<lane_change::ChangeMemory>()};
+  std::optional<lane_change::trace::Reason> end_reason_;
+  std::optional<rclcpp::Time> drawn_time_;  // the last cycle whose plan is of this change
 };
 }  // namespace autoware::behavior_path_planner
 #endif  // AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__SCENE_HPP_

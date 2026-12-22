@@ -15,10 +15,22 @@
 #ifndef AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__STRUCTS__PARAMETERS_HPP_
 #define AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__STRUCTS__PARAMETERS_HPP_
 
+#include "autoware/behavior_path_lane_change_module/decision/angled_change.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/gap_decision.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/lean.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/across.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/rear_view.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/side_ramp.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/start_zone.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/wait_plan.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/path_safety_checker_parameters.hpp"
 
 #include <autoware/interpolation/linear_interpolation.hpp>
 #include <autoware_utils/math/unit_conversion.hpp>
+#include <rclcpp/publisher.hpp>
+
+#include <autoware_internal_debug_msgs/msg/string_stamped.hpp>
+#include <geometry_msgs/msg/pose_array.hpp>
 
 #include <utility>
 #include <vector>
@@ -75,15 +87,12 @@ struct CancelParameters
   bool enable_on_lane_changing_phase{false};
   double delta_time{1.0};
   double duration{5.0};
-  double max_lateral_jerk{10.0};
-  double overhang_tolerance{0.0};
-
-  // th_unsafe_hysteresis will be compare with the number of detected unsafe instance. If the
-  // number of unsafe exceeds th_unsafe_hysteresis, the lane change will be cancelled or
-  // aborted.
-  int th_unsafe_hysteresis{2};
 
   int deceleration_sampling_num{5};
+
+  // the way back to the lean; the firm one when the body is over the line, or would come over it
+  decision::SideRampLimits gentle_return{0.8, 2.0, 0.2, 4.0, 2.5, 0.0, 0.04, 0.0};
+  decision::SideRampLimits firm_return{1.5, 4.0, 0.2, 4.0, 1.5, 0.0, 0.04, 0.0};
 };
 
 struct CollisionCheckParameters
@@ -138,6 +147,30 @@ struct TrajectoryParameters
   LateralAccelerationMap lat_acc_map{};
 };
 
+/// How a change moves over when there is room for it: slowly, and at a small angle to the lane.
+struct GentleShapeParameters
+{
+  double lateral_jerk{0.5};                                     // [m/s3]
+  double min_lateral_acc{0.3};                                  // [m/s2]
+  double max_lateral_acc{0.6};                                  // [m/s2]
+  std::vector<double> max_headings{5.0, 7.0, 9.0, 12.0, 14.0};  // [deg] tried in this order
+  double min_room{10.0};  // [m] to the last place to start: less, and the short shape is taken
+  double min_room_before_next{
+    40.0};  // [m] the same when another change follows. With less room ...
+  double max_share_before_next{0.2};  // ... the slow shape may take this part of it more
+  double min_gap_behind{20.0};        // [m] to a car behind, and
+  double min_time_behind{4.0};  // [s] at its speed: the gentle shape stays on the line for longer
+  double max_heading_before_junction{14.0};  // [deg] rather wait than change steeper than this ...
+  double min_room_after_junction{60.0};      // [m] ... when so much is left after the junction
+};
+
+/// The gentle shapes that come before the usual ones.
+enum class GentleShapes {
+  none,
+  slow,  ///< only the one that moves over as slowly as a gentle change may, at any angle
+  all,
+};
+
 struct DelayParameters
 {
   bool enable{true};
@@ -161,6 +194,7 @@ struct Parameters
   DelayParameters delay{};
   TerminalPathParameters terminal_path{};
   FrenetPlannerParameters frenet{};
+  GentleShapeParameters gentle_shape{};
 
   // lane change parameters
   double time_limit{50.0};
@@ -169,7 +203,6 @@ struct Parameters
   double backward_length_buffer_for_blocking_object{0.0};
   double backward_length_from_intersection{5.0};
   bool enable_stopped_vehicle_buffer{false};
-  double overhang_tolerance{0.0};  // NERO_LC_FIX_13079 (port of upstream #13079): read only when the switch is set
 
   // parked vehicle
   double object_check_min_road_shoulder_width{0.5};
@@ -191,17 +224,42 @@ struct Parameters
   double lane_change_finish_judge_buffer{3.0};
   double th_finish_judge_lateral_diff{0.2};
   double th_finish_judge_yaw_diff{autoware_utils::deg2rad(3.0)};
-
-  // path miss detection parameters (NERO_LC_FIX_12280, port of upstream #12280: read only when the switch is set)
-  double path_miss_threshold_longitudinal{5.0};
-  bool enable_path_miss_detection{false};
-
-  // path miss velocity scaling parameters
-  std::vector<double> path_miss_velocity_points{0.0, 20.0};
-  std::vector<double> path_miss_lateral_thresholds{2.0, 0.8};
+  double th_finish_before_next_lateral_diff{0.3};
+  double th_finish_before_next_yaw_diff{autoware_utils::deg2rad(3.0)};
 
   // debug marker
   bool publish_debug_marker{false};
+
+  decision::GapDecisionParameters gap_decision{};
+  decision::RearViewParameters rear_view{};
+  decision::AcrossParameters across{};
+  decision::SideRampLimits passing_car_finish{0.7, 1.5, 0.2, 6.0, 0.0, 3.0, 0.04, 0.0};
+  decision::WaitPlanParameters waiting{};
+  double stop_before_last_place{
+    2.5};  // [m] the waiting stop is so far before the last place to start
+  decision::StartZoneParameters start_zone{};
+  decision::AngledChangeParameters angled_change{};
+  double missed_goal_near{100.0};  // [m] a goal so close after the lane's end: no new route
+  double missed_max_wait{8.0};  // [s] for a car on the way back, before the new route is asked for
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr new_route_publisher{};
+  double hidden_lane_speed{1.5};  // [m/s] of a change that starts while the lane is hidden
+  double standing_car_margin{
+    0.3};  // [m] from the path of a change to a car standing in the own lane
+  double parked_car_margin{0.15};  // [m] from the way back to a parked car
+  double passed_object_margin{
+    0.8};  // [m] from the change to what stands in or beside the target lane
+  double slow_changing_velocity{1.4};  // [m/s] where two changes do not fit at the usual speed
+
+  // the lean while a change waits: how the plan moves there, and back for a car alongside
+  decision::LeanParameters lean{};
+  decision::SideRampLimits lean_out{};
+  decision::SideRampLimits lean_back{0.8, 3.0, 0.2, 4.0, 0.0, 0.0, 0.04, 0.0};
+
+  // decision trace (utils/decision_trace.hpp): one JSON line per cycle while a lane change waits or
+  // runs
+  bool enable_decision_trace{false};
+  rclcpp::Publisher<autoware_internal_debug_msgs::msg::StringStamped>::SharedPtr
+    decision_trace_publisher{};
 };
 
 }  // namespace autoware::behavior_path_planner::lane_change

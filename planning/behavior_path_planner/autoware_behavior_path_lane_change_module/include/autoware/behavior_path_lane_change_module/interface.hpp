@@ -101,7 +101,6 @@ protected:
 
   std::unique_ptr<LaneChangeBase> module_type_;
 
-  PathSafetyStatus post_process_safety_status_;
 
   bool canTransitSuccessState() override;
 
@@ -124,10 +123,27 @@ protected:
 
   std::pair<LaneChangeStates, std::string_view> check_transit_failure();
 
+  /// the decisions behind canTransitSuccessState / canTransitFailureState, which publish the
+  /// decision trace after them
+  bool is_change_finished();
+  bool is_change_failed();
+
+
+  void begin_decision_trace();
+
+  /// Closes this cycle's record and publishes it; transition: what the interface decided.
+  void publish_decision_trace(std::string_view transition);
+
+  bool decision_trace_published_{false};  ///< this attempt has published a record
+  bool went_back_{false};  // in the last cycle: the trace tells the beginning of a way back once
+  double decision_trace_cost_ms_{lane_change::trace::unknown};
+
   void updateDebugMarker() const;
 
-  // NERO_LC_ABL_IDLE_GUARD (MRM job 2026-10-25): see interface.cpp. Non-virtual: no layout change.
-  bool nero_abl_idle_skip();
+  [[nodiscard]] bool is_idle_for_good() const;
+
+  /// The lane change itself; nullptr only in tests with another module type.
+  [[nodiscard]] NormalLaneChange * normal_lane_change() const;
 
   void updateSteeringFactorPtr(const BehaviorModuleOutput & output);
 
@@ -135,12 +151,6 @@ protected:
     const CandidateOutput & output, const LaneChangePath & selected_path) const;
 
   mutable MarkerArray virtual_wall_marker_;
-
-  void clearAbortApproval() { is_abort_path_approved_ = false; }
-
-  bool is_abort_path_approved_{false};
-
-  bool is_abort_approval_requested_{false};
 
   lane_change::InterfaceDebug interface_debug_;
 };

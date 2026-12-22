@@ -20,50 +20,153 @@
 #include "autoware_utils/ros/update_param.hpp"
 
 #include <rclcpp/rclcpp.hpp>
-#include <geometry_msgs/msg/pose_array.hpp>  // NERO_LC_GIVEUP
 
-#include "autoware/behavior_path_lane_change_module/utils/nero_kr.hpp"
+#include <geometry_msgs/msg/pose_array.hpp>
 
 #include <algorithm>
-#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace autoware::behavior_path_planner
 {
+namespace
+{
+/// A yaml without the entry keeps the default of the struct.
+template <class T>
+void load(rclcpp::Node & node, const std::string & name, T & value)
+{
+  const auto full = "lane_change." + name;
+  value = node.has_parameter(full) ? node.get_parameter(full).get_value<T>()
+                                   : node.declare_parameter<T>(full, value);
+}
 
-// NERO_LC_GIVEUP (scene.cpp): the planner node's publisher of the carry-on request
-rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr & nero_lc_giveup_pub();
+/// how a ramp goes sideways (decision/side_ramp.hpp)
+void load(
+  rclcpp::Node & node, const std::string & name, lane_change::decision::SideRampLimits & limits)
+{
+  load(node, name + ".lateral_acceleration", limits.lateral_acceleration);
+  load(node, name + ".lateral_jerk", limits.lateral_jerk);
+  load(node, name + ".mean_slope", limits.mean_slope);
+  load(node, name + ".min_length", limits.min_length);
+  load(node, name + ".view_distance", limits.view_distance);
+  load(node, name + ".view_step", limits.view_step);
+  load(node, name + ".view_time", limits.view_time);
+}
+
+/// What the classes in decision/ decide with.
+void load_decision_parameters(rclcpp::Node & node, LaneChangeParameters & p)
+{
+  auto & gap = p.gap_decision;
+  load(node, "gap_decision.filter.window", gap.filter.window);
+  load(node, "gap_decision.filter.lost_track_time", gap.filter.lost_track_time);
+  load(node, "gap_decision.filter.settling_time", gap.filter.settling_time);
+  load(node, "gap_decision.start.follower_brake", gap.start_behind.brake);
+  load(node, "gap_decision.start.follower_reaction_time", gap.start_behind.reaction_time);
+  load(node, "gap_decision.start.time_gap", gap.start_behind.time_gap);
+  load(node, "gap_decision.start.ego_brake", gap.start_ahead.brake);
+  load(node, "gap_decision.continue.follower_brake", gap.continue_behind.brake);
+  load(node, "gap_decision.continue.follower_reaction_time", gap.continue_behind.reaction_time);
+  load(node, "gap_decision.continue.time_gap", gap.continue_behind.time_gap);
+  load(node, "gap_decision.continue.ego_brake", gap.continue_ahead.brake);
+  load(node, "gap_decision.hard_brake", gap.hard_brake);
+  load(node, "gap_decision.safe_time", gap.safe_time);
+  load(node, "gap_decision.unsafe_time", gap.unsafe_time);
+  load(node, "gap_decision.retry_time", gap.retry_time);
+  load(node, "gap_decision.retry_within", gap.retry_within);
+  load(node, "gap_decision.pass_room", gap.pass_room);
+  load(node, "gap_decision.moving_in.speed", gap.moving_in_speed);
+  load(node, "gap_decision.moving_in.look_ahead", gap.moving_in_look_ahead);
+  load(node, "gap_decision.speeding_up.acceleration", gap.speeding_up_acceleration);
+  load(node, "gap_decision.speeding_up.speed_gain", gap.speeding_up_gain);
+  load(node, "gap_decision.speeding_up.arrival_time", gap.speeding_up_arrival_time);
+
+  load(node, "rear_view.hidden_speed", p.rear_view.hidden_speed);
+  load(node, "rear_view.reaction_time", p.rear_view.reaction_time);
+  load(node, "rear_view.brake", p.rear_view.brake);
+  load(node, "rear_view.time_gap", p.rear_view.time_gap);
+  load(node, "hidden_lane.speed", p.hidden_lane_speed);
+
+  p.across.gentle_brake = gap.start_behind.brake;  // one measure for the start and over the line
+  load(node, "passing_car.side_room", p.across.side_room);
+  load(node, "passing_car.enough_room", p.across.enough_room);
+  load(node, "passing_car.least_room", p.across.least_room);
+  load(node, "passing_car.horizon", p.across.horizon);
+  load(node, "passing_car.finish", p.passing_car_finish);
+
+  load(node, "start_zone.reserve", p.start_zone.reserve);
+  load(node, "start_zone.per_change", p.start_zone.per_change);
+  load(node, "start_zone.hysteresis", p.start_zone.hysteresis);
+
+  load(node, "waiting.horizon", p.waiting.horizon);
+  load(node, "waiting.min_speed", p.waiting.min_speed);
+  load(node, "waiting.run_out_time", p.waiting.run_out_time);
+  load(node, "waiting.another_gap", p.waiting.another_gap);
+  load(node, "waiting.acceleration", p.waiting.acceleration);
+  load(node, "waiting.brake", p.waiting.brake);
+  load(node, "waiting.pass_speed", p.waiting.pass_speed);
+  load(node, "waiting.pass_brake", p.waiting.pass_brake);
+  load(node, "waiting.last_place.passer_time", p.waiting.passer_time);
+  load(node, "waiting.last_place.max_stand", p.waiting.max_stand);
+  load(node, "waiting.last_place.stop_before", p.stop_before_last_place);
+
+  load(node, "missed_change.goal_near", p.missed_goal_near);
+  load(node, "missed_change.max_wait", p.missed_max_wait);
+
+  load(node, "lean.inside_line", p.lean.inside_line);
+  load(node, "lean.max_offset", p.lean.max_offset);
+  load(node, "lean.side_room", p.lean.side_room);
+  load(node, "lean.look_ahead", p.lean.look_ahead);
+  load(node, "lean.back_early", p.lean.back_early);
+  load(node, "lean.stay_back", p.lean.stay_back);
+  load(node, "lean.out_again_speed", p.lean.out_again_speed);
+  load(node, "lean.out", p.lean_out);
+  load(node, "lean.back_for_car", p.lean_back);
+
+  load(node, "standing_car_margin", p.standing_car_margin);
+  load(node, "parked_car_margin", p.parked_car_margin);
+  load(node, "passed_object_margin", p.passed_object_margin);
+
+  auto & angled = p.angled_change;
+  load(node, "angled_before_turn.enable", angled.enable);
+  load(node, "angled_before_turn.inside_before", angled.inside_before);
+  load(node, "angled_before_turn.person_distance", angled.person_distance);
+  load(node, "angled_before_turn.conflict_distance", angled.conflict_distance);
+  load(node, "angled_before_turn.queue_distance", angled.queue_distance);
+
+  for (auto & [name, limits] :
+       {std::pair{"cancel.gentle_return", &p.cancel.gentle_return},
+        std::pair{"cancel.firm_return", &p.cancel.firm_return}}) {
+    load(node, std::string(name) + ".lateral_acceleration", limits->lateral_acceleration);
+    load(node, std::string(name) + ".lateral_jerk", limits->lateral_jerk);
+    load(node, std::string(name) + ".min_duration", limits->min_duration);
+  }
+}
+
+/// The shape of a change where there is room, and where there is little.
+void load_shape_parameters(rclcpp::Node & node, LaneChangeParameters & p)
+{
+  auto & gentle = p.gentle_shape;
+  load(node, "gentle_shape.lateral_jerk", gentle.lateral_jerk);
+  load(node, "gentle_shape.min_lateral_acc", gentle.min_lateral_acc);
+  load(node, "gentle_shape.max_lateral_acc", gentle.max_lateral_acc);
+  load(node, "gentle_shape.max_headings", gentle.max_headings);
+  load(node, "gentle_shape.min_room", gentle.min_room);
+  load(node, "gentle_shape.min_room_before_next", gentle.min_room_before_next);
+  load(node, "gentle_shape.max_share_before_next", gentle.max_share_before_next);
+  load(node, "gentle_shape.min_gap_behind", gentle.min_gap_behind);
+  load(node, "gentle_shape.min_time_behind", gentle.min_time_behind);
+  load(node, "gentle_shape.max_heading_before_junction", gentle.max_heading_before_junction);
+  load(node, "gentle_shape.min_room_after_junction", gentle.min_room_after_junction);
+  load(node, "trajectory.slow_changing_velocity", p.slow_changing_velocity);
+}
+}  // namespace
 
 void LaneChangeModuleManager::init(rclcpp::Node * node)
 {
   // init manager interface
   initInterface(node, {""});
   initParams(node);
-  // keepright-3: the rear view meter's markers (NERO_LC_REAR_METER 7th field = 1), one publisher per planner node
-  if (nero_kr::param().src >= 1 && nero_kr::param().markers > 0 && !nero_kr::marker_pub()) {
-    nero_kr::marker_pub() = node->create_publisher<visualization_msgs::msg::MarkerArray>(
-      "/planning/nero/rear_meter", rclcpp::QoS(1));
-  }
-  // NERO_LC_GIVEUP: one publisher per planner node (the mission planner re-routes on it; the bridge can show it)
-  if (std::getenv("NERO_LC_GIVEUP") != nullptr && !nero_lc_giveup_pub()) {
-    nero_lc_giveup_pub() = node->create_publisher<geometry_msgs::msg::PoseArray>(
-      "/planning/nero/lane_change_giveup", rclcpp::QoS(1).reliable());
-    RCLCPP_INFO(
-      node->get_logger(), "[NERO_LC_GIVEUP] %s: a held route change near the lane end is given up and re-routed",
-      std::getenv("NERO_LC_GIVEUP"));
-  }
-}
-
-// NERO_LC_FIX_12280=1: port of upstream #12280 (path miss detection), read once. Unset = the car.
-bool nero_lc_fix_12280()
-{
-  static const bool fix = [] {
-    const char * v = std::getenv("NERO_LC_FIX_12280");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
-  return fix;
 }
 
 LCParamPtr LaneChangeModuleManager::set_params(rclcpp::Node * node, const std::string & node_name)
@@ -242,22 +345,6 @@ LCParamPtr LaneChangeModuleManager::set_params(rclcpp::Node * node, const std::s
     get_or_declare_parameter<double>(*node, parameter("backward_length_from_intersection"));
   p.enable_stopped_vehicle_buffer =
     get_or_declare_parameter<bool>(*node, parameter("enable_stopped_vehicle_buffer"));
-  // NERO_LC_FIX_13079=1: port of upstream #13079: lane_change.overhang_tolerance [m] (read only when the switch is set;
-  // upstream's 0.0 when the launch has no key: no change until the launch sets it). Unset = the car (0.0, not read).
-  {
-    static const bool fix_13079 = [] {
-      const char * v = std::getenv("NERO_LC_FIX_13079");
-      return v != nullptr && std::atoi(v) > 0;
-    }();
-    if (fix_13079) {
-      const auto name = parameter("overhang_tolerance");
-      p.overhang_tolerance = node->has_parameter(name) ? node->get_parameter(name).get_value<double>()
-                                                       : node->declare_parameter<double>(name, 0.0);
-      RCLCPP_INFO(
-        node->get_logger().get_child(node_name), "[NERO_LC_FIX_13079] overhang_tolerance %.2f m",
-        p.overhang_tolerance);
-    }
-  }
 
   if (p.backward_length_buffer_for_end_of_lane < 1.0) {
     RCLCPP_WARN_STREAM(
@@ -288,12 +375,6 @@ LCParamPtr LaneChangeModuleManager::set_params(rclcpp::Node * node, const std::s
     get_or_declare_parameter<bool>(*node, parameter("cancel.enable_on_lane_changing_phase"));
   p.cancel.delta_time = get_or_declare_parameter<double>(*node, parameter("cancel.delta_time"));
   p.cancel.duration = get_or_declare_parameter<double>(*node, parameter("cancel.duration"));
-  p.cancel.max_lateral_jerk =
-    get_or_declare_parameter<double>(*node, parameter("cancel.max_lateral_jerk"));
-  p.cancel.overhang_tolerance =
-    get_or_declare_parameter<double>(*node, parameter("cancel.overhang_tolerance"));
-  p.cancel.th_unsafe_hysteresis =
-    get_or_declare_parameter<int>(*node, parameter("cancel.unsafe_hysteresis_threshold"));
   p.cancel.deceleration_sampling_num =
     get_or_declare_parameter<int>(*node, parameter("cancel.deceleration_sampling_num"));
 
@@ -305,66 +386,28 @@ LCParamPtr LaneChangeModuleManager::set_params(rclcpp::Node * node, const std::s
   const auto finish_judge_lateral_angle_deviation =
     get_or_declare_parameter<double>(*node, parameter("finish_judge_lateral_angle_deviation"));
   p.th_finish_judge_yaw_diff = autoware_utils::deg2rad(finish_judge_lateral_angle_deviation);
-
-  // NERO_LC_FIX_12280=1: port of upstream #12280 (path miss detection). The path_miss.* keys are read only when the
-  // switch is set; a missing key takes upstream's config value (threshold_longitudinal 1.0, velocity_points /
-  // lateral_thresholds as upstream's lane_change.param.yaml), except enable_path_miss_detection, which the switch turns
-  // on unless the launch sets it (upstream ships it false). Unset = the car (detection off, no key read).
-  if (nero_lc_fix_12280()) {
-    const auto get_or = [&](const std::string & name, auto default_value) -> decltype(default_value) {
-      using T = decltype(default_value);
-      const auto full = parameter(std::string(name));
-      if (node->has_parameter(full)) {
-        return node->get_parameter(full).get_value<T>();
-      }
-      return node->declare_parameter<T>(full, default_value);
-    };
-    // path miss detection parameters
-    p.enable_path_miss_detection = get_or("path_miss.enable_path_miss_detection", true);
-    p.path_miss_threshold_longitudinal = get_or("path_miss.threshold_longitudinal", 1.0);
-
-    // path miss velocity scaling parameters
-    p.path_miss_velocity_points = get_or(
-      "path_miss.velocity_points", std::vector<double>{0.0, 0.1, 0.11, 2.77, 2.78, 20.0});
-    p.path_miss_lateral_thresholds = get_or(
-      "path_miss.lateral_thresholds", std::vector<double>{3.0, 3.0, 5.0, 5.0, 1.5, 0.8});
-
-    if (p.path_miss_velocity_points.empty()) {
-      RCLCPP_ERROR(
-        node->get_logger().get_child(node_name), "Path miss velocity_points cannot be empty.");
-      exit(EXIT_FAILURE);
-    }
-
-    if (p.path_miss_lateral_thresholds.empty()) {
-      RCLCPP_ERROR(
-        node->get_logger().get_child(node_name), "Path miss lateral_thresholds cannot be empty.");
-      exit(EXIT_FAILURE);
-    }
-
-    if (p.path_miss_velocity_points.size() != p.path_miss_lateral_thresholds.size()) {
-      RCLCPP_ERROR(
-        node->get_logger().get_child(node_name),
-        "Path miss lateral thresholds parameters have mismatched sizes: velocity_points=%zu, "
-        "lateral_threshold=%zu",
-        p.path_miss_velocity_points.size(), p.path_miss_lateral_thresholds.size());
-      exit(EXIT_FAILURE);
-    }
-
-    if (!interpolation::isIncreasing(p.path_miss_velocity_points)) {
-      RCLCPP_ERROR(
-        node->get_logger().get_child(node_name),
-        "Path miss velocity points must be in ascending order.");
-      exit(EXIT_FAILURE);
-    }
-    RCLCPP_INFO(
-      node->get_logger().get_child(node_name),
-      "[NERO_LC_FIX_12280] path miss detection %s, longitudinal %.2f m, %zu velocity points",
-      p.enable_path_miss_detection ? "on" : "off", p.path_miss_threshold_longitudinal,
-      p.path_miss_velocity_points.size());
-  }
+  // the same two with another change to the same side due: it goes on from here
+  load(*node, "finish_before_next_change.lateral_threshold", p.th_finish_before_next_lateral_diff);
+  double before_next_deviation = 3.0;  // [deg]
+  load(*node, "finish_before_next_change.lateral_angle_deviation", before_next_deviation);
+  p.th_finish_before_next_yaw_diff = autoware_utils::deg2rad(before_next_deviation);
 
   // debug marker
   p.publish_debug_marker = get_or_declare_parameter<bool>(*node, parameter("publish_debug_marker"));
+
+  // one JSON line per cycle while a change waits or runs (utils/decision_trace.hpp)
+  p.enable_decision_trace = true;
+  load(*node, "decision_trace.enable", p.enable_decision_trace);
+  p.decision_trace_publisher =
+    node->create_publisher<autoware_internal_debug_msgs::msg::StringStamped>(
+      "~/debug/lane_change/decision_trace", rclcpp::QoS(10));
+
+  // the mission planner makes the route from the first pose through the others to the same goal
+  p.new_route_publisher = node->create_publisher<geometry_msgs::msg::PoseArray>(
+    "/planning/nero/lane_change_giveup", rclcpp::QoS(1).reliable());
+
+  load_shape_parameters(*node, p);
+  load_decision_parameters(*node, p);
 
   // terminal lane change path
   p.terminal_path.enable = get_or_declare_parameter<bool>(*node, parameter("terminal_path.enable"));
@@ -415,10 +458,13 @@ void LaneChangeModuleManager::initParams(rclcpp::Node * node)
 
 std::unique_ptr<SceneModuleInterface> LaneChangeModuleManager::createNewSceneModuleInstance()
 {
+  auto lane_change =
+    std::make_unique<NormalLaneChange>(parameters_, LaneChangeModuleType::NORMAL, direction_);
+  lane_change->share_memory(memory_);
   return std::make_unique<LaneChangeInterface>(
     name_, *node_, parameters_, rtc_interface_ptr_map_,
     objects_of_interest_marker_interface_ptr_map_, planning_factor_interface_,
-    std::make_unique<NormalLaneChange>(parameters_, LaneChangeModuleType::NORMAL, direction_));
+    std::move(lane_change));
 }
 
 void LaneChangeModuleManager::updateModuleParams(const std::vector<rclcpp::Parameter> & parameters)
@@ -454,6 +500,7 @@ void LaneChangeModuleManager::updateModuleParams(const std::vector<rclcpp::Param
     update_param<double>(
       parameters, ns + "finish_judge_lateral_threshold", p->th_finish_judge_lateral_diff);
     update_param<bool>(parameters, ns + "publish_debug_marker", p->publish_debug_marker);
+    update_param<bool>(parameters, ns + "decision_trace.enable", p->enable_decision_trace);
     update_param<double>(
       parameters, ns + "min_length_for_turn_signal_activation",
       p->min_length_for_turn_signal_activation);
@@ -703,38 +750,6 @@ void LaneChangeModuleManager::updateModuleParams(const std::vector<rclcpp::Param
 
     update_param<double>(parameters, ns + "delta_time", p->cancel.delta_time);
     update_param<double>(parameters, ns + "duration", p->cancel.duration);
-    update_param<double>(parameters, ns + "max_lateral_jerk", p->cancel.max_lateral_jerk);
-    update_param<double>(parameters, ns + "overhang_tolerance", p->cancel.overhang_tolerance);
-    update_param<int>(
-      parameters, ns + "unsafe_hysteresis_threshold", p->cancel.th_unsafe_hysteresis);
-  }
-
-  // NERO_LC_FIX_12280 (port of upstream #12280): only when the switch is set. Upstream checked velocity_points before
-  // taking lateral_thresholds (an update with velocity_points only emptied the thresholds): here each array is checked
-  // on its own and only a same-size pair is taken.
-  if (nero_lc_fix_12280()) {
-    const std::string ns = "lane_change.path_miss.";
-
-    update_param<bool>(
-      parameters, ns + "enable_path_miss_detection", p->enable_path_miss_detection);
-    update_param<double>(
-      parameters, ns + "threshold_longitudinal", p->path_miss_threshold_longitudinal);
-
-    std::vector<double> velocity_points = p->path_miss_velocity_points;
-    std::vector<double> lateral_thresholds = p->path_miss_lateral_thresholds;
-    update_param<std::vector<double>>(parameters, ns + "velocity_points", velocity_points);
-    update_param<std::vector<double>>(parameters, ns + "lateral_thresholds", lateral_thresholds);
-    if (
-      !velocity_points.empty() && velocity_points.size() == lateral_thresholds.size() &&
-      interpolation::isIncreasing(velocity_points)) {
-      p->path_miss_velocity_points = velocity_points;
-      p->path_miss_lateral_thresholds = lateral_thresholds;
-    } else {
-      RCLCPP_WARN_THROTTLE(
-        node_->get_logger(), *node_->get_clock(), 1000,
-        "Parameters 'velocity_points' / 'lateral_thresholds' not updated: empty, mismatched sizes or not "
-        "ascending.");
-    }
   }
 
   std::for_each(observers_.begin(), observers_.end(), [&p](const auto & observer) {

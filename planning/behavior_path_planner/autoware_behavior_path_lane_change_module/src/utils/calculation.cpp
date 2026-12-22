@@ -13,18 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <algorithm>
-#include <array>
-#include <cstdlib>
-#include <vector>
-#include <cmath>
-#include <cstdio>
-#include <string>
 #include <autoware/behavior_path_lane_change_module/utils/calculation.hpp>
 #include <autoware/behavior_path_planner_common/utils/utils.hpp>
 #include <autoware/motion_utils/trajectory/path_shift.hpp>
+#include <autoware_utils/math/unit_conversion.hpp>
+#include <range/v3/algorithm.hpp>
 
 #include <boost/geometry/algorithms/buffer.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
 
 namespace autoware::behavior_path_planner::utils::lane_change::calculation
 {
@@ -286,48 +288,37 @@ double calc_distance_buffer(const LCParamPtr & lc_param_ptr, const std::vector<d
          ((num_of_lane_changes - 1.0) * backward_buffer);
 }
 
-double nero_change_window(const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes)
+/// [m] the stretch in which the changes that are due have to be made: from the first lanelet of
+/// `lanes` from which on a change is due to the end of `lanes`.
+double calc_window_of_changes(
+  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes)
 {
-  const auto & target_neighbor = common_data_ptr->lanes_ptr->target_neighbor;
-  // NERO_LC_WINDOW_TAIL=1 (ixyield 2026-12-13, QUEUE IXYIELD-NOFACTOR-1932): the window starts at the first lanelet of the
-  // run of not-preferred lanelets that ends at the back of the current lanes (the changes still due), not at the first
-  // not-preferred lanelet anywhere in them. getCurrentLanesFromPath extends the current lanes one lanelet further back
-  // while ego is < backward_path_length + 1 + rear_overhang into its lanelet (upstream #12039); at the 12-10 19:32 U-turn
-  // apex that pulled in 2096553 (not preferred: keep right) before 2096556 / 2118542 (preferred): window 677 m instead of
-  // 27.0 m, NERO_LC_SHORT_WINDOW off, full buffer 32.8 m -> lane_change's waiting stop 0.8 m ahead after the intersection
-  // released the robot (no planning factor, Ahmed pressed go). Only changes the window where a preferred lanelet lies
-  // between target_neighbor.front() and the back; a run that covers the whole list is the same lanelet as before.
-  // Unset = the car.
-  static const bool window_tail = [] {
-    const char * v = std::getenv("NERO_LC_WINDOW_TAIL");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
-  size_t tail = lanes.size();
-  if (window_tail && common_data_ptr->route_handler_ptr && !target_neighbor.empty()) {
-    const auto & rh = *common_data_ptr->route_handler_ptr;
-    while (tail > 0 && rh.getNumLaneToPreferredLane(lanes.at(tail - 1)) != 0) {
-      --tail;
-    }
-  }
-  const bool use_tail = tail < lanes.size() && lanes.at(tail).id() != target_neighbor.front().id();
-  if (use_tail && std::getenv("NERO_LC_DEBUG") != nullptr) {
-    static double last_tail_log = 0.0;
-    const double now = rclcpp::Clock(RCL_STEADY_TIME).now().seconds();
-    if (now - last_tail_log > 1.0) {
-      last_tail_log = now;
-      RCLCPP_INFO(
-        get_logger(), "[NERO_LC_WINDOW_TAIL] window from %ld (the changes still due) instead of %ld (a not-preferred lanelet behind them)",
-        static_cast<long>(lanes.at(tail).id()), static_cast<long>(target_neighbor.front().id()));
-    }
-  }
-  const auto & first = use_tail ? lanes.at(tail)
-                       : target_neighbor.empty() ? common_data_ptr->lanes_ptr->target.front()
-                                                 : target_neighbor.front();
+  const auto & lanes_ptr = common_data_ptr->lanes_ptr;
+  const auto & route_handler = *common_data_ptr->route_handler_ptr;
+  auto from = lanes.size();
+  while (from > 0 && route_handler.getNumLaneToPreferredLane(lanes.at(from - 1)) != 0) --from;
+  const auto & first = from < lanes.size()                  ? lanes.at(from)
+                       : lanes_ptr->target_neighbor.empty() ? lanes_ptr->target.front()
+                                                            : lanes_ptr->target_neighbor.front();
   if (first.centerline2d().size() < 2) {
     return std::numeric_limits<double>::max();
   }
   return calc_dist_from_pose_to_terminal_end(
     common_data_ptr, lanes, utils::to_geom_msg_pose(first.centerline2d().front(), first));
+}
+
+/// [m] The distance buffer keeps a full stopping distance before every change. In a short window
+/// that leaves no place to start: between two changes the robot only has to stop from changing
+/// speed.
+double calc_shortest_buffer(
+  const LCParamPtr & lc_param_ptr, const double buffer, const std::size_t number_of_changes)
+{
+  if (number_of_changes < 2) return buffer;
+  const auto & trajectory = lc_param_ptr->trajectory;
+  const double v = trajectory.min_lane_changing_velocity;
+  const double stop = std::abs(v * v / (2.0 * trajectory.min_longitudinal_acc));
+  const double spared = std::max(0.0, calc_stopping_distance(lc_param_ptr) - stop);
+  return buffer - static_cast<double>(number_of_changes - 1) * spared;
 }
 
 std::vector<double> calc_shift_intervals(
@@ -339,81 +330,58 @@ std::vector<double> calc_shift_intervals(
 
   const auto & route_handler_ptr = common_data_ptr->route_handler_ptr;
   const auto direction = common_data_ptr->direction;
+  const auto is_to_side = direction == Direction::LEFT || direction == Direction::RIGHT;
 
   auto intervals = route_handler_ptr->getLateralIntervalsToPreferredLane(lanes.back(), direction);
-  // NERO_ABLC_LANES=1 (mainlane 2026-11-11): avoidance_by_lane_change changes from the preferred lane to the lane beside it,
-  // so the intervals "to the preferred lane" are empty, every minimum length / distance buffer became DBL_MAX and its
-  // request ("object farther than the minimum lane change") could never pass. One change to the lane beside in `direction`
-  // (the same centreline-to-centreline measure upstream uses per change). Unset = upstream.
-  static const bool nero_ablc_lanes = [] {
-    const char * v = std::getenv("NERO_ABLC_LANES");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
+
+  // Avoidance by lane change leaves the preferred lane for the one beside it: one change is due.
   if (
-    nero_ablc_lanes && intervals.empty() && common_data_ptr->lc_type == LaneChangeModuleType::AVOIDANCE_BY_LANE_CHANGE &&
-    (direction == Direction::LEFT || direction == Direction::RIGHT)) {
-    // the first current lanelet with a lane-changeable neighbour on that side (the current lanes can run on for many
-    // lanelets past the object, to one with no neighbour: field logsim w1108_1747, last lanelet 42922 -> DBL_MAX)
+    common_data_ptr->lc_type == LaneChangeModuleType::AVOIDANCE_BY_LANE_CHANGE &&
+    intervals.empty() && is_to_side) {
     const auto & graph = route_handler_ptr->getRoutingGraphPtr();
     for (const auto & lane : lanes) {
       const auto beside = direction == Direction::LEFT ? graph->left(lane) : graph->right(lane);
-      if (beside && !lane.centerline().empty() && !beside->centerline().empty()) {
-        const double d = lanelet::geometry::distance2d(
-          lanelet::utils::to2D(lane.centerline().front()), lanelet::utils::to2D(beside->centerline().front()));
-        intervals.push_back(direction == Direction::LEFT ? d : -d);
-        break;
-      }
+      if (!beside || lane.centerline().empty() || beside->centerline().empty()) continue;
+      const double distance = lanelet::geometry::distance2d(
+        lanelet::utils::to2D(lane.centerline().front()),
+        lanelet::utils::to2D(beside->centerline().front()));
+      intervals.push_back(direction == Direction::LEFT ? distance : -distance);
+      break;
     }
   }
-  // NERO_LC_ROUTE_GATE=1 (routelc job 2026-10-26, QUEUE KRS): upstream counts every lane change to the preferred lane
-  // as due before the end of the current lanes. Where the first target lane runs on in the route past that end (the
-  // KRS road: 91174 -> 93732 -> 93726 -> 47326 -> 42025 beside the preferred 93787 -> 93781 -> 47324 -> 42027), only
-  // the first change is due there: the others are due before the end of the target lane, and the module that makes
-  // them from the target lane has its own terminal. Then only the first interval counts (gate, waiting stop, the
-  // next-change stop and the blinker buffer of one change). Kept as upstream when the target lane ends too soon for
-  // the remaining changes (+ the stopping distance between them). Unset = upstream.
-  static const bool route_gate = [] {
-    const char * v = std::getenv("NERO_LC_ROUTE_GATE");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
+
   if (
-    !route_gate || intervals.size() < 2 || common_data_ptr->lc_type != LaneChangeModuleType::NORMAL ||
+    intervals.size() < 2 || common_data_ptr->lc_type != LaneChangeModuleType::NORMAL ||
     !common_data_ptr->is_lanes_available() || common_data_ptr->lanes_ptr->target.empty()) {
     return intervals;
   }
+
+  // Every change to the preferred lane counts as due before the end of the current lanes. Where the
+  // target lane runs on far enough for the others, only the first one is.
   const auto & target_lanes = common_data_ptr->lanes_ptr->target;
-  const auto & ego_pose = common_data_ptr->get_ego_pose();
-  const auto rest_intervals =
-    route_handler_ptr->getLateralIntervalsToPreferredLane(target_lanes.back(), direction);
-  const auto rest_lengths = calc_min_lane_change_lengths(common_data_ptr->lc_param_ptr, rest_intervals);
+  const auto & last_line = lanes.back().centerline2d();
+  if (last_line.size() < 2) return intervals;
+  const auto rest_lengths = calc_min_lane_change_lengths(
+    common_data_ptr->lc_param_ptr,
+    route_handler_ptr->getLateralIntervalsToPreferredLane(target_lanes.back(), direction));
   const double rest_buffer =
     rest_lengths.empty() ? 0.0 : calc_distance_buffer(common_data_ptr->lc_param_ptr, rest_lengths);
-  // how far the target lane runs on past the end of the current lanes (measured from that end point, so also right
-  // while ego is still behind the target lane's start)
-  const double dist_to_current_end = calc_dist_from_pose_to_terminal_end(common_data_ptr, lanes, ego_pose);
-  const auto & last = lanes.back();
-  const double dist_to_target_end =
-    last.centerline2d().size() < 2
-      ? 0.0
-      : calc_dist_from_pose_to_terminal_end(
-          common_data_ptr, target_lanes, utils::to_geom_msg_pose(last.centerline2d().back(), last));
-  const double need = rest_buffer + calc_stopping_distance(common_data_ptr->lc_param_ptr);
-  const bool first_only = dist_to_target_end >= need;
-  static double last_log = 0.0;
-  const double now = rclcpp::Clock(RCL_STEADY_TIME).now().seconds();
-  if (std::getenv("NERO_LC_DEBUG") != nullptr && now - last_log > 1.0) {
-    last_log = now;
-    RCLCPP_INFO(
-      get_logger(),
-      "[NERO_LC_ROUTE_GATE] %zu changes to the preferred lane from %ld; target %ld..%ld runs on %.1f m past the end of "
-      "the current lanes (%.1f m ahead), rest %zu (%.1f m) -> %s",
-      intervals.size(), lanes.back().id(), target_lanes.front().id(), target_lanes.back().id(), dist_to_target_end,
-      dist_to_current_end, rest_intervals.size(), rest_buffer, first_only ? "first change only" : "all (upstream)");
-  }
-  if (first_only) {
+  const double target_runs_on = calc_dist_from_pose_to_terminal_end(
+    common_data_ptr, target_lanes, utils::to_geom_msg_pose(last_line.back(), lanes.back()));
+  if (target_runs_on >= rest_buffer + calc_stopping_distance(common_data_ptr->lc_param_ptr)) {
     intervals.resize(1);
   }
   return intervals;
+}
+
+double calc_need_of_later_changes(
+  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes)
+{
+  auto lengths = calc_min_lane_change_lengths(
+    common_data_ptr->lc_param_ptr, calc_shift_intervals(common_data_ptr, lanes));
+  if (lengths.size() < 2) return 0.0;
+  lengths.erase(lengths.begin());
+  return calc_distance_buffer(common_data_ptr->lc_param_ptr, lengths);
 }
 
 std::pair<MinMaxValue, MinMaxValue> calc_lc_length_and_dist_buffer(
@@ -429,36 +397,13 @@ std::pair<MinMaxValue, MinMaxValue> calc_lc_length_and_dist_buffer(
     !min_lc_lengths.empty() ? min_lc_lengths.front() : std::numeric_limits<double>::max();
   auto min_dist_buffer =
     calculation::calc_distance_buffer(common_data_ptr->lc_param_ptr, min_lc_lengths);
-  // NERO_LC_SHORT_WINDOW=1 (routelc job 2026-10-26, QUEUE LCE / 93699): with two or more changes due in a window (from
-  // where the target lane begins to the end of the current lanes) shorter than this buffer + the stop offset
-  // (backward_length_buffer_for_end_of_lane, 10 m on the car), the car can never plan a change there (93699: window
-  // 28.7 m < 32.4 + prepare; the robot stands at the lane end for good). There the room between the changes is the
-  // minimum stopping distance (v_min^2 / 2|a_min|, 2.0 m) instead of the 10 m buffer: 24.4 m for two changes. Single
-  // changes (the U-turn merge the 10 m was chosen for) and windows that fit are unchanged. Unset = the car.
-  static const bool short_window = [] {
-    const char * v = std::getenv("NERO_LC_SHORT_WINDOW");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
   if (
-    short_window && min_lc_lengths.size() >= 2 && common_data_ptr->lc_type == LaneChangeModuleType::NORMAL &&
+    common_data_ptr->lc_type == LaneChangeModuleType::NORMAL && min_lc_lengths.size() > 1 &&
     common_data_ptr->is_lanes_available() && !common_data_ptr->lanes_ptr->target.empty()) {
-    const auto & lc_param = *common_data_ptr->lc_param_ptr;
-    const double window = nero_change_window(common_data_ptr, lanes);
-    const double stop_offset = calc_stopping_distance(common_data_ptr->lc_param_ptr);
-    if (window < min_dist_buffer + stop_offset) {
-      const double v_min = lc_param.trajectory.min_lane_changing_velocity;
-      const double min_stop = std::abs(v_min * v_min / (2.0 * lc_param.trajectory.min_longitudinal_acc));
-      const double shorter =
-        min_dist_buffer - (static_cast<double>(min_lc_lengths.size()) - 1.0) * (stop_offset - min_stop);
-      static double last_log = 0.0;
-      const double now = rclcpp::Clock(RCL_STEADY_TIME).now().seconds();
-      if (std::getenv("NERO_LC_DEBUG") != nullptr && now - last_log > 1.0) {
-        last_log = now;
-        RCLCPP_INFO(
-          get_logger(), "[NERO_LC_SHORT_WINDOW] %zu changes in a %.1f m window < %.1f + %.1f m: buffer %.1f -> %.1f m",
-          min_lc_lengths.size(), window, min_dist_buffer, stop_offset, min_dist_buffer, shorter);
-      }
-      min_dist_buffer = shorter;
+    const auto window = calc_window_of_changes(common_data_ptr, lanes);
+    if (window < min_dist_buffer + calc_stopping_distance(common_data_ptr->lc_param_ptr)) {
+      min_dist_buffer =
+        calc_shortest_buffer(common_data_ptr->lc_param_ptr, min_dist_buffer, min_lc_lengths.size());
     }
   }
 
@@ -472,34 +417,19 @@ std::pair<MinMaxValue, MinMaxValue> calc_lc_length_and_dist_buffer(
   return {{min_lc_length, max_lc_length}, {min_dist_buffer, max_dist_buffer}};
 }
 
-// NERO_LC_GIVEUP_NOFIT (stops job 2026-11-25, QUEUE NFUTURN-1123): see the header. The same intervals (NERO_LC_ROUTE_GATE
-// included: a target lane that runs on keeps one change due) and the same shortest buffer as NERO_LC_SHORT_WINDOW.
-bool nero_changes_cannot_fit(
-  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes, double & window, double & need,
-  size_t & n_changes)
+bool do_changes_fit(
+  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes,
+  const double min_lane_changing_velocity)
 {
-  n_changes = 0;
-  if (
-    !common_data_ptr || !common_data_ptr->is_data_available() || lanes.empty() ||
-    common_data_ptr->lc_type != LaneChangeModuleType::NORMAL || !common_data_ptr->is_lanes_available() ||
-    common_data_ptr->lanes_ptr->target.empty()) {
-    return false;
-  }
-  const auto shift_intervals = calculation::calc_shift_intervals(common_data_ptr, lanes);
-  const auto min_lc_lengths =
-    calculation::calc_min_lane_change_lengths(common_data_ptr->lc_param_ptr, shift_intervals);
-  n_changes = min_lc_lengths.size();
-  if (n_changes < 2) {
-    return false;
-  }
-  const auto & lc_param = *common_data_ptr->lc_param_ptr;
-  const double buffer = calculation::calc_distance_buffer(common_data_ptr->lc_param_ptr, min_lc_lengths);
-  const double stop_offset = calc_stopping_distance(common_data_ptr->lc_param_ptr);
-  const double v_min = lc_param.trajectory.min_lane_changing_velocity;
-  const double min_stop = std::abs(v_min * v_min / (2.0 * lc_param.trajectory.min_longitudinal_acc));
-  need = buffer - (static_cast<double>(n_changes) - 1.0) * std::max(0.0, stop_offset - min_stop);
-  window = nero_change_window(common_data_ptr, lanes);
-  return window < need;
+  auto parameters = std::make_shared<behavior_path_planner::lane_change::Parameters>(
+    *common_data_ptr->lc_param_ptr);
+  parameters->trajectory.min_lane_changing_velocity = min_lane_changing_velocity;
+  const auto lengths =
+    calc_min_lane_change_lengths(parameters, calc_shift_intervals(common_data_ptr, lanes));
+  if (lengths.size() < 2 || !common_data_ptr->is_lanes_available()) return true;
+  const auto need =
+    calc_shortest_buffer(parameters, calc_distance_buffer(parameters, lengths), lengths.size());
+  return calc_window_of_changes(common_data_ptr, lanes) >= need;
 }
 
 double calc_phase_length(
@@ -510,6 +440,18 @@ double calc_phase_length(
     velocity * duration + 0.5 * acceleration * std::pow(duration, 2);
   const auto length_with_max_velocity = maximum_velocity * duration;
   return std::min(length_with_acceleration, length_with_max_velocity);
+}
+
+double calc_phase_duration(
+  const double velocity, const double maximum_velocity, const double acceleration,
+  const double length)
+{
+  constexpr double min_velocity = 1.0;
+  constexpr double min_acceleration = 1e-3;
+  if (acceleration < min_acceleration) return length / std::max(velocity, min_velocity);
+  const double duration_with_acceleration =
+    (-velocity + std::sqrt(velocity * velocity + 2.0 * acceleration * length)) / acceleration;
+  return std::max(duration_with_acceleration, length / std::max(maximum_velocity, min_velocity));
 }
 
 std::pair<double, double> calc_min_max_acceleration(
@@ -592,15 +534,6 @@ std::vector<double> calc_lon_acceleration_samples(
     return calc_acceleration_values(min_accel, max_accel, sampling_num);
   }
 
-  // NERO_LC_LEAD_FOLLOW (lcuturnl 2026-11-30, QUEUE LCUTURNL-1130): the module capped max_path_velocity at the slowest target-lane vehicle
-  // ahead within reach; when ego is faster than that cap the one sampled acceleration is the slowing one that reaches it by the end of
-  // the prepare phase (not below min_longitudinal_acc) instead of 0: one candidate set as before, planned behind the leader.
-  const double nero_cap = nero_lead_cap();
-  const double nero_v = common_data_ptr->get_ego_speed();
-  if (nero_cap >= 0.0 && nero_v > nero_cap + 1e-3 && prepare_duration > 1e-3) {
-    return {std::max((nero_cap - nero_v) / prepare_duration, min_accel)};
-  }
-
   return {max_accel};
 }
 
@@ -646,77 +579,31 @@ double calc_actual_prepare_duration(
   return std::max(params.max_prepare_duration - active_signal_duration, min_prepare_duration);
 }
 
-bool & nero_prep_long()
-{
-  static bool f = false;
-  return f;
-}
-
-double & nero_lead_cap()
-{
-  static double cap = -1.0;  // < 0 = off (the car)
-  return cap;
-}
-
 std::vector<double> calc_prepare_durations(const CommonDataPtr & common_data_ptr)
 {
   const auto & lc_param_ptr = common_data_ptr->lc_param_ptr;
-  // NERO_LC_GAP_AHEAD_PREP=<min s>,<step s>[,<commit s>] (mainlane-7 2026-11-11, Ahmed ~20:2x "the lane changes are too stiff you should
-  // plan it before the car is beside so you are ready to execute when the car is beside you"): the prepare durations min, min + step,
-  // .. max_prepare_duration everywhere (upstream: ONE duration max(max_prepare - signal time, min_prepare, (min_lc_vel - v) / max_lon_acc)
-  // away from the lane end = 4.7 s at 0.6 m/s and 6.7 s from a stand with the car's 3.0 / 1.0 / 2.0 m/s / 0.3 m/s2; the signal time is
-  // an indicator this robot does not have), tried shortest first (get_prepare_metrics): the change starts as soon as a candidate is
-  // safe instead of driving 4.7-6.7 s straight first (sim soa14 93795: approved 7.7 s, first sideways 13.0 s with the target lane free).
-  // The safety check judges each candidate with the robot's own launch (NERO_LC_PRED_LAUNCH_ACC). Unset = upstream.
-  {
-    static const std::array<double, 3> gp = [] {
-      std::array<double, 3> r{-1.0, 0.5, -1.0};
-      if (const char * e = std::getenv("NERO_LC_GAP_AHEAD_PREP")) {
-        std::sscanf(e, "%lf,%lf,%lf", &r[0], &r[1], &r[2]);
-      }
-      r[1] = std::max(0.1, r[1]);
-      return r;
-    }();
-    // v7 (planner cost: v6 ran 6 durations everywhere, behavior_path_planner p95 6 -> 36 ms, max 109 ms at no load): the stock durations
-    // + the two shortest (min, min + step) only, unique, ascending; near the lane end the stock 3.0 .. 0 already holds them
-    if (gp[0] >= 0.0) {
-      std::vector<double> d;
-      const auto threshold0 = common_data_ptr->bpp_param_ptr->base_link2front + lc_param_ptr->min_length_for_turn_signal_activation;
-      if (common_data_ptr->transient_data.dist_to_terminal_start >= threshold0) {
-        d.push_back(common_data_ptr->transient_data.lane_change_prepare_duration);
-      } else {
-        for (double t = lc_param_ptr->trajectory.max_prepare_duration; t >= 0.0; t -= 0.5) d.push_back(t);
-      }
-      d.push_back(gp[0]);
-      d.push_back(gp[0] + gp[1]);
-      // v8: while a faster target-lane car is coming from behind (nero_prep_long, set by the module each cycle) also the long ones,
-      // so a change that starts as that car goes by can be planned while it is still coming (v7 without them never planned K1103's
-      // gap behind B: the stock duration had shrunk to 1 s)
-      if (nero_prep_long()) {
-        d.push_back(lc_param_ptr->trajectory.max_prepare_duration - 1.0);
-        d.push_back(lc_param_ptr->trajectory.max_prepare_duration);
-      }
-      std::sort(d.begin(), d.end());
-      d.erase(std::unique(d.begin(), d.end(), [](double a, double b) { return std::abs(a - b) < 1e-3; }), d.end());
-      return d;
-    }
-  }
   const auto threshold = common_data_ptr->bpp_param_ptr->base_link2front +
                          lc_param_ptr->min_length_for_turn_signal_activation;
 
+  // The lamp and the lean are on while the robot waits: once the gap is there, start at once.
+  std::vector<double> prepare_durations{0.5, 1.0};
+
   // TODO(Azu) this check seems to cause scenario failures.
   if (common_data_ptr->transient_data.dist_to_terminal_start >= threshold) {
-    return {common_data_ptr->transient_data.lane_change_prepare_duration};
+    prepare_durations.push_back(common_data_ptr->transient_data.lane_change_prepare_duration);
+  } else {
+    constexpr double step = 0.5;
+    for (double duration = 0.0; duration <= lc_param_ptr->trajectory.max_prepare_duration;
+         duration += step) {
+      prepare_durations.push_back(duration);
+    }
   }
 
-  const auto max_prepare_duration = lc_param_ptr->trajectory.max_prepare_duration;
-  std::vector<double> prepare_durations;
-  constexpr double step = 0.5;
-
-  for (double duration = max_prepare_duration; duration >= 0.0; duration -= step) {
-    prepare_durations.push_back(duration);
-  }
-
+  ranges::sort(prepare_durations);
+  const auto is_same = [](const double a, const double b) { return std::abs(a - b) < 1e-3; };
+  prepare_durations.erase(
+    std::unique(prepare_durations.begin(), prepare_durations.end(), is_same),
+    prepare_durations.end());
   return prepare_durations;
 }
 
@@ -768,155 +655,104 @@ std::vector<PhaseMetrics> calc_prepare_phase_metrics(
   return metrics;
 }
 
-// NERO_LC_GRADUAL=<lateral jerk m/s3>,<lat acc min m/s2>,<lat acc max m/s2> (izlanechange-3, 2026-11-23; Ahmed 13:40 "make the
-// lane changes more gradual"). The same values as lane change parameters (lateral_jerk 0.5, lateral_acceleration 0.3..0.6) made
-// every change gentler (20 km/h: 5 s / 28 m -> 6 s / 34 m, peak a_lat 0.6 -> 0.44 m/s2, jerk 1.0 -> 0.5) but they also set the
-// minimum change length, the distance buffers and the latest start: on e16 the right change after the left turn of the
-// three-lane road then had no candidate at all in its short lane (dist_to_terminal_start 13.6 m < target lane start 16.4 m;
-// run 1123-155408, a 29 s stand). Here the parameter file keeps the car's values (all lengths, buffers and the terminal path
-// as on the car) and each prepare length gets two gentle candidates first (min and max of these values, this jerk), then
-// the car's samples: the first valid and safe candidate is taken, so a change is gentle where it fits and has the car's
-// shape where the room is short or the gentle one is not safe (a shorter exposure). Near the lane end (ego near the terminal
-// start) only the car's samples (no extra candidates where the search is already the most expensive). Unset = the car.
-namespace
-{
-struct NeroGradual
-{
-  bool on{false};
-  double jerk{0.5};
-  double a_min{0.3};
-  double a_max{0.6};
-};
-const NeroGradual & nero_gradual_param()
-{
-  static const NeroGradual g = [] {
-    NeroGradual r;
-    if (const char * v = std::getenv("NERO_LC_GRADUAL"); v && *v && std::string(v) != "0") {
-      double j = r.jerk, a0 = r.a_min, a1 = r.a_max;
-      std::sscanf(v, "%lf,%lf,%lf", &j, &a0, &a1);
-      r.on = j > 0.05 && a0 > 0.05;
-      r.jerk = j;
-      r.a_min = a0;
-      r.a_max = std::max(a0, a1);
-    }
-    return r;
-  }();
-  return g;
-}
-}  // namespace
-
 std::vector<PhaseMetrics> calc_shift_phase_metrics(
   const CommonDataPtr & common_data_ptr, const double shift_length, const double initial_velocity,
   const double max_path_velocity, const double lon_accel, const double max_length_threshold,
-  const bool nero_gradual)
+  const GentleShapes gentle_shapes)
 {
-  const auto & min_lc_vel = common_data_ptr->lc_param_ptr->trajectory.min_lane_changing_velocity;
+  const auto & lc_param = *common_data_ptr->lc_param_ptr;
+  const auto & min_lc_vel = lc_param.trajectory.min_lane_changing_velocity;
   const auto & max_vel = common_data_ptr->bpp_param_ptr->max_vel;
 
   // get lateral acceleration range
   const auto [min_lateral_acc, max_lateral_acc] =
-    common_data_ptr->lc_param_ptr->trajectory.lat_acc_map.find(initial_velocity);
+    lc_param.trajectory.lat_acc_map.find(initial_velocity);
   const auto lateral_acc_resolution =
-    std::abs(max_lateral_acc - min_lateral_acc) /
-    common_data_ptr->lc_param_ptr->trajectory.lat_acc_sampling_num;
+    std::abs(max_lateral_acc - min_lateral_acc) / lc_param.trajectory.lat_acc_sampling_num;
 
   std::vector<PhaseMetrics> metrics;
 
-  auto is_skip = [&](const double lane_changing_length) {
+  const auto accel_during = [&](const double duration) {
+    return calc_lane_changing_acceleration(
+      common_data_ptr, initial_velocity, max_path_velocity, duration, lon_accel);
+  };
+  const auto add_if_it_fits = [&](const double duration, const double lat_acc) {
+    const double lane_changing_accel = accel_during(duration);
+    const auto lane_changing_length =
+      calculation::calc_phase_length(initial_velocity, max_vel, lane_changing_accel, duration);
+
     if (lane_changing_length > max_length_threshold) {
       RCLCPP_DEBUG(
         get_logger(),
         "Skip: lane changing length exceeds maximum threshold. length: %.5f, threshold: %.5f",
         lane_changing_length, max_length_threshold);
-      return true;
+      return;
     }
-    return false;
+
+    const auto lane_changing_velocity =
+      std::clamp(initial_velocity + lane_changing_accel * duration, min_lc_vel, max_vel);
+    metrics.emplace_back(
+      duration, lane_changing_length, lane_changing_velocity, lon_accel, lane_changing_accel,
+      lat_acc);
   };
 
-  // NERO_LC_GRADUAL: the gentle candidates first
-  if (const auto & g = nero_gradual_param();
-      g.on && nero_gradual && !common_data_ptr->transient_data.is_ego_near_current_terminal_start) {
-    // NERO_LC_GRADUAL_HEAD=<deg>[,<deg>...] (izlanechange-3 19:4x; Ahmed 19:35 "when i say gradual i mean the sharpness of the turn
-    // when changing the lane"): candidates shaped by DISTANCE so the robot's largest heading angle to the lane while crossing stays
-    // under each angle, shallowest first: duration = max(the gentle jerk / acc time, 1.75 |shift| / (v tan(angle))) (1.75 = peak /
-    // mean lateral speed of the shifted path, measured: 6.0 s / 33 m at 5.6 m/s gave 8.5-8.9 deg). At 20 km/h the car turns in at
-    // 10.7-11.3 deg, the jerk/acc gentle shape at 8.5-8.9 deg; at 2-3 m/s after a turn 13-23 deg (time-shaped: 10-15 m long). A
-    // candidate longer than the room is skipped as any other (the next, sharper one, then the car's shape).
-    static const std::vector<double> heads = [] {
-      std::vector<double> h;
-      if (const char * v = std::getenv("NERO_LC_GRADUAL_HEAD"); v && *v) {
-        std::string str(v);
-        size_t pos = 0;
-        while (pos < str.size()) {
-          const size_t c = str.find(',', pos);
-          const double d = std::atof(str.substr(pos, c == std::string::npos ? std::string::npos : c - pos).c_str());
-          if (d > 0.5 && d < 45.0) h.push_back(d);
-          if (c == std::string::npos) break;
-          pos = c + 1;
-        }
-      }
-      return h;
-    }();
-    const double t_jerk = autoware::motion_utils::calc_shift_time_from_jerk(shift_length, g.jerk, g.a_max);
-    // no two gentle candidates of (nearly) the same duration: the same path, evaluated twice (cost)
-    const auto dup = [&metrics](const double t) {
-      return std::any_of(metrics.begin(), metrics.end(), [t](const auto & m) { return std::abs(m.duration - t) < 0.3; });
+  // the gentle shapes first: the first path that is valid and safe is taken
+  if (
+    gentle_shapes != GentleShapes::none &&
+    !common_data_ptr->transient_data.is_ego_near_current_terminal_start) {
+    const auto & gentle = lc_param.gentle_shape;
+    const auto shift_time = [&](const double lat_acc) {
+      return autoware::motion_utils::calc_shift_time_from_jerk(
+        shift_length, gentle.lateral_jerk, lat_acc);
     };
-    for (const double deg : heads) {
-      const double v_h = std::max(initial_velocity, 1.0);
-      const double lane_changing_duration =
-        std::max(t_jerk, 1.75 * std::abs(shift_length) / (v_h * std::tan(deg * M_PI / 180.0)));
-      if (dup(lane_changing_duration)) continue;
-      const double lane_changing_accel = calc_lane_changing_acceleration(
-        common_data_ptr, initial_velocity, max_path_velocity, lane_changing_duration, lon_accel);
-      const auto lane_changing_length = calculation::calc_phase_length(
-        initial_velocity, max_vel, lane_changing_accel, lane_changing_duration);
-      if (is_skip(lane_changing_length)) continue;
-      const auto lane_changing_velocity = std::clamp(
-        initial_velocity + lane_changing_accel * lane_changing_duration, min_lc_vel, max_vel);
-      metrics.emplace_back(
-        lane_changing_duration, lane_changing_length, lane_changing_velocity, lon_accel,
-        lane_changing_accel, g.a_min);
+    const auto add_if_new = [&](const double duration, const double lat_acc) {
+      constexpr double min_difference = 0.3;  // [s]
+      const auto is_same = [&](const auto & metric) {
+        return std::abs(metric.duration - duration) < min_difference;
+      };
+      if (!ranges::any_of(metrics, is_same)) add_if_it_fits(duration, lat_acc);
+    };
+    const bool may_be_flat = gentle_shapes == GentleShapes::all;
+    const auto headings = may_be_flat ? gentle.max_headings : std::vector<double>{};
+    for (const double heading : headings) {
+      const double length = calc_length_for_heading(shift_length, heading);
+      const auto duration_with = [&](const double accel) {
+        return std::max(
+          shift_time(gentle.max_lateral_acc),
+          calc_phase_duration(initial_velocity, max_vel, accel, length));
+      };
+      // the acceleration is spread over the duration, so the two depend on each other
+      double duration = duration_with(0.0);
+      for (int i = 0; i < 4; ++i) duration = duration_with(accel_during(duration));
+      add_if_new(duration, gentle.min_lateral_acc);
     }
-    for (const double lat_acc : {g.a_min, g.a_max}) {
-      if (lat_acc == g.a_max && std::abs(g.a_max - g.a_min) < 1e-6) continue;
-      const auto lane_changing_duration =
-        autoware::motion_utils::calc_shift_time_from_jerk(shift_length, g.jerk, lat_acc);
-      if (dup(lane_changing_duration)) continue;
-      const double lane_changing_accel = calc_lane_changing_acceleration(
-        common_data_ptr, initial_velocity, max_path_velocity, lane_changing_duration, lon_accel);
-      const auto lane_changing_length = calculation::calc_phase_length(
-        initial_velocity, max_vel, lane_changing_accel, lane_changing_duration);
-      if (is_skip(lane_changing_length)) continue;
-      const auto lane_changing_velocity = std::clamp(
-        initial_velocity + lane_changing_accel * lane_changing_duration, min_lc_vel, max_vel);
-      metrics.emplace_back(
-        lane_changing_duration, lane_changing_length, lane_changing_velocity, lon_accel,
-        lane_changing_accel, lat_acc);
-    }
+    add_if_new(shift_time(gentle.min_lateral_acc), gentle.min_lateral_acc);
+    if (may_be_flat) add_if_new(shift_time(gentle.max_lateral_acc), gentle.max_lateral_acc);
   }
 
   for (double lat_acc = min_lateral_acc; lat_acc < max_lateral_acc + eps;
        lat_acc += lateral_acc_resolution) {
     const auto lane_changing_duration = autoware::motion_utils::calc_shift_time_from_jerk(
-      shift_length, common_data_ptr->lc_param_ptr->trajectory.lateral_jerk, lat_acc);
-
-    const double lane_changing_accel = calc_lane_changing_acceleration(
-      common_data_ptr, initial_velocity, max_path_velocity, lane_changing_duration, lon_accel);
-
-    const auto lane_changing_length = calculation::calc_phase_length(
-      initial_velocity, max_vel, lane_changing_accel, lane_changing_duration);
-
-    if (is_skip(lane_changing_length)) continue;
-
-    const auto lane_changing_velocity = std::clamp(
-      initial_velocity + lane_changing_accel * lane_changing_duration, min_lc_vel, max_vel);
-
-    metrics.emplace_back(
-      lane_changing_duration, lane_changing_length, lane_changing_velocity, lon_accel,
-      lane_changing_accel, lat_acc);
+      shift_length, lc_param.trajectory.lateral_jerk, lat_acc);
+    add_if_it_fits(lane_changing_duration, lat_acc);
   }
 
   return metrics;
+}
+
+double calc_length_for_slow_shape(
+  const LaneChangeParameters & p, const double shift_length, const double velocity)
+{
+  const double slow = autoware::motion_utils::calc_shift_time_from_jerk(
+    shift_length, p.gentle_shape.lateral_jerk, p.gentle_shape.min_lateral_acc);
+  const double usual = autoware::motion_utils::calc_shift_time_from_jerk(
+    shift_length, p.trajectory.lateral_jerk, p.trajectory.lat_acc_map.find(velocity).first);
+  return std::max(0.0, slow - usual) * velocity;
+}
+
+double calc_length_for_heading(const double shift_length, const double max_heading_deg)
+{
+  constexpr double peak_to_mean = 1.75;  // the sideways speed of the shifted path, measured
+  return peak_to_mean * std::abs(shift_length) / std::tan(autoware_utils::deg2rad(max_heading_deg));
 }
 }  // namespace autoware::behavior_path_planner::utils::lane_change::calculation

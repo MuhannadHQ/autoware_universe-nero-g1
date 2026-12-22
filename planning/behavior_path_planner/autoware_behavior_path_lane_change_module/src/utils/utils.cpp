@@ -13,19 +13,18 @@
 // limitations under the License.
 
 #include "autoware/behavior_path_lane_change_module/utils/utils.hpp"
-#include "autoware/behavior_path_lane_change_module/utils/nero_geom_fast.hpp"  // NERO_LC_GEOM_FAST (gapperf_1117)
-#include "autoware/behavior_path_planner_common/utils/nero_mu.hpp"  // NERO_BPP_PROJ_FAST
 
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/path.hpp"
 #include "autoware/behavior_path_planner_common/parameters.hpp"
+#include "autoware/behavior_path_planner_common/utils/nero_mu.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/safety_check.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_shifter/path_shifter.hpp"
 #include "autoware/behavior_path_planner_common/utils/traffic_light_utils.hpp"
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
+#include "autoware/object_recognition_utils/object_classification.hpp"
 #include "autoware/object_recognition_utils/predicted_path_utils.hpp"
 #include "autoware_utils/math/unit_conversion.hpp"
-#include "autoware_utils/math/normalization.hpp"  // NERO_LC_NEXT_LANE_SLOW (mainlc-27)
 
 // for the geometry types
 #include <autoware/motion_utils/trajectory/path_shift.hpp>
@@ -49,15 +48,7 @@
 #include <range/v3/view.hpp>
 #include <rclcpp/rclcpp.hpp>
 
-#include <chrono>
-#include <deque>
-#include <unordered_map>
-#include <cstring>
-#include <cstdlib>
-
 #include <boost/geometry/algorithms/buffer.hpp>
-#include <boost/geometry/algorithms/distance.hpp>
-#include <boost/geometry/algorithms/within.hpp>
 #include <boost/geometry/algorithms/detail/disjoint/interface.hpp>
 #include <boost/geometry/io/svg/svg_mapper.hpp>
 #include <boost/geometry/io/svg/write.hpp>
@@ -70,7 +61,6 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -102,20 +92,9 @@ rclcpp::Logger get_logger()
 
 bool is_mandatory_lane_change(const ModuleType lc_type)
 {
-  // NERO_ABLC_LANES=1 (mainlane 2026-11-11): avoidance_by_lane_change is NOT a route (mandatory) lane change. As one, its target
-  // lane came from getLaneChangeTarget (toward the preferred lane), which is empty while ego drives in its preferred lane, i.e.
-  // whenever it meets an object to pass: the module could never change lanes (sim: "path_cur 41680 -> tgt 0" with 41678 free).
-  // Non-mandatory: the lane beside that is not toward the preferred lane (getLaneChangeTargetExceptPreferredLane), the
-  // preferred current lane as the target neighbour. NORMAL lane changes unchanged; unset = upstream.
-  static const bool nero_ablc_lanes = [] {
-    const char * v = std::getenv("NERO_ABLC_LANES");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
-  if (nero_ablc_lanes && lc_type == LaneChangeModuleType::AVOIDANCE_BY_LANE_CHANGE) {
-    return false;
-  }
-  return lc_type == LaneChangeModuleType::NORMAL ||
-         lc_type == LaneChangeModuleType::AVOIDANCE_BY_LANE_CHANGE;
+  // Avoidance by lane change leaves the preferred lane for the one beside it. As a mandatory change
+  // it would look for a lane toward the preferred lane and find none whenever the ego drives in it.
+  return lc_type == LaneChangeModuleType::NORMAL;
 }
 
 void set_prepare_velocity(
@@ -167,42 +146,15 @@ bool path_footprint_exceeds_target_lane_bound(
   const auto & target_lanes = common_data_ptr->lanes_ptr->target;
   const bool is_left = common_data_ptr->direction == Direction::LEFT;
 
-  // NERO_LC_GEOM_FAST (gapperf_1117, nero_geom_fast.hpp (a)): the combined bound + lanelet2's R-tree kept per (lanes, side)
-  const int nero_gf = nero_geom_fast::mode();
-  const auto nero_bound = nero_gf > 0 ? nero_geom_fast::bound(target_lanes, is_left) : nullptr;
-  if (nero_gf > 0) {
-    nero_geom_fast::stats().bound_calls++;
-    nero_geom_fast::maybe_print();
-  }
-  const auto combined_target_lane =
-    nero_gf == 1 ? lanelet::ConstLanelet{} : lanelet::utils::combineLaneletsShape(target_lanes);
+  const auto combined_target_lane = lanelet::utils::combineLaneletsShape(target_lanes);
 
   for (const auto & path_point : path.points) {
     const auto & pose = path_point.point.pose;
     const auto front_vertex = getEgoFrontVertex(pose, ego_info, is_left);
 
     const auto sign = is_left ? -1.0 : 1.0;
-    double dist_to_boundary = 0.0;
-    if (nero_gf == 0) {
-      dist_to_boundary =
-        sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
-    } else {
-      nero_geom_fast::stats().bound_pts++;
-      const double fast = sign * nero_geom_fast::signed_distance(
-                                   *nero_bound, lanelet::BasicPoint2d(front_vertex.x, front_vertex.y));
-      dist_to_boundary = fast;
-      if (nero_gf == 2) {
-        dist_to_boundary =
-          sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
-        if (std::memcmp(&fast, &dist_to_boundary, sizeof(double)) != 0) {
-          nero_geom_fast::stats().bound_mismatch++;
-          RCLCPP_WARN_THROTTLE(
-            get_logger(), *rclcpp::Clock::make_shared(RCL_STEADY_TIME), 1000,
-            "[NERO_LC_GEOM_FAST] bound mismatch: fast %.17g original %.17g at (%.3f, %.3f)", fast,
-            dist_to_boundary, front_vertex.x, front_vertex.y);
-        }
-      }
-    }
+    const auto dist_to_boundary =
+      sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
 
     if (dist_to_boundary < margin) {
       RCLCPP_DEBUG(get_logger(), "Path footprint exceeds target lane boundary");
@@ -213,59 +165,14 @@ bool path_footprint_exceeds_target_lane_bound(
   return false;
 }
 
-// NERO_LC_TAIL_LAZY (nero_tail_lazy.hpp): path_footprint_exceeds_target_lane_bound's own test (the same calls, the same
-// numbers) for the points [first, last) of the path. With `each` every point of the range is tested and its flag stored
-// (the canonical tail of a centerline, tested once and shared by the candidates on it); without it the scan returns at the
-// first point beyond the bound, as the function above does.
-bool nero_path_footprint_exceeds_bound_range(
-  const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
-  const size_t first, const size_t last, std::vector<char> * each, const double margin)
+bool is_same_line(const lanelet::ConstLineString3d & a, const lanelet::ConstLineString3d & b)
 {
-  if (each != nullptr) each->assign(path.points.size(), 0);
-  if (common_data_ptr->direction == Direction::NONE || path.points.empty()) {
-    return false;
-  }
-
-  const auto & target_lanes = common_data_ptr->lanes_ptr->target;
-  const bool is_left = common_data_ptr->direction == Direction::LEFT;
-
-  const int nero_gf = nero_geom_fast::mode();
-  const auto nero_bound = nero_gf > 0 ? nero_geom_fast::bound(target_lanes, is_left) : nullptr;
-  const auto combined_target_lane =
-    nero_gf == 1 ? lanelet::ConstLanelet{} : lanelet::utils::combineLaneletsShape(target_lanes);
-
-  bool any = false;
-  const size_t end = std::min(last, path.points.size());
-  for (size_t i = first; i < end; ++i) {
-    const auto & pose = path.points[i].point.pose;
-    const auto front_vertex = getEgoFrontVertex(pose, ego_info, is_left);
-
-    const auto sign = is_left ? -1.0 : 1.0;
-    double dist_to_boundary = 0.0;
-    if (nero_gf == 0) {
-      dist_to_boundary =
-        sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
-    } else {
-      const double fast = sign * nero_geom_fast::signed_distance(
-                                   *nero_bound, lanelet::BasicPoint2d(front_vertex.x, front_vertex.y));
-      dist_to_boundary = fast;
-      if (nero_gf == 2) {
-        dist_to_boundary =
-          sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
-        if (std::memcmp(&fast, &dist_to_boundary, sizeof(double)) != 0) {
-          nero_geom_fast::stats().bound_mismatch++;
-        }
-      }
-    }
-
-    if (dist_to_boundary < margin) {
-      any = true;
-      if (each == nullptr) return true;
-      (*each)[i] = 1;
-    }
-  }
-
-  return any;
+  constexpr double tolerance = 0.2;  // [m]
+  const auto is_near = [](const auto & p, const auto & q) {
+    return std::hypot(p.x() - q.x(), p.y() - q.y()) < tolerance;
+  };
+  return a.size() > 1 && b.size() > 1 && is_near(a.front(), b.front()) &&
+         is_near(a.back(), b.back());
 }
 
 std::vector<DrivableLanes> generateDrivableLanes(
@@ -281,62 +188,28 @@ std::vector<DrivableLanes> generateDrivableLanes(
 
     const auto left_lane = route_handler.getLeftLanelet(current_lane, false, false);
     const auto right_lane = route_handler.getRightLanelet(current_lane, false, false);
-    // NERO_LC_DRIVABLE_SIDE=1 (izlanechange-3, 2026-11-23): lanes side by side whose shared line is drawn as two bound
-    // ways on the same nodes (the map's junction pieces: e9 / e16 2097045 | 2097046, ways 2095074 / 2095075, 277 pairs in
-    // e16) are not routing neighbours, so the stock loop below never pairs them and the approved change's drivable area on
-    // that piece is the old lane alone while its own path runs in the target lane. reg_1822 with the gentler change (lateral
-    // jerk 0.5, lateral acc 0.3-0.6; runs 1123-151916 / 1123-164427): the path optimizer held the robot inside the old lane
-    // for 39 m, the module stayed RUNNING 20 s, and where the area opened again the finish judge fired astride the line,
-    // the robot's rear corner was 0.2 m outside the lane-following area and the path optimizer's outside-drivable-area stop
-    // braked it to a stand at -3.0 m/s2 (research/finishbrake/FINISH_BRAKE.md). Here a current lanelet that has no routing
-    // neighbour among the lane change lanes takes the lane change lanelet whose facing bound lies on its own (both ends
-    // within 0.2 m, same direction). It only widens an approved change's area onto lanelets its path already runs on.
-    // Unset = the car.
-    static const bool nero_side = [] {
-      const char * v = std::getenv("NERO_LC_DRIVABLE_SIDE");
-      return v != nullptr && std::atoi(v) > 0;
-    }();
-    bool paired = false;
-    if (left_lane || right_lane) {
+    const auto pair_with = [&](const auto & is_left_lane, const auto & is_right_lane) {
       for (size_t lc_idx = current_lc_idx; lc_idx < lane_change_lanes.size(); ++lc_idx) {
         const auto & lc_lane = lane_change_lanes.at(lc_idx);
-        if (left_lane && lc_lane.id() == left_lane->id()) {
-          drivable_lanes.at(i).left_lane = lc_lane;
-          current_lc_idx = lc_idx;
-          paired = true;
-          break;
-        }
-
-        if (right_lane && lc_lane.id() == right_lane->id()) {
-          drivable_lanes.at(i).right_lane = lc_lane;
-          current_lc_idx = lc_idx;
-          paired = true;
-          break;
-        }
+        if (lc_lane.id() == current_lane.id()) continue;
+        const bool is_left = is_left_lane(lc_lane);
+        if (!is_left && !is_right_lane(lc_lane)) continue;
+        (is_left ? drivable_lanes.at(i).left_lane : drivable_lanes.at(i).right_lane) = lc_lane;
+        current_lc_idx = lc_idx;
+        return true;
       }
-    }
-    if (paired || !nero_side) {
-      continue;
-    }
-    const auto same_line = [](const lanelet::ConstLineString3d & a, const lanelet::ConstLineString3d & b) {
-      if (a.size() < 2 || b.size() < 2) return false;
-      const auto d = [](const auto & p, const auto & q) { return std::hypot(p.x() - q.x(), p.y() - q.y()); };
-      return d(a.front(), b.front()) < 0.2 && d(a.back(), b.back()) < 0.2;
+      return false;
     };
-    for (size_t lc_idx = current_lc_idx; lc_idx < lane_change_lanes.size(); ++lc_idx) {
-      const auto & lc_lane = lane_change_lanes.at(lc_idx);
-      if (lc_lane.id() == current_lane.id()) continue;
-      if (same_line(current_lane.leftBound(), lc_lane.rightBound())) {
-        drivable_lanes.at(i).left_lane = lc_lane;
-        current_lc_idx = lc_idx;
-        break;
-      }
-      if (same_line(current_lane.rightBound(), lc_lane.leftBound())) {
-        drivable_lanes.at(i).right_lane = lc_lane;
-        current_lc_idx = lc_idx;
-        break;
-      }
-    }
+    const auto is_paired = pair_with(
+      [&](const auto & lane) { return left_lane && lane.id() == left_lane->id(); },
+      [&](const auto & lane) { return right_lane && lane.id() == right_lane->id(); });
+    if (is_paired) continue;
+
+    // On junction pieces the line between two lanes is drawn twice, so they are no routing
+    // neighbors. Without the target lane the drivable area would end at the line the path crosses.
+    pair_with(
+      [&](const auto & lane) { return is_same_line(current_lane.leftBound(), lane.rightBound()); },
+      [&](const auto & lane) { return is_same_line(current_lane.rightBound(), lane.leftBound()); });
   }
 
   for (size_t i = current_lc_idx + 1; i < lane_change_lanes.size(); ++i) {
@@ -402,21 +275,10 @@ std::vector<std::vector<int64_t>> get_sorted_lane_ids(const CommonDataPtr & comm
       return std::vector{target_lane.id()};
     }
 
-    // NERO_LC_IDS_CURRENT_FIRST=1 (lcearly 2026-11-24): the pair on the lane-changing points is {current, target} whatever
-    // the ids. With {target, current} (target id < current id: every left change on the 24 Nov three-lane road) the behaviour
-    // velocity planner's "lanes from ego's lane onward" (getSubsequentLaneIdsSetOnPath) cut the target lane once the path
-    // started on a lane-changing point: its speed bump 2118780 vanished for 3.3 s and came back 2.3 m ahead at 4.6 m/s
-    // (-4.3 m/s2 to a stand; the same for target-lane stop lines, crosswalks, lights). {current, target} is the order every
-    // change with a higher target id already produces. Unset = the car (numeric order).
-    static const bool current_first = [] {
-      const char * v = std::getenv("NERO_LC_IDS_CURRENT_FIRST");
-      return v != nullptr && std::atoi(v) > 0;
-    }();
-    if (current_first || target_lane.id() > find_same_id->id()) {
-      return std::vector{find_same_id->id(), target_lane.id()};
-    }
-
-    return std::vector{target_lane.id(), find_same_id->id()};
+    // In driving order, not by number: the velocity planner takes the lanes from the first id
+    // onward. With the target lane first its speed bumps and stop lines drop out until the change
+    // is done.
+    return std::vector{find_same_id->id(), target_lane.id()};
   };
 
   std::transform(
@@ -465,20 +327,6 @@ CandidateOutput assignToCandidate(
 std::optional<lanelet::ConstLanelet> get_lane_change_target_lane(
   const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & current_lanes)
 {
-  // NERO_LC_FIX_12039=1: port of upstream #12039's lane change half: the target lane is searched from the current lanes
-  // that are not behind ego (a current lane whose end is behind ego no longer yields a target lane; route_handler's
-  // getLaneChangeTarget / ...ExceptPreferredLane took the first current lane with a neighbour, behind ego or not: the
-  // module activated for a change already done). The rules per lanelet are upstream's copy of the route_handler ones.
-  // Unset = the car.
-  static const bool fix_12039 = [] {
-    const char * v = std::getenv("NERO_LC_FIX_12039");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
-  if (fix_12039) {
-    const bool is_mandatory_lc = is_mandatory_lane_change(common_data_ptr->lc_type);
-    return get_target_lane(common_data_ptr, current_lanes, is_mandatory_lc);
-  }
-
   const auto direction = common_data_ptr->direction;
   const auto route_handler_ptr = common_data_ptr->route_handler_ptr;
   if (is_mandatory_lane_change(common_data_ptr->lc_type)) {
@@ -486,103 +334,6 @@ std::optional<lanelet::ConstLanelet> get_lane_change_target_lane(
   }
 
   return route_handler_ptr->getLaneChangeTargetExceptPreferredLane(current_lanes, direction);
-}
-
-std::optional<lanelet::ConstLanelet> get_target_lane_for_mandatory_lane_change(
-  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelet & ref_lane)
-{
-  const auto direction = common_data_ptr->direction;
-  const auto route_handler_ptr = common_data_ptr->route_handler_ptr;
-  const auto routing_graph_ptr = route_handler_ptr->getRoutingGraphPtr();
-
-  const bool is_intersection_ll = std::invoke([&]() -> bool {
-    const std::string id = ref_lane.attributeOr("intersection_area", "else");
-    return id != "else" && std::atoi(id.c_str());
-  });
-
-  const int num = route_handler_ptr->getNumLaneToPreferredLane(ref_lane, direction);
-  if (num == 0) return std::nullopt;
-  if (direction == Direction::NONE || direction == Direction::RIGHT) {
-    if (num < 0) {
-      const auto right_lanes = is_intersection_ll ? routing_graph_ptr->adjacentRight(ref_lane)
-                                                  : routing_graph_ptr->right(ref_lane);
-      if (right_lanes) return *right_lanes;
-    }
-  }
-
-  if (direction == Direction::NONE || direction == Direction::LEFT) {
-    if (num > 0) {
-      const auto left_lanes = is_intersection_ll ? routing_graph_ptr->adjacentLeft(ref_lane)
-                                                 : routing_graph_ptr->left(ref_lane);
-      if (left_lanes) return *left_lanes;
-    }
-  }
-  return std::nullopt;
-}
-
-std::optional<lanelet::ConstLanelet> get_target_lane_for_non_mandatory_lane_change(
-  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelet & ref_lane)
-{
-  const auto direction = common_data_ptr->direction;
-  const auto route_handler_ptr = common_data_ptr->route_handler_ptr;
-  const auto routing_graph_ptr = route_handler_ptr->getRoutingGraphPtr();
-
-  if (direction == Direction::RIGHT) {
-    // Get right lanelet if preferred lane is on the left
-    if (route_handler_ptr->getNumLaneToPreferredLane(ref_lane, direction) < 0) {
-      return std::nullopt;
-    }
-
-    const auto right_lanes = routing_graph_ptr->right(ref_lane);
-    if (right_lanes) {
-      return *right_lanes;
-    }
-  }
-
-  if (direction == Direction::LEFT) {
-    // Get left lanelet if preferred lane is on the right
-    if (route_handler_ptr->getNumLaneToPreferredLane(ref_lane, direction) > 0) {
-      return std::nullopt;
-    }
-    const auto left_lanes = routing_graph_ptr->left(ref_lane);
-    if (left_lanes) {
-      return *left_lanes;
-    }
-  }
-  return std::nullopt;
-}
-
-std::optional<lanelet::ConstLanelet> get_target_lane(
-  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & current_lanes,
-  const bool is_mandatory_lc)
-{
-  const auto & ego_pose = common_data_ptr->get_ego_pose();
-  const auto & route_handler_ptr = common_data_ptr->route_handler_ptr;
-  const auto current_lanes_path =
-    route_handler_ptr->getCenterLinePath(current_lanes, 0.0, std::numeric_limits<double>::max());
-
-  auto is_lanelet_behind_ego = [&](const lanelet::ConstLanelet & lanelet) {
-    const auto lanelet_end = lanelet.centerline2d().back().basicPoint2d();
-    const auto lanelet_end_position =
-      autoware_utils::create_point(lanelet_end.x(), lanelet_end.y(), 0.0);
-    // mainlane-5 (nero_lint): called per current lanelet every cycle -> nero_mu (copy-free with the car's NERO_BPP_PROJ_FAST=1, the
-    // same numbers: bppstall_1103's check mode 2), not upstream's motion_utils call that copies the path per call
-    const auto dist_from_ego = nero_mu::calcSignedArcLength(
-      current_lanes_path.points, ego_pose.position, lanelet_end_position);
-    return dist_from_ego < 0.0;
-  };
-
-  for (const auto & lanelet : current_lanes) {
-    if (is_lanelet_behind_ego(lanelet)) continue;
-
-    const auto target_lane =
-      is_mandatory_lc ? get_target_lane_for_mandatory_lane_change(common_data_ptr, lanelet)
-                      : get_target_lane_for_non_mandatory_lane_change(common_data_ptr, lanelet);
-
-    if (target_lane) return target_lane;
-  }
-
-  return std::nullopt;
 }
 
 std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
@@ -596,10 +347,9 @@ std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
   const auto & path = lane_change_path.path;
   const auto & vehicle_pose = common_data_ptr->get_ego_pose();
   const auto & bpp_param_ptr = common_data_ptr->bpp_param_ptr;
-  const auto nearest_seg_idx =
-    nero_mu::findFirstNearestSegmentIndexWithSoftConstraints(
-      path.points, vehicle_pose, bpp_param_ptr->ego_nearest_dist_threshold,
-      bpp_param_ptr->ego_nearest_yaw_threshold);
+  const auto nearest_seg_idx = nero_mu::findFirstNearestSegmentIndexWithSoftConstraints(
+    path.points, vehicle_pose, bpp_param_ptr->ego_nearest_dist_threshold,
+    bpp_param_ptr->ego_nearest_yaw_threshold);
 
   const auto vehicle_pose_frenet =
     convertToFrenetPoint(path.points, vehicle_pose.position, nearest_seg_idx);
@@ -645,16 +395,7 @@ std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
   return predicted_path;
 }
 
-// NERO_LC_FIX_11360=1: port of upstream #11360. Read once. Unset = the car.
-bool nero_lc_fix_11360()
-{
-  static const bool fix = [] {
-    const char * v = std::getenv("NERO_LC_FIX_11360");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
-  return fix;
-}
-
+/// The approved path at the measured acceleration of the ego (upstream #11360).
 std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
   const CommonDataPtr & common_data_ptr, const LaneChangePath & lane_change_path)
 {
@@ -665,7 +406,6 @@ std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
   const auto & path = lane_change_path.path;
   const auto & vehicle_pose = common_data_ptr->get_ego_pose();
   const auto & bpp_param_ptr = common_data_ptr->bpp_param_ptr;
-  // upstream's calc_arc_length (nearest segment with soft constraints, then the frenet length)
   const auto calc_arc_length = [&](const geometry_msgs::msg::Pose & pose) {
     const auto nearest_seg_idx = nero_mu::findFirstNearestSegmentIndexWithSoftConstraints(
       path.points, pose, bpp_param_ptr->ego_nearest_dist_threshold,
@@ -744,12 +484,12 @@ bool isParkedObject(
   const auto object_closest_pose = path.points.at(object_closest_index).point.pose;
 
   lanelet::ConstLanelet closest_lanelet;
-  if (!nero_mu::getClosestLaneletWithinRoute(route_handler, object_closest_pose, &closest_lanelet)) {  // NERO_BPP_PROJ_FAST: memo
+  if (!nero_mu::getClosestLaneletWithinRoute(
+        route_handler, object_closest_pose, &closest_lanelet)) {
     return false;
   }
 
-  const double lat_dist =
-    nero_mu::calcLateralOffset(path.points, object_pose.position);
+  const double lat_dist = nero_mu::calcLateralOffset(path.points, object_pose.position);
   const auto most_side_lanelet =
     lat_dist > 0.0 ? route_handler.getMostLeftLanelet(closest_lanelet, false, true)
                    : route_handler.getMostRightLanelet(closest_lanelet, false, true);
@@ -834,26 +574,7 @@ bool is_delay_lane_change(
     return gap_length > gap_threshold;
   };
 
-  // NERO_LC_DEBUG (log only, streamjoin job): the delay check's inputs (NERO_LC_DELAY_NO_ROOM acts at its call site)
-  static const bool nero_debug = std::getenv("NERO_LC_DEBUG") != nullptr;
-  const auto dist_to_terminal_start = common_data_ptr->transient_data.dist_to_terminal_start;
-
   for (auto it = target_objects.begin(); it < target_objects.end(); ++it) {
-    const double far_end = it->dist_from_ego + 0.5 * it->shape.dimensions.x;
-    if (nero_debug) {
-      static double last = 0.0;
-      const double now =
-        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-      if (now - last > 0.5) {
-        last = now;
-        RCLCPP_INFO(
-          get_logger(),
-          "[NERO_LC_DELAY] obj %.1f m (far end %.1f), to end %.1f, buffer %.1f, latest start %.1f, lc length %.1f, "
-          "near_end %d, ego v %.2f",
-          it->dist_from_ego, far_end, dist_to_end, dist_buffer, dist_to_terminal_start,
-          lane_change_path.info.length.lane_changing, is_near_end(*it) ? 1 : 0, ego_vel);
-      }
-    }
     if (is_near_end(*it)) break;
 
     if (it->dist_from_ego < lane_change_path.info.length.lane_changing) continue;
@@ -1044,66 +765,13 @@ bool is_same_lane_with_prev_iteration(
     return false;
   }
 
-  // NERO_LC_PREV_LANES_FIX=1 (stops job 2026-11-25): upstream compares each previous BACK lane with itself (always equal),
-  // so only the front lanes are checked: after a re-route that keeps the same first current / target lanes (NERO_LC_GIVEUP
-  // from before a U-turn) the module kept the old route's target lanes (2097024 alone instead of 2097024 -> 27 -> 30: two
-  // changes judged due, a 15 s stand). With the switch the back lanes are compared as intended. Unset = upstream (the car).
-  static const bool back_fix = [] {
-    const char * e = std::getenv("NERO_LC_PREV_LANES_FIX");
-    return e != nullptr && std::atoi(e) > 0;
-  }();
-  const auto & cur_back_cmp = back_fix ? current_lanes.back() : prev_current_lanes.back();
-  const auto & tgt_back_cmp = back_fix ? target_lanes.back() : prev_target_lanes.back();
   if (
     (prev_current_lanes.front().id() != current_lanes.front().id()) ||
-    (prev_current_lanes.back().id() != cur_back_cmp.id())) {
+    (prev_current_lanes.back().id() != current_lanes.back().id())) {
     return false;
   }
   return (prev_target_lanes.front().id() == target_lanes.front().id()) &&
-         (prev_target_lanes.back().id() == tgt_back_cmp.id());
-}
-
-bool is_ahead_of_ego(
-  const CommonDataPtr & common_data_ptr, const PathWithLaneId & path,
-  const ExtendedPredictedObject & object)
-{
-  const auto & ego_info = common_data_ptr->bpp_param_ptr->vehicle_info;
-  const auto lon_dev = std::max(
-    ego_info.max_longitudinal_offset_m + ego_info.rear_overhang_m, object.shape.dimensions.x);
-
-  // we don't always have to check the distance accurately.
-  if (std::abs(object.dist_from_ego) > lon_dev) {
-    return object.dist_from_ego >= 0.0;
-  }
-
-  const auto & current_footprint = common_data_ptr->transient_data.current_footprint.outer();
-  auto ego_min_dist_to_end = std::numeric_limits<double>::max();
-  for (const auto & ego_edge_point : current_footprint) {
-    const auto ego_edge = autoware_utils::create_point(ego_edge_point.x(), ego_edge_point.y(), 0.0);
-    const auto dist_to_end = nero_mu::calcSignedArcLength(
-      path.points, ego_edge, path.points.back().point.pose.position);
-    ego_min_dist_to_end = std::min(dist_to_end, ego_min_dist_to_end);
-  }
-
-  auto current_min_dist_to_end = std::numeric_limits<double>::max();
-  for (const auto & polygon_p : object.initial_polygon.outer()) {
-    const auto obj_p = autoware_utils::create_point(polygon_p.x(), polygon_p.y(), 0.0);
-    const auto dist_ego_to_obj = nero_mu::calcSignedArcLength(
-      path.points, obj_p, path.points.back().point.pose.position);
-    current_min_dist_to_end = std::min(dist_ego_to_obj, current_min_dist_to_end);
-  }
-  return ego_min_dist_to_end - current_min_dist_to_end >= 0.0;
-}
-
-// NERO_LC_FIX_11342=1: port of upstream #11342 (include a stopping object beside ego as target; trailing objects checked
-// on the un-braked ego prediction only). Read once. Unset = the car.
-bool nero_lc_fix_11342()
-{
-  static const bool fix = [] {
-    const char * v = std::getenv("NERO_LC_FIX_11342");
-    return v != nullptr && std::atoi(v) > 0;
-  }();
-  return fix;
+         (prev_target_lanes.back().id() == target_lanes.back().id());
 }
 
 MinMaxValue calc_polygon_dist_range_from_terminal_end(
@@ -1121,8 +789,8 @@ MinMaxValue calc_polygon_dist_range_from_terminal_end(
 
   for (const auto & vertex : vertices) {
     const auto vertex_pt = autoware_utils::create_point(vertex.x(), vertex.y(), 0.0);
-    const auto dist_to_end = nero_mu::calcSignedArcLength(
-      path.points, vertex_pt, path.points.back().point.pose.position);
+    const auto dist_to_end =
+      nero_mu::calcSignedArcLength(path.points, vertex_pt, path.points.back().point.pose.position);
     dist_from_terminal_end.min = std::min(dist_to_end, dist_from_terminal_end.min);
     dist_from_terminal_end.max = std::max(dist_to_end, dist_from_terminal_end.max);
   }
@@ -1157,6 +825,24 @@ EgoObjectProximity calc_ego_object_proximity(
   }
 
   return ego_obj_proximity;
+}
+
+bool is_vehicle(const PredictedObject & object)
+{
+  const auto label = autoware::object_recognition_utils::getHighestProbLabel(object.classification);
+  return label == ObjectClassification::CAR || label == ObjectClassification::TRUCK ||
+         label == ObjectClassification::BUS || label == ObjectClassification::TRAILER ||
+         label == ObjectClassification::MOTORCYCLE;
+}
+
+std::vector<behavior_path_planner::lane_change::decision::Point> corners_on_map(
+  const PredictedObject & object)
+{
+  const auto polygon = autoware_utils::to_polygon2d(object);
+  std::vector<behavior_path_planner::lane_change::decision::Point> corners;
+  for (const auto & corner : polygon.outer()) corners.push_back({corner.x(), corner.y()});
+  if (!corners.empty()) corners.pop_back();  // the ring is closed
+  return corners;
 }
 
 bool is_moving_object(const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object)
@@ -1333,240 +1019,20 @@ bool has_overtaking_turn_lane_object(
     trailing_objects.begin(), trailing_objects.end(), is_object_overlap_with_target);
 }
 
-// NERO_LC_STOPPED_MIN_INTRUSION=<m> (session 4, keep right): a stopped object counts as standing IN the target lane
-// (target_lane_leading.stopped: it can delay the lane change, "parked vehicle exists in the target lane") only when it
-// reaches more than <m> into the target lanes' polygon; one that only grazes the lane edge — an angle-parked car at the
-// curb whose corner is 0.1-0.4 m over the line — is kept as stopped_at_bound (still in the collision check). Upstream:
-// any overlap, so a row of cars parked along the curb of the target lane delayed a keep-right lane change for good.
-double nero_stopped_min_intrusion()
-{
-  static const double v = [] {
-    const char * e = std::getenv("NERO_LC_STOPPED_MIN_INTRUSION");
-    return e ? std::atof(e) : -1.0;
-  }();
-  return v;
-}
-
-double nero_intrusion_depth(const autoware_utils::Polygon2d & obj, const lanelet::BasicPolygon2d & lanes)
+double depth_in_lanes(
+  const autoware_utils::Polygon2d & object, const lanelet::BasicPolygon2d & lanes)
 {
   if (lanes.size() < 3) return 0.0;
-  lanelet::BasicLineString2d ring(lanes.begin(), lanes.end());
-  ring.push_back(lanes.front());
+  lanelet::BasicLineString2d outline(lanes.begin(), lanes.end());
+  outline.push_back(lanes.front());
   double depth = 0.0;
-  for (const auto & p : obj.outer()) {
-    const lanelet::BasicPoint2d q(p.x(), p.y());
-    if (boost::geometry::within(q, lanes)) {
-      depth = std::max(depth, boost::geometry::distance(q, ring));
+  for (const auto & corner : object.outer()) {
+    const lanelet::BasicPoint2d point(corner.x(), corner.y());
+    if (boost::geometry::within(point, lanes)) {
+      depth = std::max(depth, static_cast<double>(boost::geometry::distance(point, outline)));
     }
   }
   return depth;
-}
-
-// NERO_LC_NEXT_LANE_SLOW=<v_max m/s>,<intrusion m> (mainlc-26 S5B, 2026-12-09; TASK-21 candidate 2): for a LEFT change, a SLOW
-// vehicle of the lane beyond the target lane (the U-turn queue in the left lane while the robot changes right -> middle) is not a
-// target-lane object (it goes to `others`: no lane-change RSS, YIELD_SEEN, WAIT_STEADY or QUEUE rear pick on it) when ALL hold:
-// its speed <= v_max; its centre lies outside the true target lanes, their preceding lanes and the current lanes; its body reaches
-// at most <intrusion> m into the true target lanes (a car hugging the line); its most likely predicted path keeps its centre out of
-// the true target lanes. Field / twin: the real-traffic trip's change 1 before Hussain U-turn 2123447 (left-lane queue cars at
-// +2.3..+2.8 m left of the middle centre, 1.4-3.8 m/s: stock RSS `T:` on 1d9b06); twin s5c c_stand on s1 (1209-112301): approved
-// at 10.1 s, then held 10-42 s by `WAIT other` = the stock RSS on the line-huggers q03 / q05 / q07 / q09 (gap to the robot's body at
-// the middle centre >= ~0.55 m at 0.5 m intrusion). A faster car, one that reaches deeper or is predicted into the target lanes keeps
-// today's rule; obstacle_stop / obstacle_cruise / the hard brake still see every object. RIGHT changes are untouched (the lane
-// beyond is the kerb: cars pulling out of parking must stay in the check). Unset = the car.
-// mainlc-27 s4 (2026-12-09), the guards the Fable safety review asked for before the car: the car must have kept its lane for >= 1.0 s
-// (its centre drifting toward the target lane < 0.2 m/s, its heading < 8 deg toward the target lane vs its own lane) and any break puts
-// it back in the target-lane lists for >= 2 s; CAR / TRUCK / BUS only (no motorcycle: it fits beside the robot inside the target lane),
-// length <= 6.5 m; no predicted path = not skipped, and EVERY predicted path with confidence >= 0.3 (plus the most likely one) must keep
-// its centre out of the target lanes; the intrusion is measured against the NEAR bound (the target lane's left bound, not the nearest
-// edge of the lanes' polygon ring), and is at most half the target lane - half the robot - 0.55 m (the robot at the target lane's
-// centre keeps >= 0.55 m from the body).
-namespace
-{
-struct NeroNextLaneSlow
-{
-  double v_max{-1.0};
-  double intrusion{0.5};
-};
-const NeroNextLaneSlow & nero_next_lane_slow()
-{
-  static const NeroNextLaneSlow p = [] {
-    NeroNextLaneSlow r;
-    if (const char * e = std::getenv("NERO_LC_NEXT_LANE_SLOW")) {
-      std::sscanf(e, "%lf,%lf", &r.v_max, &r.intrusion);
-    }
-    return r;
-  }();
-  return p;
-}
-struct NeroNlsHist
-{
-  std::deque<std::pair<double, double>> d;  // (steady s, signed distance of the centre from the near bound, + = away from the target)
-  double first{0.0};
-  double bad_until{0.0};
-  double last{0.0};
-  std::string why;
-};
-std::unordered_map<std::string, NeroNlsHist> & nero_nls_hist()
-{
-  static std::unordered_map<std::string, NeroNlsHist> m;
-  return m;
-}
-}  // namespace
-
-bool nero_next_lane_slow_skip(const CommonDataPtr & common_data_ptr, const ExtendedPredictedObject & object)
-{
-  const auto & p = nero_next_lane_slow();
-  if (p.v_max <= 0.0 || common_data_ptr->direction != Direction::LEFT) return false;
-  // CAR / TRUCK / BUS only (the most likely class), length <= 6.5 m
-  {
-    using autoware_perception_msgs::msg::ObjectClassification;
-    const uint8_t label = object.classification.label;  // ExtendedPredictedObject keeps the most likely class
-    if (label != ObjectClassification::CAR && label != ObjectClassification::TRUCK && label != ObjectClassification::BUS) {
-      return false;
-    }
-    if (object.shape.dimensions.x > 6.5) return false;
-  }
-  const double v = std::hypot(object.initial_twist.linear.x, object.initial_twist.linear.y);
-  if (v > p.v_max) return false;
-  const auto & lp = *common_data_ptr->lanes_polygon_ptr;
-  if (lp.target.size() < 3) return false;
-  const auto in_target_poly = [&](const lanelet::BasicPoint2d & q) {
-    if (boost::geometry::within(q, lp.target)) return true;
-    return std::any_of(lp.preceding_target.begin(), lp.preceding_target.end(), [&](const auto & pt) {
-      return pt.size() >= 3 && boost::geometry::within(q, pt);
-    });
-  };
-  const lanelet::BasicPoint2d c(object.initial_pose.position.x, object.initial_pose.position.y);
-  if (in_target_poly(c) || (lp.current.size() >= 3 && boost::geometry::within(c, lp.current))) return false;
-  // the lane BEYOND the target lane: the left neighbours (same direction, no shoulder) of the target lanelets and of the lanelets
-  // leading into them, each with the target lanelet it borders; the object's centre must lie in one (not a car behind ego in its own
-  // lane, nor one past the target lanes' end)
-  const auto & lanes = *common_data_ptr->lanes_ptr;
-  std::string key;
-  for (const auto & ll : lanes.target) key += std::to_string(ll.id()) + ",";
-  key += "|";
-  for (const auto & seq : lanes.preceding_target) {
-    for (const auto & ll : seq) key += std::to_string(ll.id()) + ",";
-  }
-  static std::string beyond_key;
-  static std::vector<std::pair<lanelet::ConstLanelet, lanelet::ConstLanelet>> beyond;  // (beyond lanelet, the target lanelet it borders)
-  if (key != beyond_key) {
-    beyond_key = key;
-    beyond.clear();
-    const auto & rh = *common_data_ptr->route_handler_ptr;
-    const auto add = [&](const lanelet::ConstLanelet & ll) {
-      if (const auto l = rh.getLeftLanelet(ll, false, false)) {
-        if (std::none_of(beyond.begin(), beyond.end(), [&](const auto & b) { return b.first.id() == l->id(); })) {
-          beyond.emplace_back(*l, ll);
-        }
-      }
-    };
-    for (const auto & ll : lanes.target) add(ll);
-    for (const auto & seq : lanes.preceding_target) {
-      for (const auto & ll : seq) add(ll);
-    }
-  }
-  const auto bit = std::find_if(beyond.begin(), beyond.end(), [&](const auto & b) {
-    return lanelet::utils::isInLanelet(object.initial_pose, b.first);
-  });
-  if (bit == beyond.end()) return false;
-  // the near bound = the left bound of the target lanelets (the line between the target lane and the lane beyond); a point is measured
-  // against the bound of the target lanelet nearest to it
-  std::vector<std::pair<lanelet::ConstLanelet, lanelet::ConstLineString2d>> tgt;
-  for (const auto & b : beyond) {
-    if (std::none_of(tgt.begin(), tgt.end(), [&](const auto & t) { return t.first.id() == b.second.id(); })) {
-      tgt.emplace_back(b.second, b.second.leftBound2d());
-    }
-  }
-  const auto near_signed = [&](const lanelet::BasicPoint2d & q) {
-    double best = std::numeric_limits<double>::max();
-    double sd = 0.0;
-    for (const auto & t : tgt) {
-      const double dd = boost::geometry::distance(q, t.first.polygon2d().basicPolygon());
-      if (dd < best) {
-        best = dd;
-        sd = lanelet::geometry::signedDistance(t.second, q);  // + = left of the bound = away from the target lane
-      }
-    }
-    return sd;
-  };
-  // the lateral history (kept across cycles per track): >= 1.0 s in the lists' sense of "kept its lane", centre drifting toward the
-  // target < 0.2 m/s, heading < 8 deg toward the target lane; ANY break (drift, heading, a deeper body, a path into the target lanes)
-  // keeps it in the target-lane lists for >= 2 s
-  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-  auto & hm = nero_nls_hist();
-  if (hm.size() > 300) {
-    for (auto it = hm.begin(); it != hm.end();) {
-      it = now - it->second.last > 5.0 ? hm.erase(it) : std::next(it);
-    }
-  }
-  const std::string uid = autoware_utils::to_hex_string(object.uuid);
-  auto & h = hm[uid];
-  if (now - h.last > 1.0) h = NeroNlsHist{};  // a new (or long lost) track
-  if (h.first == 0.0) h.first = now;
-  h.last = now;
-  const double d_now = near_signed(c);
-  if (h.d.empty() || now - h.d.back().first > 0.08) h.d.emplace_back(now, d_now);
-  while (h.d.size() > 2 && now - h.d.front().first > 1.5) h.d.pop_front();
-  double drift = 0.0;  // toward the target lane, m/s
-  for (const auto & smp : h.d) {
-    if (now - smp.first < 0.8) break;
-    drift = (smp.second - d_now) / (now - smp.first);
-  }
-  const double lane_yaw = lanelet::utils::getLaneletAngle(bit->first, object.initial_pose.position);
-  const double rel_yaw = autoware_utils::normalize_radian(tf2::getYaw(object.initial_pose.orientation) - lane_yaw);
-  const double toward_deg = -rel_yaw * 180.0 / M_PI;  // + = heading right, toward the target lane
-  // intrusion into the target lane past the near bound, capped by the room the robot keeps at the target lane's centre
-  double depth = 0.0;
-  for (const auto & q : object.initial_polygon.outer()) {
-    depth = std::max(depth, -near_signed(lanelet::BasicPoint2d(q.x(), q.y())));
-  }
-  const auto & vi = common_data_ptr->bpp_param_ptr->vehicle_info;
-  const double lane_w =
-    lanelet::geometry::distance2d(bit->second.leftBound2d(), bit->second.rightBound2d());  // the bordering target lanelet's width
-  const double intrusion = std::min(p.intrusion, std::max(0.0, 0.5 * lane_w - 0.5 * vi.vehicle_width_m - 0.55));
-  // every predicted path with confidence >= 0.3 (and the most likely one) keeps its centre out of the target lanes; no path = kept
-  bool path_in = object.predicted_paths.empty();
-  {
-    const PredictedPathWithPolygon * best = nullptr;
-    for (const auto & pp : object.predicted_paths) {
-      if (best == nullptr || pp.confidence > best->confidence) best = &pp;
-    }
-    for (const auto & pp : object.predicted_paths) {
-      if (path_in) break;
-      if (&pp != best && pp.confidence < 0.3) continue;
-      for (const auto & ps : pp.path) {
-        if (in_target_poly(lanelet::BasicPoint2d(ps.pose.position.x, ps.pose.position.y))) {
-          path_in = true;
-          break;
-        }
-      }
-    }
-  }
-  if (drift >= 0.2 || toward_deg >= 8.0 || depth > intrusion || path_in) {
-    h.bad_until = now + 2.0;
-    char buf[160];
-    std::snprintf(
-      buf, sizeof(buf), "drift %.2f m/s, heading %.1f deg, into the target lane %.2f m (max %.2f)%s", drift, toward_deg, depth,
-      intrusion, path_in ? (object.predicted_paths.empty() ? ", no predicted path" : ", a predicted path into the target lane") : "");
-    h.why = buf;
-    return false;
-  }
-  if (now - h.first < 1.0 || now < h.bad_until) {
-    return false;
-  }
-  static std::unordered_map<std::string, double> last_log;
-  if (last_log.size() > 500) last_log.clear();
-  const std::string id = uid.substr(0, 6);
-  if (now - last_log[id] > 2.0) {
-    last_log[id] = now;
-    RCLCPP_INFO(
-      get_logger(),
-      "[NERO_LC_NEXT_LANE_SLOW] %s at %.2f m/s in the lane beyond the target lane (into it %.2f m <= %.2f, drift %.2f m/s, heading "
-      "%.1f deg, kept %.1f s, its paths stay out): not a target-lane object",
-      id.c_str(), v, depth, intrusion, drift, toward_deg, now - h.first);
-  }
-  return true;
 }
 
 bool filter_target_lane_objects(
@@ -1577,9 +1043,6 @@ bool filter_target_lane_objects(
 {
   using behavior_path_planner::utils::path_safety_checker::filter::is_vehicle;
   using behavior_path_planner::utils::path_safety_checker::filter::velocity_filter;
-  if (nero_next_lane_slow_skip(common_data_ptr, object)) {
-    return false;  // NERO_LC_NEXT_LANE_SLOW: -> others
-  }
   const auto & current_lanes = common_data_ptr->lanes_ptr->current;
   const auto & vehicle_width = common_data_ptr->bpp_param_ptr->vehicle_info.vehicle_width_m;
   const auto & lanes_polygon = *common_data_ptr->lanes_polygon_ptr;
@@ -1601,21 +1064,18 @@ bool filter_target_lane_objects(
        object_path_overlaps_lanes(object, lanes_polygon.target));
 
     if (overlapping_with_target_lanes) {
-      // NERO_LC_FIX_11342: an object (stopped or not) whose extent along the lanes overlaps ego's is a trailing target
-      // (overlapping_with_ego is false unless the switch is set)
       if ((!ahead_of_ego && !is_stopped) || overlapping_with_ego) {
         trailing_objects.push_back(object);
         return true;
       }
 
       if (ahead_of_ego) {
+        // one that only reaches over the edge of the lane is no reason to pass it first
+        constexpr double min_depth = 0.5;  // [m]
         if (
-          is_stopped && nero_stopped_min_intrusion() > 0.0 &&
-          nero_intrusion_depth(object.initial_polygon, lanes_polygon.target) < nero_stopped_min_intrusion()) {
-          leading_objects.stopped_at_bound.push_back(object);  // NERO: only grazes the lane edge
-          return true;
-        }
-        if (is_stopped) {
+          is_stopped && depth_in_lanes(object.initial_polygon, lanes_polygon.target) < min_depth) {
+          leading_objects.stopped_at_bound.push_back(object);
+        } else if (is_stopped) {
           leading_objects.stopped.push_back(object);
         } else {
           leading_objects.moving.push_back(object);
@@ -1695,45 +1155,33 @@ bool object_path_overlaps_lanes(
 
 namespace
 {
-// NERO (NERO_LC_PRED_LAUNCH_ACC=<m/s^2>): the ego prediction the safety check uses assumes ego reaches the prepare /
-// lane changing speed, which is clamped up to min_lane_changing_velocity (2.0 m/s): from standstill that is
-// 2 m/s^2 with a 1 s prepare, and the frenet path's lane changing phase simply starts at 2 m/s — while the vehicle
-// launches at ~0.33-0.5 m/s^2. Merging from a stop or a crawl (exactly what the rolling wait produces) was thus
-// judged with ego several metres further ahead than it will be (full_mixed:1: approved from standstill with a car
-// 29 m behind at 22 km/h -> collision). Cap the predicted speed at v0 + a t and re-place each predicted pose that
-// far along the predicted poses (never forward): the path is unchanged, only the check gets realistic.
-void nero_cap_predicted_launch(std::vector<PoseWithVelocityStamped> & pp, const double v0)
+/// The robot does not reach the planned speeds faster than it can: same path, later.
+void limit_to_launch_acceleration(
+  std::vector<PoseWithVelocityStamped> & predicted_path, const double ego_speed)
 {
-  static const double a_l = [] {
-    const char * v = std::getenv("NERO_LC_PRED_LAUNCH_ACC");
-    return v != nullptr ? std::atof(v) : -1.0;
-  }();
-  if (a_l <= 0.0 || pp.size() < 2) {
-    return;
+  constexpr double launch_acceleration = 0.33;  // [m/s2]
+  if (predicted_path.size() < 2) return;
+  const auto planned = predicted_path;
+  std::vector<double> stations(planned.size(), 0.0);
+  for (size_t i = 1; i < planned.size(); ++i) {
+    stations.at(i) = stations.at(i - 1) +
+                     autoware_utils::calc_distance2d(planned.at(i - 1).pose, planned.at(i).pose);
   }
-  const auto orig = pp;
-  std::vector<double> d(orig.size(), 0.0);
-  for (size_t i = 1; i < orig.size(); ++i) {
-    d.at(i) = d.at(i - 1) + autoware_utils::calc_distance2d(orig.at(i - 1).pose, orig.at(i).pose);
-  }
-  const double t0 = orig.front().time;
-  double r = 0.0;
-  double v_prev = std::min(orig.front().velocity, std::max(v0, 0.0));
-  pp.front().velocity = v_prev;
-  for (size_t i = 1; i < orig.size(); ++i) {
-    const double v_cap = std::max(v0, 0.0) + a_l * (orig.at(i).time - t0);
-    const double v = std::min(orig.at(i).velocity, v_cap);
-    r += 0.5 * (v_prev + v) * std::max(0.0, orig.at(i).time - orig.at(i - 1).time);
-    v_prev = v;
-    pp.at(i).velocity = v;
-    if (r >= d.at(i) - 1e-3) {
-      continue;  // never move a predicted pose forward
-    }
-    const auto it = std::upper_bound(d.begin(), d.end(), r);
-    const size_t j = std::clamp<size_t>(static_cast<size_t>(std::distance(d.begin(), it)), 1, d.size() - 1);
-    const double seg = d.at(j) - d.at(j - 1);
-    const double ratio = seg > 1e-6 ? (r - d.at(j - 1)) / seg : 0.0;
-    pp.at(i).pose = autoware_utils::calc_interpolated_pose(orig.at(j - 1).pose, orig.at(j).pose, ratio, false);
+  double driven = 0.0;
+  predicted_path.front().velocity = std::min(planned.front().velocity, std::max(ego_speed, 0.0));
+  for (size_t i = 1; i < planned.size(); ++i) {
+    const double reached =
+      std::max(ego_speed, 0.0) + launch_acceleration * (planned.at(i).time - planned.front().time);
+    predicted_path.at(i).velocity = std::min(planned.at(i).velocity, reached);
+    const double duration = std::max(0.0, planned.at(i).time - planned.at(i - 1).time);
+    driven += 0.5 * (predicted_path.at(i - 1).velocity + predicted_path.at(i).velocity) * duration;
+    if (driven >= stations.at(i) - 1e-3) continue;
+    const auto next = std::upper_bound(stations.begin(), stations.end(), driven) - stations.begin();
+    const auto j = std::clamp<size_t>(static_cast<size_t>(next), 1, stations.size() - 1);
+    const double segment = stations.at(j) - stations.at(j - 1);
+    const double ratio = segment > 1e-6 ? (driven - stations.at(j - 1)) / segment : 0.0;
+    predicted_path.at(i).pose = autoware_utils::calc_interpolated_pose(
+      planned.at(j - 1).pose, planned.at(j).pose, ratio, false);
   }
 }
 }  // namespace
@@ -1752,24 +1200,21 @@ std::vector<std::vector<PoseWithVelocityStamped>> convert_to_predicted_paths(
     std::abs(min_acc - lane_changing_acc) > floating_err_th ? deceleration_sampling_num : 1;
   const auto acc_resolution = (min_acc - lane_changing_acc) / static_cast<double>(sampling_num);
 
+  const auto planned_path = [&](size_t n) {
+    if (lane_change_path.type == PathType::FrenetPlanner) {
+      return convert_to_predicted_path(
+        common_data_ptr, lane_change_path.frenet_path, deceleration_sampling_num);
+    }
+    if (is_approved) {
+      return utils::lane_change::convert_to_predicted_path(common_data_ptr, lane_change_path);
+    }
+    auto acc = lane_changing_acc + static_cast<double>(n) * acc_resolution;
+    return utils::lane_change::convert_to_predicted_path(common_data_ptr, lane_change_path, acc);
+  };
   const auto ego_predicted_path = [&](size_t n) {
-    auto pp = std::invoke([&]() {
-      if (lane_change_path.type == PathType::FrenetPlanner) {
-        return convert_to_predicted_path(
-          common_data_ptr, lane_change_path.frenet_path, deceleration_sampling_num);
-      }
-      auto acc = lane_changing_acc + static_cast<double>(n) * acc_resolution;
-      // NERO_LC_FIX_11360=1: port of upstream #11360: the approved path's prediction (every sample alike, as upstream)
-      // runs at ego's measured acceleration (>= 0) and stops at the lane changing end (before: on along the path to the
-      // full duration at the sampled accelerations: cancels for objects beyond the change). nero_cap_predicted_launch
-      // below applies to it as to every prediction. Unset = the car.
-      if (is_approved && nero_lc_fix_11360()) {
-        return utils::lane_change::convert_to_predicted_path(common_data_ptr, lane_change_path);
-      }
-      return utils::lane_change::convert_to_predicted_path(common_data_ptr, lane_change_path, acc);
-    });
-    nero_cap_predicted_launch(pp, common_data_ptr->get_ego_speed());
-    return pp;
+    auto predicted_path = planned_path(n);
+    limit_to_launch_acceleration(predicted_path, common_data_ptr->get_ego_speed());
+    return predicted_path;
   };
 
   return ranges::views::iota(0UL, sampling_num) | ranges::views::transform(ego_predicted_path) |
@@ -1786,13 +1231,12 @@ std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
     common_data_ptr->lc_param_ptr->safety.collision_check.prediction_time_resolution;
   const auto prepare_acc = frenet_candidate.prepare_metric.sampled_lon_accel;
   std::vector<PoseWithVelocityStamped> predicted_path;
-  const auto & path = frenet_candidate.nero_prepare().points;  // NERO_LC_WAIT_FAST: shared or own (the same values)
+  const auto & path = frenet_candidate.prepare.points;
   const auto & vehicle_pose = common_data_ptr->get_ego_pose();
   const auto & bpp_param_ptr = common_data_ptr->bpp_param_ptr;
-  const auto nearest_seg_idx =
-    nero_mu::findFirstNearestSegmentIndexWithSoftConstraints(
-      path, vehicle_pose, bpp_param_ptr->ego_nearest_dist_threshold,
-      bpp_param_ptr->ego_nearest_yaw_threshold);
+  const auto nearest_seg_idx = nero_mu::findFirstNearestSegmentIndexWithSoftConstraints(
+    path, vehicle_pose, bpp_param_ptr->ego_nearest_dist_threshold,
+    bpp_param_ptr->ego_nearest_yaw_threshold);
 
   const auto vehicle_pose_frenet =
     convertToFrenetPoint(path, vehicle_pose.position, nearest_seg_idx);
@@ -1828,14 +1272,5 @@ bool is_valid_start_point(const lane_change::CommonDataPtr & common_data_ptr, co
   // Check the target lane because the previous approved path might be shifted by avoidance module
   return boost::geometry::covered_by(lc_start_point, target_neighbor_poly) ||
          boost::geometry::covered_by(lc_start_point, target_lane_poly);
-}
-
-// NERO_LC_FIX_11599: port of upstream #11599.
-bool is_lanelet_in_lanelet_collections(
-  const lanelet::ConstLanelets & lanelet_collections, const lanelet::ConstLanelet & lanelet)
-{
-  return std::any_of(
-    lanelet_collections.begin(), lanelet_collections.end(),
-    [&](const auto & lane) { return lane.id() == lanelet.id(); });
 }
 }  // namespace autoware::behavior_path_planner::utils::lane_change

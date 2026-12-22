@@ -15,6 +15,7 @@
 #ifndef AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__MANAGER_HPP_
 #define AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__MANAGER_HPP_
 
+#include "autoware/behavior_path_lane_change_module/structs/change_memory.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_planner_common/interface/scene_module_manager_interface.hpp"
 #include "autoware/route_handler/route_handler.hpp"
@@ -51,6 +52,8 @@ protected:
   void initParams(rclcpp::Node * node);
 
   std::shared_ptr<LaneChangeParameters> parameters_;
+
+  std::shared_ptr<lane_change::ChangeMemory> memory_{std::make_shared<lane_change::ChangeMemory>()};
 
   Direction direction_;
 

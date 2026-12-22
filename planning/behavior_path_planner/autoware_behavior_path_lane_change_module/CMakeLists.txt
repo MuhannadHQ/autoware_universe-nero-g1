@@ -9,9 +9,32 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/interface.cpp
   src/manager.cpp
   src/scene.cpp
-  src/nero_c1.cpp
-  src/nero_kr.cpp
+  src/scene_angled_change.cpp
+  src/scene_approval.cpp
+  src/scene_gap_decision.cpp
+  src/scene_lean.cpp
+  src/scene_path_check.cpp
+  src/scene_path_search.cpp
+  src/scene_request.cpp
+  src/scene_phase.cpp
+  src/scene_side_plan.cpp
+  src/scene_stop_point.cpp
+  src/scene_wait.cpp
+  src/scene_way_on.cpp
+  src/decision/angled_change.cpp
+  src/decision/car_filter.cpp
+  src/decision/gap_decision.cpp
+  src/decision/lane_frame.cpp
+  src/decision/lean.cpp
+  src/decision/side_ramp.cpp
+  src/decision/start_zone.cpp
+  src/decision/across.cpp
+  src/decision/change_phase.cpp
+  src/decision/stop_place.cpp
+  src/decision/rear_view.cpp
+  src/decision/wait_plan.cpp
   src/utils/calculation.cpp
+  src/utils/decision_trace.cpp
   src/utils/markers.cpp
   src/utils/utils.cpp
   src/utils/path.cpp
@@ -20,6 +43,19 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
 if(BUILD_TESTING)
   ament_add_ros_isolated_gmock(test_${PROJECT_NAME}
     test/test_behavior_path_planner_node_interface.cpp
+    test/test_angled_change.cpp
+    test/test_decision_trace.cpp
+    test/test_gap_decision.cpp
+    test/test_lane_frame.cpp
+    test/test_lean.cpp
+    test/test_stop_place.cpp
+    test/test_side_ramp.cpp
+    test/test_start_zone.cpp
+    test/test_across.cpp
+    test/test_change_phase.cpp
+    test/test_rear_view.cpp
+    test/test_recorded_moments.cpp
+    test/test_wait_plan.cpp
     test/test_lane_change_utils.cpp
     test/test_lane_change_scene.cpp
   )

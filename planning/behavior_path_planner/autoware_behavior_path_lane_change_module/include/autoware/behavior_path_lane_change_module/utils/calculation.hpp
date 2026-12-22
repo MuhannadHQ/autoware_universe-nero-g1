@@ -23,6 +23,7 @@ namespace autoware::behavior_path_planner::utils::lane_change::calculation
 using autoware::route_handler::Direction;
 using autoware::route_handler::RouteHandler;
 using behavior_path_planner::lane_change::CommonDataPtr;
+using behavior_path_planner::lane_change::GentleShapes;
 using behavior_path_planner::lane_change::LCParamPtr;
 using behavior_path_planner::lane_change::MinMaxValue;
 using behavior_path_planner::lane_change::PhaseMetrics;
@@ -51,20 +52,12 @@ double calc_dist_from_pose_to_terminal_end(
 double calc_stopping_distance(const LCParamPtr & lc_param_ptr);
 
 /**
- * @brief NERO (routelc job): the distance from where the lane change's first target lane begins (beside the current
- * lanes) to the terminal end of the current lanes, along the current lanes.
+ * @brief Do all changes that are due before the end of `lanes` fit beside the target lane when they
+ * are driven at `min_lane_changing_velocity`? A single change always does.
  */
-double nero_change_window(const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes);
-
-/**
- * @brief NERO_LC_GIVEUP_NOFIT (stops job 2026-11-25): true when two or more lane changes are due before the end of the
- * current lanes and even their shortest form (NERO_LC_SHORT_WINDOW's: the minimum lengths with only the minimum stopping
- * distance between them) does not fit in the window where the first target lane runs beside the current lanes. Such a
- * change can never be planned there. window / need are set whenever two or more changes are due.
- */
-bool nero_changes_cannot_fit(
-  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes, double & window, double & need,
-  size_t & n_changes);
+bool do_changes_fit(
+  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes,
+  const double min_lane_changing_velocity);
 
 /**
  * @brief Calculates the distance to last fit width position along the lane
@@ -146,6 +139,19 @@ double calc_phase_length(
   const double velocity, const double maximum_velocity, const double acceleration,
   const double duration);
 
+/**
+ * @brief The time it takes to drive `length`: the inverse of calc_phase_length.
+ *
+ * @param velocity [m/s] at the start, taken as at least 1 m/s when there is no acceleration
+ * @param maximum_velocity [m/s]
+ * @param acceleration [m/s^2]
+ * @param length [m]
+ * @return [s]
+ */
+double calc_phase_duration(
+  const double velocity, const double maximum_velocity, const double acceleration,
+  const double length);
+
 std::vector<double> calc_lon_acceleration_samples(
   const CommonDataPtr & common_data_ptr, const double max_path_velocity,
   const double prepare_duration);
@@ -168,24 +174,28 @@ double calc_actual_prepare_duration(
   const CommonDataPtr & common_data_ptr, const double current_velocity,
   const double active_signal_duration);
 
-// NERO_LC_GAP_AHEAD_PREP v8: set by the module each cycle while a faster target-lane car comes from behind (long prepares sampled too)
-bool & nero_prep_long();
-
-// NERO_LC_LEAD_FOLLOW (lcuturnl 2026-11-30): set by the module each cycle: the speed cap from the slowest target-lane vehicle ahead within
-// the prediction's reach (< 0 = none); calc_lon_acceleration_samples then offers the slowing acceleration that reaches it
-double & nero_lead_cap();
-
 std::vector<PhaseMetrics> calc_prepare_phase_metrics(
   const CommonDataPtr & common_data_ptr, const double current_velocity,
   const double max_path_velocity, const double min_length_threshold = 0.0,
   const double max_length_threshold = std::numeric_limits<double>::max());
 
-// nero_gradual (NERO_LC_GRADUAL): false for the terminal lane change path (the car's shape only near the lane end)
+/// [m] the shortest change of `shift_length` that crosses the line no steeper than
+/// `max_heading_deg`
+double calc_length_for_heading(const double shift_length, const double max_heading_deg);
+
+/// [m] more road that the slow gentle shape takes than the longest usual one
+double calc_length_for_slow_shape(
+  const LaneChangeParameters & p, const double shift_length, const double velocity);
+
 std::vector<PhaseMetrics> calc_shift_phase_metrics(
   const CommonDataPtr & common_data_ptr, const double shift_length, const double initial_velocity,
   const double max_path_velocity, const double lon_accel,
   const double max_length_threshold = std::numeric_limits<double>::max(),
-  const bool nero_gradual = true);
+  const GentleShapes gentle_shapes = GentleShapes::none);
+
+/// The shortest length of each change over `shift_intervals`, the lateral distances to the lanes.
+std::vector<double> calc_min_lane_change_lengths(
+  const LCParamPtr & lc_param_ptr, const std::vector<double> & shift_intervals);
 
 /**
  * @brief Calculates the minimum and maximum lane changing lengths, along with the corresponding
@@ -215,6 +225,11 @@ std::vector<PhaseMetrics> calc_shift_phase_metrics(
  * both values.
  */
 std::pair<MinMaxValue, MinMaxValue> calc_lc_length_and_dist_buffer(
+  const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes);
+
+/// [m] before the end of `lanes` at which the changes after this one must begin at the latest: only
+/// what they need, without the road to stop in front of them. 0 when none follows.
+double calc_need_of_later_changes(
   const CommonDataPtr & common_data_ptr, const lanelet::ConstLanelets & lanes);
 }  // namespace autoware::behavior_path_planner::utils::lane_change::calculation
 

@@ -193,6 +193,9 @@ struct PathSafetyStatus
 {
   bool is_safe{true};
   bool is_trailing_object{false};
+  bool is_only_car_ahead{false};  ///< unsafe, and only cars that stand ahead are in the way
+  std::string rule{};             ///< unsafe: which check ...
+  std::string object{};           ///< ... about whom
 
   PathSafetyStatus() = default;
   PathSafetyStatus(const bool is_safe, const bool is_trailing_object)
@@ -225,7 +228,7 @@ struct TransientData
     current_dist_buffer;  // distance buffer computed backward from current lanes' terminal end
   MinMaxValue
     next_dist_buffer;  // distance buffer computed backward  from target lanes' terminal end
-  // NERO_LC_FIX_11342 (port of upstream #11342): ego footprint's distance range to the current lanes' terminal end
+  // upstream #11342: ego footprint's distance range to the current lanes' terminal end
   // (set only when the switch is set)
   MinMaxValue ego_to_terminal_end_proximity;
 
@@ -269,7 +272,7 @@ struct CommonData
 {
   RouteHandlerPtr route_handler_ptr;
   Odometry::ConstSharedPtr self_odometry_ptr;
-  // NERO_LC_FIX_11360 (port of upstream #11360): ego's measured acceleration (used only when the switch is set)
+  // upstream #11360: ego's measured acceleration
   geometry_msgs::msg::AccelWithCovarianceStamped::ConstSharedPtr current_acceleration;
   BppParamPtr bpp_param_ptr;
   LCParamPtr lc_param_ptr;
@@ -285,7 +288,7 @@ struct CommonData
 
   [[nodiscard]] const Twist & get_ego_twist() const { return self_odometry_ptr->twist.twist; }
 
-  // NERO_LC_FIX_11360: 0.0 while no acceleration has been received (upstream dereferences it unchecked)
+  // 0.0 while no acceleration has been received (upstream dereferences it unchecked)
   [[nodiscard]] double get_current_accel() const
   {
     return current_acceleration ? current_acceleration->accel.accel.linear.x : 0.0;
@@ -316,7 +319,7 @@ struct CommonData
 };
 using CommonDataPtr = std::shared_ptr<CommonData>;
 
-// NERO_LC_FIX_11342 (port of upstream #11342)
+// upstream #11342
 struct EgoObjectProximity
 {
   bool is_ahead_of_ego{false};
