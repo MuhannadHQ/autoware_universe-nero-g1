@@ -124,10 +124,13 @@ public:
     hp.min_z = declare_parameter<double>("handle.min_z", hp.min_z);
     hp.max_z = declare_parameter<double>("handle.max_z", hp.max_z);
     hp.max_x = declare_parameter<double>("handle.max_x", hp.max_x);
-    hp.min_x = declare_parameter<double>("handle.min_x", hp.min_x);
+    hp.min_height = declare_parameter<double>("handle.min_height", hp.min_height);
     hp.max_intensity = declare_parameter<double>("handle.max_intensity", hp.max_intensity);
     hp.max_returns = static_cast<int>(declare_parameter<int64_t>("handle.max_returns", hp.max_returns));
     hp.neighbor_radius = declare_parameter<double>("handle.neighbor_radius", hp.neighbor_radius);
+    hp.neighbor_angle = declare_parameter<double>("handle.neighbor_angle", hp.neighbor_angle);
+    hp.shadow_y = declare_parameter<double>("handle.shadow_y", hp.shadow_y);
+    hp.shadow_z = declare_parameter<double>("handle.shadow_z", hp.shadow_z);
     if (hp.enabled) handle_ = std::make_unique<HandleParams>(hp);
     // [nero izpark-17 2026-12-21 HANDLEPARK] off unless handle.parking_only (NERO_AIRY_HANDLE_PARK_ONLY): false = the handle
     // stage on every frame (izpark-16)
@@ -212,9 +215,10 @@ public:
     if (handle_) {
       RCLCPP_INFO(
         get_logger(),
-        "[NERO_AIRY_HANDLE_MASK] on: lone returns (<= %d a frame, nothing else within %.2f m, intensity <= %.0f) at x %.2f..%.2f on "
-        "the beams through y %.2f..%.2f z %.2f..%.2f at x %.2f are the door handle's",
-        hp.max_returns, hp.neighbor_radius, hp.max_intensity, hp.min_x, hp.max_x, hp.min_y, hp.max_y, hp.min_z, hp.max_z, hp.plane_x);
+        "[NERO_AIRY_HANDLE_MASK] on: groups of <= %d weak returns (intensity <= %.0f, z >= %.2f m) standing alone (%.2f m, %.3f rad) "
+        "behind x %.2f on the beams through y %.3f..%.3f z %.2f..%.2f at x %.2f are the door handle's",
+        hp.max_returns, hp.max_intensity, hp.min_height, hp.neighbor_radius, hp.neighbor_angle, hp.max_x, hp.min_y, hp.max_y, hp.min_z,
+        hp.max_z, hp.plane_x);
     }
     if (handle_gate_) {
       RCLCPP_INFO(
@@ -270,7 +274,7 @@ private:
     const auto dots = find_handle_dots(cloud, *handle_, st);
     ++handle_frames_;
     if (dots) ++handle_dot_frames_;
-    if (st.candidates > static_cast<size_t>(std::max(handle_->max_returns, 0))) ++handle_object_frames_;
+    if (st.candidates > st.dots) ++handle_object_frames_;
     handle_dropped_ += st.dots;
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 10000,
