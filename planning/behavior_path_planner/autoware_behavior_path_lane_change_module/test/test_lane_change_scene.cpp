@@ -59,6 +59,7 @@ public:
   using NormalLaneChange::across_;
   using NormalLaneChange::body_over_line;
   using NormalLaneChange::ego_lateral;
+  using NormalLaneChange::end_of_change_on;
   using NormalLaneChange::end_reason_;
   using NormalLaneChange::evades_to;
   using NormalLaneChange::gap_lane_width_;
@@ -565,6 +566,36 @@ TEST_F(TestNormalLaneChange, aStandingTruckDoesNotTakeBackAGoInTheNextCycle)
   }
   EXPECT_GT(goes, 10);
   EXPECT_GT(holds, 10);
+}
+
+TEST_F(TestNormalLaneChange, aChangeThatStillRunsNeverEndsBehindTheRobot)
+{
+  // 13:40 in the simulator, build k37: the drawn move across was over, the robot stood in the middle
+  // of its new lane, 5 degrees turned against it, and its own stop for the next change held it there.
+  using autoware::behavior_path_planner::lane_change::SidePlan;
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->header.stamp = rclcpp::Time(100, 0);
+  planner_data_->self_odometry = odometry;
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->observe_cars();
+  auto & plan = normal_lane_change_->memory_->side_plan;
+  auto & station = normal_lane_change_->memory_->station;
+  const double width = normal_lane_change_->gap_lane_width_;
+  plan.beside = SidePlan::Beside::lanes;
+  plan.last_time = rclcpp::Time(odometry->header.stamp);
+  plan.ramp.start(station, {width - 0.5, 0.0, 0.0});
+  plan.ramp.aim(station, width, 2.0, lc_param_ptr_->passing_car_finish);
+  const auto path = create_previous_approved_path();
+  const double ego =
+    autoware::motion_utils::calcSignedArcLength(path.points, size_t{0}, ego_pose_.position);
+  EXPECT_GT(normal_lane_change_->end_of_change_on(path), ego + 1.0);
+  station = plan.ramp.end_station() + 2.0;
+  EXPECT_GE(normal_lane_change_->end_of_change_on(path), ego);
 }
 
 TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)

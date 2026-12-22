@@ -196,8 +196,10 @@ void NormalLaneChange::insert_stop_point_on_current_lanes(
 double NormalLaneChange::end_of_change_on(const PathWithLaneId & path) const
 {
   if (is_beside(lane_change::SidePlan::Beside::lanes)) {
+    // The robot follows the drawn move with a lag: its heading settles after the move has ended, and
+    // only while it rolls. A change that still runs never ends behind it.
     return motion_utils::calcSignedArcLength(path.points, size_t{0}, getEgoPosition()) +
-           finishing_ramp().end_station() - memory_->station;
+           std::max(0.0, finishing_ramp().end_station() - memory_->station);
   }
   return motion_utils::calcSignedArcLength(
     path.points, size_t{0}, status_.lane_change_path.info.shift_line.end.position);
