@@ -27,7 +27,6 @@ bool isRedundant(
 {
   constexpr float min_known_prob = 0.2;
   constexpr double min_valid_iou = 1e-6;
-  constexpr double precision_threshold = 0.;
   constexpr double recall_threshold = 0.5;
 
   const bool is_pedestrian =
@@ -69,8 +68,9 @@ bool isRedundant(
           source_object, target_object, precision, recall, generalized_iou)) {
       return false;
     }
-    // Any overlap (precision > 0) or a majority-covered target marks the unknown as redundant.
-    return precision > precision_threshold || recall > recall_threshold;
+    // Only a target that the source covers for the most part is the same thing seen twice. An overlap alone is not:
+    // a wall that a car or a pedestrian stands at overlaps their boxes, and absorbing it takes it away from the planner.
+    return recall > recall_threshold;
   } else {
     // Both are unknown: generalized IoU, where a disjoint pair (GIoU <= 0, admitted by a
     // negative threshold) is redundant only within the boundary-gap bound.

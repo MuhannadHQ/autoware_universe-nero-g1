@@ -513,13 +513,14 @@ TEST_F(TrackerOverlapManagerTest, PedestrianAndBicycleReportsNoStalenessForPedes
   EXPECT_DOUBLE_EQ(tracker->getElapsedTimeFromFullMeasurement(mergeTime()), 0.0);
 }
 
-TEST_F(TrackerOverlapManagerTest, GateAdmitsLargePolygonByFootprintExtent)
+TEST_F(TrackerOverlapManagerTest, GateAdmitsPolygonByFootprintExtent)
 {
   const auto time = baseTime();
-  // A wide unknown cluster whose footprint reaches over the car while its center sits well beyond
-  // the car's own cover; the gate sizes the cluster by its footprint (its dimensions are zero).
+  // An unknown cluster whose footprint lies on the car while its center sits well beyond the car's
+  // own cover; the gate sizes the cluster by its footprint (its dimensions are zero).
   const auto car_obj = makeBboxObject(0.0, 0.0, 4.5, 1.8, mot::classes::Label::CAR, time);
-  const auto cluster_obj = makePolygonObject(5.0, 0.0, 4.5, time);
+  auto cluster_obj = makePolygonObject(6.0, 0.0, 0.8, time);
+  for (auto & point : cluster_obj.shape.footprint.points) point.x -= 5.0F;
 
   auto car = makeVehicleTracker(car_obj, time, kSpinStrong, channel_);
   auto cluster = makePolygonTracker(cluster_obj, time, kSpinMedium, channel_);
@@ -529,6 +530,28 @@ TEST_F(TrackerOverlapManagerTest, GateAdmitsLargePolygonByFootprintExtent)
 
   ASSERT_EQ(trackers.size(), 1U);
   EXPECT_EQ(trackers.front(), car);
+}
+
+TEST_F(TrackerOverlapManagerTest, WallAtACarOrAPedestrianIsNotAbsorbed)
+{
+  const auto time = baseTime();
+  // 2026-12-23 19:25: a 20 m construction barrier beside the robot, with the car that follows the
+  // robot and a pedestrian box standing at it. Both overlap it, neither is it.
+  auto wall_obj = makePolygonObject(0.0, 0.0, 1.0, time);
+  for (auto & point : wall_obj.shape.footprint.points) {
+    point.x *= 10.0F;
+    point.y *= 0.2F;
+  }
+  auto wall = makePolygonTracker(wall_obj, time, kSpinMedium, channel_);
+  auto car = makeVehicleTracker(
+    makeBboxObject(-7.0, 0.9, 3.7, 1.6, mot::classes::Label::CAR, time), time, kSpinStrong, channel_);
+  auto pedestrian = makePedestrianAndBicycleTracker(
+    makeBboxObject(2.0, 0.3, 0.7, 0.7, mot::classes::Label::PEDESTRIAN, time), time, kSpinStrong, channel_);
+
+  std::list<std::shared_ptr<mot::Tracker>> trackers{wall, car, pedestrian};
+  runMerge(trackers, mergeTime());
+
+  EXPECT_EQ(trackers.size(), 3U);
 }
 
 TEST_F(TrackerOverlapManagerTest, OutcomeIsIndependentOfListOrder)
