@@ -1353,6 +1353,72 @@ TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
   }
 }
 
+TEST_F(TestNormalLaneChange, theWayAcrossTheLanesNeverStepsBack)
+{
+  // 22 December, 19:40, run 1223-221926: the approved path has a step of 9 cm within 0.2 m where the
+  // change ends and the lane goes on, and the robot stays 1.6 m beside it. One point came 0.44 m
+  // behind the one before it, and the trajectory check stopped the robot.
+  using autoware::behavior_path_planner::lane_change::decision::Answer;
+  using autoware::behavior_path_planner::lane_change::decision::PhaseInput;
+  constexpr double centre = 1.75;
+  constexpr double stood = 1.6;  // [m] to the right
+  init_module();
+  ego_pose_ = autoware::test_utils::createPose(1.0, centre, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  normal_lane_change_->setData(planner_data_);
+  set_previous_approved_path();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->updateLaneChangeStatus();
+  ASSERT_TRUE(normal_lane_change_->getLaneChangeStatus().is_valid_path);
+
+  auto & planned = normal_lane_change_->status_.lane_change_path.path.points;
+  const auto here = std::find_if(planned.begin(), planned.end(), [](const auto & p) {
+    return p.point.pose.position.y <= centre - stood;
+  });
+  ASSERT_NE(here, planned.end());
+  ego_pose_.position.x = here->point.pose.position.x;
+  ego_pose_.position.y = centre - stood;
+  const auto ends = std::find_if(here, planned.end(), [&](const auto & p) {
+    return p.point.pose.position.x > ego_pose_.position.x + 12.0;
+  });
+  ASSERT_NE(ends, planned.end());
+  auto after = *ends;
+  after.point.pose.position.x += 0.2;
+  const auto step = planned.insert(std::next(ends), after);
+  for (auto p = step; p != planned.end(); ++p) p->point.pose.position.y += 0.09;
+  autoware::motion_utils::insertOrientation(planned, true);
+
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 0.6;
+  odometry->header.stamp = rclcpp::Time(100, 0);
+  planner_data_->self_odometry = odometry;
+  normal_lane_change_->setData(planner_data_);
+  normal_lane_change_->update_transient_data(true);
+  set_previous_approved_path();
+  auto driven = create_previous_approved_path();
+  for (auto & point : driven.points) point.point.pose.position.y -= stood;
+  normal_lane_change_->observe_cars();
+  normal_lane_change_->begin_change();
+  normal_lane_change_->note_path(driven);
+
+  PhaseInput now;
+  now.is_approved = true;
+  now.over_line = 0.6;
+  now.answer = Answer::stay;
+  normal_lane_change_->update_phase(now);
+  ASSERT_TRUE(normal_lane_change_->phase_.is_staying());
+  normal_lane_change_->across_.place = stood;
+  const auto path = normal_lane_change_->generateOutput().path;
+  ASSERT_GT(path.points.size(), 10u);
+  for (size_t i = 1; i < path.points.size(); ++i) {
+    const auto & a = path.points.at(i - 1).point.pose.position;
+    const auto & b = path.points.at(i).point.pose.position;
+    EXPECT_GT(b.x - a.x, 0.0) << "at " << a.x << ", " << a.y;
+  }
+}
+
 TEST_F(TestNormalLaneChange, theWaitingPlaceDoesNotJumpWhenTheChangeMayEndAtAnAngle)
 {
   // 19:40:34 on 22 December, Ahmed: "stop was unnescessary". In the simulator, build k38, the robot
