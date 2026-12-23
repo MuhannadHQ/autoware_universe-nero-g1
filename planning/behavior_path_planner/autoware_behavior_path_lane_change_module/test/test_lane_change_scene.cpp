@@ -68,6 +68,7 @@ class OpenLaneChange : public NormalLaneChange
 public:
   using NormalLaneChange::across_;
   using NormalLaneChange::angled_;
+  using NormalLaneChange::ask_across;
   using NormalLaneChange::body_over_line;
   using NormalLaneChange::ego_lateral;
   using NormalLaneChange::distance_to_waiting_place;
@@ -89,11 +90,61 @@ public:
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
   using NormalLaneChange::rear_view_;
+  using NormalLaneChange::status_;
   using NormalLaneChange::stop_place_;
   using NormalLaneChange::update_phase;
   using NormalLaneChange::way_back_closed_by_;
   using NormalLaneChange::what_check_found;
 };
+
+/// Something 5.7 m long and 2.1 m wide that points along the road.
+autoware_perception_msgs::msg::PredictedObject object_at(
+  const std::uint8_t label, const double x, const double y, const double speed)
+{
+  autoware_perception_msgs::msg::PredictedObject object;
+  object.object_id.uuid.fill(7);
+  object.existence_probability = 1.0;
+  autoware_perception_msgs::msg::ObjectClassification classification;
+  classification.label = label;
+  classification.probability = 1.0;
+  object.classification = {classification};
+  object.shape.type = autoware_perception_msgs::msg::Shape::BOUNDING_BOX;
+  object.shape.dimensions.x = 5.7;
+  object.shape.dimensions.y = 2.1;
+  object.shape.dimensions.z = 2.5;
+  const auto pose = autoware::test_utils::createPose(x, y, 0.0, 0.0, 0.0, 0.0);
+  object.kinematics.initial_pose_with_covariance.pose = pose;
+  object.kinematics.initial_twist_with_covariance.twist.linear.x = speed;
+  autoware_perception_msgs::msg::PredictedPath stays;
+  stays.confidence = 1.0;
+  stays.time_step = rclcpp::Duration::from_seconds(0.5);
+  stays.path.assign(41, pose);
+  object.kinematics.predicted_paths = {stays};
+  return object;
+}
+
+/// A change that drives at y = `from` up to x = `start` and is at y = -1.75 `length` farther on.
+autoware::behavior_path_planner::LaneChangePath change_at(
+  const double from, const double start, const double length, const double speed)
+{
+  autoware::behavior_path_planner::LaneChangePath change;
+  constexpr double to = -1.75;
+  for (double x = 20.0; x <= 120.0; x += 1.0) {
+    const double share = std::clamp((x - start) / length, 0.0, 1.0);
+    const double slope = (to - from) * M_PI / (2.0 * length) * std::sin(M_PI * share);
+    autoware_internal_planning_msgs::msg::PathPointWithLaneId point;
+    point.point.pose = autoware::test_utils::createPose(
+      x, from + (to - from) * (1.0 - std::cos(M_PI * share)) / 2.0, 0.0, 0.0, 0.0,
+      std::atan(slope));
+    point.point.longitudinal_velocity_mps = static_cast<float>(speed);
+    change.path.points.push_back(point);
+  }
+  change.info.lane_changing_start =
+    autoware::test_utils::createPose(start, from, 0.0, 0.0, 0.0, 0.0);
+  change.info.lane_changing_end =
+    autoware::test_utils::createPose(start + length, to, 0.0, 0.0, 0.0, 0.0);
+  return change;
+}
 
 /// The module around it, as the planner manager asks it.
 class OpenInterface : public LaneChangeInterface
@@ -602,7 +653,6 @@ TEST_F(TestNormalLaneChange, whoeverStandsIsPassedWithRoomNotWithABox)
   using autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebugMap;
   using autoware::behavior_path_planner::utils::path_safety_checker::PoseWithVelocityStamped;
   using autoware_perception_msgs::msg::ObjectClassification;
-  using autoware_perception_msgs::msg::Shape;
   // the numbers the car drives with (autoware_launch)
   auto & safety = lc_param_ptr_->safety;
   safety.th_stopped_object_velocity = 0.3;
@@ -619,55 +669,20 @@ TEST_F(TestNormalLaneChange, whoeverStandsIsPassedWithRoomNotWithABox)
                      const std::uint8_t label, const double object_speed, const double speed,
                      const double beside, const double past, const double length) {
     const auto & vehicle = planner_data_->parameters.vehicle_info;
-    constexpr double half_width = 1.05;
-    const double y = -1.75 + half_width + beside + vehicle.vehicle_width_m / 2.0;
+    const double y = -1.75 + 1.05 + beside + vehicle.vehicle_width_m / 2.0;
     ego_pose_ = autoware::test_utils::createPose(40.0, y, 0.0, 0.0, 0.0, 0.0);
     auto odometry = set_odometry(ego_pose_);
     odometry->twist.twist.linear.x = speed;
     planner_data_->self_odometry = odometry;
-    autoware_perception_msgs::msg::PredictedObject object;
-    object.object_id.uuid.fill(7);
-    object.existence_probability = 1.0;
-    ObjectClassification classification;
-    classification.label = label;
-    classification.probability = 1.0;
-    object.classification = {classification};
-    object.shape.type = Shape::BOUNDING_BOX;
-    object.shape.dimensions.x = 5.7;
-    object.shape.dimensions.y = 2.0 * half_width;
-    object.shape.dimensions.z = 2.5;
-    const auto pose =
-      autoware::test_utils::createPose(truck_front - 2.85, -1.75, 0.0, 0.0, 0.0, 0.0);
-    object.kinematics.initial_pose_with_covariance.pose = pose;
-    object.kinematics.initial_twist_with_covariance.twist.linear.x = object_speed;
-    autoware_perception_msgs::msg::PredictedPath stays;
-    stays.confidence = 1.0;
-    stays.time_step = rclcpp::Duration::from_seconds(0.5);
-    stays.path.assign(41, pose);
-    object.kinematics.predicted_paths = {stays};
     planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
     init_module();
     normal_lane_change_->update_lanes(false);
     normal_lane_change_->update_filtered_objects();
     normal_lane_change_->update_transient_data(false);
 
-    autoware::behavior_path_planner::LaneChangePath change;
+    const auto object = object_at(label, truck_front - 2.85, -1.75, object_speed);
     const double start = truck_front + past + vehicle.rear_overhang_m;
-    for (double x = 20.0; x <= 120.0; x += 1.0) {
-      const double share = std::clamp((x - start) / length, 0.0, 1.0);
-      const double drop = y + 1.75;
-      autoware_internal_planning_msgs::msg::PathPointWithLaneId point;
-      const double slope =
-        share > 0.0 && share < 1.0 ? -drop * M_PI / (2.0 * length) * std::sin(M_PI * share) : 0.0;
-      point.point.pose = autoware::test_utils::createPose(
-        x, y - drop * (1.0 - std::cos(M_PI * share)) / 2.0, 0.0, 0.0, 0.0, std::atan(slope));
-      point.point.longitudinal_velocity_mps = static_cast<float>(speed);
-      change.path.points.push_back(point);
-    }
-    change.info.lane_changing_start =
-      autoware::test_utils::createPose(start, y, 0.0, 0.0, 0.0, 0.0);
-    change.info.lane_changing_end =
-      autoware::test_utils::createPose(start + length, -1.75, 0.0, 0.0, 0.0, 0.0);
+    const auto change = change_at(y, start, length, speed);
     std::vector<PoseWithVelocityStamped> drive;
     for (double t = 0.0; speed * t < start + length - 40.0 + 2.0 * speed; t += 0.5) {
       drive.emplace_back(
@@ -701,6 +716,45 @@ TEST_F(TestNormalLaneChange, whoeverStandsIsPassedWithRoomNotWithABox)
         ObjectClassification::MOTORCYCLE, ObjectClassification::UNKNOWN}) {
     EXPECT_FALSE(ask(label, 0.0, 4.0, 1.0, -2.0, 10.0)) << static_cast<int>(label);
   }
+}
+
+TEST_F(TestNormalLaneChange, whoeverStandsAndIsPassedWithRoomLetsNobodyIn)
+{
+  // 19:40:20 on 22 December in the simulator, build k46: over the line the truck that stood in the
+  // turn lane counted as a car that lets the robot in. The robot left its path of 0.8 m for a
+  // place 0.5 m beside it.
+  using autoware::behavior_path_planner::lane_change::decision::Answer;
+  using autoware_perception_msgs::msg::ObjectClassification;
+  lc_param_ptr_->safety.th_stopped_object_velocity = 0.3;
+  lc_param_ptr_->safety.rss_params_for_abort.lateral_distance_max_threshold = 0.5;
+  constexpr double truck_front = 56.0;
+  constexpr double truck_side = -1.35;  // it stands at the far side of its lane
+  const auto ask = [&](const double beside, const double object_speed) {
+    const auto & vehicle = planner_data_->parameters.vehicle_info;
+    const double y = truck_side + beside + vehicle.vehicle_width_m / 2.0;
+    ego_pose_ = autoware::test_utils::createPose(truck_front - 1.0, y, 0.0, 0.0, 0.0, 0.0);
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = 2.0;
+    planner_data_->self_odometry = odometry;
+    auto objects = std::make_shared<PredictedObjects>();
+    objects->header.stamp = odometry->header.stamp;
+    objects->objects = {object_at(
+      ObjectClassification::TRUCK, truck_front - 2.85, truck_side - 1.05, object_speed)};
+    planner_data_->dynamic_object = objects;
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+    normal_lane_change_->observe_cars();
+    normal_lane_change_->status_.lane_change_path =
+      change_at(y, truck_front - 1.5 + vehicle.rear_overhang_m, 8.0, 2.0);
+    EXPECT_GT(normal_lane_change_->body_over_line(), 0.0);
+    return normal_lane_change_->ask_across();
+  };
+  EXPECT_EQ(ask(0.9, 0.0).answer, Answer::yes);
+  // it rolls, or the path does not leave it its room: as before
+  EXPECT_NE(ask(0.9, 0.6).answer, Answer::yes);
+  EXPECT_NE(ask(0.45, 0.0).answer, Answer::yes);
 }
 
 TEST_F(TestNormalLaneChange, theLogSaysTheDistanceThatTheCheckAsksFor)

@@ -480,6 +480,9 @@ protected:
     const ExtendedPredictedObject & object, const std::vector<lane_change::decision::Body> & way,
     bool is_approved, CollisionCheckDebugMap & debug_data) const;
 
+  /// The vehicles that stand and that the path of the running change passes with its room.
+  std::vector<std::string> standing_vehicles_passed_with_room() const;
+
   bool is_colliding(
     const LaneChangePath & lane_change_path, const ExtendedPredictedObject & obj,
     const std::vector<PoseWithVelocityStamped> & ego_predicted_path,

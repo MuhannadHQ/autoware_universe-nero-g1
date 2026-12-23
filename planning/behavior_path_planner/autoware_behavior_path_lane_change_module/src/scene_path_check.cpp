@@ -515,6 +515,30 @@ std::optional<bool> NormalLaneChange::passes_standing_vehicle_closely(
   return is_close;
 }
 
+std::vector<std::string> NormalLaneChange::standing_vehicles_passed_with_room() const
+{
+  constexpr bool is_running = true;
+  const auto & change = status_.lane_change_path;
+  std::vector<std::string> passed;
+  if (change.path.points.size() < 2) return passed;
+  std::vector<lane_change::decision::Body> way;
+  CollisionCheckDebugMap checked;
+  const auto & ahead = filtered_objects_.target_lane_leading;
+  for (const auto * objects :
+       {&ahead.stopped, &ahead.stopped_at_bound, &filtered_objects_.target_lane_trailing}) {
+    for (const auto & object : *objects) {
+      if (!is_standing_vehicle(object)) continue;
+      if (way.empty()) {
+        way =
+          way_of_change(change, getEgoPose(), common_data_ptr_->bpp_param_ptr->vehicle_info);
+      }
+      const auto is_close = passes_standing_vehicle_closely(object, way, is_running, checked);
+      if (is_close && !*is_close) passed.push_back(autoware_utils::to_hex_string(object.uuid));
+    }
+  }
+  return passed;
+}
+
 bool NormalLaneChange::is_colliding(
   const LaneChangePath & lane_change_path, const ExtendedPredictedObject & obj,
   const std::vector<PoseWithVelocityStamped> & ego_predicted_path,

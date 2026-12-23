@@ -263,8 +263,13 @@ decision::AcrossAnswer NormalLaneChange::ask_across()
     }
     return std::max(farthest, staying.at(memory_->station + to).offset);
   };
-  const auto answer = across_question_.ask(
-    memory_->gap_decision.filter().cars(), ego, lane_change_parameters_->across);
+  // Who stands and is passed with room on the approved path lets nobody in: the robot stays on that
+  // path, and the path check asks about it.
+  auto cars = memory_->gap_decision.filter().cars();
+  if (!is_drawn_across) {
+    for (const auto & id : standing_vehicles_passed_with_room()) cars.erase(id);
+  }
+  const auto answer = across_question_.ask(cars, ego, lane_change_parameters_->across);
   if (answer.answer != Answer::yes) {
     decision_trace_.event(
       answer.answer == Answer::no ? "take back" : "watch",
