@@ -25,6 +25,12 @@ constexpr double max_pause = 0.5;      // [s] not asked for longer: another wait
 constexpr double stand_speed = 0.2;    // [m/s]
 constexpr double at_last_place = 6.0;  // [m] the wait there stands closer than this
 
+/// a stand at a red light or in a queue on the way there is not the wait for the car that passes
+bool is_at_last_place(const WaitSituation & situation)
+{
+  return situation.to_last_place < at_last_place;
+}
+
 /// the car after `seconds`, its place still counted from where the ego is now
 FilteredCar later(
   FilteredCar car, const double seconds, const double lane_width, const GapDecisionParameters & gap)
@@ -44,14 +50,15 @@ FilteredCar later(
   return car;
 }
 
-/// A go that was taken back has used the reserve: from there on it waits at the last place itself.
+/// A go that was taken back has used the reserve: from there on it waits as close to the last place as
+/// a stop can be placed. On it, it would count as passed.
 WaitSituation at_place_that_is_left(WaitSituation situation)
 {
-  constexpr double passed = 0.5;  // [m] more than a stop is off its place
-  if (
-    situation.goes_on && situation.to_last_place < -passed &&
-    situation.to_last_place + situation.reserve > 0.0) {
-    situation.to_last_place += situation.reserve;
+  constexpr double off_its_place = 0.5;  // [m] a stop may be
+  const bool has_used_reserve = situation.to_last_place < -off_its_place;
+  const bool is_passed = situation.to_last_place + situation.reserve <= 0.0;
+  if (situation.goes_on && has_used_reserve && !is_passed) {
+    situation.to_last_place += situation.reserve - off_its_place;
   }
   return situation;
 }
@@ -105,8 +112,7 @@ void WaitPlanner::note_stand(const WaitSituation & situation)
   const double step = last_time_ ? situation.time - *last_time_ : 0.0;
   if (step < 0.0 || step > max_pause) reset();
   last_time_ = situation.time;
-  // a stand at a red light or in a queue on the way there is not the wait for the car that passes
-  const bool is_there = waits_for_gap_ && situation.to_last_place < at_last_place;
+  const bool is_there = waits_for_gap_ && is_at_last_place(situation);
   if (is_there && step > 0.0 && step <= max_pause && situation.ego_speed < stand_speed) {
     stood_ += step;
   }
@@ -244,7 +250,11 @@ WaitPlan WaitPlanner::plan(
     const double v = situation.ego_speed;
     const double to_stop = v * v / (2.0 * p.firmest_brake);
     const double more = waits_for_gap_ ? spare : 0.0;
-    waits_for_gap_ = best && best->gap_in <= p.passer_time + more && stood_ < p.max_stand &&
+    // Once it has stopped for a gap, a forecast does not end the stand: rolling off beside the car
+    // that is to pass, it would keep the gap from opening.
+    const bool has_stopped = waits_for_gap_ && is_at_last_place(situation) && v < p.min_speed;
+    const bool comes_soon = best && best->gap_in <= p.passer_time + more;
+    waits_for_gap_ = (comes_soon || has_stopped) && stood_ < p.max_stand &&
                      to_stop <= situation.to_last_place + more;
     if (!waits_for_gap_ && !is_here) best.reset();
     plan.stops = waits_for_gap_;
@@ -265,7 +275,7 @@ WaitPlan WaitPlanner::plan(
   }
   speed_.reset();
   const double left = std::max(0.0, situation.to_last_place);
-  if (situation.goes_on) {
+  if (!plan.stops) {
     plan.waiting = Waiting::passing_on;
     plan.speed = std::min(free, std::sqrt(p.pass_speed * p.pass_speed + 2.0 * p.pass_brake * left));
     return plan;

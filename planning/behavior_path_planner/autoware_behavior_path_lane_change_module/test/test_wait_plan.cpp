@@ -218,10 +218,78 @@ TEST(WaitPlan, theRoadGoesOnAGoThatWasTakenBackDoesNotMeanThatTheLastPlaceIsPass
   const auto plan = planner.plan(s, cars, {});
   EXPECT_EQ(plan.waiting, Waiting::for_gap);
   EXPECT_TRUE(plan.stops);
-  EXPECT_NEAR(plan.to_stop, 1.8, 1e-9);
+  // before the last place by what a stop may be off its place: on it, it would count as passed
+  EXPECT_NEAR(plan.to_stop, 1.3, 1e-9);
+  s.to_last_place = -2.3;
+  s.ego_speed = 0.3;
+  s.time += 0.1;
+  const auto close = planner.plan(s, cars, {});
+  EXPECT_TRUE(close.stops);
+  EXPECT_LE(close.to_stop, 0.0);
   // the last place itself is behind it
+  s.ego_speed = 0.9;
   s.to_last_place = -2.6;
   EXPECT_EQ(WaitPlanner{}.plan(s, cars, {}).waiting, Waiting::passing_on);
+}
+
+TEST(WaitPlan, theRoadGoesOnItStandsForACarThatCrawlsPast)
+{
+  // 13:59 again, build k40: a car crawls past the standing robot, and for two seconds others look as
+  // if they would follow it: "no gap in sight". The robot rolled off beside the first one, whose gap
+  // then could not open, and lost the U-turn.
+  constexpr double dt = 0.1;
+  auto s = rolling(0.29, 0.2);
+  s.goes_on = true;
+  s.reserve = 2.5;
+  Cars cars{{"crawler", car_at(-5.6, 1.5)}};
+  Cars more;
+  for (int i = 0; i < 25; ++i) more["m" + std::to_string(i)] = car_at(-12.0 - 9.0 * i, 6.0);
+  WaitPlanner planner;
+  double farthest = s.to_last_place;
+  bool went = false;
+  for (s.time = 0.0; s.time < 10.0 && !went; s.time += dt) {
+    auto seen = cars;
+    if (s.time > 0.5 && s.time < 2.5) seen.insert(more.begin(), more.end());
+    const auto plan = planner.plan(s, seen, {});
+    went = plan.waiting == Waiting::for_go;
+    const double aim = planner.speed_at(0.2, plan, s);
+    s.ego_speed = std::clamp(aim, std::max(0.0, s.ego_speed - 0.8 * dt), s.ego_speed + 0.4 * dt);
+    s.to_last_place -= s.ego_speed * dt;
+    cars["crawler"].x += (1.5 - s.ego_speed) * dt;
+    farthest = std::min(farthest, s.to_last_place);
+  }
+  EXPECT_TRUE(went);
+  EXPECT_GT(farthest, -0.1);
+}
+
+TEST(WaitPlan, theRoadGoesOnAStandEndsAfterTenSecondsAtTheLatest)
+{
+  // it has stopped for a gap that then does not come: it stands for its ten seconds and passes on
+  Cars stream;
+  for (int i = 0; i < 25; ++i) stream["c" + std::to_string(100 + i)] = car_at(3.0 - 9.0 * i, 6.0);
+  auto s = rolling(0.3, 0.2);
+  s.goes_on = true;
+  s.reserve = 2.5;
+  WaitPlanner planner;
+  EXPECT_TRUE(planner.plan(s, {{"beside", car_at(-4.0, 2.0)}}, {}).stops);
+  s.ego_speed = 0.0;
+  double stood = 0.0;
+  WaitPlan last;
+  for (s.time = 0.1; s.time < 20.0; s.time += 0.1) {
+    last = planner.plan(s, stream, {});
+    if (last.stops) stood += 0.1;
+  }
+  EXPECT_FALSE(last.stops);
+  EXPECT_EQ(last.waiting, Waiting::passing_on);
+  EXPECT_GT(stood, 9.0);
+  EXPECT_LE(stood, 10.2);
+  // still rolling, the forecast decides as before
+  s = rolling(2.0, 4.0);
+  s.goes_on = true;
+  WaitPlanner rolls;
+  EXPECT_TRUE(rolls.plan(s, {{"beside", car_at(-8.0, 4.2)}}, {}).stops);
+  s.time = 0.1;
+  EXPECT_FALSE(rolls.plan(s, stream, {}).stops);
 }
 
 TEST(WaitPlan, aStandAtARedLightIsNotTheWaitAtTheLastPlace)
