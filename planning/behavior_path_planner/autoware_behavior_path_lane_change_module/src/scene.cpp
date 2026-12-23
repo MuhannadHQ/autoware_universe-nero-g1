@@ -434,6 +434,25 @@ void NormalLaneChange::note_checked_objects(const CollisionCheckDebugMap & check
   }
 }
 
+void NormalLaneChange::note_refused_path(
+  const std::string & what, const CollisionCheckDebugMap & checked) const
+{
+  if (!decision_trace_.on()) return;
+  std::optional<lane_change::trace::Reason> worst;
+  for (const auto & [uuid, check] : checked) {
+    if (check.is_safe) continue;
+    auto found = what_check_found(check);
+    if (worst && worst->limit - worst->value >= found.limit - found.value) continue;
+    unique_identifier_msgs::msg::UUID id;
+    std::copy(uuid.begin(), uuid.end(), id.uuid.begin());
+    found.object = autoware_utils::to_hex_string(id).substr(0, 8);
+    worst = found;
+  }
+  if (!worst) return decision_trace_.event("candidate", what + ": the check names nobody");
+  decision_trace_.event(
+    "candidate", what + ": " + worst->rule + " [m]", worst->object, worst->value, worst->limit);
+}
+
 void NormalLaneChange::complete_decision_trace(const bool waiting) const
 {
   using lane_change::trace::Relation;

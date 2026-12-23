@@ -589,6 +589,66 @@ TEST_F(TestNormalLaneChange, aStandingTruckDoesNotTakeBackAGoInTheNextCycle)
   EXPECT_GT(holds, 10);
 }
 
+TEST_F(TestNormalLaneChange, aRefusedPathNamesWhoIsInTheWay)
+{
+  // 13:59 on 20 December in the simulator, builds k40 and k44: a cyclist rode 8 to 15 m behind in the
+  // target lane, a little faster than the robot. For 10 s every path was refused, and all that the log
+  // said was "not clear": nobody by name, no number.
+  using autoware_perception_msgs::msg::ObjectClassification;
+  using autoware_perception_msgs::msg::Shape;
+  ego_pose_ = autoware::test_utils::createPose(40.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 4.0;
+  planner_data_->self_odometry = odometry;
+  autoware_perception_msgs::msg::PredictedObject cyclist;
+  cyclist.object_id.uuid.fill(0x6d);
+  cyclist.existence_probability = 1.0;
+  ObjectClassification label;
+  label.label = ObjectClassification::BICYCLE;
+  label.probability = 1.0;
+  cyclist.classification = {label};
+  cyclist.shape.type = Shape::BOUNDING_BOX;
+  cyclist.shape.dimensions.x = 1.8;
+  cyclist.shape.dimensions.y = 0.7;
+  cyclist.shape.dimensions.z = 1.7;
+  constexpr double speed = 5.0;
+  const auto place = [&](const double t) {
+    return autoware::test_utils::createPose(32.0 + speed * t, -1.75, 0.0, 0.0, 0.0, 0.0);
+  };
+  cyclist.kinematics.initial_pose_with_covariance.pose = place(0.0);
+  cyclist.kinematics.initial_twist_with_covariance.twist.linear.x = speed;
+  autoware_perception_msgs::msg::PredictedPath rides;
+  rides.confidence = 1.0;
+  rides.time_step = rclcpp::Duration::from_seconds(0.5);
+  for (int i = 0; i <= 20; ++i) rides.path.push_back(place(0.5 * i));
+  cyclist.kinematics.predicted_paths = {rides};
+  auto objects = std::make_shared<PredictedObjects>();
+  objects->header.stamp = odometry->header.stamp;
+  objects->objects = {cyclist};
+  planner_data_->dynamic_object = objects;
+  init_module();
+  normal_lane_change_->decision_trace().enable(true);
+  normal_lane_change_->decision_trace().begin();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  normal_lane_change_->observe_cars();
+  normal_lane_change_->updateLaneChangeStatus();
+  ASSERT_FALSE(normal_lane_change_->path_search_.safe_since);
+
+  namespace trace = autoware::behavior_path_planner::lane_change::trace;
+  int refused = 0;
+  for (const auto & event : normal_lane_change_->decision_trace().cycle().events) {
+    if (event.what != "candidate") continue;
+    EXPECT_NE(event.why, "not clear");
+    if (event.why.rfind("the path check: ", 0) != 0) continue;
+    ++refused;
+    EXPECT_EQ(event.object, "6d6d6d6d");
+    EXPECT_LT(event.value, trace::unknown);
+  }
+  EXPECT_GT(refused, 0);
+}
+
 TEST_F(TestNormalLaneChange, aChangeThatStillRunsNeverEndsBehindTheRobot)
 {
   // 13:40 in the simulator, build k37: the drawn move across was over, the robot stood in the middle

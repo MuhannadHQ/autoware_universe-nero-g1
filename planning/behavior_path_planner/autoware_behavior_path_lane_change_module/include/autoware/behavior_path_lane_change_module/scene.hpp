@@ -402,6 +402,8 @@ protected:
   [[nodiscard]] lane_change::trace::Reason what_check_found(
     const CollisionCheckDebug & check) const;
   void note_checked_objects(const CollisionCheckDebugMap & checked) const;
+  /// A path is refused: `what` and what the check found, about the object that lacks the most room.
+  void note_refused_path(const std::string & what, const CollisionCheckDebugMap & checked) const;
 
   lanelet::ConstLanelets get_lane_change_lanes(const lanelet::ConstLanelets & current_lanes) const;
 

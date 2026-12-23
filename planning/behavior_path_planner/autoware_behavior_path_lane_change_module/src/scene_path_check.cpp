@@ -258,7 +258,10 @@ bool NormalLaneChange::check_candidate_path_safety(
       .is_safe;
   };
   const auto & safety = lane_change_parameters_->safety;
-  return is_safe_with(safety.rss_params) || (is_stuck && is_safe_with(safety.rss_params_for_stuck));
+  if (is_safe_with(safety.rss_params)) return true;
+  if (is_stuck && is_safe_with(safety.rss_params_for_stuck)) return true;
+  note_refused_path("the path check", lane_change_debug_.collision_check_objects);
+  return false;
 }
 
 bool NormalLaneChange::may_go_on_along(
@@ -267,7 +270,7 @@ bool NormalLaneChange::may_go_on_along(
   constexpr bool first_is_enough = true;
   CollisionCheckDebugMap checked;
   if (check_drive_on(change, target_objects, checked, first_is_enough).is_safe) return true;
-  decision_trace_.event("candidate", "it could start on it, but not go on");
+  note_refused_path("it could start on it, but not go on", checked);
   return false;
 }
 

@@ -252,7 +252,6 @@ bool NormalLaneChange::get_path_using_frenet(
             return found_safe_path;
           }
         }
-        decision_trace_.event("candidate", "not clear");
       } catch (const std::exception & e) {
         RCLCPP_DEBUG(logger_, "%s", e.what());
         decision_trace_.event("candidate", e.what());
@@ -387,7 +386,6 @@ bool NormalLaneChange::get_path_using_path_shifter(
       }
 
       debug_print_lat("Reject: sampled path is not safe.");
-      decision_trace_.event("candidate", "not clear");
     }
   }
 
