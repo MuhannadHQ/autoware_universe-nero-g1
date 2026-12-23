@@ -113,6 +113,7 @@ LaneChangePath get_candidate_path(
  * @param prepare_segment The path segment leading up to the lane change.
  * @param target_lane_reference_path The reference path of the target lane.
  * @param sorted_lane_ids A vector of sorted lane IDs used to update the candidate path's lane IDs.
+ * @param sharpest_turn [1/m] The sharpest turn that the robot can drive where the change begins.
  *
  * @return std::optional<LaneChangePath> The constructed candidate path if valid, or std::nullopt
  *                                       if the path fails any constraints.
@@ -120,7 +121,7 @@ LaneChangePath get_candidate_path(
 LaneChangePath construct_candidate_path(
   const LaneChangeInfo & lane_change_info, const PathWithLaneId & prepare_segment,
   const PathWithLaneId & target_lane_reference_path,
-  const std::vector<std::vector<int64_t>> & sorted_lane_ids);
+  const std::vector<std::vector<int64_t>> & sorted_lane_ids, double sharpest_turn);
 
 /**
  * @brief Generates candidate trajectories in the Frenet frame for a lane change maneuver.

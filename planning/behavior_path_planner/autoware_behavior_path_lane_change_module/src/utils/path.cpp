@@ -32,7 +32,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace
@@ -160,9 +162,32 @@ ShiftedPath get_shifted_path(
   return shifted_path;
 }
 
-std::optional<double> exceed_yaw_threshold(
+/// [1/m] The sharpest turn that the robot can drive `distance` ahead: as far as it can steer, and not
+/// with more sideways acceleration than a change may have at the speed that it really has there.
+double calc_sharpest_turn(
+  const CommonDataPtr & common_data_ptr, const double planned_speed, const double distance)
+{
+  const auto & p = *common_data_ptr->bpp_param_ptr;
+  const auto & vehicle = p.vehicle_info;
+  const double v = common_data_ptr->get_ego_speed();
+  const double reached = std::sqrt(v * v + 2.0 * p.max_acc * std::max(0.0, distance));
+  const double speed = std::min(planned_speed, reached);
+  const double steered = vehicle.calcCurvatureFromSteerAngle(vehicle.max_steer_angle_rad);
+  const double lateral = common_data_ptr->lc_param_ptr->trajectory.lat_acc_map.find(speed).second;
+  return lateral < steered * speed * speed ? lateral / (speed * speed) : steered;
+}
+
+struct Kink
+{
+  double yaw{0.0};      ///< [rad]
+  double allowed{0.0};  ///< [rad]
+};
+
+/// The change begins with a turn that is too sharp. `yaw_th_rad` is the limit for the road; at walking
+/// pace the robot can turn farther on the way between the two points (`sharpest_turn`).
+std::optional<Kink> find_kink(
   const PathWithLaneId & prepare_segment, const PathWithLaneId & lane_changing_segment,
-  const double yaw_th_rad)
+  const double yaw_th_rad, const double sharpest_turn)
 {
   const auto & prepare = prepare_segment.points;
   const auto & lane_changing = lane_changing_segment.points;
@@ -173,12 +198,22 @@ std::optional<double> exceed_yaw_threshold(
 
   const auto & p1 = std::prev(prepare.end() - 1)->point.pose;
   const auto & p2 = std::next(lane_changing.begin())->point.pose;
-  const auto yaw_diff_rad = std::abs(
-    autoware_utils::normalize_radian(tf2::getYaw(p1.orientation) - tf2::getYaw(p2.orientation)));
-  if (yaw_diff_rad > yaw_th_rad) {
-    return yaw_diff_rad;
+  const Kink kink{
+    std::abs(
+      autoware_utils::normalize_radian(tf2::getYaw(p1.orientation) - tf2::getYaw(p2.orientation))),
+    std::max(yaw_th_rad, sharpest_turn * autoware_utils::calc_distance2d(p1, p2))};
+  if (kink.yaw > kink.allowed) {
+    return kink;
   }
   return std::nullopt;
+}
+
+std::string describe(const Kink & kink)
+{
+  return fmt::format(
+    "Excessive yaw difference {yaw_diff:2.2f}[deg]. The threshold is {th_yaw_diff:2.2f}[deg].",
+    fmt::arg("yaw_diff", autoware_utils::rad2deg(kink.yaw)),
+    fmt::arg("th_yaw_diff", autoware_utils::rad2deg(kink.allowed)));
 }
 
 Spline2D init_reference_spline(const std::vector<PathPointWithLaneId> & target_lanes_ref_path)
@@ -525,13 +560,14 @@ LaneChangePath get_candidate_path(
   }
 
   return utils::lane_change::construct_candidate_path(
-    lane_change_info, prep_segment, target_lane_reference_path, sorted_lane_ids);
+    lane_change_info, prep_segment, target_lane_reference_path, sorted_lane_ids,
+    calc_sharpest_turn(common_data_ptr, lc_metric.velocity, prep_metric.length));
 }
 
 LaneChangePath construct_candidate_path(
   const LaneChangeInfo & lane_change_info, const PathWithLaneId & prepare_segment,
   const PathWithLaneId & target_lane_reference_path,
-  const std::vector<std::vector<int64_t>> & sorted_lane_ids)
+  const std::vector<std::vector<int64_t>> & sorted_lane_ids, const double sharpest_turn)
 {
   const auto & shift_line = lane_change_info.shift_line;
   const auto speed_limit = static_cast<float>(lane_change_info.speed_limit);
@@ -572,12 +608,8 @@ LaneChangePath construct_candidate_path(
 
   constexpr auto yaw_diff_th = autoware_utils::deg2rad(5.0);
   if (
-    const auto yaw_diff_opt =
-      exceed_yaw_threshold(prepare_segment, shifted_path.path, yaw_diff_th)) {
-    std::stringstream err_msg;
-    err_msg << "Excessive yaw difference " << yaw_diff_opt.value() << " which exceeds the "
-            << yaw_diff_th << " radian threshold.";
-    throw std::logic_error(err_msg.str());
+    const auto kink = find_kink(prepare_segment, shifted_path.path, yaw_diff_th, sharpest_turn)) {
+    throw std::logic_error(describe(*kink));
   }
 
   LaneChangePath candidate_path;
@@ -752,14 +784,13 @@ std::optional<LaneChangePath> get_candidate_path(
   }
 
   const auto th_yaw_diff_deg = common_data_ptr->lc_param_ptr->frenet.th_yaw_diff_deg;
+  const auto sharpest_turn =
+    calc_sharpest_turn(common_data_ptr, initial_state.longitudinal_velocity, prepare_metric.length);
   if (
-    const auto yaw_diff_opt = exceed_yaw_threshold(
-      prepare_segment, shifted_path.path, autoware_utils::deg2rad(th_yaw_diff_deg))) {
-    const auto yaw_diff_deg = autoware_utils::rad2deg(yaw_diff_opt.value());
-    const auto err_msg = fmt::format(
-      "Excessive yaw difference {yaw_diff:2.2f}[deg]. The threshold is {th_yaw_diff:2.2f}[deg].",
-      fmt::arg("yaw_diff", yaw_diff_deg), fmt::arg("th_yaw_diff", th_yaw_diff_deg));
-    throw std::logic_error(err_msg);
+    const auto kink = find_kink(
+      prepare_segment, shifted_path.path, autoware_utils::deg2rad(th_yaw_diff_deg),
+      sharpest_turn)) {
+    throw std::logic_error(describe(*kink));
   }
 
   LaneChangeInfo info;

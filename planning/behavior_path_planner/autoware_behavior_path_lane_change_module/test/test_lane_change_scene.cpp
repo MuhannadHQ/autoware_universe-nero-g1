@@ -664,6 +664,53 @@ TEST_F(TestNormalLaneChange, theSpeedOfItsEndIsNoLimitForTheStartOfAChange)
   }
 }
 
+TEST_F(TestNormalLaneChange, aStandingRobotThatPointsAwayFromTheTargetLaneFindsItsWay)
+{
+  // 13:40 on 20 December in the simulator, build k42: a go was taken back, the robot turned 6 degrees
+  // away from the target lane and came to rest right before its last place. Every path began with a
+  // turn of 10.3 degrees or more, the limit for the road was 10: it stood for good, the gap there.
+  // Here the plan that it has points away, and the change begins with that turn.
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  lc_param_ptr_ = parameters;
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  constexpr double lean = 1.13;
+  constexpr double away = 16.0 * M_PI / 180.0;  // it can steer 18 degrees on that way
+  const auto finds_path = [&](const double left, const double speed) {
+    const auto stand_at = [&](const double x) {
+      ego_pose_ = autoware::test_utils::createPose(x, 1.75 - lean, 0.0, 0.0, 0.0, away);
+      auto odometry = set_odometry(ego_pose_);
+      odometry->twist.twist.linear.x = speed;
+      planner_data_->self_odometry = odometry;
+      init_module();
+      // the plan that it has: along where it points, and back to its lean
+      for (auto & point : normal_lane_change_->prev_module_output_.path.points) {
+        auto & pose = point.point.pose;
+        const double ahead = pose.position.x - x;
+        constexpr double back_in = 3.0;  // [m]
+        const double fades = std::exp(-std::max(0.0, ahead) / back_in);
+        pose.position.y = 1.75 - lean + std::tan(away) * ahead * fades;
+        pose = autoware::test_utils::createPose(
+          pose.position.x, pose.position.y, pose.position.z, 0.0, 0.0,
+          std::atan(std::tan(away) * fades * (1.0 - std::max(0.0, ahead) / back_in)));
+      }
+      normal_lane_change_->update_lanes(false);
+      normal_lane_change_->update_filtered_objects();
+      normal_lane_change_->update_transient_data(false);
+    };
+    stand_at(1.0);
+    stand_at(1.0 + get_common_data_ptr()->transient_data.dist_to_terminal_start - left);
+    normal_lane_change_->observe_cars();
+    normal_lane_change_->updateLaneChangeStatus();
+    return normal_lane_change_->getLaneChangeStatus().is_valid_path;
+  };
+  EXPECT_TRUE(finds_path(0.1, 0.0));
+  EXPECT_TRUE(finds_path(1.0, 0.7));
+  EXPECT_FALSE(finds_path(1.0, 2.0));  // faster, the limit for the road stays
+}
+
 TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
 {
   // farpass in the simulator, build k30: the robot stood 2.46 m across, where its move had ended. A
