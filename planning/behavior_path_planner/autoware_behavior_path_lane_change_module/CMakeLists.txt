@@ -32,6 +32,7 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/decision/across.cpp
   src/decision/change_phase.cpp
   src/decision/stop_place.cpp
+  src/decision/way_past.cpp
   src/decision/rear_view.cpp
   src/decision/wait_plan.cpp
   src/utils/calculation.cpp
@@ -62,6 +63,7 @@ if(BUILD_TESTING)
     test/test_rear_view.cpp
     test/test_recorded_moments.cpp
     test/test_wait_plan.cpp
+    test/test_way_past.cpp
     test/test_lane_change_utils.cpp
     test/test_lane_change_scene.cpp
   )

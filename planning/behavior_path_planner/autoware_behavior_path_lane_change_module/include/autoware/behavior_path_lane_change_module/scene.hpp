@@ -20,6 +20,7 @@
 #include "autoware/behavior_path_lane_change_module/decision/gap_decision.hpp"
 #include "autoware/behavior_path_lane_change_module/decision/lane_frame.hpp"
 #include "autoware/behavior_path_lane_change_module/decision/stop_place.hpp"
+#include "autoware/behavior_path_lane_change_module/decision/way_past.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/change_memory.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 
@@ -470,6 +471,15 @@ protected:
     CollisionCheckDebugMap & debug_data, bool is_approved = false,
     bool first_is_enough = true) const;
 
+  /// A car or something larger. People, bicycles, motorcycles and unknown objects never count as it.
+  bool is_standing_vehicle(const ExtendedPredictedObject & object) const;
+
+  /// Does the robot's body come too close to a vehicle that stands and that the change passes?
+  /// Nothing when it does not pass it: then the robot has to be able to stop for it (is_colliding).
+  std::optional<bool> passes_standing_vehicle_closely(
+    const ExtendedPredictedObject & object, const std::vector<lane_change::decision::Body> & way,
+    bool is_approved, CollisionCheckDebugMap & debug_data) const;
+
   bool is_colliding(
     const LaneChangePath & lane_change_path, const ExtendedPredictedObject & obj,
     const std::vector<PoseWithVelocityStamped> & ego_predicted_path,
@@ -495,6 +505,11 @@ protected:
   }
 
   void update_dist_from_intersection();
+
+  // why a standing vehicle refuses a path (CollisionCheckDebug::unsafe_reason): there
+  // inter_vehicle_distance is the room that is left, rss_longitudinal the one that is needed
+  static constexpr auto close_in_front_of_standing = "close in front of a standing vehicle";
+  static constexpr auto close_beside_standing = "close beside a standing vehicle";
 
   std::vector<PathPointWithLaneId> path_after_intersection_;
   double stop_time_{0.0};

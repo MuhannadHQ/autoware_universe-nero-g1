@@ -409,6 +409,15 @@ lane_change::trace::Reason NormalLaneChange::what_check_found(
   const double gap = along >= 0.0 ? along - half - vehicle.max_longitudinal_offset_m
                                   : -along - half - vehicle.rear_overhang_m;
   using lane_change::trace::Reason;
+  if (check.unsafe_reason == close_in_front_of_standing) {
+    return Reason{
+      "too close in front of it, it stands", "", check.inter_vehicle_distance,
+      check.rss_longitudinal};
+  }
+  if (check.unsafe_reason == close_beside_standing) {
+    return Reason{
+      "too close beside it, it stands", "", check.inter_vehicle_distance, check.rss_longitudinal};
+  }
   if (check.unsafe_reason == "overlap_polygon") {
     return Reason{"the bodies would touch", "", std::max(0.0, gap)};
   }
