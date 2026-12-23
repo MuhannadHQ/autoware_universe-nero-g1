@@ -48,6 +48,32 @@
 
 namespace autoware::costmap_generator::object_map
 {
+/// an area of the map with its bounding box, both in the map frame
+struct BoundedArea
+{
+  geometry_msgs::msg::Polygon polygon;
+  double min_x;
+  double min_y;
+  double max_x;
+  double max_y;
+};
+
+/*!
+ * Compute the bounding boxes once, when the map arrives
+ * @param[in] polygons areas of the map
+ */
+std::vector<BoundedArea> to_bounded_areas(const std::vector<geometry_msgs::msg::Polygon> & polygons);
+
+/*!
+ * The areas that can reach into a circle. A map has thousands of areas, the grid touches a few.
+ * @param[in] areas all areas of the map
+ * @param[in] x center of the circle
+ * @param[in] y center of the circle
+ * @param[in] radius radius of the circle
+ */
+std::vector<geometry_msgs::msg::Polygon> select_areas_near(
+  const std::vector<BoundedArea> & areas, const double x, const double y, const double radius);
+
 /*!
  * Fill the grid_map in the areas defined by the given polygons
  * @param[out] out_grid_map GridMap object to add the road grid

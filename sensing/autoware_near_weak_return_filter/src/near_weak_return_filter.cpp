@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <array>
 #include <unordered_map>
@@ -804,47 +805,88 @@ std::optional<std::vector<bool>> find_handle_dots(const PointCloud2 & cloud, con
   const bool cap = params.max_intensity >= 0.0;
   const auto fi = field(cloud, "intensity");
   if (cap && !fi) return std::nullopt;  // the intensity test needs the field: nothing dropped
-  const double r = params.neighbor_radius;
-  struct Near
+
+  struct Return
   {
-    size_t k;
-    double x, y, z;
-    bool on_handle;
+    float x, y, z;
+    float hy, hz;  // where its beam crosses the handle's plane; NaN = low, or not behind the body
+    bool maybe;    // weak, high enough and on the handle's beams
   };
-  std::vector<Near> near;
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
   const size_t n = static_cast<size_t>(cloud.width) * cloud.height;
+  std::vector<Return> all(n);
+  std::vector<uint32_t> maybe;
   for (size_t k = 0; k < n; ++k) {
     const uint8_t * p = cloud.data.data() + k * cloud.point_step;
-    const double x = read_float(p, *fx);
-    if (!(x > params.min_x - r && x < params.max_x + r)) continue;  // NaN too
-    const double y = read_float(p, *fy);
-    const double z = read_float(p, *fz);
-    const double s = (params.lidar_x - params.plane_x) / (params.lidar_x - x);
-    const double hy = params.lidar_y + s * (y - params.lidar_y);
-    const double hz = params.lidar_z + s * (z - params.lidar_z);
-    const bool on_beam = hy > params.min_y && hy < params.max_y && hz > params.min_z && hz < params.max_z;
-    const bool in_x = x > params.min_x && x < params.max_x;
-    if (on_beam && !in_x) continue;  // the handle's beams just past min_x: not dropped, and no neighbour either
-    bool weak = true;
+    Return & q = all[k];
+    q = {read_float(p, *fx), read_float(p, *fy), read_float(p, *fz), kNan, kNan, false};
+    if (!(q.x < params.max_x) || !(q.z >= params.min_height)) continue;  // NaN too
+    const double s = (params.lidar_x - params.plane_x) / (params.lidar_x - q.x);
+    const double hy = params.lidar_y + s * (q.y - params.lidar_y);
+    const double hz = params.lidar_z + s * (q.z - params.lidar_z);
+    q.hy = static_cast<float>(hy);
+    q.hz = static_cast<float>(hz);
+    if (!(hy > params.min_y && hy < params.max_y && hz > params.min_z && hz < params.max_z)) continue;
     if (cap) {
       const auto v = read_number(p, *fi);
-      weak = v && *v <= params.max_intensity;  // NaN / unreadable = not weak
+      if (!v || !(*v <= params.max_intensity)) continue;  // NaN / unreadable = not weak
     }
-    const bool on_handle = on_beam && weak;  // a bright return on the beams is a real one: a neighbour, never dropped
-    if (on_beam) ++stats.candidates;          // every near return on the beams counts, bright ones too
-    near.push_back({k, x, y, z, on_handle});
+    q.maybe = true;
+    maybe.push_back(static_cast<uint32_t>(k));
   }
-  if (stats.candidates == 0 || stats.candidates > static_cast<size_t>(std::max(params.max_returns, 0))) return std::nullopt;
+  stats.candidates = maybe.size();
+  if (maybe.empty()) return std::nullopt;
 
-  std::vector<bool> dots(n, false);
-  for (const auto & c : near) {
-    if (!c.on_handle) continue;
-    const bool touches = std::any_of(near.begin(), near.end(), [&](const Near & o) {
-      return !o.on_handle && (o.x - c.x) * (o.x - c.x) + (o.y - c.y) * (o.y - c.y) + (o.z - c.z) * (o.z - c.z) <= r * r;
-    });
-    if (touches) continue;
-    dots[c.k] = true;
-    ++stats.dots;
+  // the group of every candidate; a group that reaches a return that is none, or grows past max_returns, is an object
+  const size_t max_group = static_cast<size_t>(std::max(params.max_returns, 0));
+  const auto reach = [&params](const Return & a) {
+    const double range = std::hypot(a.x - params.lidar_x, a.y - params.lidar_y, a.z - params.lidar_z);
+    return static_cast<float>(std::max(params.neighbor_radius, params.neighbor_angle * range));
+  };
+  Return lo = all[maybe.front()], hi = lo;
+  float widest = 0.0f;
+  for (const auto k : maybe) {
+    const Return & q = all[k];
+    lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z), std::min(lo.hy, q.hy), std::min(lo.hz, q.hz), false};
+    hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z), std::max(hi.hy, q.hy), std::max(hi.hz, q.hz), false};
+    widest = std::max(widest, reach(q));
+  }
+  const float shadow_y = static_cast<float>(params.shadow_y), shadow_z = static_cast<float>(params.shadow_z);
+  std::vector<uint32_t> pool;  // only these can be within reach of a candidate
+  for (size_t k = 0; k < n; ++k) {
+    const Return & q = all[k];
+    if (!(q.x >= lo.x - widest && q.x <= hi.x + widest)) continue;
+    const bool near = q.y >= lo.y - widest && q.y <= hi.y + widest && q.z >= lo.z - widest && q.z <= hi.z + widest;
+    const bool across = q.hy >= lo.hy - shadow_y && q.hy <= hi.hy + shadow_y && q.hz >= lo.hz - shadow_z && q.hz <= hi.hz + shadow_z;
+    if (near || across) pool.push_back(static_cast<uint32_t>(k));
+  }
+  std::vector<bool> dots(n, false), judged(n, false);
+  std::vector<uint32_t> group;
+  for (const auto first : maybe) {
+    if (judged[first]) continue;
+    group.assign(1, first);
+    judged[first] = true;
+    bool object = max_group == 0;
+    for (size_t g = 0; g < group.size() && !object; ++g) {
+      const Return a = all[group[g]];
+      const float r = reach(a);
+      for (const auto k : pool) {
+        const Return & b = all[k];
+        const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const bool near = dx * dx + dy * dy + dz * dz <= r * r;
+        const bool across = std::abs(dx) <= r && std::abs(b.hy - a.hy) <= shadow_y && std::abs(b.hz - a.hz) <= shadow_z;  // NaN: no
+        if (!(near || across) || std::find(group.begin(), group.end(), k) != group.end()) continue;
+        if (!b.maybe || group.size() >= max_group) {
+          object = true;
+          break;
+        }
+        judged[k] = true;
+        group.push_back(k);
+      }
+    }
+    if (object) continue;
+    for (const auto k : group) dots[k] = true;
+    stats.dots += group.size();
   }
   if (stats.dots == 0) return std::nullopt;
   return dots;

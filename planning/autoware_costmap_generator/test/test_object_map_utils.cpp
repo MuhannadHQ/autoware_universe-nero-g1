@@ -17,6 +17,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <random>
 #include <vector>
 
 namespace
@@ -91,5 +93,34 @@ TEST(ObjectMapUtilsTest, testFillPolygonAreas)
   }
 
   EXPECT_EQ(empty_grid_cell_num, 144);
+}
+
+// a map of 3 x 3 km: the areas near the grid give the same cells as all of them
+TEST(ObjectMapUtilsTest, testSelectAreasNear)
+{
+  std::mt19937 engine(1);
+  std::uniform_real_distribution<double> position(-1500.0, 1500.0);
+  std::uniform_real_distribution<double> size(1.0, 60.0);
+  std::vector<geometry_msgs::msg::Polygon> polygons;
+  for (int i = 0; i < 20000; ++i) {
+    const double x = position(engine);
+    const double y = position(engine);
+    polygons.push_back(get_primitive_polygon(x, y, x + size(engine), y + size(engine)));
+  }
+  polygons.push_back(geometry_msgs::msg::Polygon{});  // an area without points is no area
+  const auto areas = object_map::to_bounded_areas(polygons);
+  EXPECT_EQ(areas.size(), 20000ul);
+
+  for (int i = 0; i < 20; ++i) {
+    const double x = position(engine);
+    const double y = position(engine);
+    auto all = construct_gridmap(40.0, 40.0, 0.5, x, y);
+    auto selected = all;
+    const auto near = object_map::select_areas_near(areas, x, y, 0.5 * std::hypot(40.0, 40.0));
+    EXPECT_LT(near.size(), 200ul);
+    object_map::fill_polygon_areas(all, polygons, "primitives", 1.0, 0.0);
+    object_map::fill_polygon_areas(selected, near, "primitives", 1.0, 0.0);
+    EXPECT_TRUE(all["primitives"] == selected["primitives"]);
+  }
 }
 }  // namespace autoware::costmap_generator

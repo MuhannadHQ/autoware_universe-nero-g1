@@ -196,26 +196,50 @@ void AbstractPlanningAlgorithm::computeEDTMap()
     edt_map.insert(edt_map.end(), temporary_storage.begin(), temporary_storage.end());
   }
 
+  // scan columns: for each cell the row k with the smallest edt_map(k)^2 + dist(i, k)^2. Seen as
+  // parabolas over i, only their lower envelope matters, and it is found in one pass (Felzenszwalb
+  // and Huttenlocher, "Distance Transforms of Sampled Functions"). The cost grows with the number
+  // of cells, so that a fine costmap stays affordable.
   temporary_storage.clear();
   temporary_storage.resize(height);
-  // scan columns;
+  const auto squared_row_distance = [&](const int j, const int k) {
+    const double d = edt_map[indexToId(IndexXY{j, k})].first / resolution_m;
+    return d * d;
+  };
+  std::vector<int> parabola(height);
+  std::vector<double> starts_at(height);
   for (int j = 0; j < width; ++j) {
-    for (int i = 0; i < height; ++i) {
-      int id = indexToId(IndexXY{j, i});
-      double min_value = edt_map[id].first * edt_map[id].first;
-      geometry_msgs::msg::Point rel_pos = edt_map[id].second;
-      for (int k = 0; k < height; ++k) {
-        id = indexToId(IndexXY{j, k});
-        double dist = resolution_m * std::abs(static_cast<double>(i - k));
-        double value = edt_map[id].first * edt_map[id].first + dist * dist;
-        if (value < min_value) {
-          min_value = value;
-          rel_pos.x = edt_map[id].second.x;
-          rel_pos.y = dist;
-        }
+    int last = -1;
+    for (int k = 0; k < height; ++k) {
+      const double f_k = squared_row_distance(j, k);
+      if (std::isinf(f_k)) continue;
+      double start = -std::numeric_limits<double>::infinity();
+      while (last >= 0) {
+        const int p = parabola[last];
+        const double k2 = static_cast<double>(k) * k;
+        const double p2 = static_cast<double>(p) * p;
+        start = (f_k + k2 - squared_row_distance(j, p) - p2) / (2.0 * (k - p));
+        if (start > starts_at[last]) break;
+        --last;
+        start = -std::numeric_limits<double>::infinity();
       }
-      temporary_storage[i].first = sqrt(min_value);
-      temporary_storage[i].second = rel_pos;
+      ++last;
+      parabola[last] = k;
+      starts_at[last] = start;
+    }
+
+    for (int i = 0, n = 0; i < height; ++i) {
+      if (last < 0) {
+        temporary_storage[i].first = std::numeric_limits<double>::infinity();
+        temporary_storage[i].second = geometry_msgs::msg::Point();
+        continue;
+      }
+      while (n < last && starts_at[n + 1] < i) ++n;
+      const auto & row = edt_map[indexToId(IndexXY{j, parabola[n]})];
+      const double dist = resolution_m * std::abs(static_cast<double>(i - parabola[n]));
+      temporary_storage[i].first = std::hypot(row.first, dist);
+      temporary_storage[i].second.x = row.second.x;
+      temporary_storage[i].second.y = dist;
     }
     for (int i = 0; i < height; ++i) {
       edt_map[indexToId(IndexXY{j, i})] = temporary_storage[i];

@@ -565,21 +565,24 @@ Pt on_beam(double x, double hy, double hz)
     static_cast<float>(p.lidar_z + s * (hz - p.lidar_z)), 20};
 }
 
-// what the Airy sees of an upright board at x, y0..y1, z0..z1 (0.4 deg columns, 0.94 deg rows), the handle's own beams blocked
-std::vector<Pt> board(double x, double y0, double y1, double z0, double z1)
+// what the Airy sees of an upright board at x, y0..y1, z0..z1. It is mounted on its side: its channels lie 0.94 deg apart
+// sideways and its azimuth steps 0.4 deg apart in height. The handle's own beams are blocked. shift: 0..1 of a channel spacing.
+std::vector<Pt> board(double x, double y0, double y1, double z0, double z1, double shift = 0.0, uint8_t intensity = 10)
 {
   const HandleParams p;
   std::vector<Pt> v;
-  for (double az = -60.0; az <= 60.0; az += 0.4)
-    for (double el = -45.0; el <= 45.0; el += 0.94) {
-      const double d = p.lidar_x - x;
-      const double y = p.lidar_y + d * std::tan(az * M_PI / 180.0);
+  const double d = p.lidar_x - x, s = (p.lidar_x - p.plane_x) / d;
+  for (double az = -60.0 + 0.94 * shift; az <= 60.0; az += 0.94) {
+    const double y = p.lidar_y + d * std::tan(az * M_PI / 180.0);
+    if (y < y0 || y > y1) continue;
+    for (double el = -45.0; el <= 45.0; el += 0.4) {
       const double z = p.lidar_z + d / std::cos(az * M_PI / 180.0) * std::tan(el * M_PI / 180.0);
-      const double s = (p.lidar_x - p.plane_x) / d;
+      if (z < z0 || z > z1) continue;
       const double hy = p.lidar_y + s * (y - p.lidar_y), hz = p.lidar_z + s * (z - p.lidar_z);
       if (hy > -0.27 && hy < -0.235 && hz > 0.59 && hz < 0.83) continue;
-      if (y >= y0 && y <= y1 && z >= z0 && z <= z1) v.push_back({static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), 20});
+      v.push_back({static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), intensity});
     }
+  }
   return v;
 }
 size_t dropped(const std::vector<Pt> & pts)
@@ -602,22 +605,46 @@ TEST(HandleStage, DropsTheHandlesLoneDots)
   EXPECT_EQ(remove_points(make_cloud(all), *d).width, all.size() - dots.size());
 }
 
+// 2026-12-22, 5 parkings: the dots lie 2.2 to 6 m behind the robot as well, in groups of 1 to 5
+TEST(HandleStage, DropsTheDotsAtEveryDistance)
+{
+  for (double x = -0.4; x >= -6.5; x -= 0.1) {
+    for (const double hz : {0.71, 0.80, 0.92}) {  // lower ones come below min_height far behind
+      const Pt p = on_beam(x, -0.211, hz);
+      EXPECT_EQ(dropped({p}), 1u) << x << " " << hz;
+      EXPECT_EQ(dropped({p, on_beam(x + 0.05, -0.211, hz - 0.02), on_beam(x - 0.05, -0.222, hz - 0.01)}), 3u) << x << " " << hz;
+    }
+  }
+}
+
+// weak (as dark as the dots) things behind the robot, everywhere across the handle's window and for every place of the channels
 TEST(HandleStage, KeepsRealObjectsOnTheHandlesBeams)
 {
-  for (const double x : {-0.4, -0.6, -0.85, -1.35, -1.75}) {
-    const double yc = on_beam(x, -0.25, 0.7).y;
-    EXPECT_EQ(dropped(board(x, yc - 0.225, yc + 0.225, 0.0, 1.75)), 0u) << "a person at " << x;
-    EXPECT_EQ(dropped(board(x, yc - 0.06, yc + 0.06, 0.0, 0.85)), 0u) << "a leg at " << x;
-    EXPECT_EQ(dropped(board(x, yc - 0.03, yc + 0.03, 0.0, 1.0)), 0u) << "a post at " << x;
-    EXPECT_EQ(dropped(board(x, yc - 0.06, yc + 0.06, 0.0, 0.25)), 0u) << "a cat at " << x;
-    EXPECT_EQ(dropped(board(x, yc - 0.2, yc + 0.2, 0.0, 0.5)), 0u) << "a box at " << x;
-    EXPECT_EQ(dropped(board(x, yc - 3.0, yc + 3.0, 0.0, 2.0)), 0u) << "a wall at " << x;
+  struct Thing
+  {
+    const char * name;
+    double width, bottom, top;
+  };
+  const std::vector<Thing> things = {{"a person", 0.45, 0.0, 1.75}, {"a child", 0.25, 0.0, 0.95},  {"a leg", 0.12, 0.0, 0.85},
+                                     {"a 3 cm pole", 0.03, 0.0, 1.0}, {"a bollard", 0.10, 0.0, 0.75}, {"a cone", 0.15, 0.0, 0.70},
+                                     {"a cat", 0.12, 0.0, 0.25},    {"a kerb", 3.0, 0.0, 0.15},     {"a box", 0.40, 0.0, 0.50},
+                                     {"a cart's side", 0.50, 0.15, 1.0}, {"a wall", 6.0, 0.0, 2.0},  {"a tailgate", 1.60, 0.60, 0.95}};
+  for (const auto & t : things) {
+    for (double x = -0.4; x >= -6.0; x -= 0.2) {
+      const double y0 = on_beam(x, HandleParams{}.min_y, 0.7).y, y1 = on_beam(x, HandleParams{}.max_y, 0.7).y;
+      for (double yc = y0; yc <= y1 + 1e-6; yc += (y1 - y0) / 8.0) {
+        for (double shift = 0.0; shift < 1.0; shift += 0.2) {
+          ASSERT_EQ(dropped(board(x, yc - t.width / 2.0, yc + t.width / 2.0, t.bottom, t.top, shift)), 0u)
+            << t.name << " at " << x << ", y " << yc << ", shift " << shift;
+        }
+      }
+    }
   }
 }
 
 TEST(HandleStage, KeepsTheEdgeOfAnObjectThatReachesIntoTheStrip)
 {
-  for (const double x : {-0.4, -0.85, -1.75}) {
+  for (const double x : {-0.4, -0.85, -1.75, -3.0, -5.0}) {
     const double left = on_beam(x, HandleParams{}.max_y, 0.7).y;  // the strip's inner border at x
     for (double in = 0.0; in <= 0.06; in += 0.005) EXPECT_EQ(dropped(board(x, left - in, left + 0.4, 0.0, 1.75)), 0u) << x << " " << in;
   }
@@ -625,16 +652,28 @@ TEST(HandleStage, KeepsTheEdgeOfAnObjectThatReachesIntoTheStrip)
 
 TEST(HandleStage, TouchesNothingOffTheHandlesBeams)
 {
-  EXPECT_EQ(dropped({on_beam(-2.3, -0.25, 0.65)}), 0u);  // farther than 2.2 m behind
   EXPECT_EQ(dropped({on_beam(-0.6, -0.30, 0.65)}), 0u);  // beside the handle
   EXPECT_EQ(dropped({on_beam(-0.6, -0.19, 0.65)}), 0u);
   EXPECT_EQ(dropped({on_beam(-0.6, -0.25, 0.52)}), 0u);  // under it
-  EXPECT_EQ(dropped({on_beam(-0.6, -0.25, 0.87)}), 0u);  // over it
-  EXPECT_EQ(dropped({{0.5f, -0.25f, 0.65f, 20}, {-0.2f, -0.25f, 0.65f, 20}, {2.0f, -0.25f, 0.65f, 20}}), 0u);  // not behind the body
+  EXPECT_EQ(dropped({on_beam(-0.6, -0.25, 0.95)}), 0u);  // over it
+  EXPECT_EQ(dropped({on_beam(-4.0, -0.25, 0.64)}), 0u);  // low (z 0.24): may stand on the ground
+  EXPECT_EQ(dropped({{0.5f, -0.25f, 0.65f, 10}, {-0.2f, -0.25f, 0.65f, 10}, {2.0f, -0.25f, 0.65f, 10}}), 0u);  // not behind the body
   auto c = make_cloud({on_beam(-0.6, -0.25, 0.65)});
   c.fields[0].name = "a";
   HandleStats st;
   EXPECT_FALSE(find_handle_dots(c, HandleParams{}, st).has_value());
+}
+
+// a dot near a real object stays with it, one farther than the reach goes, whatever else stands on the beams
+TEST(HandleStage, ADotBesideAnObjectStaysOneAwayFromItGoes)
+{
+  auto scene = board(-4.0, -3.0, 3.0, 0.0, 2.0, 0.0, 90);  // a wall: hundreds of returns on the handle's beams
+  const size_t n = scene.size();
+  scene.push_back(on_beam(-3.8, -0.211, 0.75));
+  EXPECT_EQ(dropped(scene), 0u);
+  scene.resize(n);
+  scene.push_back(on_beam(-2.6, -0.211, 0.75));
+  EXPECT_EQ(dropped(scene), 1u);
 }
 
 // ---- [izpark-16 2026-12-20] the window's edges seen on 12-17, and the intensity test
@@ -654,11 +693,6 @@ TEST(HandleStage, ABrightReturnIsNeverAHandleDot)
   EXPECT_EQ(dropped({bright(on_beam(-1.2, -0.24, 0.70), 120)}), 0u);
   // a bright return on the beams keeps a weak one beside it (the same object) ...
   EXPECT_EQ(dropped({bright(on_beam(-1.0, -0.25, 0.65), 90), bright(on_beam(-1.02, -0.24, 0.66), 6)}), 0u);
-  // ... and counts toward max_returns: 8 bright + 1 weak far apart = 9 on the beams = an object, nothing dropped
-  std::vector<Pt> v;
-  for (int k = 0; k < 8; ++k) v.push_back(bright(on_beam(-0.4 - 0.2 * k, -0.26, 0.60 + 0.02 * k), 90));
-  v.push_back(bright(on_beam(-2.15, -0.22, 0.80), 5));
-  EXPECT_EQ(dropped(v), 0u);
 }
 
 TEST(HandleStage, WithoutIntensityTheCapDropsNothing)

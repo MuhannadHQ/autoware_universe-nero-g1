@@ -25,6 +25,7 @@
 
 #include <boost/optional/optional.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -128,12 +129,33 @@ public:
 
   const PlannerWaypoints & getWaypoints() const { return waypoints_; }
 
-  inline int getKey(const IndexXYT & index)
+  // key of the node that owns a costmap index
+  inline int getKey(const IndexXYT & index) const
   {
-    return indexToId(index) * planner_common_param_.theta_size + index.theta;
+    return searchCellId(index) * planner_common_param_.theta_size + index.theta;
   }
 
+  // costmap cells along one side of a search cell
+  int getSearchCellSize() const { return search_cell_size_; }
+
 private:
+  // the search cell a costmap index lies in, and the costmap index at the center of a search cell
+  template <typename IndexType>
+  inline int searchCellId(const IndexType & index) const
+  {
+    return (index.y / search_cell_size_) * search_width_ + index.x / search_cell_size_;
+  }
+  inline IndexXY searchCellCenter(const IndexXY & cell) const
+  {
+    return {
+      std::min(
+        cell.x * search_cell_size_ + search_cell_size_ / 2,
+        static_cast<int>(costmap_.info.width) - 1),
+      std::min(
+        cell.y * search_cell_size_ + search_cell_size_ / 2,
+        static_cast<int>(costmap_.info.height) - 1)};
+  }
+
   void setCollisionFreeDistanceMap();
   bool search();
   void expandNodes(AstarNode & current_node, const bool is_back = false);
@@ -154,6 +176,12 @@ private:
 
   // Algorithm specific param
   AstarParam astar_param_;
+
+  // size of a search cell in costmap cells, and of the search grid in search cells (set with the
+  // map)
+  int search_cell_size_ = 1;
+  int search_width_ = 0;
+  int search_height_ = 0;
 
   // hybrid astar variables
   std::vector<AstarNode> graph_;

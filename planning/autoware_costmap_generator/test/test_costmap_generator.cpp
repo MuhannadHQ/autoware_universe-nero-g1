@@ -71,6 +71,19 @@ public:
     return costmap_generator_->costmap_.getLayers();
   }
 
+  // the areas the node keeps after the same map arrived n times
+  size_t test_receive_map(const int n)
+  {
+    const auto lanelet2_path = autoware::test_utils::get_absolute_path_to_lanelet_map(
+      "autoware_test_utils", "overlap_map.osm");
+    const auto map = std::make_shared<autoware_map_msgs::msg::LaneletMapBin>(
+      autoware::test_utils::make_map_bin_msg(lanelet2_path, 5.0));
+    for (int i = 0; i < n; ++i) {
+      costmap_generator_->onLaneletMapBin(map);
+    }
+    return costmap_generator_->primitives_areas_.size();
+  }
+
   size_t test_load_road_areas()
   {
     std::vector<geometry_msgs::msg::Polygon> road_areas;
@@ -160,6 +173,13 @@ TEST_F(TestCostmapGenerator, testLoadAreasFromLaneletMap)
 {
   EXPECT_EQ(test_load_road_areas(), 12ul);
   EXPECT_EQ(test_load_parking_areas(), 10ul);
+}
+
+TEST_F(TestCostmapGenerator, testNewMapReplacesTheAreas)
+{
+  const auto once = test_receive_map(1);
+  EXPECT_GT(once, 0ul);
+  EXPECT_EQ(test_receive_map(2), once);
 }
 
 TEST_F(TestCostmapGenerator, testIsActive)

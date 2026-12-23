@@ -60,6 +60,7 @@
 #include <tf2/time.h>
 #include <tf2/utils.h>
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -238,13 +239,16 @@ void CostmapGenerator::onLaneletMapBin(
   lanelet_map_ = std::make_shared<lanelet::LaneletMap>();
   lanelet::utils::conversion::fromBinMsg(*msg, lanelet_map_);
 
+  // from this map only: the areas of an earlier map must not stay drivable
+  std::vector<geometry_msgs::msg::Polygon> polygons;
   if (param_->use_wayarea) {
-    loadRoadAreasFromLaneletMap(lanelet_map_, primitives_polygons_);
+    loadRoadAreasFromLaneletMap(lanelet_map_, polygons);
   }
 
   if (param_->use_parkinglot) {
-    loadParkingAreasFromLaneletMap(lanelet_map_, primitives_polygons_);
+    loadParkingAreasFromLaneletMap(lanelet_map_, polygons);
   }
+  primitives_areas_ = object_map::to_bounded_areas(polygons);
 }
 
 void CostmapGenerator::update_data()
@@ -421,7 +425,7 @@ grid_map::Matrix CostmapGenerator::generateObjectsCostmap(
 grid_map::Matrix CostmapGenerator::generatePrimitivesCostmap()
 {
   grid_map::GridMap lanelet2_costmap = costmap_;
-  if (primitives_polygons_.empty()) {
+  if (primitives_areas_.empty()) {
     return lanelet2_costmap[LayerName::primitives];
   }
 
@@ -433,8 +437,17 @@ grid_map::Matrix CostmapGenerator::generatePrimitivesCostmap()
     RCLCPP_ERROR(rclcpp::get_logger("costmap_generator"), "%s", ex.what());
   }
 
-  const auto transformed_primitives =
-    getTransformedPrimitives(primitives_polygons_, primitives2costmap);
+  // only the areas the grid can touch: the circle around it, seen from the map frame
+  tf2::Transform map2costmap;
+  tf2::fromMsg(primitives2costmap.transform, map2costmap);
+  const auto grid_center = map2costmap.inverse() *
+                           tf2::Vector3(costmap_.getPosition().x(), costmap_.getPosition().y(), 0.0);
+  const double grid_radius =
+    0.5 * std::hypot(costmap_.getLength().x(), costmap_.getLength().y()) + costmap_.getResolution();
+  const auto transformed_primitives = getTransformedPrimitives(
+    object_map::select_areas_near(
+      primitives_areas_, grid_center.x(), grid_center.y(), grid_radius),
+    primitives2costmap);
 
   object_map::fill_polygon_areas(
     lanelet2_costmap, transformed_primitives, LayerName::primitives, param_->grid_max_value,

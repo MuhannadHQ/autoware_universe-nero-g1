@@ -46,6 +46,13 @@ if(BUILD_TESTING)
   target_link_libraries(rrtstar_core_informed-test
     ${PROJECT_NAME}
   )
+
+  ament_add_ros_isolated_gtest(costmap_resolution-test
+    test/src/test_costmap_resolution.cpp
+  )
+  target_link_libraries(costmap_resolution-test
+    ${PROJECT_NAME}
+  )
 endif()
 
 ament_auto_package(

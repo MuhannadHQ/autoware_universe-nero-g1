@@ -205,18 +205,20 @@ struct BloomStats
 std::optional<std::vector<bool>> find_bloom(
   const sensor_msgs::msg::PointCloud2 & cloud, const BloomParams & params, BloomStats & stats);
 
-// [nero 2026-12-17 HANDLEDOTS] The right door's handle stands in the right Airy's rearward beams. A beam that clips it
-// returns a mix of the handle and what is behind it: 1-6 dots a frame 0.1-2.2 m behind the rear bump, in free air. Each
-// one is an obstacle to the parking planner (12-14 18:55, 12-16 12:38 / 21:14: no self-park). All dots read (10-12, 12-14 ..
-// 12-17: 7,000) lie on beams through the handle, intensity 4-18 (real things behind the robot: 26-235). A return is a HANDLE
-// DOT when ALL hold (base_link, the right Airy only):
-//  - min_x < x < max_x (behind the body, near), and the line from the lidar to it crosses the handle's window
-//    (min_y..max_y, min_z..max_z at x = plane_x): 9 x 31 cm where the dots are,
-//  - its intensity is at most max_intensity (izpark-16 2026-12-20: a brighter return is never dropped; it counts as a real
-//    return, for the count below and as a neighbour),
-//  - at most max_returns returns on those beams in that x range in the frame: a real object on those beams returns in all of
-//    them (a 3 cm rod: 16 or more, a leg: 44 or more) and then nothing is dropped,
-//  - no other return within neighbor_radius of it: the edge of an object that reaches into the window is kept.
+// [nero 2026-12-17 HANDLEDOTS, rule of 2026-12-22] The right door's handle stands in the right Airy's rearward beams. A beam
+// that clips its inner edge returns a weak mix of the handle and what is behind it: a dot in free air somewhere between the two,
+// 0.1 to 6 m behind the robot. Each one is an obstacle to the parking planner. A dot is recognised by its beam and by standing
+// alone, not by how far away it is. Read on 2026-12-22 (5 parkings, 3,000 frames): of the lone weak returns behind the robot
+// 2,050 of 2,073 cross the handle in a strip 3 cm wide (y -0.23..-0.20, z 0.60..0.92), intensity 3-13, in groups of 1-5.
+// Returns are HANDLE DOTS when ALL hold (base_link, the right Airy only):
+//  - behind the body (x < max_x), and the line from the lidar to it crosses the handle's window (min_y..max_y, min_z..max_z at
+//    x = plane_x),
+//  - intensity at most max_intensity (a brighter return is a real one),
+//  - higher than min_height: something low stands on the ground and has too few beams on it to be told by its size,
+//  - the group they belong to (returns linked by at most neighbor_radius, or neighbor_angle x range farther out, where the beams
+//    are wider apart) is made of such returns only and has at most max_returns of them. A real object returns in all the beams
+//    on it: a 3 cm rod 16 or more, a leg 44 or more, and most reach past the handle's window. The handle's own shadow can cut
+//    an object in two, so returns at the same distance on both sides of it (shadow_y, shadow_z at plane_x) are linked as well.
 // Off (handle.enabled false) = the component exactly as before.
 struct HandleParams
 {
@@ -226,19 +228,22 @@ struct HandleParams
   double lidar_z{0.717};
   double plane_x{-0.14};  // [m] the handle (raw cloud 10-12: x -0.16..-0.07, y -0.27..-0.23, z 0.59..0.83)
   double min_y{-0.29};
-  double max_y{-0.20};    // izpark-16: dots crossed up to -0.203 (12-17) and down to z 0.545: was -0.21 / 0.57
+  double max_y{-0.195};
   double min_z{0.54};
-  double max_z{0.85};
+  double max_z{0.93};
   double max_x{-0.3};     // [m] the body self-crop's rear end
-  double min_x{-2.2};     // [m] farther returns on these beams are never touched (dots seen to -2.16; was -2.0)
-  double max_intensity{20.0};  // izpark-16: a brighter return is never a handle dot (dots 4-18); < 0 = no intensity test
-  int max_returns{8};
-  double neighbor_radius{0.3};  // [m] wider than the strip, and the row spacing on the flat top of something low
+  double max_intensity{20.0};  // < 0 = no intensity test
+  double min_height{0.35};     // [m]
+  int max_returns{8};          // in one group
+  double neighbor_radius{0.3};    // [m]
+  double neighbor_angle{0.036};   // [rad] 2.2 times the Airy's channel spacing (0.94 deg): 0.3 m up to 8.3 m
+  double shadow_y{0.05};          // [m] the handle's shadow at plane_x (0.035 x 0.24) and one beam more
+  double shadow_z{0.27};
 };
 
 struct HandleStats
 {
-  size_t candidates{0};  // near returns on the handle's beams (any intensity)
+  size_t candidates{0};  // weak returns on the handle's beams
   size_t dots{0};
 };
 

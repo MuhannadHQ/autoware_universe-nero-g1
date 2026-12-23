@@ -60,8 +60,7 @@ namespace autoware::costmap_generator
 ObjectsToCostmap::ObjectsToCostmap()
 : NUMBER_OF_POINTS(4),
   NUMBER_OF_DIMENSIONS(2),
-  OBJECTS_COSTMAP_LAYER_("objects_costmap"),
-  BLURRED_OBJECTS_COSTMAP_LAYER_("blurred_objects_costmap")
+  OBJECTS_COSTMAP_LAYER_("objects_costmap")
 {
 }
 
@@ -161,32 +160,40 @@ void ObjectsToCostmap::setCostInPolygon(
   }
 }
 
-void naive_mean_filter_on_grid_edges(
-  // cppcheck-suppress constParameterReference
-  const grid_map::Matrix & input, const int kernel_size, grid_map::Matrix & output)
+namespace
 {
-  for (auto i = 0; i < input.rows(); ++i) {
-    for (auto j = 0; j < input.cols(); ++j) {
-      const auto is_inside =
-        (i > kernel_size + 1 && j > kernel_size + 1) &&
-        (i + kernel_size + 1 < input.rows() && j + kernel_size + 1 < input.cols());
-      if (is_inside) {
-        continue;
-      }
-      auto size = 0.0f;
-      auto sum = 0.0f;
-      for (auto i_offset = std::max(0, i - kernel_size);
-           i_offset < i + kernel_size && i_offset < input.rows(); ++i_offset) {
-        for (auto j_offset = std::max(0, j - kernel_size);
-             j_offset < j + kernel_size && j_offset < input.cols(); ++j_offset) {
-          ++size;
-          sum += input(i_offset, j_offset);
-        }
-      }
-      output(i, j) = sum / size;
+// mean over the kernel around each cell, over the part inside the grid at its edges. With a table of
+// sums over all cells before a corner (summed-area table) a cell costs four reads, whatever the
+// kernel's size.
+grid_map::Matrix mean_filter(const grid_map::Matrix & input, const int kernel_size)
+{
+  const int rows = static_cast<int>(input.rows());
+  const int cols = static_cast<int>(input.cols());
+  Eigen::MatrixXd sums = Eigen::MatrixXd::Zero(rows + 1, cols + 1);
+  for (int j = 0; j < cols; ++j) {
+    double column = 0.0;
+    for (int i = 0; i < rows; ++i) {
+      column += input(i, j);
+      sums(i + 1, j + 1) = sums(i + 1, j) + column;
     }
   }
+
+  const int before = kernel_size / 2;
+  const int after = kernel_size - before;
+  grid_map::Matrix output(rows, cols);
+  for (int j = 0; j < cols; ++j) {
+    const int j0 = std::max(0, j - before);
+    const int j1 = std::min(cols, j + after);
+    for (int i = 0; i < rows; ++i) {
+      const int i0 = std::max(0, i - before);
+      const int i1 = std::min(rows, i + after);
+      const double sum = sums(i1, j1) - sums(i0, j1) - sums(i1, j0) + sums(i0, j0);
+      output(i, j) = static_cast<float>(sum / ((i1 - i0) * (j1 - j0)));
+    }
+  }
+  return output;
 }
+}  // namespace
 
 grid_map::Matrix ObjectsToCostmap::makeCostmapFromObjects(
   const grid_map::GridMap & costmap, const double expand_polygon_size,
@@ -212,25 +219,12 @@ grid_map::Matrix ObjectsToCostmap::makeCostmapFromObjects(
     setCostInPolygon(
       polygon, OBJECTS_COSTMAP_LAYER_, highest_probability_label.probability, objects_costmap);
   }
-  objects_costmap.add(BLURRED_OBJECTS_COSTMAP_LAYER_, 0.0);
-
-  // Applying mean filter to expanded gridmap
-  const auto & original_matrix = objects_costmap[OBJECTS_COSTMAP_LAYER_];
-  Eigen::MatrixXf & filtered_matrix = objects_costmap[BLURRED_OBJECTS_COSTMAP_LAYER_];
-  // edge of the grid: naive filter
-  const auto kernel_size = static_cast<int>(static_cast<double>(size_of_expansion_kernel) / 2.0);
-  naive_mean_filter_on_grid_edges(original_matrix, kernel_size, filtered_matrix);
-  // inside the grid: optimized filter using Eigen block
-  for (auto i = 0; i < filtered_matrix.rows() - size_of_expansion_kernel; ++i) {
-    for (auto j = 0; j < filtered_matrix.cols() - size_of_expansion_kernel; ++j) {
-      const auto mean =
-        original_matrix.block(i, j, size_of_expansion_kernel, size_of_expansion_kernel).mean();
-      filtered_matrix(i + kernel_size, j + kernel_size) = mean;
-    }
+  // a lower cost around the objects; the objects' own cells keep theirs
+  if (size_of_expansion_kernel > 1) {
+    objects_costmap[OBJECTS_COSTMAP_LAYER_] = objects_costmap[OBJECTS_COSTMAP_LAYER_].cwiseMax(
+      mean_filter(
+        objects_costmap[OBJECTS_COSTMAP_LAYER_], static_cast<int>(size_of_expansion_kernel)));
   }
-
-  objects_costmap[OBJECTS_COSTMAP_LAYER_] =
-    objects_costmap[OBJECTS_COSTMAP_LAYER_].cwiseMax(filtered_matrix);
 
   return objects_costmap[OBJECTS_COSTMAP_LAYER_];
 }

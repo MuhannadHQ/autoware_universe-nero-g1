@@ -45,16 +45,18 @@ using autoware_utils::calc_distance2d;
 
 namespace
 {
-// NERO_FREESPACE_MIN_SEGMENT=<fwd>,<rev>[,<extra>,<penalty>] (nero, parkfix 2026-10-25; Apollo hybrid A*'s
-// traj_expected_shortest_length / traj_short_length_penalty): a segment the controller cannot start is not planned.
-// A standing vehicle starts a forward segment only with its stop point more than ~1 m ahead (mpc_lateral_controller's
-// stopped state, upstream #9690, holds the PID in STOPPED) and any segment only beyond 0.5 m (pid
-// drive_state_stop_dist, velocity smoother stop_dist_to_prohibit_engage). With this robot every A* step is 0.5 m
-// (wheelbase 0.85: max expansion < min expansion) and the direction change cost barely depends on the length, so a
-// 0.5 m first move was planned (car 2026-10-25 12:58:13: it stood 18 s with a plan that said move). The first segment
-// from the start: forward >= <fwd>, reverse >= <rev> (no direction change before; nor a goal reached by a shorter
-// one). A later segment (the vehicle stops 0.2-0.4 m before a reversing point) shorter than <fwd|rev> + <extra> costs
-// <penalty> more at its direction change. Unset = upstream.
+// NERO_FREESPACE_MIN_SEGMENT=<fwd>,<rev>[,<extra>,<penalty>] (nero, parkfix 2026-10-25; Apollo
+// hybrid A*'s traj_expected_shortest_length / traj_short_length_penalty): a segment the controller
+// cannot start is not planned. A standing vehicle starts a forward segment only with its stop point
+// more than ~1 m ahead (mpc_lateral_controller's stopped state, upstream #9690, holds the PID in
+// STOPPED) and any segment only beyond 0.5 m (pid drive_state_stop_dist, velocity smoother
+// stop_dist_to_prohibit_engage). With this robot every A* step is 0.5 m (wheelbase 0.85: max
+// expansion < min expansion) and the direction change cost barely depends on the length, so a 0.5 m
+// first move was planned (car 2026-10-25 12:58:13: it stood 18 s with a plan that said move). The
+// first segment from the start: forward >= <fwd>, reverse >= <rev> (no direction change before; nor
+// a goal reached by a shorter one). A later segment (the vehicle stops 0.2-0.4 m before a reversing
+// point) shorter than <fwd|rev> + <extra> costs <penalty> more at its direction change. Unset =
+// upstream.
 struct NeroMinSegment
 {
   bool on = false;
@@ -87,13 +89,15 @@ const NeroMinSegment & nero_min_segment()
 bool nero_on_first_segment(const AstarNode & node)
 {
   int depth = 0;
-  for (const AstarNode * n = &node; n->parent != nullptr && depth < 100000; n = n->parent, ++depth) {
+  for (const AstarNode * n = &node; n->parent != nullptr && depth < 100000;
+       n = n->parent, ++depth) {
     if (n->parent->parent != nullptr && n->is_back != n->parent->is_back) return false;
   }
   return true;
 }
 
-// NERO_FREESPACE_MIN_SEGMENT: the first segment ends here (direction change or goal) shorter than it may be
+// NERO_FREESPACE_MIN_SEGMENT: the first segment ends here (direction change or goal) shorter than
+// it may be
 bool nero_first_too_short(const AstarNode & node)
 {
   const auto & m = nero_min_segment();
@@ -185,8 +189,20 @@ void AstarSearch::setMap(const nav_msgs::msg::OccupancyGrid & costmap)
 {
   AbstractPlanningAlgorithm::setMap(costmap);
 
-  // ensure minimum expansion distance is larger then grid cell diagonal length
-  min_expansion_dist_ = std::max(astar_param_.expansion_distance, 1.5 * costmap_.info.resolution);
+  // The search keeps one node per search cell and heading. Its cells are as large as the expansion
+  // distance allows (one expansion has to leave the cell, over its diagonal), whatever the
+  // resolution of the costmap: collisions are checked on the costmap itself, so a finer costmap
+  // makes the check exact and leaves the number of nodes as it is.
+  search_cell_size_ = std::max(
+    1, static_cast<int>(astar_param_.expansion_distance / (1.5 * costmap_.info.resolution) + 1e-6));
+  search_width_ =
+    (static_cast<int>(costmap_.info.width) + search_cell_size_ - 1) / search_cell_size_;
+  search_height_ =
+    (static_cast<int>(costmap_.info.height) + search_cell_size_ - 1) / search_cell_size_;
+
+  // ensure minimum expansion distance is larger then search cell diagonal length
+  min_expansion_dist_ =
+    std::max(astar_param_.expansion_distance, 1.5 * search_cell_size_ * costmap_.info.resolution);
   max_expansion_dist_ = std::max(
     collision_vehicle_shape_.base_length * base_length_max_expansion_factor_, min_expansion_dist_);
 }
@@ -196,7 +212,7 @@ void AstarSearch::resetData()
   // clearing openlist is necessary because otherwise remaining elements of openlist
   // point to deleted node.
   openlist_ = std::priority_queue<AstarNode *, std::vector<AstarNode *>, NodeComparison>();
-  const int nb_of_grid_nodes = costmap_.info.width * costmap_.info.height;
+  const int nb_of_grid_nodes = search_width_ * search_height_;
   const int total_astar_node_count = nb_of_grid_nodes * planner_common_param_.theta_size;
   graph_.assign(total_astar_node_count, AstarNode{});
   col_free_distance_map_.assign(nb_of_grid_nodes, std::numeric_limits<double>::max());
@@ -288,16 +304,18 @@ void AstarSearch::setCollisionFreeDistanceMap()
   };
   std::priority_queue<Entry, std::vector<Entry>, CompareEntry> heap;
   std::vector<bool> closed(col_free_distance_map_.size(), false);
-  auto goal_index = pose2index(costmap_, goal_pose_, planner_common_param_.theta_size);
-  col_free_distance_map_[indexToId(goal_index)] = 0.0;
-  heap.push({IndexXY{goal_index.x, goal_index.y}, 0.0});
+  const auto goal_index = pose2index(costmap_, goal_pose_, planner_common_param_.theta_size);
+  const IndexXY goal_cell{goal_index.x / search_cell_size_, goal_index.y / search_cell_size_};
+  col_free_distance_map_[searchCellId(goal_index)] = 0.0;
+  heap.push({goal_cell, 0.0});
+  const double cell_length = search_cell_size_ * costmap_.info.resolution;
 
   Entry current;
   std::array<int, 3> offsets = {1, 0, -1};
   while (!heap.empty()) {
     current = heap.top();
     heap.pop();
-    const int id = indexToId(current.first);
+    const int id = current.first.y * search_width_ + current.first.x;
     if (closed[id]) continue;
     closed[id] = true;
 
@@ -306,12 +324,14 @@ void AstarSearch::setCollisionFreeDistanceMap()
       const int x = index.x + offset_x;
       for (const auto & offset_y : offsets) {
         const int y = index.y + offset_y;
-        const IndexXY n_index{x, y};
         const double offset = std::abs(offset_x) + std::abs(offset_y);
-        if (isOutOfRange(n_index) || isObs(n_index) || offset < 1) continue;
-        if (getObstacleEDT(n_index).distance < 0.5 * collision_vehicle_shape_.width) continue;
-        const int n_id = indexToId(n_index);
-        const double dist = current.second + (sqrt(offset) * costmap_.info.resolution);
+        if (x < 0 || y < 0 || x >= search_width_ || y >= search_height_ || offset < 1) continue;
+        const IndexXY n_index{x, y};
+        const auto n_center = searchCellCenter(n_index);
+        if (isObs(n_center)) continue;
+        if (getObstacleEDT(n_center).distance < 0.5 * collision_vehicle_shape_.width) continue;
+        const int n_id = y * search_width_ + x;
+        const double dist = current.second + (sqrt(offset) * cell_length);
         if (closed[n_id] || col_free_distance_map_[n_id] < dist) continue;
         col_free_distance_map_[n_id] = dist;
         heap.push({n_index, dist});
@@ -339,7 +359,7 @@ void AstarSearch::setStartNode(const double cost_offset)
 
 double AstarSearch::estimateCost(const Pose & pose, const IndexXYT & index) const
 {
-  double total_cost = col_free_distance_map_[indexToId(index)];
+  double total_cost = col_free_distance_map_[searchCellId(index)];
   // Temporarily, until reeds_shepp gets stable.
   if (use_reeds_shepp_) {
     total_cost =
@@ -367,7 +387,8 @@ bool AstarSearch::search()
     if (current_node->status == NodeStatus::Closed) continue;
     current_node->status = NodeStatus::Closed;
 
-    // NERO_FREESPACE_MIN_SEGMENT: a goal reached by a first move too short to start is no goal (search on)
+    // NERO_FREESPACE_MIN_SEGMENT: a goal reached by a first move too short to start is no goal
+    // (search on)
     if (isGoal(*current_node) && (is_backward_search_ || !nero_first_too_short(*current_node))) {
       goal_node_ = current_node;
       setPath(*current_node);
@@ -388,8 +409,8 @@ void AstarSearch::expandNodes(AstarNode & current_node, const bool is_back)
   const double direction = (is_back == is_backward_search_) ? 1.0 : -1.0;
   const double distance = getExpansionDistance(current_node) * direction;
 
-  // NERO_FREESPACE_MIN_SEGMENT: no direction change after a first segment too short to start; a later short one
-  // costs the penalty
+  // NERO_FREESPACE_MIN_SEGMENT: no direction change after a first segment too short to start; a
+  // later short one costs the penalty
   double nero_short_cost = 0.0;
   if (
     nero_min_segment().on && !is_backward_search_ && current_node.parent != nullptr &&

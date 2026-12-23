@@ -37,11 +37,43 @@
 
 #include <tf2/time.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 namespace autoware::costmap_generator::object_map
 {
+
+std::vector<BoundedArea> to_bounded_areas(const std::vector<geometry_msgs::msg::Polygon> & polygons)
+{
+  std::vector<BoundedArea> areas;
+  areas.reserve(polygons.size());
+  for (const auto & polygon : polygons) {
+    if (polygon.points.empty()) continue;
+    const auto [min_x, max_x] = std::minmax_element(
+      polygon.points.begin(), polygon.points.end(),
+      [](const auto & a, const auto & b) { return a.x < b.x; });
+    const auto [min_y, max_y] = std::minmax_element(
+      polygon.points.begin(), polygon.points.end(),
+      [](const auto & a, const auto & b) { return a.y < b.y; });
+    areas.push_back({polygon, min_x->x, min_y->y, max_x->x, max_y->y});
+  }
+  return areas;
+}
+
+std::vector<geometry_msgs::msg::Polygon> select_areas_near(
+  const std::vector<BoundedArea> & areas, const double x, const double y, const double radius)
+{
+  std::vector<geometry_msgs::msg::Polygon> near;
+  for (const auto & area : areas) {
+    if (
+      area.min_x <= x + radius && area.max_x >= x - radius && area.min_y <= y + radius &&
+      area.max_y >= y - radius) {
+      near.push_back(area.polygon);
+    }
+  }
+  return near;
+}
 
 void fill_polygon_areas(
   grid_map::GridMap & out_grid_map, const std::vector<geometry_msgs::msg::Polygon> & in_polygons,
