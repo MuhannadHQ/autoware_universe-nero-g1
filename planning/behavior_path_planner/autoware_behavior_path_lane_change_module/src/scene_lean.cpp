@@ -240,6 +240,29 @@ double NormalLaneChange::distance_to_waiting_place() const
          lane_change_parameters_->stop_before_last_place;
 }
 
+bool NormalLaneChange::comes_back_to_lean() const
+{
+  const auto & plan = memory_->side_plan;
+  return !isAbortState() && plan.way_back && is_beside(Beside::own_path) &&
+         plan.ramp.at(memory_->station).offset > plan.ramp.target();
+}
+
+double NormalLaneChange::distance_to_waiting_stop() const
+{
+  // A robot that stands cannot go sideways: what is left of its way back would stay as long as it
+  // stands. So the stop waits for it. Before the line it may use the road up to the last place, and
+  // not that place itself: on it the change would count as missed.
+  const double place = distance_to_waiting_place();
+  const auto & plan = memory_->side_plan;
+  constexpr double after_way_back = 0.5;     // [m]
+  constexpr double before_last_place = 0.5;  // [m]
+  const double back = plan.ramp.end_station() - memory_->station + after_way_back;
+  if (isAbortState()) return std::max(place, back);
+  if (!comes_back_to_lean()) return place;
+  const double last_place = place + lane_change_parameters_->stop_before_last_place;
+  return std::max(place, std::min(back, last_place - before_last_place));
+}
+
 bool NormalLaneChange::goes_on_waiting() const
 {
   constexpr double max_gap = 1.0;  // [s]
@@ -263,6 +286,12 @@ void NormalLaneChange::update_lean(const PathWithLaneId & path, const LeanReques
   const double speed = std::abs(common_data_ptr_->get_ego_speed());
   if (plan.way_back) {
     ramp.aim(at, request.target, speed, *plan.way_back);
+    if (comes_back_to_lean()) {
+      constexpr double steepest = 0.4;  // [m/m]
+      ramp.be_there_within(
+        at, distance_to_waiting_place(), steepest, speed,
+        lane_change_parameters_->cancel.firm_return);
+    }
     return;
   }
   const bool is_back = request.target < ramp.at(at).offset;

@@ -93,14 +93,9 @@ void NormalLaneChange::insert_stop_point_on_current_lanes(
   });
 
   const auto usual_stop = std::invoke([&]() -> double {
-    const auto dist_to_waiting_place = dist_from_path_front + distance_to_waiting_place();
+    const auto dist_to_waiting_place = dist_from_path_front + distance_to_waiting_stop();
     const auto & curr_lanes_poly = common_data_ptr_->lanes_polygon_ptr->current;
-    if (isAbortState()) {
-      // not before it is back: it would stand across the line
-      constexpr double after_way_back = 0.5;  // [m]
-      const double way_back = memory_->side_plan.ramp.end_station() - memory_->station;
-      return std::max(dist_to_waiting_place, dist_from_path_front + way_back + after_way_back);
-    }
+    if (isAbortState()) return dist_to_waiting_place;
     if (!utils::isEgoWithinOriginalLane(curr_lanes_poly, getEgoPose(), *bpp_param_ptr)) {
       return dist_to_waiting_place;
     }

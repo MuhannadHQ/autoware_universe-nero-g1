@@ -51,7 +51,7 @@ void NormalLaneChange::plan_waiting_speed(PathWithLaneId & path)
   const auto stop = getStopPose();
   situation.to_last_place = stop && !situation.goes_on
                               ? mu::calcSignedArcLength(path.points, position, stop->pose.position)
-                              : distance_to_waiting_place();
+                              : distance_to_waiting_stop();
   situation.reserve = lane_change_parameters_->stop_before_last_place;
 
   auto & planner = memory_->wait_planner;

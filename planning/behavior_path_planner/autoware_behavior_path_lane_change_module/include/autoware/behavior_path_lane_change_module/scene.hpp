@@ -389,6 +389,10 @@ protected:
   [[nodiscard]] std::vector<lane_change::decision::SideObject> objects_on_change_side() const;
   /// [m] to the place where the waiting robot stops at the latest
   [[nodiscard]] double distance_to_waiting_place() const;
+  /// A change was given up before the line, and the robot is still farther out than its lean.
+  [[nodiscard]] bool comes_back_to_lean() const;
+  /// [m] to the place where it stops: there it is back at its lean, when a change was given up
+  [[nodiscard]] double distance_to_waiting_stop() const;
   struct LeanRequest
   {
     double target{0.0};      // [m] from the path toward the target lane

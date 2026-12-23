@@ -81,6 +81,7 @@ public:
   using NormalLaneChange::is_body_in_target_lane;
   using NormalLaneChange::isLaneChangePathSafe;
   using NormalLaneChange::keeps_place;
+  using NormalLaneChange::lean_offset;
   using NormalLaneChange::lean_while_waiting;
   using NormalLaneChange::may_feel_out;
   using NormalLaneChange::memory_;
@@ -471,6 +472,86 @@ TEST_F(TestNormalLaneChange, theWayBackFromAcrossTheLanesNeverGoesOnTowardTheTar
   }
   EXPECT_NEAR(farthest, held, 0.05);
   EXPECT_LT(centre - way_back.points.back().point.pose.position.y, held);
+}
+
+TEST_F(TestNormalLaneChange, theWayBackEndsBeforeTheRobotStands)
+{
+  // 13:40 in the simulator, build k44: a go was taken back 5.3 m before the last place, 1.12 m out,
+  // at 1.7 m/s and turned outward. The way back needed 7 m, the robot stopped after 3 and stood
+  // 1.28 m out for 13 s.
+  using autoware::behavior_path_planner::lane_change::SidePlan;
+  constexpr double centre = 1.75;
+  constexpr double reserve = 2.5;  // [m] the waiting stop is so far before the last place
+  lc_param_ptr_->stop_before_last_place = reserve;
+  // the lean it had there, whatever the width of this vehicle and this lane
+  const auto lean_is = [&](const double lean) {
+    const double half_width = planner_data_->parameters.vehicle_info.vehicle_width_m / 2.0;
+    lc_param_ptr_->lean.inside_line = centre - half_width - lean;
+  };
+  lean_is(0.94);
+  ego_pose_ = autoware::test_utils::createPose(1.0, centre, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  init_module();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  const double to_last_place = get_common_data_ptr()->transient_data.dist_to_terminal_start;
+
+  struct Moment
+  {
+    double speed;  // [m/s]
+    double road;   // [m] to the last place
+    double out;    // [m] from the centre of its lane
+    double slope;  // [m/m] still going out
+  };
+  // where it stops, and how much farther out than its lean it is then
+  const auto stand_after = [&](const Moment & now) {
+    const double x = 1.0 + to_last_place - now.road;
+    ego_pose_ = autoware::test_utils::createPose(x, centre - now.out, 0.0, 0.0, 0.0, 0.0);
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = now.speed;
+    odometry->header.stamp = rclcpp::Time(100, 0);
+    planner_data_->self_odometry = odometry;
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    auto driven = create_previous_approved_path();
+    for (auto & point : driven.points) {
+      auto & position = point.point.pose.position;
+      position.y -= now.out + now.slope * (position.x - x);
+    }
+    normal_lane_change_->note_path(driven);
+    auto & plan = normal_lane_change_->memory_->side_plan;
+    plan.beside = SidePlan::Beside::change_path;
+    plan.last_time = rclcpp::Time(odometry->header.stamp);
+    plan.way_back = lc_param_ptr_->cancel.gentle_return;
+    normal_lane_change_->update_transient_data(false);  // it draws the lean
+
+    auto path = normal_lane_change_->prev_module_output_.path;
+    constexpr bool is_waiting = true;
+    normal_lane_change_->insert_stop_point(
+      normal_lane_change_->get_current_lanes(), path, is_waiting);
+    const auto stop = normal_lane_change_->getStopPose();
+    EXPECT_TRUE(stop);
+    const double ahead = stop ? stop->pose.position.x - x : 0.0;
+    return std::pair{ahead, normal_lane_change_->lean_offset(ahead) - plan.ramp.target()};
+  };
+  for (const auto & moment :
+       {Moment{1.7, 5.3, 1.12, 0.18}, Moment{1.2, 4.5, 1.1, 0.1}, Moment{1.5, 6.0, 1.2, 0.1}}) {
+    const auto [ahead, farther_out] = stand_after(moment);
+    EXPECT_LT(farther_out, 0.05) << moment.road << " m before the last place";
+    EXPECT_LT(ahead, moment.road - 0.4) << "it stands on its last place";
+  }
+  // three times as far to come back in the same moment: what is left is small
+  lean_is(0.55);
+  EXPECT_LT(stand_after({1.7, 5.3, 1.12, 0.18}).second, 0.1);
+  lean_is(0.94);
+  // it has not reached its lean yet: moving out is no way back, and the stop does not wait for it
+  EXPECT_NEAR(stand_after({1.7, 5.3, 0.3, 0.0}).first, 5.3 - reserve, 0.3);
+  // with road enough it stops where it always waits
+  const auto [ahead, farther_out] = stand_after({1.7, 25.0, 1.12, 0.18});
+  EXPECT_NEAR(ahead, 25.0 - reserve, 0.3);
+  EXPECT_LT(farther_out, 0.05);
 }
 
 TEST_F(TestNormalLaneChange, theNextInstanceGoesOnWithThePlanInTheCycleInWhichAChangeIsTakenBack)
