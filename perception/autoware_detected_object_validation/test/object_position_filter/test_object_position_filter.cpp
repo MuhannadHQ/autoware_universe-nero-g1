@@ -21,6 +21,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using autoware::detected_object_validation::position_filter::ObjectPositionFilterNode;
@@ -124,5 +125,44 @@ TEST(DetectedObjectValidationTest, testObjectPositionFilterSeveralObjects)
 
   test_manager->test_pub_msg<DetectedObjects>(test_target_node, input_topic, msg);
   EXPECT_EQ(latest_msg.objects.size(), 2);
+  rclcpp::shutdown();
+}
+
+TEST(DetectedObjectValidationTest, testObjectPositionFilterLongObject)
+{
+  rclcpp::init(0, nullptr);
+  auto test_manager = generateTestManager();
+  auto test_target_node = generateNode();
+
+  // a wall on the right of the vehicle, from x_rear to x_front, published at its center
+  const auto wall = [](const double x_rear, const double x_front) {
+    DetectedObject object;
+    const double half = 0.5 * (x_front - x_rear);
+    object.kinematics.pose_with_covariance.pose.position.x = x_rear + half;
+    object.kinematics.pose_with_covariance.pose.position.y = -1.5;
+    object.kinematics.pose_with_covariance.pose.orientation.w = 1.0;
+    object.classification.resize(1);
+    object.classification[0].label = ObjectClassification::UNKNOWN;
+    object.shape.type = autoware_perception_msgs::msg::Shape::POLYGON;
+    for (const auto & [x, y] : std::vector<std::pair<double, double>>{
+           {half, 0.2}, {-half, 0.2}, {-half, -0.2}, {half, -0.2}}) {
+      geometry_msgs::msg::Point32 point;
+      point.x = static_cast<float>(x);
+      point.y = static_cast<float>(y);
+      object.shape.footprint.points.push_back(point);
+    }
+    return object;
+  };
+  DetectedObjects msg;
+  msg.header.frame_id = "base_link";
+  msg.objects.push_back(wall(-12.0, 9.0));   // center behind the vehicle, half of it ahead: stays
+  msg.objects.push_back(wall(-22.0, -2.0));  // all of it behind the vehicle: goes
+
+  DetectedObjects latest_msg;
+  auto callback = [&latest_msg](const DetectedObjects::ConstSharedPtr msg) { latest_msg = *msg; };
+  test_manager->set_subscriber<DetectedObjects>("/output/object", callback);
+  test_manager->test_pub_msg<DetectedObjects>(test_target_node, "/input/object", msg);
+  ASSERT_EQ(latest_msg.objects.size(), 1U);
+  EXPECT_NEAR(latest_msg.objects.front().kinematics.pose_with_covariance.pose.position.x, -1.5, 1e-6);
   rclcpp::shutdown();
 }

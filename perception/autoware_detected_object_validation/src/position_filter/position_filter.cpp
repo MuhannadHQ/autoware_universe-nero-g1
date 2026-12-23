@@ -14,6 +14,11 @@
 
 #include "position_filter.hpp"
 
+#include "autoware_utils/geometry/boost_geometry.hpp"
+#include "autoware_utils/geometry/boost_polygon_utils.hpp"
+
+#include <boost/geometry.hpp>
+
 #include <memory>
 
 namespace autoware::detected_object_validation
@@ -77,8 +82,18 @@ bool ObjectPositionFilterNode::isObjectInBounds(
   const autoware_perception_msgs::msg::DetectedObject & object) const
 {
   const auto & position = object.kinematics.pose_with_covariance.pose.position;
-  return position.x > lower_bound_x_ && position.x < upper_bound_x_ &&
-         position.y > lower_bound_y_ && position.y < upper_bound_y_;
+  if (
+    position.x > lower_bound_x_ && position.x < upper_bound_x_ && position.y > lower_bound_y_ &&
+    position.y < upper_bound_y_) {
+    return true;
+  }
+  // The center of a long object says little about where the object is: a wall beside the vehicle has
+  // its center behind it while half of it is still ahead. It is out of bounds only when all of it is.
+  auto outline = autoware_utils::to_polygon2d(object);
+  boost::geometry::correct(outline);
+  const autoware_utils::Box2d bounds{
+    {lower_bound_x_, lower_bound_y_}, {upper_bound_x_, upper_bound_y_}};
+  return boost::geometry::area(outline) > 0.0 && boost::geometry::intersects(outline, bounds);
 }
 
 }  // namespace position_filter
