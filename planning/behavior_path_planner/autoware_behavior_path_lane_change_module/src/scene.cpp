@@ -421,9 +421,12 @@ lane_change::trace::Reason NormalLaneChange::what_check_found(
   if (check.unsafe_reason == "overlap_polygon") {
     return Reason{"the bodies would touch", "", std::max(0.0, gap)};
   }
+  // around somebody who stands the check puts half of the distance at each end
+  constexpr double standing = 0.3;  // [m/s]
+  const double share = check.current_twist.linear.x < standing ? 0.5 : 1.0;
   return Reason{
     check.is_front ? "too close behind it" : "too close in front of it", "", std::max(0.0, gap),
-    std::max(check.rss_longitudinal, check.inter_vehicle_distance)};
+    share * std::max(check.rss_longitudinal, check.inter_vehicle_distance)};
 }
 
 void NormalLaneChange::note_checked_objects(const CollisionCheckDebugMap & checked) const

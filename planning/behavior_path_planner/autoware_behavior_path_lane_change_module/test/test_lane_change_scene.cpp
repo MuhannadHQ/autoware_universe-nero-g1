@@ -92,6 +92,7 @@ public:
   using NormalLaneChange::stop_place_;
   using NormalLaneChange::update_phase;
   using NormalLaneChange::way_back_closed_by_;
+  using NormalLaneChange::what_check_found;
 };
 
 /// The module around it, as the planner manager asks it.
@@ -700,6 +701,17 @@ TEST_F(TestNormalLaneChange, whoeverStandsIsPassedWithRoomNotWithABox)
         ObjectClassification::MOTORCYCLE, ObjectClassification::UNKNOWN}) {
     EXPECT_FALSE(ask(label, 0.0, 4.0, 1.0, -2.0, 10.0)) << static_cast<int>(label);
   }
+}
+
+TEST_F(TestNormalLaneChange, theLogSaysTheDistanceThatTheCheckAsksFor)
+{
+  // 19:40 on 22 December: the log said 5.5 m in front of a truck that stood, the check asked for half
+  autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebug check;
+  check.unsafe_reason = "overlap_extended_polygon";
+  check.inter_vehicle_distance = 5.5;
+  EXPECT_DOUBLE_EQ(normal_lane_change_->what_check_found(check).limit, 2.75);
+  check.current_twist.linear.x = 3.0;
+  EXPECT_DOUBLE_EQ(normal_lane_change_->what_check_found(check).limit, 5.5);
 }
 
 TEST_F(TestNormalLaneChange, aRefusedPathNamesWhoIsInTheWay)
