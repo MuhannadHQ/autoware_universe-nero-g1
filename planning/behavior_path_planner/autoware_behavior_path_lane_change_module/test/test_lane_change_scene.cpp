@@ -90,6 +90,7 @@ public:
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
   using NormalLaneChange::rear_view_;
+  using NormalLaneChange::standing_vehicles_passed_with_room;
   using NormalLaneChange::status_;
   using NormalLaneChange::stop_place_;
   using NormalLaneChange::update_phase;
@@ -716,6 +717,26 @@ TEST_F(TestNormalLaneChange, whoeverStandsIsPassedWithRoomNotWithABox)
         ObjectClassification::MOTORCYCLE, ObjectClassification::UNKNOWN}) {
     EXPECT_FALSE(ask(label, 0.0, 4.0, 1.0, -2.0, 10.0)) << static_cast<int>(label);
   }
+}
+
+TEST_F(TestNormalLaneChange, withoutAPathNobodyIsPassed)
+{
+  using autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebugMap;
+  using autoware_perception_msgs::msg::ObjectClassification;
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  const auto truck = autoware::behavior_path_planner::utils::lane_change::transform(
+    object_at(ObjectClassification::TRUCK, ego_pose_.position.x + 10.0, -1.75, 0.0),
+    *lc_param_ptr_);
+  CollisionCheckDebugMap checked;
+  autoware::behavior_path_planner::LaneChangePath none;
+  EXPECT_TRUE(normal_lane_change_
+                ->isLaneChangePathSafe(
+                  none, {{{0.0, ego_pose_, 0.0}}}, {{truck}, {}},
+                  lc_param_ptr_->safety.rss_params_for_abort, 0.0, checked, true)
+                .is_safe);
+  EXPECT_TRUE(normal_lane_change_->standing_vehicles_passed_with_room().empty());
 }
 
 TEST_F(TestNormalLaneChange, whoeverStandsAndIsPassedWithRoomLetsNobodyIn)

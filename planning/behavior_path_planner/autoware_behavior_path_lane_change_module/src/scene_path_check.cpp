@@ -119,8 +119,9 @@ std::vector<lane_change::decision::Body> way_of_change(
       vehicle.vehicle_width_m / 2.0);
   };
   const auto & points = change.path.points;
-  const auto last = mu::findNearestIndex(points, change.info.lane_changing_end.position);
   std::vector<lane_change::decision::Body> way{body_at(ego)};
+  if (points.size() < 2) return way;
+  const auto last = mu::findNearestIndex(points, change.info.lane_changing_end.position);
   auto from = ego;
   for (auto i = mu::findNearestSegmentIndex(points, ego.position) + 1; i <= last; ++i) {
     const auto & to = points.at(i).point.pose;
@@ -520,7 +521,6 @@ std::vector<std::string> NormalLaneChange::standing_vehicles_passed_with_room() 
   constexpr bool is_running = true;
   const auto & change = status_.lane_change_path;
   std::vector<std::string> passed;
-  if (change.path.points.size() < 2) return passed;
   std::vector<lane_change::decision::Body> way;
   CollisionCheckDebugMap checked;
   const auto & ahead = filtered_objects_.target_lane_leading;
