@@ -247,7 +247,7 @@ struct Parameters
     0.3};  // [m] from the path of a change to a car standing in the own lane
   double parked_car_margin{0.15};  // [m] from the way back to a parked car
   double passed_object_margin{
-    0.8};  // [m] from the change to what stands in or beside the target lane
+    1.0};  // [m] from the change to what stands in or beside the target lane
   double slow_changing_velocity{1.4};  // [m/s] where two changes do not fit at the usual speed
 
   // the lean while a change waits: how the plan moves there, and back for a car alongside
