@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<launch>
+  <arg name="input/clusters"/>
+  <arg name="input/known_objects"/>
+  <arg name="output/objects"/>
+  <arg name="clustering_param_path" description="the parameter file of the clustering that made the input clusters"/>
+  <arg name="param_path" default="$(find-pkg-share autoware_known_object_point_remover)/config/known_object_point_remover.param.yaml"/>
+
+  <node pkg="autoware_known_object_point_remover" exec="known_object_point_remover_node" name="known_object_point_remover" output="screen">
+    <remap from="~/input/clusters" to="$(var input/clusters)"/>
+    <remap from="~/input/known_objects" to="$(var input/known_objects)"/>
+    <remap from="~/output/objects" to="$(var output/objects)"/>
+    <param from="$(var clustering_param_path)"/>
+    <param from="$(var param_path)"/>
+  </node>
+</launch>

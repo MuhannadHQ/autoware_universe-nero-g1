@@ -1,0 +1,4 @@
+/**:
+  ros__parameters:
+    known_object_margin: 0.2  # [m] a known object's own points may lie this far outside its shape
+    sync_queue_size: 20

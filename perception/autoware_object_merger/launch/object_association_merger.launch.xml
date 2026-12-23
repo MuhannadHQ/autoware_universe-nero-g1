@@ -5,6 +5,7 @@
   <arg name="input/object1" default="object1"/>
   <arg name="output/object" default="merged_object"/>
   <arg name="priority_mode" default="2" description="0: Object0, 1: Object1, 2: Confidence"/>
+  <arg name="remove_overlapped_unknown_objects" default="true" description="false when no unknown object holds points of a known one"/>
   <arg name="data_association_matrix_path" default="$(find-pkg-share autoware_object_merger)/config/data_association_matrix.param.yaml"/>
   <arg name="distance_threshold_list_path" default="$(find-pkg-share autoware_object_merger)/config/overlapped_judge.param.yaml"/>
   <arg name="object_association_merger_param_path" default="$(find-pkg-share autoware_object_merger)/config/object_association_merger.param.yaml"/>
@@ -17,7 +18,8 @@
     <param from="$(var distance_threshold_list_path)"/>
     <param from="$(var object_association_merger_param_path)"/>
 
-    <!-- Be careful when moving this parameter to param.yaml, since this value depends on which part this launcher is called -->
+    <!-- Be careful when moving these parameters to param.yaml, since their values depend on which part this launcher is called -->
     <param name="priority_mode" value="$(var priority_mode)"/>
+    <param name="remove_overlapped_unknown_objects" value="$(var remove_overlapped_unknown_objects)"/>
   </node>
 </launch>

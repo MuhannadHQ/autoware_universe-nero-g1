@@ -7,6 +7,7 @@
   <arg name="node/pointcloud_container"/>
   <arg name="input/pointcloud_map/pointcloud"/>
   <arg name="input/obstacle_segmentation/pointcloud"/>
+  <arg name="input/known_objects" description="the objects of the machine learning detector"/>
   <arg name="output/cluster_objects"/>
   <arg name="output/objects"/>
 
@@ -15,8 +16,6 @@
   <let name="euclidean_cluster/output/clusters" value="$(var ns)/clustering/clusters"/>
   <let name="shape_estimation/input/objects" value="$(var ns)/clustering/clusters"/>
   <let name="shape_estimation/output/objects" value="$(var output/cluster_objects)"/>
-  <let name="detected_object_feature_remover/input" value="$(var output/cluster_objects)"/>
-  <let name="detected_object_feature_remover/output" value="$(var output/objects)"/>
 
   <!-- [nero 2026-11-09 camfront] (QUEUE CAMFRONT) NERO_ROI_CLUSTER_FUSION=1 (with NERO_CAMERA0_INPUT): roi_cluster_fusion on camera0
        between the clusters and shape estimation: a cluster whose image box matches a camera box of a pedestrian
@@ -62,11 +61,13 @@
       </include>
     </group>
 
-    <!-- convert DynamicObjectsWithFeatureArray to DynamicObjects -->
+    <!-- the points of the known objects leave the clusters; the rest is clustered again -->
     <group>
-      <include file="$(find-pkg-share autoware_detected_object_feature_remover)/launch/detected_object_feature_remover.launch.xml">
-        <arg name="input" value="$(var detected_object_feature_remover/input)"/>
-        <arg name="output" value="$(var detected_object_feature_remover/output)"/>
+      <include file="$(find-pkg-share autoware_known_object_point_remover)/launch/known_object_point_remover.launch.xml">
+        <arg name="input/clusters" value="$(var output/cluster_objects)"/>
+        <arg name="input/known_objects" value="$(var input/known_objects)"/>
+        <arg name="output/objects" value="$(var output/objects)"/>
+        <arg name="clustering_param_path" value="$(var voxel_grid_based_euclidean_param_path)"/>
       </include>
     </group>
   </group>
