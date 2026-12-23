@@ -104,7 +104,8 @@ struct Path
   }
   bool ok() const { return x.size() >= 2; }
   // arc length of the projection and the signed offset (left +): the nearest segment, ties to the first (exactly the full
-  // scan's answer; blocks whose bounding circle is farther than the best so far are skipped)
+  // scan's answer; blocks whose bounding circle is farther than the best so far are skipped). The path goes on straight beyond
+  // both ends: the offset of a place behind its start is the one across it, not the distance to its first point
   std::pair<double, double> frenet(const double px, const double py) const
   {
     double best = std::numeric_limits<double>::max(), bs = 0.0, bd = 0.0;
@@ -138,6 +139,11 @@ struct Path
         scan(b);
       }
     }
+    const size_t last = x.size() - 2;
+    if ((bi == 0 && bs <= 0.0) || (bi == last && s.back() <= bs)) {
+      const double along = (px - x[bi]) * std::cos(yaw[bi]) + (py - y[bi]) * std::sin(yaw[bi]);
+      return {s[bi] + along, (py - y[bi]) * std::cos(yaw[bi]) - (px - x[bi]) * std::sin(yaw[bi])};
+    }
     return {bs, bd};
   }
   size_t seg(const double q) const
@@ -152,6 +158,15 @@ struct Path
     const size_t i = seg(q);
     const double u = (q - s[i]) / std::max(s[i + 1] - s[i], 1e-9);
     return {x[i] + u * (x[i + 1] - x[i]), y[i] + u * (y[i + 1] - y[i]), yaw[i]};
+  }
+  // the same for everybody but the robot, who ends where its plan ends: on the way as it goes on straight
+  std::array<double, 3> pose_beyond(const double q) const
+  {
+    auto p = pose(q);
+    const double beyond = q - std::clamp(q, 0.0, s.back());
+    p[0] += beyond * std::cos(p[2]);
+    p[1] += beyond * std::sin(p[2]);
+    return p;
   }
   double vat(double q) const
   {
@@ -866,7 +881,7 @@ void nero_kerb(
         const double vl = std::max(same_dir ? P.k_pull * v : 0.0, vlat_m);
         s_c += v * std::cos(yrel) * kDt;
         d_c = std::copysign(std::max(std::abs(d_c) - vl * kDt, 0.0), d_c);
-        const auto b = T.pose(s_c);
+        const auto b = T.pose_beyond(s_c);
         claim.push_back(make_box(
           b[0] - d_c * std::sin(b[2]), b[1] + d_c * std::cos(b[2]), b[2] + box_rel, l / 2, l / 2, w));
       }

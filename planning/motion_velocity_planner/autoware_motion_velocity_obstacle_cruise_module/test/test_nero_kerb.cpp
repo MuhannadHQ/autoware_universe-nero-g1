@@ -1,0 +1,387 @@
+// A vehicle that stood beside the robot's way and moves off (DESIGN-kerb.md): what the rule asks for on recorded tracks and on
+// made ones. The recordings are the car's own of 23 December: "O t x y yaw l w v" the vehicle, "E t x y yaw v" the robot,
+// "P t x y x y ..." its plan.
+
+#include "../src/nero_kerb.hpp"
+
+#include <autoware_utils/geometry/geometry.hpp>
+#include <rclcpp/rclcpp.hpp>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace autoware::motion_velocity_planner
+{
+namespace
+{
+using autoware_planning_msgs::msg::TrajectoryPoint;
+
+struct Place
+{
+  double x{0.0}, y{0.0}, yaw{0.0}, v{0.0};
+};
+struct Box
+{
+  double l{4.5}, w{1.9};
+};
+struct Asked
+{
+  double t, speed, deceleration;
+};
+
+constexpr double limit_min_jerk = -1.5;
+constexpr double max_jerk = 1.0;
+
+class NeroKerbTest : public ::testing::Test
+{
+protected:
+  static void SetUpTestSuite()
+  {
+    // what the car runs
+    setenv("NERO_CRUISE_KERB", "1.0,2.5,1.5,2.0,1.2,4.0,0.35", 1);
+    setenv("NERO_CRUISE_KERB_ONCOMING", "30,0.5", 1);
+    setenv("NERO_CRUISE_KERB_TOWARD", "1", 1);
+    rclcpp::init(0, nullptr);
+  }
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
+  void SetUp() override
+  {
+    rclcpp::NodeOptions options;
+    options.parameter_overrides(
+      {{"wheel_radius", 0.21},
+       {"wheel_width", 0.12},
+       {"wheel_base", 0.85},
+       {"wheel_tread", 0.645},
+       {"front_overhang", 0.4},
+       {"rear_overhang", 0.35},
+       {"left_overhang", 0.088},
+       {"right_overhang", 0.088},
+       {"vehicle_height", 0.52},
+       {"max_steer_angle", 0.35}});
+    node_ = std::make_shared<rclcpp::Node>("test_nero_kerb", options);
+    data_ = std::make_shared<PlannerData>(*node_);
+    data_->is_driving_forward = true;
+    // the rule keeps its tracks over the whole process: every test has its own vehicle and its own time
+    static uint8_t vehicle = 0;
+    id_ = ++vehicle;
+    start_ = 1000.0 * id_;
+  }
+
+  // One planning cycle: the robot at `robot`, the vehicle at `other`. The prediction gives him `way`; without one the road along x,
+  // from where he is: it knows the lanes, not what he is up to.
+  std::optional<Asked> cycle(
+    const double t, const Place & robot, const std::vector<Place> & plan, const Place & other, const Box & box,
+    std::vector<Place> way = {})
+  {
+    for (int i = 0; way.empty() || (i <= 50 && way.size() < 51); ++i) {
+      way.push_back({other.x + std::copysign(1.0 * i, std::cos(other.yaw)), other.y});
+    }
+    std::vector<TrajectoryPoint> points;
+    for (const auto & p : plan) {
+      TrajectoryPoint q;
+      q.pose.position.x = p.x;
+      q.pose.position.y = p.y;
+      q.pose.orientation = autoware_utils::create_quaternion_from_yaw(p.yaw);
+      q.longitudinal_velocity_mps = static_cast<float>(p.v);
+      points.push_back(q);
+    }
+    data_->current_odometry.pose.pose.position.x = robot.x;
+    data_->current_odometry.pose.pose.position.y = robot.y;
+    data_->current_odometry.pose.pose.orientation = autoware_utils::create_quaternion_from_yaw(robot.yaw);
+    data_->current_odometry.twist.twist.linear.x = robot.v;
+    data_->predicted_objects_header.stamp = rclcpp::Time(static_cast<int64_t>((start_ + t) * 1e9));
+    autoware_perception_msgs::msg::PredictedObject o;
+    o.object_id.uuid[0] = id_;
+    autoware_perception_msgs::msg::ObjectClassification c;
+    c.label = autoware_perception_msgs::msg::ObjectClassification::CAR;
+    c.probability = 1.0;
+    o.classification.push_back(c);
+    o.shape.dimensions.x = box.l;
+    o.shape.dimensions.y = box.w;
+    auto & k = o.kinematics;
+    k.initial_pose_with_covariance.pose.position.x = other.x;
+    k.initial_pose_with_covariance.pose.position.y = other.y;
+    k.initial_pose_with_covariance.pose.orientation = autoware_utils::create_quaternion_from_yaw(other.yaw);
+    k.initial_twist_with_covariance.twist.linear.x = other.v;
+    k.predicted_paths.resize(1);
+    k.predicted_paths.front().confidence = 1.0;
+    for (const auto & p : way) {
+      k.predicted_paths.front().path.emplace_back();
+      k.predicted_paths.front().path.back().position.x = p.x;
+      k.predicted_paths.front().path.back().position.y = p.y;
+    }
+    data_->objects = {std::make_shared<PlannerData::Object>(o)};
+    VelocityPlanningResult result;
+    nero_kerb(points, data_, limit_min_jerk, max_jerk, node_->get_logger(), result);
+    if (!result.velocity_limit) {
+      return std::nullopt;
+    }
+    return Asked{t, result.velocity_limit->max_velocity, -result.velocity_limit->constraints.min_acceleration};
+  }
+
+  std::vector<Asked> replay(const std::string & name)
+  {
+    // his way as the prediction would give it: the one he then drove
+    std::vector<Place> driven;
+    {
+      std::ifstream file(std::string(TEST_DATA_DIR) + "/" + name);
+      for (std::string line; std::getline(file, line);) {
+        std::istringstream s(line);
+        char kind = 0;
+        double t = 0.0;
+        Place p;
+        if (s >> kind >> t >> p.x >> p.y && kind == 'O') driven.push_back(p);
+      }
+    }
+    size_t seen = 0;
+    std::ifstream file(std::string(TEST_DATA_DIR) + "/" + name);
+    EXPECT_TRUE(file.good()) << name;
+    std::vector<Asked> asked;
+    std::vector<Place> plan;
+    Place robot;
+    std::string line;
+    while (std::getline(file, line)) {
+      std::istringstream s(line);
+      char kind = 0;
+      double t = 0.0;
+      s >> kind >> t;
+      if (kind == 'P') {
+        plan.clear();
+        for (Place p; s >> p.x >> p.y;) {
+          p.v = 5.56;
+          plan.push_back(p);
+        }
+      } else if (kind == 'E') {
+        s >> robot.x >> robot.y >> robot.yaw >> robot.v;
+      } else if (kind == 'O') {
+        Place other;
+        Box box;
+        s >> other.x >> other.y >> other.yaw >> box.l >> box.w >> other.v;
+        if (plan.empty()) {  // before the plans start the vehicle only has to be seen standing
+          plan = {{robot.x, robot.y}, {robot.x + 60.0 * std::cos(robot.yaw), robot.y + 60.0 * std::sin(robot.yaw)}};
+        }
+        std::vector<Place> way{driven.at(seen)};
+        for (size_t i = ++seen; i < driven.size() && way.size() < 50; ++i) {
+          if (1.0 < std::hypot(driven[i].x - way.back().x, driven[i].y - way.back().y)) way.push_back(driven[i]);
+        }
+        if (way.size() < 3) way.clear();
+        if (const auto a = cycle(t, robot, plan, other, box, way)) {
+          asked.push_back(*a);
+        }
+      }
+    }
+    return asked;
+  }
+
+  // A straight road along x, the robot in it at a constant speed. The vehicle stands at (0, side) for 6 s, then drives off at
+  // 1 m/s2; from `straight` metres on it comes over at the slope `slope`. The boxes breathe a little, as the tracker's do.
+  struct Drive
+  {
+    double side;         // [m] of its middle, to the left
+    double ahead;        // [m] its rear in front of the robot's nose when it moves off
+    double speed;        // [m/s] it drives off up to this
+    double straight;     // [m]
+    double slope;
+    double robot_speed;  // [m/s]
+    double slows_at{1000.0};  // [m] from here on ...
+    double then_speed{0.0};   // [m/s] ... it slows down to this at 1.5 m/s2
+    double jumps_at{1000.0};  // [m] here its box is 0.6 m too far ahead for one cycle
+  };
+  struct Course
+  {
+    std::vector<Asked> asked;
+    double comes_over{-1.0};  // [s] after it moved off
+  };
+  Course drive_off(const Drive & d)
+  {
+    Course course;
+    std::vector<Place> plan;
+    for (double x = -200.0; x <= 200.0; x += 1.0) plan.push_back({x, 0.0, 0.0, d.robot_speed});
+    Place other{0.0, d.side, 0.0, 0.0};
+    constexpr double dt = 0.1;
+    constexpr double stands = 6.0;
+    bool has_jumped = false;
+    for (int i = 0; i < 260; ++i) {
+      const double t = i * dt - stands;
+      if (0.0 < t) {
+        other.v = other.x < d.slows_at ? std::min(d.speed, other.v + 1.0 * dt)
+                                       : std::max(d.then_speed, other.v - 1.5 * dt);
+        const bool turns = d.straight <= other.x && 0.0 < std::abs(other.y);
+        if (turns && course.comes_over < 0.0) course.comes_over = t;
+        other.yaw = turns ? -std::copysign(std::atan(d.slope), d.side) : 0.0;
+        other.x += other.v * std::cos(other.yaw) * dt;
+        const double y = other.y + other.v * std::sin(other.yaw) * dt;
+        other.y = y * d.side < 0.0 ? 0.0 : y;
+      }
+      const Place robot{-d.ahead - 1.25 - 2.25 + d.robot_speed * t, 0.0, 0.0, d.robot_speed};
+      auto seen = other;
+      if (!has_jumped && d.jumps_at <= other.x) {
+        has_jumped = true;
+        seen.x += 0.6;
+      }
+      if (const auto a = cycle(t + stands, robot, plan, seen, {4.5 + 0.01 * (i % 3), 1.9})) {
+        course.asked.push_back({t, a->speed, a->deceleration});
+      }
+    }
+    return course;
+  }
+
+  rclcpp::Node::SharedPtr node_;
+  std::shared_ptr<PlannerData> data_;
+  uint8_t id_{0};
+  double start_{0.0};
+};
+
+std::string text(const std::vector<Asked> & asked)
+{
+  std::ostringstream s;
+  for (const auto & a : asked) {
+    s << a.t << " s: " << a.speed << " m/s with " << a.deceleration << "; ";
+  }
+  return s.str();
+}
+}  // namespace
+
+// 23 December, 19:39:32: a car at the edge of the lane the robot leaves moves off and turns 15 degrees toward the robot.
+TEST_F(NeroKerbTest, whoPullsOutFromTheEdgeIsBrakedFor)
+{
+  const auto asked = replay("pulls_out_from_the_edge.txt");
+  ASSERT_FALSE(asked.empty());
+  EXPECT_NEAR(asked.front().t, 22.1, 0.3) << text(asked);
+  EXPECT_NEAR(asked.front().deceleration, 1.25, 0.26) << text(asked);
+}
+
+// A car pulls out right ahead of the robot, at once and steeply: the case the rule was made for (3 November).
+TEST_F(NeroKerbTest, whoPullsOutAtOnceIsBrakedForEarly)
+{
+  const auto asked = drive_off({-2.6, 8.0, 3.0, 0.0, 0.35, 4.2}).asked;
+  ASSERT_FALSE(asked.empty());
+  EXPECT_LT(asked.front().t, 2.2) << text(asked);
+  EXPECT_GE(asked.front().deceleration, 1.0) << text(asked);
+}
+
+// He creeps along the kerb, farther than a pull-out takes, ahead of a faster robot: he may still come over.
+TEST_F(NeroKerbTest, whoCreepsAlongTheKerbMayStillComeOver)
+{
+  const auto asked = drive_off({-2.6, 55.0, 1.4, 1000.0, 0.35, 5.5}).asked;
+  ASSERT_FALSE(asked.empty());
+  EXPECT_LT(10.0, 1.4 * asked.front().t) << text(asked);  // [m] from his place
+}
+
+// He was in traffic, slows down again and creeps on ahead of the robot: he may come over like anybody at the kerb.
+TEST_F(NeroKerbTest, whoSlowsDownAgainMayComeOver)
+{
+  const auto asked = drive_off({-2.6, 62.0, 5.5, 1000.0, 0.35, 5.5, 24.0, 1.4}).asked;
+  ASSERT_FALSE(asked.empty());
+  EXPECT_LT(5.0, asked.front().t);  // he is slow again by then, and he has not come over
+}
+
+// One place that is wrong by 0.6 m reads as 9 m/s.
+TEST_F(NeroKerbTest, oneJumpOfTheBoxChangesNothing)
+{
+  Drive drive{-2.6, 30.0, 3.0, 25.0, 0.35, 5.5};
+  const auto without = drive_off(drive);
+  SetUp();
+  drive.jumps_at = 12.0;
+  const auto with = drive_off(drive);
+  ASSERT_FALSE(without.asked.empty());
+  ASSERT_FALSE(with.asked.empty());
+  EXPECT_NEAR(with.asked.front().t, without.asked.front().t, 0.4) << text(with.asked);
+}
+
+// A car in traffic, 40 m from where it stood, swings into the robot's way 0.75 m ahead of its nose: braked for from its measured motion, before it is
+// near (its box is 1 m from the robot's band 0.95 s after it began to come over).
+TEST_F(NeroKerbTest, whoSwingsOverInTrafficIsBrakedFor)
+{
+  const auto course = drive_off({-3.3, 18.5, 5.0, 40.0, 0.2, 5.5});
+  const auto & asked = course.asked;
+  const auto first = std::find_if(
+    asked.begin(), asked.end(), [&](const Asked & a) { return course.comes_over - 0.5 < a.t; });
+  ASSERT_NE(first, asked.end()) << text(asked);
+  EXPECT_LT(first->t, course.comes_over + 0.85) << "came over at " << course.comes_over;
+}
+
+// The robot stands, its way leads into the next lane, and a truck that stood comes along there: held until it is past.
+TEST_F(NeroKerbTest, aSlowRobotThatMovesOverIsHeld)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -40.0; x <= 60.0; x += 1.0) {
+    const double u = std::clamp((x - 2.0) / 10.0, 0.0, 1.0);
+    plan.push_back({x, -3.0 * u * u * (3.0 - 2.0 * u), std::atan(-3.0 * 6.0 * u * (1.0 - u) / 10.0), 2.0});
+  }
+  Place other{-45.0, -3.0, 0.0, 0.0};
+  Place robot{0.0, 0.0, 0.0, 0.0};
+  for (int i = 0; i < 260; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::min(4.3, other.v + 0.1);
+      other.x += 0.1 * other.v;
+    }
+    if (-11.35 < other.x) {  // the robot begins to move over when his nose is 5 m behind its rear
+      robot.v = std::min(2.0, robot.v + 0.05);
+      robot.x += 0.1 * robot.v;
+      const double u = std::clamp((robot.x - 2.0) / 10.0, 0.0, 1.0);
+      robot.y = -3.0 * u * u * (3.0 - 2.0 * u);
+    }
+    if (const auto a = cycle(t, robot, plan, other, {12.0 + 0.01 * (i % 3), 2.2})) asked.push_back(*a);
+  }
+  ASSERT_FALSE(asked.empty());
+  EXPECT_DOUBLE_EQ(asked.front().speed, 0.0) << text(asked);
+}
+
+// A car beyond the robot's goal pulls out there.
+TEST_F(NeroKerbTest, whoPullsOutBeyondTheGoalIsNoReasonToBrake)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -5.0; x <= 60.0; x += 1.0) plan.push_back({x, 0.0, 0.0, x < 55.0 ? 5.0 : 0.0});
+  Place other{75.0, -2.6, 0.0, 0.0};
+  for (int i = 0; i < 90; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::min(3.0, other.v + 0.1);
+      other.yaw = other.y < 0.0 ? std::atan(0.35) : 0.0;
+      other.x += 0.1 * other.v * std::cos(other.yaw);
+      other.y = std::min(0.0, other.y + 0.1 * other.v * std::sin(other.yaw));
+    }
+    const Place robot{std::min(40.0, 5.0 * t), 0.0, 0.0, 5.0};
+    if (const auto a = cycle(t, robot, plan, other, {4.5 + 0.01 * (i % 3), 1.9})) asked.push_back(*a);
+  }
+  EXPECT_TRUE(asked.empty()) << text(asked);
+}
+
+// A place behind the first point of the plan has its distance across the plan. A car that faces the other way backs up straight
+// beside the robot (only its measured motion counts); 1 s ago it was behind the plan's start: it does not move sideways.
+TEST_F(NeroKerbTest, whoComesFromBehindThePlanDoesNotMoveSideways)
+{
+  std::vector<Asked> asked;
+  Place other{0.0, -3.0, M_PI, 0.0};
+  for (int i = 0; i < 120; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::max(-2.5, other.v - 0.1);
+      other.x -= 0.1 * other.v;
+    }
+    const Place robot{-1.0 + 2.0 * (t - 6.0), 0.0, 0.0, 2.0};
+    std::vector<Place> plan;
+    for (double x = -1.0; x <= 60.0; x += 1.0) {
+      plan.push_back({robot.x + x, 0.0, 0.0, 2.0});
+    }
+    if (const auto a = cycle(t, robot, plan, other, {4.5 + 0.01 * (i % 3), 1.9})) {
+      asked.push_back(*a);
+    }
+  }
+  EXPECT_TRUE(asked.empty()) << text(asked);
+}
+}  // namespace autoware::motion_velocity_planner
