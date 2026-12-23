@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -360,15 +361,15 @@ bool LaneChangeInterface::is_change_finished()
     return true;
   }
 
-  // A change that waits near a junction has no path to be at the end of.
-  const bool is_held_by_junction =
-    isWaitingApproval() && module_type_->is_near_regulatory_element();
-
+  // One that waits has not begun. It ends by its phase (check_transit_failure), or when somebody
+  // else drives the robot into the lane it wants.
   const auto * lane_change = normal_lane_change();
-  const bool is_made = lane_change != nullptr && !isWaitingApproval()
-                         ? lane_change->phase().is_over() && !lane_change->phase().is_ending()
-                         : module_type_->hasFinishedLaneChange();
-  if (!is_held_by_junction && is_made) {
+  const bool is_made = std::invoke([&]() {
+    if (lane_change == nullptr) return module_type_->hasFinishedLaneChange();
+    if (isWaitingApproval()) return lane_change->was_driven_into_target_lane();
+    return lane_change->phase().is_over() && !lane_change->phase().is_ending();
+  });
+  if (is_made) {
     module_type_->resetParameters();
     log_debug_throttled("Lane change process has completed.");
     return true;

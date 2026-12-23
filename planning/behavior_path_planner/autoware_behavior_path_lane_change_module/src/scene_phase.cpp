@@ -19,9 +19,15 @@
 #include "autoware/behavior_path_lane_change_module/scene.hpp"
 
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
+#include <autoware_lanelet2_extension/utility/message_conversion.hpp>
+#include <autoware_utils/geometry/boost_polygon_utils.hpp>
 #include <autoware_utils/ros/uuid_helper.hpp>
 
 #include <autoware_adapi_v1_msgs/msg/operation_mode_state.hpp>
+
+#include <boost/geometry/algorithms/disjoint.hpp>
+
+#include <lanelet2_core/geometry/Polygon.h>
 
 #include <algorithm>
 #include <optional>
@@ -183,23 +189,34 @@ void NormalLaneChange::note_missed() const
   tell(Step::missed, lane_change::trace::Reason{approach.text()});
 }
 
+bool NormalLaneChange::drives_itself() const
+{
+  using autoware_adapi_v1_msgs::msg::OperationModeState;
+  const auto & mode = planner_data_->operation_mode;
+  return mode && mode->mode == OperationModeState::AUTONOMOUS && mode->is_autoware_control_enabled;
+}
+
+bool NormalLaneChange::was_driven_into_target_lane() const
+{
+  if (drives_itself() || !common_data_ptr_->is_lanes_available()) return false;
+  const auto position = lanelet::utils::conversion::toLaneletPoint(getEgoPosition());
+  return !boost::geometry::disjoint(
+    common_data_ptr_->lanes_polygon_ptr->target, lanelet::utils::to2D(position));
+}
+
 /// What holds the change in this cycle, and whether somebody takes over from it.
 void NormalLaneChange::note_approach(const bool waiting) const
 {
   const auto decides = what_decides(waiting);
   note_decision(decides);
   if (!common_data_ptr_->is_lanes_available()) return;
-  using autoware_adapi_v1_msgs::msg::OperationModeState;
-  const auto & mode = planner_data_->operation_mode;
-  const bool drives_itself = mode && mode->mode == OperationModeState::AUTONOMOUS &&
-                             mode->is_autoware_control_enabled;
   auto & memory = *memory_;
   const double now = data_time();
-  const std::string why = drives_itself ? decides.rule : "somebody else drives";
+  const std::string why = drives_itself() ? decides.rule : "somebody else drives";
   if (waiting) memory.approach.held(now, get_current_lanes().back().id(), why);
 
   constexpr double last_cycle = 0.5;  // [s]
-  if (drives_itself) {
+  if (drives_itself()) {
     memory.drove_itself = now;
   } else if (memory.drove_itself && now - *memory.drove_itself < last_cycle) {
     memory.drove_itself.reset();

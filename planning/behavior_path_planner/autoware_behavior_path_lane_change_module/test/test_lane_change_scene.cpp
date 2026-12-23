@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "autoware/behavior_path_lane_change_module/decision/stop_place.hpp"
+#include "autoware/behavior_path_lane_change_module/interface.hpp"
 #include "autoware/behavior_path_lane_change_module/manager.hpp"
 #include "autoware/behavior_path_lane_change_module/scene.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
@@ -23,6 +24,7 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 
+#include <autoware_adapi_v1_msgs/msg/operation_mode_state.hpp>
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 
 #include <gtest/gtest.h>
@@ -32,8 +34,11 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 
 using autoware::behavior_path_planner::FilteredLanesObjects;
+using autoware::behavior_path_planner::LaneChangeInterface;
 using autoware::behavior_path_planner::LaneChangeModuleManager;
 using autoware::behavior_path_planner::LaneChangeModuleType;
 using autoware::behavior_path_planner::NormalLaneChange;
@@ -67,6 +72,7 @@ public:
   using NormalLaneChange::end_reason_;
   using NormalLaneChange::evades_to;
   using NormalLaneChange::gap_lane_width_;
+  using NormalLaneChange::get_target_lanes;
   using NormalLaneChange::gentle_shapes;
   using NormalLaneChange::is_body_in_target_lane;
   using NormalLaneChange::keeps_place;
@@ -82,6 +88,16 @@ public:
   using NormalLaneChange::stop_place_;
   using NormalLaneChange::update_phase;
   using NormalLaneChange::way_back_closed_by_;
+};
+
+/// The module around it, as the planner manager asks it.
+class OpenInterface : public LaneChangeInterface
+{
+public:
+  using LaneChangeInterface::canTransitSuccessState;
+  using LaneChangeInterface::clearWaitingApproval;
+  using LaneChangeInterface::LaneChangeInterface;
+  using LaneChangeInterface::waitApproval;
 };
 }  // namespace
 
@@ -892,4 +908,50 @@ TEST_F(TestNormalLaneChange, theStoryOfAChangeGoesOnInTheNextInstance)
   EXPECT_EQ(health.counts.made, 1U);
   EXPECT_EQ(health.counts.without_reason, 0U);
   EXPECT_FALSE(health.is_wanted);
+}
+
+TEST_F(TestNormalLaneChange, aChangeThatWaitsIsNotFinishedWhenTheRobotSwingsOverTheLine)
+{
+  // The trip home in the simulator, build k42: a change was taken back while the robot still moved
+  // sideways, its middle came 3 cm over the line, and the change that waited there ended as if it
+  // were made. For one cycle nobody had the plan, it jumped by 1.6 m: an emergency stop.
+  // Driven into the target lane by hand or by remote, the robot needs that change no more.
+  using autoware_adapi_v1_msgs::msg::OperationModeState;
+  using RtcMap =
+    std::unordered_map<std::string, std::shared_ptr<autoware::rtc_interface::RTCInterface>>;
+  using MarkerMap = std::unordered_map<
+    std::string,
+    std::shared_ptr<
+      autoware::objects_of_interest_marker_interface::ObjectsOfInterestMarkerInterface>>;
+  // it has no path yet: the end of one is the origin of the map, behind the robot
+  ego_pose_.position.x = 20.0;
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  auto module = std::make_unique<OpenLaneChange>(lc_param_ptr_, lc_type_, lc_direction_);
+  auto & change = *module;
+  change.setData(planner_data_);
+  change.prev_module_output_.path = create_previous_approved_path();
+  change.update_lanes(false);
+  ASSERT_FALSE(change.get_target_lanes().empty());
+  rclcpp::Node node("test_waiting_change", get_node_options());
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  MarkerMap markers;
+  OpenInterface interface(
+    "lane_change_right", node, parameters, RtcMap{}, markers, nullptr, std::move(module));
+  interface.waitApproval();
+
+  const auto is_finished_at = [&](const double over_line, const std::uint8_t mode) {
+    auto pose = ego_pose_;
+    pose.position.y = -over_line;
+    planner_data_->self_odometry = set_odometry(pose);
+    OperationModeState state;
+    state.mode = mode;
+    state.is_autoware_control_enabled = true;
+    planner_data_->operation_mode = std::make_shared<OperationModeState>(state);
+    change.setData(planner_data_);
+    return interface.canTransitSuccessState();
+  };
+  EXPECT_FALSE(is_finished_at(0.03, OperationModeState::AUTONOMOUS));
+  EXPECT_FALSE(is_finished_at(-0.5, OperationModeState::REMOTE));  // still in its own lane
+  EXPECT_TRUE(is_finished_at(1.75, OperationModeState::REMOTE));
 }

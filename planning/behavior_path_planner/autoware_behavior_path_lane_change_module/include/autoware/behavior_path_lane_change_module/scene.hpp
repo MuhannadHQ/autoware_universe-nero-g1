@@ -79,6 +79,8 @@ public:
   void update_running_phase();
   /// Once per cycle while it waits. Says why it is not due any more; empty while it is.
   std::string_view update_waiting_phase();
+  /// Somebody else has driven the robot into the lane that a waiting change wants.
+  [[nodiscard]] bool was_driven_into_target_lane() const;
   [[nodiscard]] const lane_change::decision::ChangePhase & phase() const { return phase_; }
   [[nodiscard]] bool is_in_own_lane() const { return !is_body_over_line(); }
   /// It ends ("cancel") or goes back ("abort"), and `gate` says so.
@@ -313,6 +315,7 @@ protected:
   [[nodiscard]] std::optional<std::string> obstacle_on_way_back() const;
   void note_missed() const;                  ///< once per place, with what held it on the way there
   void note_approach(bool waiting) const;    ///< for the two above
+  [[nodiscard]] bool drives_itself() const;  ///< autonomous mode, and Autoware has the control
 
   // one line in the log for every step, and what decided in this cycle (scene_log.cpp)
   std::string attempt_;
