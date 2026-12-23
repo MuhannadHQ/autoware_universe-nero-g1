@@ -844,7 +844,13 @@ void nero_kerb(
     // a hold already asked stays a hold while the robot's speed rises past v_slow (it was still accelerating: latency)
     const bool slow = ev < P.v_slow || st.ask == 0.0;
     const double driven = std::hypot(x - A.x, y - A.y);
-    const bool in_traffic = drives_in_traffic(P, driven, vpos, ew, w);
+    // his speed when a brake of the robot has built up: who brakes hard beside the robot does not just drive along. By the
+    // tracker's speed; over places half a second apart it is lost in their noise
+    double v_soon = vpos;
+    if (const Sample * before = sample_ago(H, t, 1.0, 0.15)) {
+      v_soon += std::min(0.0, (std::abs(vx) - std::abs(before->v)) / (t - before->t)) * P.a_max / jerk;
+    }
+    const bool in_traffic = drives_in_traffic(P, driven, v_soon, ew, w);
     if (!active) {
       st.ask = -1.0;
       continue;

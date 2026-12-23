@@ -452,6 +452,34 @@ TEST_F(NeroKerbTest, whoComesFromBehindIsJudgedAtOnce)
   EXPECT_DOUBLE_EQ(asked.front().speed, 0.0) << text(asked);
 }
 
+// He has passed the robot, brakes hard 5 m ahead of it in the next lane and turns in right before its nose (made for the simulator
+// after 18:01:42, 24 December: two contacts in four drives while the rule waited until he was slower than 4 m/s).
+TEST_F(NeroKerbTest, whoBrakesHardBesideTheRobotDoesNotJustDriveOn)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -200.0; x <= 300.0; x += 1.0) plan.push_back({x, 0.0, 0.0, 5.5});
+  Place other{0.0, -3.2, 0.0, 0.0};
+  constexpr double robot_speed = 5.5;
+  // his rear is 5 m ahead of the robot's nose 60 m from his place, after 6 s of standing and 11.4 s of driving
+  const double meets = 17.4;
+  double brakes = 0.0;
+  for (int i = 0; i < 195; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      if (60.0 <= other.x && brakes == 0.0) brakes = t;
+      other.v = brakes == 0.0 ? std::min(6.5, other.v + 0.15) : std::max(2.0, other.v - 0.2);
+      other.x += 0.1 * other.v;
+    }
+    const Place robot{60.0 - 2.25 - 5.0 - 1.25 + robot_speed * (t - meets), 0.0, 0.0, robot_speed};
+    if (const auto a = cycle(t, robot, plan, other, {4.5 + 0.01 * (i % 3), 1.9})) asked.push_back(*a);
+  }
+  ASSERT_NEAR(brakes, meets, 0.2);
+  const auto first = std::find_if(asked.begin(), asked.end(), [&](const Asked & a) { return brakes < a.t; });
+  ASSERT_NE(first, asked.end()) << text(asked);
+  EXPECT_LT(first->t, brakes + 0.9) << text(asked);
+}
+
 // He stood 17 m to the side, crosses the robot's way at 6 m/s and is across long before the robot is there.
 TEST_F(NeroKerbTest, whoCrossesIsNotHeldOnTheRobotsWay)
 {
