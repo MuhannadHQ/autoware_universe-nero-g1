@@ -430,7 +430,7 @@ using behavior_path_planner::lane_change::PathType;
 
 void move_sideways(
   PathWithLaneId & path, const geometry_msgs::msg::Point & ego,
-  const std::function<double(double, const geometry_msgs::msg::Point &)> & offset)
+  const std::function<SidewaysMove(double, const geometry_msgs::msg::Pose &)> & move)
 {
   double ahead = autoware::motion_utils::calcSignedArcLength(path.points, ego, size_t{0});
   auto last = path.points.front().point.pose.position;
@@ -438,10 +438,9 @@ void move_sideways(
     auto & pose = point.point.pose;
     ahead += autoware_utils::calc_distance2d(last, pose.position);
     last = pose.position;
-    const double to_left = offset(ahead, pose.position);
-    const double yaw = tf2::getYaw(pose.orientation);
-    pose.position.x -= std::sin(yaw) * to_left;
-    pose.position.y += std::cos(yaw) * to_left;
+    const auto [to_left, direction] = move(ahead, pose);
+    pose.position.x -= std::sin(direction) * to_left;
+    pose.position.y += std::cos(direction) * to_left;
   }
   autoware::motion_utils::insertOrientation(path.points, true);
 }

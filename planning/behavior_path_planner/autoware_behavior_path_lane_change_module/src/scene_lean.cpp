@@ -226,9 +226,11 @@ void NormalLaneChange::lean_while_waiting()
     const double room = distance_to_own_line(at) - half_width - p.inside_line;
     return std::min(offset, std::max({0.0, room, here}));
   };
-  utils::lane_change::move_sideways(path, getEgoPosition(), [&](const double ahead, const auto & at) {
-    return side * limit(lean_offset(ahead), at);
-  });
+  utils::lane_change::move_sideways(
+    path, getEgoPosition(), [&](const double ahead, const auto & pose) {
+      return utils::lane_change::SidewaysMove{
+        side * limit(lean_offset(ahead), pose.position), tf2::getYaw(pose.orientation)};
+    });
 }
 
 double NormalLaneChange::distance_to_waiting_place() const

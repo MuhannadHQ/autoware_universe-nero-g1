@@ -11,17 +11,26 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include "autoware/behavior_path_lane_change_module/decision/lane_frame.hpp"
 #include "autoware/behavior_path_lane_change_module/decision/rear_view.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/calculation.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/path.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/utils.hpp"
 
+#include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 #include <autoware_utils/math/unit_conversion.hpp>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <tf2/utils.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+#include <vector>
 
 constexpr double epsilon = 1e-6;
 
@@ -248,4 +257,68 @@ TEST(BehaviorPathPlanningLaneChangeUtilsTest, aFollowerDoesNotHideTheLaneBesideT
     left_lane, 99.65, -1.0, {decision::Eye{on_map(0.43, 0.3), 60.0}}, {follower}, {});
   EXPECT_EQ(view.hidden_by, "follower");
   EXPECT_GT(view.length, 10.0);
+}
+
+TEST(BehaviorPathPlanningLaneChangeUtilsTest, whatIsMovedAcrossTheLaneNeverStepsBack)
+{
+  // 22 December, 19:40, run 1223-221926, 43.87 s: the approved path has a step of 9 cm where the
+  // change ends and the lane goes on (the 5th to the 7th point), and the robot stays 1.64 m to the
+  // left of it. The points' own directions are 1.44, 1.17 and 1.55 rad there.
+  using autoware::behavior_path_planner::lane_change::decision::LaneFrame;
+  using autoware::behavior_path_planner::lane_change::decision::locate_steadily;
+  using autoware::behavior_path_planner::utils::lane_change::move_sideways;
+  using autoware::behavior_path_planner::utils::lane_change::SidewaysMove;
+  using autoware_internal_planning_msgs::msg::PathWithLaneId;
+  const std::vector<std::pair<double, double>> recorded{
+    {17.041, 28.254}, {17.039, 28.843}, {17.068, 29.520}, {17.091, 29.752}, {17.165, 30.286},
+    {17.251, 30.488}, {17.257, 30.732}, {17.260, 31.072}, {17.291, 31.487}, {17.346, 31.928},
+    {17.396, 32.223}, {17.515, 32.771}, {17.767, 33.593}, {18.099, 34.386}, {18.507, 35.143}};
+  const std::vector<LaneFrame> lane{LaneFrame(
+    {{18.198, 26.688},
+     {17.503, 28.560},
+     {17.250, 30.540},
+     {17.456, 32.526},
+     {18.111, 34.412},
+     {19.180, 36.099}})};
+  PathWithLaneId path;
+  for (const auto & [x, y] : recorded) {
+    autoware_internal_planning_msgs::msg::PathPointWithLaneId point;
+    point.point.pose.position.x = x;
+    point.point.pose.position.y = y;
+    path.points.push_back(point);
+  }
+  autoware::motion_utils::insertOrientation(path.points, true);
+
+  const auto shortest_step = [&](const PathWithLaneId & moved) {
+    double shortest = std::numeric_limits<double>::max();
+    for (std::size_t i = 1; i < moved.points.size(); ++i) {
+      const auto & a = moved.points.at(i - 1).point.pose.position;
+      const auto & b = moved.points.at(i).point.pose.position;
+      const double heading = locate_steadily(lane, {a.x, a.y})->heading;
+      shortest =
+        std::min(shortest, (b.x - a.x) * std::cos(heading) + (b.y - a.y) * std::sin(heading));
+    }
+    return shortest;
+  };
+  constexpr double to_left = 1.64;
+  auto across_itself = path;
+  move_sideways(
+    across_itself, path.points.front().point.pose.position, [&](double, const auto & p) {
+      return SidewaysMove{to_left, tf2::getYaw(p.orientation)};
+    });
+  EXPECT_NEAR(shortest_step(across_itself), -0.40, 0.02) << "the fault, as it was driven";
+
+  for (const double distance : {1.64, 3.0, -1.64, -3.0}) {
+    auto across_the_lane = path;
+    move_sideways(
+      across_the_lane, path.points.front().point.pose.position, [&](double, const auto & p) {
+        const auto place = locate_steadily(lane, {p.position.x, p.position.y});
+        return SidewaysMove{distance - place->lateral, place->heading};
+      });
+    EXPECT_GT(shortest_step(across_the_lane), 0.0) << distance;
+    for (const auto & point : across_the_lane.points) {
+      const auto & at = point.point.pose.position;
+      EXPECT_NEAR(locate_steadily(lane, {at.x, at.y})->lateral, distance, 0.05) << at.y;
+    }
+  }
 }

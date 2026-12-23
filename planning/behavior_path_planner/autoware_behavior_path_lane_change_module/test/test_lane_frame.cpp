@@ -15,11 +15,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <vector>
 
 using autoware::behavior_path_planner::lane_change::decision::LaneFrame;
 using autoware::behavior_path_planner::lane_change::decision::locate_in_nearest;
+using autoware::behavior_path_planner::lane_change::decision::locate_steadily;
 using autoware::behavior_path_planner::lane_change::decision::ways_past;
 using autoware::behavior_path_planner::lane_change::decision::Point;
 
@@ -96,4 +99,84 @@ TEST(LaneFrame, aWayThatCrossesIsNotTheRobotsWay)
   const auto here = ways_past({crossing, straight}, {-10.0, 3.2}, 0.0);
   ASSERT_EQ(here.size(), 1U);
   EXPECT_NEAR(here.front().locate({-10.0, 3.2}).lateral, 3.2, 1e-9);
+}
+
+// The stay across the lanes on 22 December, 19:40 (run 1223-221926): a path moved sideways stepped
+// back by 0.44 m where the change meets the lane at an angle.
+
+namespace
+{
+/// a lane that bends by `kink` at 10 m, in one point
+std::vector<LaneFrame> lane_with_kink(const double kink)
+{
+  return {LaneFrame({{0.0, 0.0}, {10.0, 0.0}, {10.0 + 20.0 * std::cos(kink), 20.0 * std::sin(kink)}})};
+}
+
+/// every point across the lane to `lateral`, as a stay across the lanes does it
+std::vector<Point> moved_to(
+  const double lateral, const std::vector<LaneFrame> & lane, std::vector<Point> points)
+{
+  for (auto & point : points) {
+    const auto place = locate_steadily(lane, point);
+    const double to_left = lateral - place->lateral;
+    point.x -= std::sin(place->heading) * to_left;
+    point.y += std::cos(place->heading) * to_left;
+  }
+  return points;
+}
+
+/// [m] the shortest step along the lane from one point to the next; negative: the path runs back
+double shortest_step(const std::vector<Point> & points, const std::vector<LaneFrame> & lane)
+{
+  double shortest = 1e9;
+  for (std::size_t i = 1; i < points.size(); ++i) {
+    const auto heading = locate_steadily(lane, points.at(i - 1))->heading;
+    const double dx = points.at(i).x - points.at(i - 1).x;
+    const double dy = points.at(i).y - points.at(i - 1).y;
+    shortest = std::min(shortest, dx * std::cos(heading) + dy * std::sin(heading));
+  }
+  return shortest;
+}
+}  // namespace
+
+TEST(LaneFrame, itsDirectionTurnsSteadilyWhereTheLineHasAKink)
+{
+  const auto lane = lane_with_kink(0.25);
+  double last = lane.front().heading_around(5.0);
+  EXPECT_NEAR(last, 0.0, 1e-9);
+  for (double station = 5.0; station < 15.0; station += 0.1) {
+    const double heading = lane.front().heading_around(station);
+    EXPECT_LT(std::abs(heading - last), 0.02) << station;
+    last = heading;
+  }
+  EXPECT_NEAR(last, 0.25, 1e-9);
+  // beyond its ends it goes on straight
+  EXPECT_NEAR(lane.front().heading_around(-7.0), 0.0, 1e-9);
+  EXPECT_NEAR(lane.front().heading_around(90.0), 0.25, 1e-9);
+}
+
+TEST(LaneFrame, whatIsMovedAcrossTheLaneKeepsItsOrder)
+{
+  // The change comes in at 0.25 rad and ends on the lane's centre at 8 m; from there it follows the
+  // lane. Its points are 0.3 m apart.
+  const auto straight = lane_with_kink(0.0);
+  std::vector<Point> change;
+  for (double x = 0.0; x < 8.0; x += 0.3) change.push_back({x, 0.25 * (8.0 - x)});
+  for (double x = 8.1; x < 20.0; x += 0.3) change.push_back({x, 0.0});
+  const auto moved = moved_to(1.7, straight, change);
+  EXPECT_GT(shortest_step(moved, straight), 0.09);
+  for (const auto & point : moved) {
+    EXPECT_NEAR(locate_in_nearest(straight, point)->lateral, 1.7, 1e-9);
+  }
+
+  // on the inner side of a bend of the lane itself, as far out as a lane is wide
+  for (const double kink : {0.25, 0.4}) {
+    const auto lane = lane_with_kink(kink);
+    std::vector<Point> centre;
+    for (double x = 5.0; x < 10.0; x += 0.3) centre.push_back({x, 0.0});
+    for (double s = 0.1; s < 5.0; s += 0.3) {
+      centre.push_back({10.0 + s * std::cos(kink), s * std::sin(kink)});
+    }
+    EXPECT_GT(shortest_step(moved_to(3.5, lane, centre), lane), 0.0) << kink;
+  }
 }

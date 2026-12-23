@@ -32,11 +32,19 @@ using behavior_path_planner::LaneChangePath;
 using behavior_path_planner::lane_change::CommonDataPtr;
 using behavior_path_planner::lane_change::TrajectoryGroup;
 
-/// Moves every point sideways by `offset(ahead, position)`, to the left when positive. `ahead` =
-/// [m] along the path from the ego.
+/// How far a point goes to the left of a direction [rad], negative to the right. The direction is
+/// the one the distance was measured across, the path's own or the lane's: across another one the
+/// point also moves along, past its neighbour where the direction jumps, and the path steps back.
+struct SidewaysMove
+{
+  double to_left{0.0};    // [m]
+  double direction{0.0};  // [rad]
+};
+
+/// Moves every point sideways by `move(ahead, pose)`. `ahead` = [m] along the path from the ego.
 void move_sideways(
   PathWithLaneId & path, const geometry_msgs::msg::Point & ego,
-  const std::function<double(double, const geometry_msgs::msg::Point &)> & offset);
+  const std::function<SidewaysMove(double, const geometry_msgs::msg::Pose &)> & move);
 
 /// More points where the robot is: between points 2 m apart a short ramp is a straight line, and
 /// the next cycle would take that line for the last plan.

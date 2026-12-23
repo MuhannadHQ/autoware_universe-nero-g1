@@ -363,6 +363,7 @@ protected:
   [[nodiscard]] bool is_beside(lane_change::SidePlan::Beside beside) const;
   /// [m] from the centre of the ego lane toward the target lane, whose centre is gap_lane_width_
   [[nodiscard]] double across(const geometry_msgs::msg::Point & point) const;
+  [[nodiscard]] double across(const std::optional<lane_change::decision::LanePlace> & place) const;
   /// The plan of the last cycle at the ego, beside `path` or counted across the lanes.
   [[nodiscard]] lane_change::decision::SideState last_plan_beside(
     lane_change::SidePlan::Beside beside, const PathWithLaneId & path) const;

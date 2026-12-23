@@ -22,6 +22,8 @@
 
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 
+#include <tf2/utils.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -90,7 +92,11 @@ bool NormalLaneChange::is_beside(const Beside beside) const
 
 double NormalLaneChange::across(const geometry_msgs::msg::Point & point) const
 {
-  const auto place = decision::locate_in_nearest(target_ways_, {point.x, point.y});
+  return across(decision::locate_in_nearest(target_ways_, {point.x, point.y}));
+}
+
+double NormalLaneChange::across(const std::optional<decision::LanePlace> & place) const
+{
   if (!place) return gap_lane_width_;
   return gap_lane_width_ + (direction_ == Direction::RIGHT ? -1.0 : 1.0) * place->lateral;
 }
@@ -167,9 +173,11 @@ void NormalLaneChange::draw_change(PathWithLaneId & path)
   ramp.aim(memory_->station, 0.0, speed, p.lean_out);
   const double side = direction_ == Direction::RIGHT ? -1.0 : 1.0;
   utils::lane_change::refine_near(path, getEgoPosition());
-  utils::lane_change::move_sideways(path, getEgoPosition(), [&](const double ahead, const auto &) {
-    return side * ramp.at(memory_->station + ahead).offset;
-  });
+  utils::lane_change::move_sideways(
+    path, getEgoPosition(), [&](const double ahead, const auto & pose) {
+      return utils::lane_change::SidewaysMove{
+        side * ramp.at(memory_->station + ahead).offset, tf2::getYaw(pose.orientation)};
+    });
 }
 
 double NormalLaneChange::side_move_end(const PathWithLaneId & path) const
@@ -257,12 +265,14 @@ void NormalLaneChange::draw_across(PathWithLaneId & path, const bool stays)
   const double side = direction_ == Direction::RIGHT ? -1.0 : 1.0;
   const auto now = ramp.at(at);
   utils::lane_change::refine_near(path, position);
-  utils::lane_change::move_sideways(path, position, [&](const double ahead, const auto & point) {
+  utils::lane_change::move_sideways(path, position, [&](const double ahead, const auto & pose) {
     constexpr double farthest_behind = 3.0;  // [m] a straight line behind the ego
     const double lateral = ahead >= 0.0
                              ? ramp.at(at + ahead).offset
                              : now.offset + now.slope * std::max(ahead, -farthest_behind);
-    return side * (lateral - across(point));
+    const auto place = decision::locate_steadily(target_ways_, {pose.position.x, pose.position.y});
+    return utils::lane_change::SidewaysMove{
+      side * (lateral - across(place)), place ? place->heading : tf2::getYaw(pose.orientation)};
   });
   if (stays) {
     stop_while_staying(path);

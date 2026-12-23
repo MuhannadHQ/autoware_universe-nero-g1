@@ -83,16 +83,55 @@ std::optional<std::pair<Point, double>> LaneFrame::at(const double station) cons
     Point{a.x + share * (b.x - a.x), a.y + share * (b.y - a.y)}, std::atan2(b.y - a.y, b.x - a.x));
 }
 
-std::optional<LanePlace> locate_in_nearest(
+Point LaneFrame::on_line(const double station) const
+{
+  const auto next = std::lower_bound(stations_.begin() + 1, stations_.end() - 1, station);
+  const auto i = static_cast<std::size_t>(std::distance(stations_.begin(), next));
+  const auto & a = points_.at(i - 1);
+  const auto & b = points_.at(i);
+  const double share = (station - stations_.at(i - 1)) / (stations_.at(i) - stations_.at(i - 1));
+  return {a.x + share * (b.x - a.x), a.y + share * (b.y - a.y)};
+}
+
+double LaneFrame::heading_around(const double station) const
+{
+  // about the wheelbase to both sides: what the robot can follow
+  constexpr double reach = 1.0;  // [m]
+  const auto from = on_line(station - reach);
+  const auto to = on_line(station + reach);
+  return std::atan2(to.y - from.y, to.x - from.x);
+}
+
+namespace
+{
+std::pair<const LaneFrame *, LanePlace> nearest_frame(
   const std::vector<LaneFrame> & frames, const Point & point)
 {
-  std::optional<LanePlace> best;
+  std::pair<const LaneFrame *, LanePlace> best{nullptr, {}};
   for (const auto & frame : frames) {
     if (frame.empty()) continue;
     const auto place = frame.locate(point);
-    if (!best || std::abs(place.lateral) < std::abs(best->lateral)) best = place;
+    if (!best.first || std::abs(place.lateral) < std::abs(best.second.lateral)) {
+      best = {&frame, place};
+    }
   }
   return best;
+}
+}  // namespace
+
+std::optional<LanePlace> locate_in_nearest(
+  const std::vector<LaneFrame> & frames, const Point & point)
+{
+  const auto [frame, place] = nearest_frame(frames, point);
+  return frame ? std::optional{place} : std::nullopt;
+}
+
+std::optional<LanePlace> locate_steadily(const std::vector<LaneFrame> & frames, const Point & point)
+{
+  auto [frame, place] = nearest_frame(frames, point);
+  if (!frame) return {};
+  place.heading = frame->heading_around(place.station);
+  return place;
 }
 
 std::vector<LaneFrame> ways_past(

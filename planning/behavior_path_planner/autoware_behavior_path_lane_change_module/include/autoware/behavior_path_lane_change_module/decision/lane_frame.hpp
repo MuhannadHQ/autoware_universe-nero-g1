@@ -48,14 +48,24 @@ public:
   [[nodiscard]] LanePlace locate(const Point & point) const;
   /// The point of the centre line at a station, with the heading there. Nothing beyond its ends.
   [[nodiscard]] std::optional<std::pair<Point, double>> at(double station) const;
+  /// [rad] The lane's direction around a station. The one of `locate` jumps from one piece of the
+  /// centre line to the next; this one turns steadily, so what is moved across it keeps its order.
+  [[nodiscard]] double heading_around(double station) const;
 
 private:
+  /// Before the first and after the last point the line goes on straight.
+  [[nodiscard]] Point on_line(double station) const;
+
   std::vector<Point> points_;
   std::vector<double> stations_;
 };
 
 /// The place in the frame whose centre line is nearest: a car behind belongs to the way it is on.
 [[nodiscard]] std::optional<LanePlace> locate_in_nearest(
+  const std::vector<LaneFrame> & frames, const Point & point);
+
+/// The same place with the lane's direction around it instead of the one of its piece.
+[[nodiscard]] std::optional<LanePlace> locate_steadily(
   const std::vector<LaneFrame> & frames, const Point & point);
 
 /// The ways that lead past the place where the robot is, in its direction. A way that joins the
