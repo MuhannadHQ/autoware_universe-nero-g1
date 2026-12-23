@@ -252,6 +252,14 @@ std::string text(const std::vector<Asked> & asked)
 }
 }  // namespace
 
+// 23 December, 18:01:42: a car in the lane to the right, 93 m from where it had stood in the queue, straight on at 22 km/h.
+// The robot braked from 20 to 2 km/h for it.
+TEST_F(NeroKerbTest, whoDrivesOnInItsLaneIsNotPullingOut)
+{
+  const auto asked = replay("drives_on_in_its_lane.txt");
+  EXPECT_TRUE(asked.empty()) << text(asked);
+}
+
 // 23 December, 19:39:32: a car at the edge of the lane the robot leaves moves off and turns 15 degrees toward the robot.
 TEST_F(NeroKerbTest, whoPullsOutFromTheEdgeIsBrakedFor)
 {
@@ -338,6 +346,40 @@ TEST_F(NeroKerbTest, aSlowRobotThatMovesOverIsHeld)
   }
   ASSERT_FALSE(asked.empty());
   EXPECT_DOUBLE_EQ(asked.front().speed, 0.0) << text(asked);
+}
+
+// Two lanes through a bend of 25 m radius. The car in the inner one stood before the bend, now it has turned with the road.
+TEST_F(NeroKerbTest, whoTurnsWithTheRoadIsNotPullingOut)
+{
+  constexpr double radius = 25.0;
+  constexpr double beside = 2.9;  // [m] to the left
+  const auto on_way = [](const double s, const double left, const double v) {
+    const double turned = std::clamp(s / radius, 0.0, M_PI);
+    const double before = std::min(s, 0.0);
+    const double after = std::max(s - M_PI * radius, 0.0);
+    return Place{
+      (radius - left) * std::sin(turned) + before - after, radius - (radius - left) * std::cos(turned), turned, v};
+  };
+  std::vector<Place> plan;
+  for (double s = -80.0; s <= 120.0; s += 1.0) plan.push_back(on_way(s, 0.0, 5.0));
+  std::vector<Asked> asked;
+  double s = -12.0;
+  double v = 0.0;
+  for (int i = 0; i < 220; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      v = std::min(5.0, v + 0.1);
+      s += 0.1 * v * radius / (0.0 < s && s < M_PI * radius ? radius - beside : radius);
+    }
+    // the robot comes up behind and drives beside him from there on
+    const double robot = std::min(-12.0 + 5.0 * (t - 8.0), s - 4.0);
+    std::vector<Place> way;
+    for (double ahead = 0.0; ahead <= 40.0; ahead += 1.0) way.push_back(on_way(s + ahead, beside, v));
+    const auto a =
+      cycle(t, on_way(robot, 0.0, 5.0), plan, on_way(s, beside, v), {4.5 + 0.01 * (i % 3), 1.9}, way);
+    if (a && 40.0 < s) asked.push_back(*a);
+  }
+  EXPECT_TRUE(asked.empty()) << text(asked);
 }
 
 // A car beyond the robot's goal pulls out there.

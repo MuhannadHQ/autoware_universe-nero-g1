@@ -26,7 +26,9 @@
 //      fell back > 0.15 m along it in the last 2 s: a parked car's box rocking back and forth is not a move).
 //   4. claim over t_claim: its measured motion (positions over 1 s), straight; a confirmed starter parked along the road (within
 //      45 deg of the path) also pulls out toward ego's path at max(k_pull x its speed, its measured closing speed) and keeps its
-//      measured acceleration (<= 1.0 m/s2, <= 4 m/s).
+//      measured acceleration (<= 1.0 m/s2, <= 4 m/s). While it drives in traffic (drives_in_traffic) it goes
+//      its predicted way at its measured speed, sideways only by more than a car shows that keeps its lane. 23 Dec 18:01:42: a
+//      car 93 m from where it had stood in a queue, straight on in the next lane at 22 km/h, braked the robot from 20 to 2 km/h.
 //   5. robot: a possible start acts only while the robot is slower than v_slow and the vehicle is measurably closing on ego's path
 //      (its offset over 1 s shrinks at >= 0.15 m/s and >= 0.4 x its speed); a slow robot is held (velocity limit 0) if going on
 //      (the trajectory's speeds reached at +0.5 m/s2) brings it within gap_m of the claim (and closer than now): the hold's
@@ -76,6 +78,19 @@ struct NeroKerbParam
 };
 
 const NeroKerbParam & nero_kerb_param();
+
+constexpr double kKerbFastestPullOut = 4.0;  // [m/s] nobody pulls out faster
+
+// A vehicle that is `driven` m from where it stood and drives `speed` does not pull out: it would have reached the robot's way by now
+// (it is judged only up to d_side beside the robot's band), and it is faster than a pull-out. Either one alone is not enough: who
+// speeds up hard has the speed while he still comes over, and who creeps along the kerb may still come. And it holds only while
+// both are true: who slows down again may come over like anybody at the kerb.
+inline bool drives_in_traffic(
+  const NeroKerbParam & p, const double driven, const double speed, const double robot_width, const double vehicle_width)
+{
+  const double to_the_way = p.d_side + 0.5 * (robot_width + vehicle_width);
+  return to_the_way / p.k_pull < driven && kKerbFastestPullOut < speed;
+}
 
 // judges every vehicle this cycle; lowers result.velocity_limit when a kerb starter asks the robot to brake / hold
 void nero_kerb(

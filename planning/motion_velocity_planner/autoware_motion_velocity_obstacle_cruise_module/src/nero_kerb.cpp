@@ -41,7 +41,10 @@ constexpr double kDStart = 0.25, kKNoise = 3.0;
 constexpr int kNStart = 3;
 constexpr double kDStep = 0.1, kDRigid = 0.15, kDPrev = 0.03, kAgeMin = 1.0, kDlMax = 0.4;
 constexpr double kVConf = 0.4, kVlatMin = 0.15, kKVlat = 0.4, kKSteady = 2.5, kBack = 0.15;
-constexpr double kVFwdMax = 4.0, kAMeasMax = 1.0, kKBeside = 0.5, kHoldS = 1.0, kReleaseS = 1.5, kAHold = 1.0;
+constexpr double kVFwdMax = kKerbFastestPullOut, kAMeasMax = 1.0, kKBeside = 0.5, kHoldS = 1.0, kReleaseS = 1.5, kAHold = 1.0;
+// sideways motion over 1 s as a share of the speed: cars that keep their lane show less than 0.07 in 99 % (23 Dec, 893 moments at
+// 5 m/s and more)
+constexpr double kKeepsLane = 0.1;
 
 double fold(const double y, const double ref)
 {
@@ -181,6 +184,30 @@ struct Sample
 {
   double t, x, y, yaw, l, w, v;
 };
+
+// the likeliest way the prediction gives a vehicle; straight on from (x, y) when it gives none
+Path way_of(
+  const autoware_perception_msgs::msg::PredictedObject & object, const double x, const double y, const double yaw)
+{
+  std::vector<autoware_planning_msgs::msg::TrajectoryPoint> points;
+  const auto & ways = object.kinematics.predicted_paths;
+  const auto likeliest = std::max_element(
+    ways.begin(), ways.end(), [](const auto & a, const auto & b) { return a.confidence < b.confidence; });
+  if (likeliest != ways.end()) {
+    for (const auto & pose : likeliest->path) {
+      points.emplace_back();
+      points.back().pose = pose;
+    }
+  }
+  Path way(points);
+  if (way.ok()) return way;
+  points.assign(2, autoware_planning_msgs::msg::TrajectoryPoint{});
+  points.front().pose.position.x = x;
+  points.front().pose.position.y = y;
+  points.back().pose.position.x = x + std::cos(yaw);
+  points.back().pose.position.y = y + std::sin(yaw);
+  return Path(points);
+}
 struct Anchor
 {
   double x, y, yaw, l, sd, t_conf;
@@ -825,6 +852,8 @@ void nero_kerb(
     }
     // a hold already asked stays a hold while the robot's speed rises past v_slow (it was still accelerating: latency)
     const bool slow = ev < P.v_slow || st.ask == 0.0;
+    const double driven = std::hypot(x - A.x, y - A.y);
+    const bool in_traffic = drives_in_traffic(P, driven, vpos, ew, w);
     if (!active) {
       st.ask = -1.0;
       continue;
@@ -872,7 +901,18 @@ void nero_kerb(
     std::vector<Polygon2d> claim;
     claim.reserve(n);
     double v = v0o;
-    if ((st.conf || poss_fast) && par) {
+    if (in_traffic) {
+      // his own way at his speed; toward the robot's way by what he shows beyond keeping his lane
+      const Path own = way_of(po, x, y, yaw);
+      const auto [s_w, d_w] = own.frenet(x, y);
+      const double comes_over = kKeepsLane * vpos < vlat_m ? vlat_m : 0.0;
+      for (int k = 1; k <= n; ++k) {
+        const auto b = own.pose_beyond(s_w + v0o * k * kDt);
+        const double d = d_w - std::copysign(std::min(comes_over * k * kDt, std::abs(d_o)), d_o);
+        claim.push_back(make_box(
+          b[0] - d * std::sin(b[2]), b[1] + d * std::cos(b[2]), b[2], l / 2, l / 2, w));
+      }
+    } else if ((st.conf || poss_fast) && par) {
       const double yrel = std::remainder(std::atan2(dvy, dvx) - path_yaw, 2.0 * M_PI);
       const double box_rel = std::remainder(yf - path_yaw, M_PI);
       double s_c = s_o, d_c = d_o;
@@ -967,8 +1007,10 @@ void nero_kerb(
       st.t_ask = t;
     }
     if ((ask >= 0.0) != (prev >= 0.0)) {
-      char ev_buf[400];
-      std::snprintf(ev_buf, sizeof(ev_buf), "%s now %.2f v_ego %.2f", buf, d_now, ev);
+      char ev_buf[480];
+      std::snprintf(
+        ev_buf, sizeof(ev_buf), "%s now %.2f v_ego %.2f, %.1f m from its place at %.1f m/s, sideways %.2f: %s", buf, d_now, ev,
+        driven, vpos, vlat_m, in_traffic ? "in traffic, as it moves" : "may pull out");
       log_event(id, ask >= 0.0 ? (ask == 0.0 ? "hold" : "ask") : "unask", ev_buf);
     }
     st.ask = ask;
