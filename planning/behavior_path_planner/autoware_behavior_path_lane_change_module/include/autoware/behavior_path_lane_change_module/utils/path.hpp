@@ -20,10 +20,14 @@
 #include <autoware/behavior_path_planner_common/utils/utils.hpp>
 
 #include <functional>
+#include <string_view>
 #include <vector>
 
 namespace autoware::behavior_path_planner::utils::lane_change
 {
+/// Told why a shape is given up before it is a path: in words, the number and its limit.
+using RefusedShape = std::function<void(std::string_view why, double value, double limit)>;
+
 using behavior_path_planner::LaneChangePath;
 using behavior_path_planner::lane_change::CommonDataPtr;
 using behavior_path_planner::lane_change::TrajectoryGroup;
@@ -63,6 +67,7 @@ PathWithLaneId without_stops(const PathWithLaneId & path, const PathWithLaneId &
  *                         as the base for the prepare segment.
  * @param prep_metric Preparation metrics containing desired length and velocity for the segment.
  * @param prepare_segment Output parameter where the resulting prepare segment path will be stored.
+ * @param refused Told why there is none, when it returns false.
  *
  * @throws std::logic_error If the lane change start point is behind the target lanelet or
  *                          if lane information is invalid.
@@ -71,7 +76,7 @@ PathWithLaneId without_stops(const PathWithLaneId & path, const PathWithLaneId &
  */
 bool get_prepare_segment(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & prev_module_path,
-  const double prep_length, PathWithLaneId & prepare_segment);
+  const double prep_length, PathWithLaneId & prepare_segment, const RefusedShape & refused);
 
 /**
  * @brief Generates the candidate path for a lane change maneuver.
@@ -135,6 +140,7 @@ LaneChangePath construct_candidate_path(
  * information.
  * @param prev_module_path The previous module's path used as a base for preparation segments.
  * @param prep_metric Metrics for the preparation phase, including path length and velocity.
+ * @param refused Told about each shape that is given up here.
  *
  * @return std::vector<lane_change::TrajectoryGroup> A vector of trajectory groups representing
  * valid lane change candidates, each containing the prepare segment, target reference path, and
@@ -142,7 +148,7 @@ LaneChangePath construct_candidate_path(
  */
 std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & prev_module_path,
-  const std::vector<LaneChangePhaseMetrics> & prep_metrics);
+  const std::vector<LaneChangePhaseMetrics> & prep_metrics, const RefusedShape & refused);
 
 /**
  * @brief Constructs a lane change path candidate based on a Frenet trajectory group.

@@ -1199,7 +1199,8 @@ std::optional<PathWithLaneId> NormalLaneChange::compute_terminal_lane_change_pat
   PathWithLaneId prepare_segment;
   try {
     if (!utils::lane_change::get_prepare_segment(
-          common_data_ptr_, prev_module_output_.path, dist_to_terminal_start, prepare_segment)) {
+          common_data_ptr_, prev_module_output_.path, dist_to_terminal_start, prepare_segment,
+          [](const auto &, double, double) {})) {
       RCLCPP_DEBUG(logger_, "failed to get valid prepare segment for terminal LC path");
       return std::nullopt;
     }

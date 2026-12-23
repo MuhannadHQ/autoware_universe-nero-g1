@@ -180,6 +180,13 @@ bool NormalLaneChange::get_lane_change_paths(LaneChangePaths & candidate_paths) 
   const auto approach = path_without_stops();
 
   const auto prepare_phase_metrics = get_prepare_metrics();
+  if (prepare_phase_metrics.empty()) {
+    decision_trace_.event(
+      "candidate", "no start fits between the begin of the target lane and the last place [m]", "",
+      calculation::calc_ego_dist_to_lanes_start(
+        common_data_ptr_, get_current_lanes(), get_target_lanes()),
+      common_data_ptr_->transient_data.dist_to_terminal_start);
+  }
 
   const auto sorted_lane_ids = utils::lane_change::get_sorted_lane_ids(common_data_ptr_);
   if (
@@ -208,11 +215,16 @@ bool NormalLaneChange::get_path_using_frenet(
     return !found_safe_path;
   }
 
+  const auto refused = [&](const std::string_view why, const double value, const double limit) {
+    decision_trace_.event("candidate", why, "", value, limit);
+  };
+
   // The candidates of one prepare phase after the other, the shortest first: to generate them is
   // what costs, and usually the first one is taken.
   for (const auto & prepare_metric : prepare_metrics) {
     const auto frenet_candidates =
-      utils::lane_change::generate_frenet_candidates(common_data_ptr_, approach, {prepare_metric});
+      utils::lane_change::generate_frenet_candidates(
+        common_data_ptr_, approach, {prepare_metric}, refused);
     RCLCPP_DEBUG(
       logger_, "Generated %lu candidate paths in %2.2f[us]", frenet_candidates.size(),
       stop_watch_.toc(__func__));
@@ -296,6 +308,10 @@ bool NormalLaneChange::get_path_using_path_shifter(
       return lc_diff > lane_change_parameters_->trajectory.th_lane_changing_length_diff;
     };
 
+  const auto refused = [&](const std::string_view why, const double value, const double limit) {
+    decision_trace_.event("candidate", why, "", value, limit);
+  };
+
   for (const auto & prep_metric : prepare_metrics) {
     const auto debug_print = [&](const std::string & s) {
       RCLCPP_DEBUG(
@@ -311,7 +327,7 @@ bool NormalLaneChange::get_path_using_path_shifter(
     PathWithLaneId prepare_segment;
     try {
       if (!utils::lane_change::get_prepare_segment(
-            common_data_ptr_, approach, prep_metric.length, prepare_segment)) {
+            common_data_ptr_, approach, prep_metric.length, prepare_segment, refused)) {
         debug_print("Reject: failed to get valid prepare segment!");
         continue;
       }
