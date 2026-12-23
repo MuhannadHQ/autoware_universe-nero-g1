@@ -47,6 +47,9 @@ struct FilteredCar
   double length{0.0};
   double width{0.0};
   double known_for{0.0};  ///< seconds since the first row
+  /// [m/s] along the road from its places alone, over `speed_window`: a tracker finds the direction
+  /// of a new car only after some rows. Nothing before its places can say it.
+  std::optional<double> place_speed{};
   bool in_target_lane{false};
 };
 
@@ -91,6 +94,7 @@ private:
     double time;
     double speed;
     double lateral;
+    double place;  // [m] along the road, wherever the ego has driven since
   };
   struct Track
   {
@@ -103,7 +107,8 @@ private:
 
   CarFilterParameters parameters_;
   std::map<std::string, Track> tracks_;
-  double updated_{0.0};  // [s] time of the last update
+  double updated_{0.0};    // [s] time of the last update
+  double travelled_{0.0};  // [m] by the ego
 };
 }  // namespace autoware::behavior_path_planner::lane_change::decision
 

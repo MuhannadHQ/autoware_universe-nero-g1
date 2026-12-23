@@ -19,9 +19,11 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <ostream>
 #include <string>
+#include <vector>
 
 namespace decision = autoware::behavior_path_planner::lane_change::decision;
 using decision::Across;
@@ -509,6 +511,60 @@ TEST(Across, aStayAndANoAlwaysSayWhy)
     ask({{"a", car_at(0.0, 5.5, lateral_with_room(1.3, 0.1))}}, ego).why, AcrossWhy::presses_in);
   EXPECT_EQ(ask({{"a", car_at(40.0, -5.0, lane_width)}}, ego).why, AcrossWhy::comes_toward);
   EXPECT_EQ(ask({}, ego).why, AcrossWhy::none);
+}
+
+TEST(Across, aCarComesTowardTheRobotWhenItsPlacesSaySo)
+{
+  // 19:40 in the simulator, a track of the car's own record: three rows in half a second, 11.5 m
+  // ahead in the target lane. Its direction was the wrong way round at first, it drove away. The
+  // robot stood across the lanes for 1.9 s, and the car behind it touched it.
+  using decision::AcrossWhy;
+  struct Row
+  {
+    double time;
+    double moved;  // [m] along the road
+    double speed;  // [m/s] as reported
+  };
+  constexpr double dt = 0.1;
+  const auto ego = crossing(1.4, 1.5);
+  // the answers from the first cycle on, as the tracker repeats its last row until the next one
+  const auto answers = [&](const std::vector<Row> & rows, const double x, const double until) {
+    decision::CarFilter filter;
+    std::vector<AcrossWhy> whys;
+    for (double time = 0.0; time < until; time += dt) {
+      std::vector<decision::ObservedCar> seen;
+      const auto next =
+        std::find_if(rows.begin(), rows.end(), [&](const Row & row) { return row.time > time; });
+      if (time <= rows.back().time + dt) {
+        const auto & row = *std::prev(next);
+        const double place = x + row.moved - ego.speed * time;
+        seen.push_back({"a", place, lane_width, row.speed, car_length, car_width});
+      }
+      filter.update(time, lane_width, seen, ego.speed);
+      whys.push_back(ask(filter.cars(), ego).why);
+    }
+    return whys;
+  };
+  for (const auto why :
+       answers({{0.0, 0.0, 0.0}, {0.23, -0.29, -3.3}, {0.52, 0.78, 3.5}}, 13.7, 1.6)) {
+    EXPECT_EQ(why, AcrossWhy::none);
+  }
+  // reported the wrong way round to its end: still it drives away
+  for (const auto why :
+       answers({{0.0, 0.0, -3.5}, {0.2, 0.7, -3.5}, {0.4, 1.4, -3.5}}, 13.7, 1.4)) {
+    EXPECT_EQ(why, AcrossWhy::none);
+  }
+  // who really comes is judged from the first cycle on, as before
+  for (const double speed : {2.0, 4.0, 8.0}) {
+    std::vector<Row> rows;
+    for (double time = 0.0; time < 1.0; time += dt) rows.push_back({time, -speed * time, -speed});
+    const auto whys = answers(rows, 11.0, 0.7);
+    // farther than 10 m and new: 0.3 s, as for every car
+    for (std::size_t i = 3; i < whys.size(); ++i) {
+      EXPECT_EQ(whys.at(i), AcrossWhy::comes_toward) << speed << " m/s, cycle " << i;
+    }
+    EXPECT_EQ(answers(rows, 9.0, 0.15).front(), AcrossWhy::comes_toward) << speed;
+  }
 }
 
 TEST(Across, withoutCarsItFinishes)

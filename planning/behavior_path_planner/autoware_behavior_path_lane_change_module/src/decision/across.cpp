@@ -163,7 +163,10 @@ AcrossAnswer judge_across(
   const AcrossParameters & p)
 {
   const bool is_standing = std::abs(car.speed) < p.standing;
-  const bool comes_toward = car.speed <= -p.standing;
+  // The report alone is not enough: the direction of a car that was just found may be the wrong way
+  // round. Its places have to say it too, at least half as fast, once they can say anything.
+  const bool is_denied = car.place_speed && *car.place_speed > car.speed / 2.0;
+  const bool comes_toward = car.speed <= -p.standing && !is_denied;
   const bool is_ahead = car.x - car.length / 2.0 > ego.front + (is_standing ? 0.0 : p.margin);
   if (is_ahead && !comes_toward) return {};  // the change goes on behind it
   // the other direction of the road, on the side the robot leaves

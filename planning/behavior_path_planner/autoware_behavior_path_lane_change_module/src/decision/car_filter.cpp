@@ -69,12 +69,13 @@ void CarFilter::update(
   if (time < updated_) tracks_.clear();
   const double step = time - updated_;
   updated_ = time;
+  if (!tracks_.empty()) travelled_ += ego_speed * step;
   for (const auto & seen : cars) {
     const auto [entry, is_new] = tracks_.try_emplace(seen.id);
     auto & track = entry->second;
     if (is_new) track.first_seen = time;
     if (!track.rows.empty() && time == track.rows.back().time) track.rows.pop_back();
-    track.rows.push_back({time, seen.speed, seen.lateral});
+    track.rows.push_back({time, seen.speed, seen.lateral, travelled_ + seen.x});
     while (time - track.rows.front().time > parameters_.window + time_tolerance) {
       track.rows.pop_front();
     }
@@ -117,6 +118,15 @@ void CarFilter::filter(Track & track, const double time, const double lane_width
     }
   }
   car.speed = middle(std::move(newest));
+
+  constexpr double min_place_span = 0.2;  // [s] less says nothing about the way it drives
+  const auto recent = std::find_if(rows.begin(), rows.end(), [&](const Row & row) {
+    return time - row.time < p.speed_window - time_tolerance;
+  });
+  car.place_speed.reset();
+  if (time - recent->time >= min_place_span - time_tolerance) {
+    car.place_speed = slope(recent, rows.end(), [](const Row & row) { return row.place; });
+  }
 
   const bool is_known = settled != rows.end() && time - start >= p.min_span - time_tolerance;
   car.speed_gain = is_known ? car.speed - middle(std::move(oldest)) : 0.0;
