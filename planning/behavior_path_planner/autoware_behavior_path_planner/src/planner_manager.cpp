@@ -912,6 +912,12 @@ std::shared_ptr<SceneModuleVisitor> PlannerManager::getDebugMsg()
   return debug_msg_ptr_;
 }
 
+namespace
+{
+bool neroIsRouteLaneChange(const std::string & name);
+bool neroIsStaticAvoidance(const std::string & name);
+}  // namespace
+
 std::vector<SceneModulePtr> SubPlannerManager::getRequestModules(
   const BehaviorModuleOutput & previous_module_output,
   const std::vector<SceneModulePtr> & deleted_modules) const
@@ -986,6 +992,12 @@ std::vector<SceneModulePtr> SubPlannerManager::getRequestModules(
       if (itr != candidate_module_ptrs_.end()) {
         request_modules.clear();
         request_modules.emplace_back(*itr);
+        // nobody new; a lane change that waits already goes on waiting
+        std::copy_if(
+          candidate_module_ptrs_.begin(), candidate_module_ptrs_.end(),
+          std::back_inserter(request_modules), [&](const auto & m) {
+            return neroIsStaticAvoidance(name) && neroIsRouteLaneChange(m->name());
+          });
         break;
       }
     }
@@ -1106,25 +1118,25 @@ namespace
 {
 bool neroIsRouteLaneChange(const std::string & name);
 bool neroIsStaticAvoidance(const std::string & name);
-// NERO_BPP_LEAN_CHAIN=1 (lc2check 2026-12-01, QUEUE LCLEANCONT-1201; sim S5 1201-222652 58.59 s, research log NERO_BPP_DEBUG_PM): a
-// lane change waiting with its held lean (NERO_LC_WAIT_STEADY=2) is a candidate; static avoidance requests a 0.10 m shift 48 m ahead
-// (its anchor re-plan) and, being of higher priority and not simultaneously executable as a candidate, is the only module run that
-// cycle: the waiting lane change is dropped and the cycle returns static avoidance's waiting output = the lane centre, 0.81 m from the
-// leaning robot (one cycle; the next cycle static avoidance is approved and the lane change re-created) -> the trajectory jumps 0.9 m and
-// back -> the velocity smoother brakes on its curvature without a factor (5.56 -> 2.78 m/s, -2.83). With the switch, in that cycle the
-// waiting lane change (an existing candidate) runs on static avoidance's waiting output, as it will once static avoidance is approved,
-// and its output is returned: static avoidance's path, its stop points and speeds, with the lane change's lean (kept inside its lane
-// line) and its own stop point on top. The lane change stays a candidate only while it keeps waiting; anything else (approved, failed,
-// succeeded, an exception) = stock (its output discarded, the candidate dropped). Unset = upstream.
-bool neroLeanChain()
-{
-  static const bool on = [] {
-    const char * e = std::getenv("NERO_BPP_LEAN_CHAIN");
-    return e != nullptr && std::atoi(e) > 0;
-  }();
-  return on;
-}
+double neroPathGapAhead(
+  const PathWithLaneId & a, const PathWithLaneId & b, const geometry_msgs::msg::Point & ego, double & at_m);
+
+// [m] A shift smaller than this may end with its avoidance: the way steps to the side by no more than the robot does while it
+// keeps its lane. Sampling a path anew moves it less.
+constexpr double shifted_from = 0.1;
 }  // namespace
+
+void SubPlannerManager::clearProposals()
+{
+  const auto ends = [this](auto & m) {
+    if (neroIsRouteLaneChange(m->name()) && m->isWaitingApproval()) return false;
+    deleteExpiredModules(m);
+    return true;
+  };
+  candidate_module_ptrs_.erase(
+    std::remove_if(candidate_module_ptrs_.begin(), candidate_module_ptrs_.end(), ends),
+    candidate_module_ptrs_.end());
+}
 
 std::pair<SceneModulePtr, BehaviorModuleOutput> SubPlannerManager::runRequestModules(
   const std::vector<SceneModulePtr> & request_modules, const std::shared_ptr<PlannerData> & data,
@@ -1147,6 +1159,19 @@ std::pair<SceneModulePtr, BehaviorModuleOutput> SubPlannerManager::runRequestMod
    */
   auto sorted_request_modules = request_modules;
   sortByPriority(sorted_request_modules);
+
+  // A route lane change does not compete with static avoidance: its lean is driven while it waits. It
+  // runs behind it, on its output. The others in the slot are changes of their own and take its place.
+  std::vector<SceneModulePtr> lane_changes;
+  if (std::all_of(sorted_request_modules.begin(), sorted_request_modules.end(), [](const auto & m) {
+        return neroIsRouteLaneChange(m->name()) || neroIsStaticAvoidance(m->name());
+      })) {
+    const auto first_lane_change = std::stable_partition(
+      sorted_request_modules.begin(), sorted_request_modules.end(),
+      [](const auto & m) { return !neroIsRouteLaneChange(m->name()); });
+    lane_changes.assign(first_lane_change, sorted_request_modules.end());
+    sorted_request_modules.erase(first_lane_change, sorted_request_modules.end());
+  }
 
   // the candidate module queue is either
   // - consists of multiple simultaneous_executable_as_candidate modules only
@@ -1175,15 +1200,50 @@ std::pair<SceneModulePtr, BehaviorModuleOutput> SubPlannerManager::runRequestMod
   /**
    * run executable modules.
    */
-  for (const auto & module_ptr : executable_modules) {
+  const auto run_on = [&](const SceneModulePtr & module_ptr, const BehaviorModuleOutput & before) {
     const auto & manager_ptr = getManager(module_ptr);
 
     if (!manager_ptr->exist(module_ptr)) {
-      manager_ptr->registerNewModule(
-        std::weak_ptr<SceneModuleInterface>(module_ptr), previous_module_output);
+      manager_ptr->registerNewModule(std::weak_ptr<SceneModuleInterface>(module_ptr), before);
     }
 
-    results.emplace(module_ptr->name(), run(module_ptr, data, previous_module_output));
+    results.emplace(module_ptr->name(), run(module_ptr, data, before));
+  };
+  for (const auto & module_ptr : executable_modules) {
+    run_on(module_ptr, previous_module_output);
+  }
+  const auto is_alive = [](const auto & m) {
+    return m->getCurrentStatus() != ModuleStatus::FAILURE &&
+           m->getCurrentStatus() != ModuleStatus::SUCCESS;
+  };
+  const auto joins_approved = [&](const auto & m) { return is_alive(m) && !m->isWaitingApproval(); };
+  if (std::any_of(executable_modules.begin(), executable_modules.end(), joins_approved)) {
+    // the lane changes that wait run behind it, in the next turn of this cycle
+    std::copy_if(
+      lane_changes.begin(), lane_changes.end(), std::back_inserter(executable_modules),
+      [this](const auto & m) {
+        return std::find(candidate_module_ptrs_.begin(), candidate_module_ptrs_.end(), m) !=
+               candidate_module_ptrs_.end();
+      });
+  } else {
+    const auto holds_plan =
+      std::find_if(executable_modules.begin(), executable_modules.end(), is_alive);
+    const auto before = holds_plan != executable_modules.end() ? results.at((*holds_plan)->name())
+                                                               : previous_module_output;
+    // A go would delete the shift that the avoidance holds, and its way back would lead over the
+    // middle of the lane: it waits until the avoidance has settled. The path tells whether there is
+    // a shift; the avoidance can give its launch lock back and keep the shift.
+    double at_m = 0.0;
+    const bool is_shift_held =
+      holds_plan != executable_modules.end() && !lane_changes.empty() &&
+      shifted_from < neroPathGapAhead(
+                       before.path, previous_module_output.path,
+                       data->self_odometry->pose.pose.position, at_m);
+    for (const auto & module_ptr : lane_changes) {
+      is_shift_held ? module_ptr->lockOutputPath() : module_ptr->unlockOutputPath();
+      run_on(module_ptr, before);
+    }
+    executable_modules.insert(executable_modules.end(), lane_changes.begin(), lane_changes.end());
   }
 
   /**
@@ -1249,57 +1309,18 @@ std::pair<SceneModulePtr, BehaviorModuleOutput> SubPlannerManager::runRequestMod
     return std::make_pair(nullptr, BehaviorModuleOutput{});
   }
 
-  // NERO_BPP_LEAN_CHAIN (see neroLeanChain): the waiting lane change displaced by static avoidance's waiting request runs on top of it
-  if (neroLeanChain() && module_ptr->isWaitingApproval() && neroIsStaticAvoidance(module_ptr->name())) {
-    SceneModulePtr lc_wait;
-    for (const auto & m : sorted_request_modules) {
-      if (
-        neroIsRouteLaneChange(m->name()) && m->isWaitingApproval() &&
-        std::find(executable_modules.begin(), executable_modules.end(), m) == executable_modules.end() &&
-        std::find(candidate_module_ptrs_.begin(), candidate_module_ptrs_.end(), m) != candidate_module_ptrs_.end() &&
-        getManager(m)->exist(m)) {
-        lc_wait = m;
-        break;
-      }
-    }
-    if (lc_wait) {
-      std::optional<BehaviorModuleOutput> chained;
-      try {
-        auto out = run(lc_wait, data, results.at(module_ptr->name()));
-        const auto st = lc_wait->getCurrentStatus();
-        if (lc_wait->isWaitingApproval() && st != ModuleStatus::FAILURE && st != ModuleStatus::SUCCESS && !out.path.points.empty()) {
-          chained = std::move(out);
-        }
-      } catch (const std::exception & e) {
-        RCLCPP_WARN(
-          rclcpp::get_logger("behavior_path_planner").get_child("planner_manager"),
-          "[NERO_BPP_LEAN_CHAIN] %s on %s threw (%s): stock", lc_wait->name().c_str(), module_ptr->name().c_str(), e.what());
-      }
-      static double last_log = -1.0e9;
-      const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-      if (now - last_log > 0.5) {
-        last_log = now;
-        RCLCPP_INFO(
-          rclcpp::get_logger("behavior_path_planner").get_child("planner_manager"),
-          "[NERO_BPP_LEAN_CHAIN] %s waits for approval and displaces the waiting %s: %s",
-          module_ptr->name().c_str(), lc_wait->name().c_str(),
-          chained ? "the lane change ran on its output (kept as a candidate, its lean carried)"
-                  : "the lane change no longer waits after its run: stock (dropped)");
-      }
-      if (chained) {
-        executable_modules.push_back(lc_wait);  // kept as a candidate by updateCandidateModules
-        updateCandidateModules(executable_modules, module_ptr);
-        return std::make_pair(module_ptr, *chained);
-      }
-    }
-  }
-
   /**
    * register candidate modules.
    */
   updateCandidateModules(executable_modules, module_ptr);
 
-  return std::make_pair(module_ptr, results.at(module_ptr->name()));
+  // while nobody is approved the plan is that of the lane change, laid on the one before it
+  const auto last = std::find_if(
+    executable_modules.begin(), executable_modules.end(), [&](const auto & m) {
+      return module_ptr->isWaitingApproval() && neroIsRouteLaneChange(m->name());
+    });
+  const auto & driven = last != executable_modules.end() ? *last : module_ptr;
+  return std::make_pair(module_ptr, results.at(driven->name()));
 }
 
 BehaviorModuleOutput SubPlannerManager::run(
@@ -1389,7 +1410,8 @@ bool neroIsStaticAvoidance(const std::string & name)
 // one point of path a against path b: 0 = |lateral distance| in lat, -1 = the point is behind b's start, +1 = past b's end.
 // The nero_mu calls are the motion_utils ones without their per-call copy of the whole path under NERO_BPP_PROJ_FAST=1 (the
 // set), the motion_utils calls themselves otherwise: the same numbers either way (nero_mu.hpp). Called once per point of a
-// by neroPathGapAhead, which runs only in the cycle a lane change fails with a static avoidance behind it (nero_lint).
+// by neroPathGapAhead, which runs only while a lane change waits behind a waiting static avoidance and in the cycle a lane
+// change fails with a static avoidance behind it (nero_lint).
 int neroPointOffPath(const PathWithLaneId & b, const geometry_msgs::msg::Point & p, double & lat)
 {
   const size_t last_seg = b.points.size() - 2;
@@ -1485,7 +1507,7 @@ SlotOutput SubPlannerManager::runApprovedModules(
     is_this_waiting_approval = true;
 
     // only keep this module as candidate
-    clearCandidateModules();
+    clearProposals();
     candidate_module_ptrs_.push_back(*waiting_approval_modules_itr);
 
     // delete following result but keep the rest of the following modules
@@ -1545,7 +1567,7 @@ SlotOutput SubPlannerManager::runApprovedModules(
 
     if (!nero_keep) {
     // clear all candidates
-    clearCandidateModules();
+    clearProposals();
 
     // delete both subsequent result and modules
     std::for_each(failed_itr, approved_module_ptrs_.end(), [&](auto & m) {
@@ -1702,6 +1724,7 @@ SlotOutput SubPlannerManager::propagateFull(
     const auto request_modules = getRequestModules(approved_module_output, deleted_modules);
     if (request_modules.empty()) {
       // there is no module that needs to be launched
+      clearCandidateModules();
       return SlotOutput{
         approved_module_output, isAnyCandidateExclusive(), is_failed_approved_slot,
         is_waiting_approved_slot};
@@ -1737,7 +1760,11 @@ SlotOutput SubPlannerManager::propagateFull(
 
     output_path = candidate_module_output;
     addApprovedModule(highest_priority_module);
-    clearCandidateModules();
+    if (neroIsRouteLaneChange(highest_priority_module->name())) {
+      clearCandidateModules();  // the change to the other side ends, too
+    } else {
+      clearProposals();
+    }
   }
 
   return SlotOutput{
@@ -1771,11 +1798,12 @@ void SubPlannerManager::endModules()
 SlotOutput SubPlannerManager::propagateWithWaitingApproved(
   const std::shared_ptr<PlannerData> & data, const SlotOutput & previous_slot_output)
 {
-  clearCandidateModules();
-
-  return previous_slot_output.is_upstream_candidate_exclusive
-           ? propagateWithExclusiveCandidate(data, previous_slot_output)
-           : propagateFull(data, previous_slot_output);
+  if (previous_slot_output.is_upstream_candidate_exclusive) {
+    clearCandidateModules();
+    return propagateWithExclusiveCandidate(data, previous_slot_output);
+  }
+  clearProposals();
+  return propagateFull(data, previous_slot_output);
 }
 
 }  // namespace autoware::behavior_path_planner

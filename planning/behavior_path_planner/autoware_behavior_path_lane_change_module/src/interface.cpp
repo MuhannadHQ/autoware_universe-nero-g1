@@ -102,6 +102,11 @@ bool LaneChangeInterface::isExecutionRequested() const
 
 bool LaneChangeInterface::isExecutionReady() const
 {
+  // The manager's word to a change that waits behind an avoidance with a shift in hand.
+  if (isWaitingApproval() && isOutputPathLocked()) {
+    module_type_->decision_trace().event("hold", "the avoidance before it holds a shift");
+    return false;
+  }
   return module_type_->isSafe() && !module_type_->isAbortState();
 }
 

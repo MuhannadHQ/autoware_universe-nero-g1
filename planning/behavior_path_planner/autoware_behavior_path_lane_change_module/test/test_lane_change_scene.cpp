@@ -159,6 +159,12 @@ public:
   using LaneChangeInterface::LaneChangeInterface;
   using LaneChangeInterface::waitApproval;
 };
+using RtcMap =
+  std::unordered_map<std::string, std::shared_ptr<autoware::rtc_interface::RTCInterface>>;
+using MarkerMap = std::unordered_map<
+  std::string,
+  std::shared_ptr<
+    autoware::objects_of_interest_marker_interface::ObjectsOfInterestMarkerInterface>>;
 }  // namespace
 
 class TestNormalLaneChange : public ::testing::Test
@@ -1592,12 +1598,6 @@ TEST_F(TestNormalLaneChange, aChangeThatWaitsIsNotFinishedWhenTheRobotSwingsOver
   // were made. For one cycle nobody had the plan, it jumped by 1.6 m: an emergency stop.
   // Driven into the target lane by hand or by remote, the robot needs that change no more.
   using autoware_adapi_v1_msgs::msg::OperationModeState;
-  using RtcMap =
-    std::unordered_map<std::string, std::shared_ptr<autoware::rtc_interface::RTCInterface>>;
-  using MarkerMap = std::unordered_map<
-    std::string,
-    std::shared_ptr<
-      autoware::objects_of_interest_marker_interface::ObjectsOfInterestMarkerInterface>>;
   // it has no path yet: the end of one is the origin of the map, behind the robot
   ego_pose_.position.x = 20.0;
   planner_data_->self_odometry = set_odometry(ego_pose_);
@@ -1629,6 +1629,31 @@ TEST_F(TestNormalLaneChange, aChangeThatWaitsIsNotFinishedWhenTheRobotSwingsOver
   EXPECT_FALSE(is_finished_at(0.03, OperationModeState::AUTONOMOUS));
   EXPECT_FALSE(is_finished_at(-0.5, OperationModeState::REMOTE));  // still in its own lane
   EXPECT_TRUE(is_finished_at(1.75, OperationModeState::REMOTE));
+}
+
+TEST_F(TestNormalLaneChange, whoWaitsBehindAShiftThatIsHeldHasNoGo)
+{
+  // The planner manager locks the way of a change that waits behind an avoidance with a shift in
+  // hand: its go would delete that shift. The lock means nothing once the change is approved.
+  auto module = std::make_unique<OpenLaneChange>(lc_param_ptr_, lc_type_, lc_direction_);
+  module->setData(planner_data_);
+  module->status_.is_safe = true;
+  ASSERT_TRUE(module->isSafe());
+  rclcpp::Node node("test_held_change", get_node_options());
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  MarkerMap markers;
+  OpenInterface interface(
+    "lane_change_right", node, parameters, RtcMap{}, markers, nullptr, std::move(module));
+  interface.waitApproval();
+  EXPECT_TRUE(interface.isExecutionReady());
+  interface.lockOutputPath();
+  EXPECT_FALSE(interface.isExecutionReady());
+  interface.unlockOutputPath();
+  EXPECT_TRUE(interface.isExecutionReady());
+  interface.clearWaitingApproval();
+  interface.lockOutputPath();
+  EXPECT_TRUE(interface.isExecutionReady());
 }
 
 TEST_F(TestNormalLaneChange, whoPassesKeepsHisRoomFromTheGoOn)

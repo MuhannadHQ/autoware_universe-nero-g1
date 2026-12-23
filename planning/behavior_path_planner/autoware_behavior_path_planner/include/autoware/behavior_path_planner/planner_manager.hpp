@@ -296,6 +296,12 @@ private:
   }
 
   /**
+   * @brief stop and remove what the candidates only propose. A route lane change that waits stays: its
+   * lean is driven, so it does not end because static avoidance begins, is approved or is taken back.
+   */
+  void clearProposals();
+
+  /**
    * @brief stop and remove all modules in approved_module_ptrs_.
    */
   void clearApprovedModules();
