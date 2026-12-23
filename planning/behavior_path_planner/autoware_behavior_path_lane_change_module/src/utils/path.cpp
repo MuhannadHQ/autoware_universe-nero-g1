@@ -523,7 +523,11 @@ bool get_prepare_segment(
   const auto average_curvature = calc_average_curvature(curvatures);
 
   RCLCPP_DEBUG(get_logger(), "average curvature: %.3f", average_curvature);
-  const auto limit = common_data_ptr->lc_param_ptr->trajectory.th_prepare_curvature;
+  // The robot drives this way with or without the change. The parameter is the limit for the road.
+  constexpr double as_it_is = std::numeric_limits<double>::max();
+  const auto limit = std::max(
+    common_data_ptr->lc_param_ptr->trajectory.th_prepare_curvature,
+    calc_sharpest_turn(common_data_ptr, as_it_is, prep_length));
   if (average_curvature <= limit) return true;
   refused("the way to its start bends too much [1/m]", average_curvature, limit);
   return false;

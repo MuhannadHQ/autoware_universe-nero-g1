@@ -17,6 +17,7 @@
 #include "autoware/behavior_path_lane_change_module/manager.hpp"
 #include "autoware/behavior_path_lane_change_module/scene.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/path.hpp"
 #include "autoware/behavior_path_planner_common/data_manager.hpp"
 #include "autoware_test_utils/autoware_test_utils.hpp"
 #include "autoware_test_utils/mock_data_parser.hpp"
@@ -769,6 +770,69 @@ TEST_F(TestNormalLaneChange, aStandingRobotThatPointsAwayFromTheTargetLaneFindsI
   EXPECT_TRUE(finds_path(0.1, 0.0));
   EXPECT_TRUE(finds_path(1.0, 0.7));
   EXPECT_FALSE(finds_path(1.0, 2.0));  // faster, the limit for the road stays
+}
+
+TEST_F(TestNormalLaneChange, atWalkingPaceTheWayToTheStartMayBend)
+{
+  // 12:19 on 22 December, Ahmed's label "Go now", in the simulator, builds k42 and k44: the gap was
+  // there, the robot stood for 12 s right before its last place, and every path was refused: the way
+  // to its start bent 0.03 to 0.06 1/m, the limit for the road is 0.03.
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  parameters->trajectory.th_prepare_curvature = 0.03;
+  lc_param_ptr_ = parameters;
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  const auto drive_into_bend = [&](const double bend, const double speed) {
+    const auto stand_at = [&](const double x) {
+      ego_pose_ = autoware::test_utils::createPose(x, 1.75, 0.0, 0.0, 0.0, 0.0);
+      auto odometry = set_odometry(ego_pose_);
+      odometry->twist.twist.linear.x = speed;
+      planner_data_->self_odometry = odometry;
+      init_module();
+      // the plan that it has bends for a few metres, then it goes straight on
+      for (auto & point : normal_lane_change_->prev_module_output_.path.points) {
+        auto & pose = point.point.pose;
+        constexpr double bends_for = 4.0;  // [m]
+        const double ahead = std::max(0.0, pose.position.x - x);
+        const double in_bend = std::min(ahead, bends_for);
+        const double yaw = bend * in_bend;
+        pose = autoware::test_utils::createPose(
+          pose.position.x, 1.75 + 0.5 * bend * in_bend * in_bend + yaw * (ahead - in_bend), 0.0, 0.0,
+          0.0, yaw);
+      }
+      normal_lane_change_->update_lanes(false);
+      normal_lane_change_->update_filtered_objects();
+      normal_lane_change_->update_transient_data(false);
+    };
+    stand_at(1.0);
+    stand_at(1.0 + get_common_data_ptr()->transient_data.dist_to_terminal_start - 2.6);
+  };
+  const auto finds_path = [&](const double bend, const double speed) {
+    drive_into_bend(bend, speed);
+    normal_lane_change_->observe_cars();
+    normal_lane_change_->updateLaneChangeStatus();
+    return normal_lane_change_->getLaneChangeStatus().is_valid_path;
+  };
+  EXPECT_TRUE(finds_path(0.0, 0.0));
+  EXPECT_TRUE(finds_path(-0.06, 0.0));
+  EXPECT_TRUE(finds_path(-0.06, 1.1));
+
+  const auto may_bend = [&](const double bend, const double speed) {
+    drive_into_bend(bend, speed);
+    std::string why;
+    PathWithLaneId way;
+    const bool is_taken = autoware::behavior_path_planner::utils::lane_change::get_prepare_segment(
+      get_common_data_ptr(), normal_lane_change_->prev_module_output_.path, 2.5, way,
+      [&](const std::string_view reason, double, double) { why = reason; });
+    EXPECT_EQ(why, is_taken ? "" : "the way to its start bends too much [1/m]") << speed;
+    return is_taken;
+  };
+  EXPECT_TRUE(may_bend(-0.06, 0.0));
+  EXPECT_TRUE(may_bend(-0.06, 1.1));
+  EXPECT_FALSE(may_bend(-0.06, 5.5));  // on the road the limit stays
+  EXPECT_TRUE(may_bend(-0.02, 5.5));
 }
 
 TEST_F(TestNormalLaneChange, aStayGoesToThePlaceThatLeavesTheRoom)
