@@ -183,8 +183,8 @@ protected:
     return asked;
   }
 
-  // A straight road along x, the robot in it at a constant speed. The vehicle stands at (0, side) for 6 s, then drives off at
-  // 1 m/s2; from `straight` metres on it comes over at the slope `slope`. The boxes breathe a little, as the tracker's do.
+  // A straight road along x, the robot in it at a constant speed. The vehicle stands at (0, side) for 6 s, then drives off;
+  // from `straight` metres on it comes over at the slope `slope`. The boxes breathe a little, as the tracker's do.
   struct Drive
   {
     double side;         // [m] of its middle, to the left
@@ -196,6 +196,7 @@ protected:
     double slows_at{1000.0};  // [m] from here on ...
     double then_speed{0.0};   // [m/s] ... it slows down to this at 1.5 m/s2
     double jumps_at{1000.0};  // [m] here its box is 0.6 m too far ahead for one cycle
+    double speeds_up{1.0};    // [m/s2]
   };
   struct Course
   {
@@ -214,7 +215,7 @@ protected:
     for (int i = 0; i < 260; ++i) {
       const double t = i * dt - stands;
       if (0.0 < t) {
-        other.v = other.x < d.slows_at ? std::min(d.speed, other.v + 1.0 * dt)
+        other.v = other.x < d.slows_at ? std::min(d.speed, other.v + d.speeds_up * dt)
                                        : std::max(d.then_speed, other.v - 1.5 * dt);
         const bool turns = d.straight <= other.x && 0.0 < std::abs(other.y);
         if (turns && course.comes_over < 0.0) course.comes_over = t;
@@ -317,6 +318,76 @@ TEST_F(NeroKerbTest, whoSwingsOverInTrafficIsBrakedFor)
     asked.begin(), asked.end(), [&](const Asked & a) { return course.comes_over - 0.5 < a.t; });
   ASSERT_NE(first, asked.end()) << text(asked);
   EXPECT_LT(first->t, course.comes_over + 0.85) << "came over at " << course.comes_over;
+}
+
+// The same from the other side of the road: he comes toward the robot, 30 m from where he stood, and turns 12 degrees into its way.
+// The prediction keeps him in his lane, as it does for the first second of such a turn.
+TEST_F(NeroKerbTest, whoComesTowardTheRobotAndTurnsIntoItsWayIsBrakedFor)
+{
+  constexpr double lane = 2.8;  // [m] his, to the left
+  constexpr double turns_at = 30.0;
+  constexpr double robot_speed = 4.0;
+  std::vector<Place> plan;
+  for (double x = -200.0; x <= 200.0; x += 1.0) plan.push_back({x, 0.0, 0.0, robot_speed});
+  Place other{0.0, lane, M_PI, 0.0};
+  std::vector<Asked> asked;
+  double turned = 0.0;
+  double touches = 0.0;
+  for (int i = 0; i < 200 && touches == 0.0; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::min(5.0, other.v + 0.15);
+      const bool turns = other.x < -turns_at && 0.0 < other.y;
+      if (turns && turned == 0.0) turned = t;
+      other.yaw = turns ? M_PI + 12.0 * M_PI / 180.0 : M_PI;
+      other.x += 0.1 * other.v * std::cos(other.yaw);
+      other.y = std::max(0.0, other.y + 0.1 * other.v * std::sin(other.yaw));
+    }
+    // his front is 14 m ahead of the robot's nose when he turns in
+    const Place robot{-turns_at - 2.25 - 14.0 - 1.25 + robot_speed * (t - 13.7), 0.0, 0.0, robot_speed};
+    if (std::abs(other.y) < 1.36 && other.x - 2.25 < robot.x + 1.25) touches = t;
+    if (const auto a = cycle(t, robot, plan, other, {4.5 + 0.01 * (i % 3), 1.9})) asked.push_back(*a);
+  }
+  ASSERT_NEAR(turned, 13.7, 0.2);
+  ASSERT_LT(0.0, touches);
+  ASSERT_FALSE(asked.empty());
+  EXPECT_LT(turned, asked.front().t) << text(asked);  // nothing as long as he keeps his lane
+  EXPECT_LT(asked.front().t, touches - 0.5) << text(asked);
+}
+
+// He wanders in his lane beside the robot, at half of what counts as coming over (99 % of the cars that keep their lane show less
+// than 0.07 of their speed).
+TEST_F(NeroKerbTest, whoWandersInHisLaneIsNotComingOver)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -200.0; x <= 200.0; x += 1.0) plan.push_back({x, 0.0, 0.0, 6.0});
+  Place other{0.0, -3.0, 0.0, 0.0};
+  for (int i = 0; i < 180; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::min(6.0, other.v + 0.15);
+      other.x += 0.1 * other.v;
+      if (30.0 < other.x) other.y = std::min(-2.55, other.y + 0.1 * 0.05 * other.v);
+    }
+    const Place robot{other.x - 1.0, 0.0, 0.0, 6.0};
+    const auto a = cycle(t, robot, plan, other, {4.5 + 0.01 * (i % 3), 1.9});
+    if (a && 30.0 < other.x) asked.push_back(*a);
+  }
+  EXPECT_LT(50.0, other.x);
+  EXPECT_TRUE(asked.empty()) << text(asked);
+}
+
+// He speeds up hard at the kerb: 4 m/s after 1.3 s and 2.7 m, still at the edge. He may be pulling out like anybody who starts, until
+// he is farther from his place than a pull-out takes (9.5 m, after 2.8 s).
+TEST_F(NeroKerbTest, whoSpeedsUpHardAtTheKerbMayComeOver)
+{
+  Drive drive{-2.6, 8.0, 4.6, 1000.0, 0.35, 5.5};
+  drive.speeds_up = 3.0;
+  const auto asked = drive_off(drive).asked;
+  EXPECT_TRUE(std::any_of(
+    asked.begin(), asked.end(), [](const Asked & a) { return 2.4 < a.t && a.t < 2.8 && 1.0 <= a.deceleration; }))
+    << text(asked);
 }
 
 // The robot stands, its way leads into the next lane, and a truck that stood comes along there: held until it is past.

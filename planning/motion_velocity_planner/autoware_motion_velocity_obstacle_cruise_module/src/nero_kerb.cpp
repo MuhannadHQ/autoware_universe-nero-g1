@@ -907,10 +907,15 @@ void nero_kerb(
       const auto [s_w, d_w] = own.frenet(x, y);
       const double comes_over = kKeepsLane * vpos < vlat_m ? vlat_m : 0.0;
       for (int k = 1; k <= n; ++k) {
-        const auto b = own.pose_beyond(s_w + v0o * k * kDt);
-        const double d = d_w - std::copysign(std::min(comes_over * k * kDt, std::abs(d_o)), d_o);
-        claim.push_back(make_box(
-          b[0] - d * std::sin(b[2]), b[1] + d * std::cos(b[2]), b[2], l / 2, l / 2, w));
+        auto b = own.pose_beyond(s_w + v0o * k * kDt);
+        b[0] -= d_w * std::sin(b[2]);
+        b[1] += d_w * std::cos(b[2]);
+        const auto [s_k, d_k] = T.frenet(b[0], b[1]);
+        const double plan_yaw = T.pose(s_k)[2];
+        // the nearer to the plan of the two: where his way leads, and where his measured motion does
+        const double beside = std::max(std::abs(d_o) - comes_over * k * kDt, 0.0);
+        const double over = comes_over > 0.0 ? std::copysign(std::max(std::abs(d_k) - beside, 0.0), d_k) : 0.0;
+        claim.push_back(make_box(b[0] + over * std::sin(plan_yaw), b[1] - over * std::cos(plan_yaw), b[2], l / 2, l / 2, w));
       }
     } else if ((st.conf || poss_fast) && par) {
       const double yrel = std::remainder(std::atan2(dvy, dvx) - path_yaw, 2.0 * M_PI);
