@@ -228,8 +228,6 @@ struct Track
   std::deque<Sample> h;
   std::optional<Anchor> a;
   int cnt{0};
-  std::deque<std::array<double, 3>> dh;  // (t, front end, rear end) displacements from the anchor
-  std::deque<bool> coast;                // the last 5 samples: coasting (no measurement)
   std::optional<Start> st;
   double last_seen{0.0};
 };
@@ -602,7 +600,6 @@ void nero_kerb(
           } else if (!tr.a || t - tr.a->t_conf > 3.0) {
             tr.a = Anchor{mx, my, ym, median(lv), sd, t, -1};
             tr.cnt = 0;
-            tr.dh.clear();
           }
         }
       }
@@ -682,18 +679,25 @@ void nero_kerb(
     // 3. start: both ends away from the anchor, rigid sustained motion
     const double ux = std::cos(A.yaw), uy = std::sin(A.yaw), yf = fold(yaw, A.yaw);
     const double cx = std::cos(yf), cy = std::sin(yf);
-    const double dfr = ((x + cx * l / 2) - (A.x + ux * A.l / 2)) * ux + ((y + cy * l / 2) - (A.y + uy * A.l / 2)) * uy;
-    const double dbk = ((x - cx * l / 2) - (A.x - ux * A.l / 2)) * ux + ((y - cy * l / 2) - (A.y - uy * A.l / 2)) * uy;
+    // how far its front and its rear are from where they stood, along the anchor's heading
+    const auto from_anchor = [&](const Sample & q) -> std::pair<double, double> {
+      const double along = (q.x - A.x) * ux + (q.y - A.y) * uy;
+      const double ends = (q.l * std::cos(fold(q.yaw, A.yaw) - A.yaw) - A.l) / 2;
+      return {along + ends, along - ends};
+    };
+    const auto [dfr, dbk] = from_anchor(H.back());
     const double thr = std::max(kDStart, kKNoise * A.sd);
     const Sample * p5 = sample_ago(H, t, 0.5, 0.1);
     const double vpos = p5 ? std::hypot(x - p5->x, y - p5->y) / std::max(t - p5->t, 1e-3) : 0.0;
     const double age = t - H.front().t;
     // coasting = no measurement: the tracker keeps the shape and moves the box exactly by its own speed (both last steps)
-    bool frozen = false;
-    if (H.size() >= 3) {
-      const auto & q0 = H[H.size() - 3];
-      const auto & q1 = H[H.size() - 2];
-      const auto & q2 = H.back();
+    const auto coasts = [&](const size_t i) {
+      if (i < 2) {
+        return false;
+      }
+      const auto & q0 = H[i - 2];
+      const auto & q1 = H[i - 1];
+      const auto & q2 = H[i];
       const bool same_shape = std::abs(q1.l - q0.l) < 1e-3 && std::abs(q2.l - q0.l) < 1e-3 &&
                               std::abs(q1.w - q0.w) < 1e-3 && std::abs(q2.w - q0.w) < 1e-3;
       const auto own_speed_step = [](const Sample & p, const Sample & q) {
@@ -701,33 +705,21 @@ void nero_kerb(
         const double ex = p.x + std::cos(p.yaw) * p.v * dt, ey = p.y + std::sin(p.yaw) * p.v * dt;
         return std::hypot(q.x - ex, q.y - ey) < 0.01;
       };
-      frozen = same_shape && own_speed_step(q0, q1) && own_speed_step(q1, q2);
-    }
-    tr.coast.push_back(frozen);
-    while (tr.coast.size() > 5) {
-      tr.coast.pop_front();
-    }
-    const int n_coast = static_cast<int>(std::count(tr.coast.begin(), tr.coast.end(), true));
-    tr.dh.push_back({t, dfr, dbk});
-    while (tr.dh.size() > 12) {
-      tr.dh.pop_front();
-    }
-    const auto dh_at = [&](const double ago) -> const std::array<double, 3> * {
-      const std::array<double, 3> * best = nullptr;
-      for (const auto & d : tr.dh) {
-        const double e = std::abs((t - d[0]) - ago);
-        if (e <= 0.1 && (!best || e < std::abs((t - (*best)[0]) - ago))) {
-          best = &d;
-        }
-      }
-      return best;
+      return same_shape && own_speed_step(q0, q1) && own_speed_step(q1, q2);
     };
-    const auto * h5 = dh_at(0.5);
-    const auto * h10 = dh_at(1.0);
+    const bool frozen = coasts(H.size() - 1);
+    int n_coast = 0;  // of the last 5 samples
+    for (size_t back = 0; back < std::min<size_t>(5, H.size()); ++back) {
+      n_coast += coasts(H.size() - 1 - back);
+    }
+    // its own motion, also from before it came beside the robot: who comes from behind at 5 m/s is past within a second
+    std::optional<std::pair<double, double>> h5, h10;
+    if (p5) h5 = from_anchor(*p5);
+    if (const Sample * before = sample_ago(H, t, 1.0, 0.1)) h10 = from_anchor(*before);
     const double sgn = dfr > 0.0 ? 1.0 : -1.0;
-    const bool rigid = h5 && h10 && sgn * (dfr - (*h5)[1]) >= kDStep && sgn * (dbk - (*h5)[2]) >= kDStep &&
-                       std::abs((dfr - (*h5)[1]) - (dbk - (*h5)[2])) <= kDRigid &&
-                       sgn * (((*h5)[1] + (*h5)[2]) - ((*h10)[1] + (*h10)[2])) / 2.0 >= kDPrev;
+    const bool rigid = h5 && h10 && sgn * (dfr - h5->first) >= kDStep && sgn * (dbk - h5->second) >= kDStep &&
+                       std::abs((dfr - h5->first) - (dbk - h5->second)) <= kDRigid &&
+                       sgn * ((h5->first + h5->second) - (h10->first + h10->second)) / 2.0 >= kDPrev;
     bool toward_ok = true;  // NERO_CRUISE_KERB_TOWARD (see kerb_toward)
     double d_anchor = -1.0;
     if (kerb_toward() && std::abs(std::remainder(A.yaw - path_yaw, M_PI)) >= M_PI_4) {
@@ -751,7 +743,7 @@ void nero_kerb(
     if (P.debug_level >= 2 && std::hypot(x - ex, y - ey) < 15.0) {
       RCLCPP_INFO(
         logger, "[NERO_KERB2] %s band %.2f fa %.1f kerb %d dfr %.2f dbk %.2f thr %.2f rigid %d h5 %d h10 %d age %.1f dl %.2f fr %d vpos %.2f cnt %d",
-        id.substr(0, 8).c_str(), dband, front_along, A.kerb, dfr, dbk, thr, rigid, h5 != nullptr, h10 != nullptr, age,
+        id.substr(0, 8).c_str(), dband, front_along, A.kerb, dfr, dbk, thr, rigid, h5.has_value(), h10.has_value(), age,
         std::abs(l - A.l), frozen, vpos, tr.cnt);
     }
     // NERO_CRUISE_KERB_ONCOMING (see kerb_oncoming): judged only for a vehicle that would count toward a start or holds one
@@ -808,7 +800,6 @@ void nero_kerb(
         // re-anchored where it stands now (a second move off this place counts at once)
         tr.a = Anchor{x, y, yf, l, std::max(A.sd, 0.04), t, A.kerb};
         tr.cnt = 0;
-        tr.dh.clear();
         continue;
       }
     } else {

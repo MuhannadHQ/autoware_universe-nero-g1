@@ -419,6 +419,39 @@ TEST_F(NeroKerbTest, aSlowRobotThatMovesOverIsHeld)
   EXPECT_DOUBLE_EQ(asked.front().speed, 0.0) << text(asked);
 }
 
+// The robot rolls and its way leads into the next lane 2 m ahead. A truck that stood 30 m back comes past there at 20 km/h: it is
+// beside the robot for a second before the robot's way is where it drives. What it did before it was beside counts too.
+TEST_F(NeroKerbTest, whoComesFromBehindIsJudgedAtOnce)
+{
+  const auto way_y = [](const double x) { return 1.5 * (1.0 - std::cos(M_PI * std::clamp((x - 2.0) / 8.0, 0.0, 1.0))); };
+  constexpr double length = 12.0;
+  constexpr double comes_past = 14.0;  // [s] its front at the robot's rear
+  std::vector<Asked> asked;
+  Place other{0.0, 3.0, 0.0, 0.0};
+  double s = 0.0;
+  for (double t = 6.0, v = 0.0; t < comes_past; t += 0.1) s += 0.1 * (v = std::min(5.5, v + 0.15));
+  other.x = -0.35 - 0.5 * length - s;
+  Place robot{0.0, 0.0, 0.0, 0.7};
+  for (int i = 0; i < 165; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::min(5.5, other.v + 0.15);
+      other.x += 0.1 * other.v;
+    }
+    if (comes_past < t) {
+      robot.v = std::min(3.0, robot.v + 0.05);
+      robot.x += 0.1 * robot.v;
+    }
+    robot.y = way_y(robot.x);
+    std::vector<Place> plan;
+    for (double x = std::floor(robot.x) - 4.0; x <= robot.x + 50.0; x += 0.5) plan.push_back({x, way_y(x), 0.0, 3.0});
+    if (const auto a = cycle(t, robot, plan, other, {length + 0.01 * (i % 3), 2.5})) asked.push_back(*a);
+  }
+  ASSERT_FALSE(asked.empty());
+  EXPECT_LT(asked.front().t, comes_past + 0.8) << text(asked);
+  EXPECT_DOUBLE_EQ(asked.front().speed, 0.0) << text(asked);
+}
+
 // Two lanes through a bend of 25 m radius. The car in the inner one stood before the bend, now it has turned with the road.
 TEST_F(NeroKerbTest, whoTurnsWithTheRoadIsNotPullingOut)
 {
