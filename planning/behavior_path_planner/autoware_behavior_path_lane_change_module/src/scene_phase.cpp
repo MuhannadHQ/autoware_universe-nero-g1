@@ -33,6 +33,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace autoware::behavior_path_planner
 {
@@ -53,7 +54,10 @@ void NormalLaneChange::update_phase(const decision::PhaseInput & now)
   if (before == phase_.state() && stayed == phase_.is_staying()) return;
   phase_since_ = now.time;
   decision_trace_.event(
-    "state", phase_.is_staying() ? "stays across" : decision::to_string(phase_.state()),
+    "state",
+    !phase_.is_staying()      ? decision::to_string(phase_.state())
+    : now.over_line >= 0.0    ? "stays across"
+                              : "stays in its lane",
     across_.car.substr(0, 8), now.over_line, across_.room);
   tell_staying(stayed);
 }
@@ -120,6 +124,7 @@ std::optional<lane_change::trace::Reason> NormalLaneChange::answer_for_running(
   const auto path_check = isApprovedPathSafe();
   const bool is_over_line = now.over_line >= 0.0;
   std::optional<Reason> no;  // a no and its reason are one thing
+  const auto last = across_;
   across_ = {};
   way_back_closed_by_.reset();
   if (is_over_line) {
@@ -143,6 +148,10 @@ std::optional<lane_change::trace::Reason> NormalLaneChange::answer_for_running(
     across_.car = verdict.car;
     no.emplace(
       decision::to_string(verdict.reason), verdict.car.substr(0, 8), verdict.brake, verdict.limit);
+  } else if (const auto stay = stay_for_passing(verdict.lets_by, last)) {
+    across_ = *stay;
+    now.answer = across_.answer;
+    now.keeps_room = true;
   }
   if (!path_check.is_safe && !(is_over_line && path_check.goes_on_over_line)) {
     now.is_pressed = now.is_pressed || path_check.is_trailing_object;
@@ -230,11 +239,72 @@ void NormalLaneChange::note_approach(const bool waiting) const
   }
 }
 
+double NormalLaneChange::lateral_finishing(const double ahead) const
+{
+  if (is_beside(lane_change::SidePlan::Beside::lanes)) {
+    return finishing_ramp().at(memory_->station + ahead).offset;
+  }
+  const auto point = autoware::motion_utils::calcLongitudinalOffsetPoint(
+    status_.lane_change_path.path.points, getEgoPosition(), ahead);
+  return point ? across(*point) : gap_lane_width_;
+}
+
+std::optional<decision::AcrossAnswer> NormalLaneChange::stay_for_passing(
+  const std::vector<std::string> & lets_by, const decision::AcrossAnswer & last) const
+{
+  if (lets_by.empty() || !ego_place_) return {};
+  const auto is_let_by = [&](const std::string & id) {
+    return std::find(lets_by.begin(), lets_by.end(), id) != lets_by.end();
+  };
+  const auto & p = lane_change_parameters_->lean;
+  const auto & vehicle = common_data_ptr_->bpp_param_ptr->vehicle_info;
+  const double half_width = 0.5 * vehicle.vehicle_width_m;
+  const double here = ego_lateral();
+  const double at_line = here + distance_to_own_line(getEgoPosition()) - half_width;
+  const auto beside = objects_on_change_side();
+  auto passing = beside;
+  passing.erase(
+    std::remove_if(
+      passing.begin(), passing.end(), [&](const auto & side) { return !is_let_by(side.id); }),
+    passing.end());
+  const auto limit = decision::limit_lean(passing, at_line, p);
+  const auto * car = memory_->gap_decision.filter().find(limit.car);
+  if (car == nullptr) {  // out of sight for a moment: he is still there
+    return last.answer == Answer::stay && is_let_by(last.car) ? std::optional{last} : std::nullopt;
+  }
+
+  const double speed = common_data_ptr_->get_ego_speed();
+  constexpr double least_faster = 0.5;  // [m/s]
+  const double until_past =
+    (vehicle.max_longitudinal_offset_m + p.beside - car->x + car->length / 2.0) /
+    std::max(car->speed - speed, least_faster);
+  const double way = speed * std::clamp(until_past, 0.0, p.look_ahead);
+  if (std::max(here, lateral_finishing(way)) <= limit.offset) return {};
+
+  // Beside whoever is there, and inside its lane like a waiting robot. No farther back than its way
+  // is without the change: that one leaves room to what stands on the other side.
+  const auto own_way = autoware::motion_utils::calcLongitudinalOffsetPoint(
+    prev_module_output_.path.points, getEgoPosition(), 0.0);
+  const double farthest_back = std::min(own_way ? across(*own_way) : 0.0, here);
+  const double farthest_out = std::min(
+    decision::limit_lean(beside, at_line, p).offset,
+    0.5 * gap_lane_width_ - half_width - p.inside_line);
+  decision::AcrossAnswer answer;
+  answer.answer = Answer::stay;
+  answer.why = decision::AcrossWhy::passes;
+  answer.car = limit.car;
+  answer.place = std::max(farthest_back, farthest_out);
+  answer.room = p.side_room + limit.offset - *answer.place;
+  decision_trace_.event(
+    "watch", decision::to_string(answer.why), answer.car.substr(0, 8), answer.room, *answer.place);
+  return answer;
+}
+
 decision::AcrossAnswer NormalLaneChange::ask_across()
 {
   const auto & path = status_.lane_change_path.path;
   const bool is_drawn_across = is_beside(lane_change::SidePlan::Beside::lanes);
-  const auto finishing = finishing_ramp();
+  const auto finishing = finishing_ramp();  // once: it is asked for many places
   const auto & vehicle = common_data_ptr_->bpp_param_ptr->vehicle_info;
   decision::EgoAcross ego;
   ego.speed = common_data_ptr_->get_ego_speed();
@@ -245,10 +315,8 @@ decision::AcrossAnswer NormalLaneChange::ask_across()
   ego.acceleration = common_data_ptr_->get_current_accel();
   ego.is_in_target_lane = is_body_in_target_lane();
   ego.lateral_ahead = [&](const double ahead) {
-    if (is_drawn_across) return finishing.at(memory_->station + ahead).offset;
-    const auto point =
-      autoware::motion_utils::calcLongitudinalOffsetPoint(path.points, getEgoPosition(), ahead);
-    return point ? across(*point) : gap_lane_width_;
+    return is_drawn_across ? finishing.at(memory_->station + ahead).offset
+                           : lateral_finishing(ahead);
   };
   ego.keeps = keeps_place(path);
   ego.evades_to = evades_to();

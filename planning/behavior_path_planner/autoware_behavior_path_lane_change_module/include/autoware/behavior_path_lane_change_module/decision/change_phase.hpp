@@ -33,7 +33,7 @@ enum class State {
 /// over the line of decision/across.hpp.
 enum class Answer {
   yes,   ///< go on
-  stay,  ///< over the line: a car passes beside, stay at this place until it is past
+  stay,  ///< a car passes beside, stay at this place until it is past
   no,    ///< somebody has to brake too hard, or something is in the way
 };
 
@@ -52,6 +52,7 @@ struct PhaseInput
   bool is_lane_hidden{false};     ///< the target lane is not seen far enough back
   double over_line{-1.0};         ///< [m] of the body over the line, negative before it
   Answer answer{Answer::yes};     ///< for a change that runs
+  bool keeps_room{false};         ///< somebody passes before the line, whatever the answer is
   bool is_danger{false};          ///< a no that counts at once
   bool is_lane_won{false};        ///< the whole body is in the target lane: that is not given back
   bool is_own_lane_free{true};    ///< nobody is where the way back goes

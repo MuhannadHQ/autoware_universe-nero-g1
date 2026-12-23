@@ -95,11 +95,11 @@ TEST_F(ChangeLogTest, everyStepGivesOneLineAndNothingRepeats)
      "left 364263c6 approved: there is a gap, and a safe path for so long [s] (0.50, limit 0.50); "
      "95.0 m to the last place, 0.35 m across, 1.0 s \"waits\" before"},
     {Step::stays, passes, 1.6, LogLevel::info,
-     "left 364263c6 stays across: a car passes beside (object b7000001, 1.31, limit 1.25); 90.0 m "
+     "left 364263c6 stays: a car passes beside (object b7000001, 1.31, limit 1.25); 90.0 m "
      "to the last place, 1.60 m across, 1.0 s \"runs\" before"},
     {Step::finishes, Reason{"the way is free again", "b7000001"}, 1.6, LogLevel::info,
      "left 364263c6 finishes: the way is free again (object b7000001); 85.0 m to the last place, "
-     "1.60 m across, 1.0 s \"stays across\" before"},
+     "1.60 m across, 1.0 s \"stays\" before"},
     {Step::taken_back, brakes, 1.4, LogLevel::warn,
      "left 364263c6 taken back: a car behind would have to brake (object a500000f, 3.20, limit "
      "2.50); 80.0 m to the last place, 1.40 m across, 1.0 s \"runs\" before"},

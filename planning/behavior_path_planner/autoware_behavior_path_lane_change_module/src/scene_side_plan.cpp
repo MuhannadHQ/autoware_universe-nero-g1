@@ -301,6 +301,9 @@ void NormalLaneChange::stop_while_staying(PathWithLaneId & path)
     constexpr double before_end = 1.0;  // [m]
     constexpr double spare = 3.0;       // [m] the rest of the move grows longer with the speed
     double wanted = to_lane_end - before_end;
+    // Inside its own lane it stops where a waiting robot does: from there the change still fits.
+    const double to_last_place = distance_to_waiting_place();
+    if (!is_body_over_line() && to_last_place > 0.0) wanted = std::min(wanted, to_last_place);
     if (is_followed_by_change()) {
       const double to_next = latest_start_of_next_on(path);
       const double to_finish = finishing_ramp().end_station() - memory_->station;

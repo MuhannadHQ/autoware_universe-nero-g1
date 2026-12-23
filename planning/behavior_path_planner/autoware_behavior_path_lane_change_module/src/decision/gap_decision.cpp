@@ -61,6 +61,33 @@ FilteredCar seen_from_target_lane(
   return car;
 }
 
+/// The ego and a car on the lane after a while.
+struct Meeting
+{
+  double ego_speed;   // [m/s]
+  double car_speed;   // [m/s]
+  double gap_behind;  // [m] between the bumpers, when the car is behind; negative when it is not
+  double gap_ahead;   // [m] when it is ahead
+};
+
+Meeting meet(
+  const FilteredCar & car, const Situation & situation, const double t,
+  const GapDecisionParameters & p)
+{
+  const double v = situation.ego_speed;
+  const double ego_speed =
+    v < p.ego_max_speed ? std::min(p.ego_max_speed, v + p.ego_acceleration * t) : v;
+  const double ego_x = (v + ego_speed) / 2.0 * t;
+  // a car ahead gets no credit for speeding up
+  const double a = car.x > 0.0 ? std::min(car.acceleration, 0.0) : car.acceleration;
+  const double ta = std::min(t, p.prediction_acceleration_time);
+  const double car_speed = car.speed < 0.0 ? car.speed : std::max(0.0, car.speed + a * ta);
+  const double car_x = car.x + (car.speed + car_speed) / 2.0 * ta + car_speed * (t - ta);
+  return {
+    ego_speed, car_speed, ego_x - p.ego_rear - (car_x + car.length / 2.0),
+    (car_x - car.length / 2.0) - (ego_x + p.ego_front)};
+}
+
 /// the brake that takes `speed_difference` away within `room`
 double brake_within(const double room, const double speed_difference)
 {
@@ -145,6 +172,16 @@ bool has_no_room_to_pass(
   return is_behind && std::abs(car.lateral - situation.ego_lateral) < beside;
 }
 
+std::optional<double> time_until_past(
+  const FilteredCar & car, const Situation & situation, const GapDecisionParameters & p)
+{
+  constexpr double step = 0.1;  // [s]
+  for (double t = 0.0; t <= p.max_time_to_line; t += step) {
+    if (meet(car, situation, t, p).gap_ahead >= p.continue_ahead.min_gap) return t;
+  }
+  return {};
+}
+
 Demand judge_car(
   const FilteredCar & car, const Situation & situation, const double seconds_to_line,
   const GapDecisionParameters & p)
@@ -160,17 +197,7 @@ Demand judge_car(
 
   // both at the moment the ego's body touches the line
   const double v = situation.ego_speed;
-  const double ego_speed =
-    v < p.ego_max_speed ? std::min(p.ego_max_speed, v + p.ego_acceleration * t) : v;
-  const double ego_x = (v + ego_speed) / 2.0 * t;
-  // a car ahead gets no credit for speeding up
-  const double a = car.x > 0.0 ? std::min(car.acceleration, 0.0) : car.acceleration;
-  const double ta = std::min(t, p.prediction_acceleration_time);
-  const double car_speed = car.speed < 0.0 ? car.speed : std::max(0.0, car.speed + a * ta);
-  const double car_x = car.x + (car.speed + car_speed) / 2.0 * ta + car_speed * (t - ta);
-
-  const double gap_behind = ego_x - p.ego_rear - (car_x + car.length / 2.0);
-  const double gap_ahead = (car_x - car.length / 2.0) - (ego_x + p.ego_front);
+  const auto [ego_speed, car_speed, gap_behind, gap_ahead] = meet(car, situation, t, p);
 
   if (gap_behind > 0.0) {
     const auto & limits = situation.phase == Phase::waiting ? p.start_behind : p.continue_behind;
@@ -201,7 +228,10 @@ Demand judge_car(
     const double closing = ego_speed - car_speed;
     if (closing <= 0.0) {
       const bool is_close = gap_ahead < limits.min_gap;
-      return {is_close, is_close ? Demand::no_room : 0.0, limits.brake, Reason::ahead_close, 0.0};
+      const bool is_past = car.x - car.length / 2.0 - p.ego_front >= p.continue_ahead.min_gap;
+      const bool comes_past = !is_close && !is_past && car.lateral > situation.ego_lateral;
+      return {is_close, is_close ? Demand::no_room : 0.0, limits.brake, Reason::ahead_close, 0.0,
+              comes_past};
     }
     const double room = gap_ahead - limits.min_gap - limits.time_gap * std::max(0.0, car_speed);
     const double brake = brake_within(room, closing);
@@ -218,6 +248,7 @@ void GapDecision::reset()
   blocked_since_.reset();
   last_decided_.reset();
   taken_back_.reset();
+  lets_by_.clear();
 }
 
 void GapDecision::observe(
@@ -237,12 +268,22 @@ Verdict GapDecision::decide(const Situation & situation)
     blocked_since_.reset();
   }
   last_decided_ = now;
-  const double seconds = time_to_line(situation, p);
+  double seconds = time_to_line(situation, p);
+  if (is_waiting) lets_by_.clear();
+  // the body stays inside its lane until those it lets by are past
+  double until_past = 0.0;
+  for (const auto & id : lets_by_) {
+    const auto * car = filter_.find(id);
+    if (car == nullptr) continue;
+    until_past = std::max(until_past, time_until_past(*car, situation, p).value_or(0.0));
+  }
+  seconds = situation.is_held ? until_past + seconds : std::max(until_past, seconds);
   Verdict verdict;
   bool is_blocked = false;
   double hardest = 0.0;  // [m/s2] of any car that blocks
   for (const auto & [id, car] : filter_.cars()) {
     const auto demand = judge_car(car, situation, seconds, p);
+    if (demand.comes_past) verdict.lets_by.push_back(id);
     if (demand.blocks) hardest = std::max(hardest, demand.brake_to_touch);
     if (demand.blocks && (!is_blocked || demand.brake > verdict.brake)) {
       is_blocked = true;
@@ -252,6 +293,7 @@ Verdict GapDecision::decide(const Situation & situation)
       verdict.limit = demand.limit;
     }
   }
+  if (!is_waiting) lets_by_ = verdict.lets_by;
   const bool is_view_short =
     situation.clear_view && situation.needed_view && *situation.clear_view < *situation.needed_view;
   if (!is_blocked && is_waiting && is_view_short) {

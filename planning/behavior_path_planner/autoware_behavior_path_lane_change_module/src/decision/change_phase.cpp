@@ -94,10 +94,12 @@ void ChangePhase::from_commit(const PhaseInput & now)
 void ChangePhase::follow_answer(const PhaseInput & now)
 {
   if (now.answer == Answer::yes) {
-    is_staying_ = is_staying_ && !counts(now);
+    // inside its own lane a doubt whether the way is free costs nobody anything
+    const bool was_across = state_ == State::commit || now.over_line >= 0.0;
+    is_staying_ = is_staying_ && was_across && !counts(now);
     return;
   }
-  is_staying_ = is_staying_ || now.over_line >= 0.0;
+  is_staying_ = is_staying_ || now.over_line >= 0.0 || now.keeps_room;
   if (now.answer == Answer::no && counts(now)) after_no(now);
 }
 

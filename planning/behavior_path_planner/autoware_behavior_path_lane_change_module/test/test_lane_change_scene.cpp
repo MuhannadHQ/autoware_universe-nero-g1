@@ -94,6 +94,7 @@ public:
   using NormalLaneChange::rear_view_;
   using NormalLaneChange::standing_vehicles_passed_with_room;
   using NormalLaneChange::status_;
+  using NormalLaneChange::stay_for_passing;
   using NormalLaneChange::stop_place_;
   using NormalLaneChange::update_phase;
   using NormalLaneChange::way_back_closed_by_;
@@ -1562,4 +1563,214 @@ TEST_F(TestNormalLaneChange, aChangeThatWaitsIsNotFinishedWhenTheRobotSwingsOver
   EXPECT_FALSE(is_finished_at(0.03, OperationModeState::AUTONOMOUS));
   EXPECT_FALSE(is_finished_at(-0.5, OperationModeState::REMOTE));  // still in its own lane
   EXPECT_TRUE(is_finished_at(1.75, OperationModeState::REMOTE));
+}
+
+TEST_F(TestNormalLaneChange, whoPassesKeepsHisRoomFromTheGoOn)
+{
+  // 19:38 on 22 December in the simulator, build k52 (71.1 s): the change was approved while a car
+  // came past at 11.6 m/s, the robot drove 5.1. On the way to the line the robot moved over by
+  // 0.36 m, the car came 0.9 m nearer by itself, and they touched.
+  using autoware_perception_msgs::msg::ObjectClassification;
+  constexpr double centre = 1.75;
+  constexpr double start = 40.0;     // [m]
+  constexpr double speed = 5.1;      // [m/s]
+  constexpr double car_speed = 11.6;  // [m/s]
+  constexpr double cycle = 0.1;      // [s]
+  const auto & vehicle = planner_data_->parameters.vehicle_info;
+  const double half_width = 0.5 * vehicle.vehicle_width_m;
+  // where the robot is, and where the car's near side is, both from the centre of the robot's lane
+  struct Row
+  {
+    double time;
+    double out;
+    double near_side;
+    bool is_beside;
+  };
+  const auto drive = [&](const bool with_car, const double comes_nearer) {
+    ego_pose_ = autoware::test_utils::createPose(start, centre, 0.0, 0.0, 0.0, 0.0);
+    planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+    std::vector<Row> rows;
+    for (int i = 0; i < 80; ++i) {
+      const double time = i * cycle;
+      const auto stamp = rclcpp::Time(100, 0) + rclcpp::Duration::from_seconds(time);
+      auto odometry = set_odometry(ego_pose_);
+      odometry->twist.twist.linear.x = speed;
+      odometry->header.stamp = stamp;
+      planner_data_->self_odometry = odometry;
+      // so near that it is past when this vehicle, which is wider than the robot, is at the line
+      const double car_x = start - 5.0 + car_speed * time;
+      const double car_y = -1.45 + comes_nearer * std::clamp(time / 1.5, 0.0, 1.0);
+      auto objects = std::make_shared<PredictedObjects>();
+      objects->header.stamp = stamp;
+      if (with_car) {
+        objects->objects = {object_at(ObjectClassification::CAR, car_x, car_y, car_speed)};
+      }
+      planner_data_->dynamic_object = objects;
+      if (i == 0) init_module();
+      auto & module = *normal_lane_change_;
+      module.setData(planner_data_);
+      set_previous_approved_path();
+      const bool is_approved = i > 0;
+      module.update_lanes(is_approved);
+      module.update_filtered_objects();
+      module.update_transient_data(is_approved);
+      module.observe_cars();
+      if (is_approved) {
+        module.update_running_phase();
+      } else {
+        // the change that was approved there: it moves out after half a second
+        module.status_.lane_change_path = change_at(centre, start + 2.5, 28.0, speed);
+        module.status_.is_valid_path = true;
+        module.status_.is_safe = true;
+        module.begin_change();
+      }
+      EXPECT_TRUE(module.phase_.is_running())
+        << "taken back after " << time << " s: " << (module.end_reason_ ? module.end_reason_->rule : "")
+        << (module.end_reason_ ? module.end_reason_->value : 0.0) << " of "
+        << (module.end_reason_ ? module.end_reason_->limit : 0.0);
+      if (!module.phase_.is_running()) return rows;
+      const auto path = module.generateOutput().path;
+      module.note_path(path);
+      const auto next = autoware::motion_utils::calcLongitudinalOffsetPoint(
+        path.points, ego_pose_.position, speed * cycle);
+      if (!next) break;
+      const double near_side = centre - car_y - 1.05;
+      const bool is_beside = std::abs(car_x - ego_pose_.position.x) < 5.0;
+      rows.push_back({time, centre - ego_pose_.position.y, near_side, with_car && is_beside});
+      ego_pose_.position = *next;
+    }
+    return rows;
+  };
+  const auto over_line_after = [&](const std::vector<Row> & rows) {
+    const auto over = std::find_if(rows.begin(), rows.end(), [&](const Row & row) {
+      return row.out + half_width >= centre;
+    });
+    return over == rows.end() ? 99.0 : over->time;
+  };
+  const double alone = over_line_after(drive(false, 0.0));
+  ASSERT_LT(alone, 5.0);
+  for (const double comes_nearer : {0.0, 0.5, 0.9}) {
+    const auto rows = drive(true, comes_nearer);
+    double least = 99.0;
+    double gone = 0.0;
+    for (const auto & row : rows) {
+      if (!row.is_beside) continue;
+      const double room = row.near_side - row.out - half_width;
+      least = std::min(least, room);
+      gone = row.time;
+      // the room of a waiting robot, or, when he takes it himself, the robot in its lane's middle
+      EXPECT_GT(room, std::min(lc_param_ptr_->lean.side_room, row.near_side - half_width) - 0.1)
+        << comes_nearer << " m nearer, " << row.time << " s, the robot " << row.out << " m out";
+    }
+    ASSERT_LT(least, 99.0);
+    // and then it goes, about as soon as a change that starts when he is gone
+    EXPECT_LT(over_line_after(rows), gone + alone + 1.2) << comes_nearer;
+  }
+}
+
+TEST_F(TestNormalLaneChange, whereItStaysForSomebodyWhoPasses)
+{
+  using autoware::behavior_path_planner::lane_change::decision::Answer;
+  using autoware::behavior_path_planner::lane_change::decision::AcrossAnswer;
+  using autoware::behavior_path_planner::lane_change::decision::PhaseInput;
+  using autoware_perception_msgs::msg::ObjectClassification;
+  constexpr double centre = 1.75;
+  constexpr double speed = 5.1;     // [m/s]
+  constexpr double out = 0.5;       // [m] so far it has moved over
+  std::string id;  // of object_at
+  for (int i = 0; i < 16; ++i) id += "07";
+  const std::vector<std::string> lets_by{id};
+  const auto & vehicle = planner_data_->parameters.vehicle_info;
+  const double at_line = centre - 0.5 * vehicle.vehicle_width_m;
+  double seconds = 0.0;
+  const auto look = [&](const double x, const std::vector<double> & car_y, const double own_way) {
+    seconds += 0.1;
+    const auto stamp = rclcpp::Time(100, 0) + rclcpp::Duration::from_seconds(seconds);
+    ego_pose_ = autoware::test_utils::createPose(x, centre - out, 0.0, 0.0, 0.0, 0.0);
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = speed;
+    odometry->header.stamp = stamp;
+    planner_data_->self_odometry = odometry;
+    auto objects = std::make_shared<PredictedObjects>();
+    objects->header.stamp = stamp;
+    for (const double y : car_y) {  // beside the robot and hardly faster
+      objects->objects.push_back(object_at(ObjectClassification::CAR, x, y, speed + 1.0));
+    }
+    planner_data_->dynamic_object = objects;
+    auto & module = *normal_lane_change_;
+    module.setData(planner_data_);
+    set_previous_approved_path();
+    for (auto & point : module.prev_module_output_.path.points) {
+      point.point.pose.position.y -= own_way;
+    }
+    module.update_filtered_objects();
+    module.update_transient_data(module.phase_.is_running());
+    module.observe_cars();
+  };
+  const auto begin = [&](const double x, const double car_y, const double own_way) {
+    ego_pose_ = autoware::test_utils::createPose(x, centre, 0.0, 0.0, 0.0, 0.0);
+    planner_data_->self_odometry = set_odometry(ego_pose_);
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    look(x, {car_y}, own_way);
+    normal_lane_change_->status_.lane_change_path = change_at(centre, x - 6.0, 28.0, speed);
+    for (auto & point : normal_lane_change_->status_.lane_change_path.path.points) {
+      point.lane_ids = {1};  // or the resampling leaves it out
+    }
+    normal_lane_change_->status_.is_valid_path = true;
+    normal_lane_change_->status_.is_safe = true;
+    normal_lane_change_->begin_change();
+    look(x, {car_y}, own_way);  // it runs: the way before it has no lean any more
+    return normal_lane_change_->stay_for_passing(lets_by, {});
+  };
+  constexpr double x = 40.0;
+  // one in the middle of his lane leaves room beyond the line: the robot stays inside its own
+  auto stay = begin(x, -1.95, 0.0);
+  ASSERT_TRUE(stay);
+  EXPECT_EQ(stay->answer, Answer::stay);
+  EXPECT_NEAR(*stay->place, at_line - lc_param_ptr_->lean.inside_line, 0.02);
+  // one near the line: 0.7 m beside him
+  stay = begin(x, -1.2, 0.0);
+  ASSERT_TRUE(stay);
+  EXPECT_NEAR(*stay->place, 1.75 + 1.2 - 1.05 - 0.95 - lc_param_ptr_->lean.side_room, 0.05);
+  // he has hardly any left himself: back to the middle of the lane ...
+  stay = begin(x, -0.6, 0.0);
+  ASSERT_TRUE(stay);
+  EXPECT_NEAR(*stay->place, 0.0, 0.02);
+  // ... but no farther back than its way is without the change: something stands on the other side
+  stay = begin(x, -0.6, 0.4);
+  ASSERT_TRUE(stay);
+  EXPECT_NEAR(*stay->place, 0.4, 0.02);
+
+  // the tracker loses him for a moment: he is still there
+  const auto last = begin(x, -1.2, 0.0);
+  ASSERT_TRUE(last);
+  look(x + 0.5, {}, 0.0);
+  stay = normal_lane_change_->stay_for_passing(lets_by, *last);
+  ASSERT_TRUE(stay);
+  EXPECT_EQ(*stay->place, *last->place);
+  EXPECT_FALSE(normal_lane_change_->stay_for_passing(lets_by, AcrossAnswer{}));
+  EXPECT_FALSE(normal_lane_change_->stay_for_passing({}, *last));
+
+  // before the last place it stops where a waiting robot stops: from there the change still fits
+  begin(x, -1.2, 0.0);
+  const double near_last_place = x + normal_lane_change_->distance_to_waiting_place() - 15.0;
+  stay = begin(near_last_place, -1.2, 0.0);
+  ASSERT_TRUE(stay);
+  normal_lane_change_->across_ = *stay;
+  PhaseInput now;
+  now.time = 100.0 + seconds;
+  now.is_approved = true;
+  now.over_line = normal_lane_change_->body_over_line();
+  ASSERT_LT(now.over_line, 0.0);
+  now.answer = Answer::stay;
+  now.keeps_room = true;
+  normal_lane_change_->update_phase(now);
+  ASSERT_TRUE(normal_lane_change_->phase_.is_staying());
+  normal_lane_change_->generateOutput();
+  const auto stop = normal_lane_change_->getStopPose();
+  ASSERT_TRUE(stop);
+  EXPECT_NEAR(
+    stop->pose.position.x - ego_pose_.position.x, normal_lane_change_->distance_to_waiting_place(),
+    1.0);
 }

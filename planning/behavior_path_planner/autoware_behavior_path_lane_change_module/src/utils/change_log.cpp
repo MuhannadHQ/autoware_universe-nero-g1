@@ -67,7 +67,7 @@ const char * to_string(const Step step)
     case Step::approved:
       return "approved";
     case Step::stays:
-      return "stays across";
+      return "stays";
     case Step::finishes:
       return "finishes";
     case Step::taken_back:
@@ -100,7 +100,7 @@ const char * ChangeLog::to_string(const State state)
     case State::runs:
       return "runs";
     case State::stays:
-      return "stays across";
+      return "stays";
     case State::goes_back:
       return "goes back";
     case State::missed:

@@ -346,6 +346,13 @@ protected:
   /// The reason when the answer is a no.
   std::optional<lane_change::trace::Reason> answer_for_running(lane_change::decision::PhaseInput & now);
   lane_change::decision::AcrossAnswer ask_across();
+  /// Inside its own lane the robot keeps the room of a waiting one to those that come past before
+  /// it is at the line. Nothing when its way leaves them that room. `last` is the answer of the last
+  /// cycle.
+  [[nodiscard]] std::optional<lane_change::decision::AcrossAnswer> stay_for_passing(
+    const std::vector<std::string> & lets_by, const lane_change::decision::AcrossAnswer & last) const;
+  /// [m] across the lanes, so far ahead, when it finishes
+  [[nodiscard]] double lateral_finishing(double ahead) const;
   /// Although the body is over the line, it could go back.
   [[nodiscard]] std::optional<lane_change::trace::Reason> what_closes_way_back() const;
   std::optional<lane_change::trace::Reason> way_back_closed_by_;  ///< in this cycle, over the line

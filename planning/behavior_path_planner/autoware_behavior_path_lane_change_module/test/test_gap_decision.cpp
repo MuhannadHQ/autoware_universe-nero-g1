@@ -641,3 +641,71 @@ TEST(GapDecision, theCarsAreKnownBeforeAChangeIsWanted)
   }
   EXPECT_EQ(gap.decide(situation_at(1.6, 4.0)).reason, Reason::behind_speeds);
 }
+
+TEST(GapDecision, whoIsPastBeforeTheLineIsLetByAndNamed)
+{
+  // 19:38 on 22 December in the simulator, build k52: the change was approved with a car 7.4 m
+  // behind at 11.6 m/s, the robot at 5.1. It would have been past at the line, and nobody said that
+  // it still had to come past the robot.
+  constexpr double ego_speed = 5.1;
+  auto s = situation_at(100.0, ego_speed, Phase::merging);
+  const auto let_by = [&](const Mover & mover) {
+    GapDecision gap;
+    const auto verdict = ask(gap, s, {mover.at(0.0, ego_speed, "a")});
+    return verdict.go && verdict.lets_by == std::vector<std::string>{"a"};
+  };
+  const double behind = -10.0;
+  EXPECT_TRUE(let_by({behind, 11.6, 0.0, 2.7}));
+  EXPECT_TRUE(let_by({-1.0, 11.6, 0.0, 2.7}));   // beside
+  EXPECT_FALSE(let_by({8.0, 11.6, 0.0, 2.7}));   // past
+  EXPECT_FALSE(let_by({-45.0, 7.0, 0.0, 3.0}));  // it follows
+  EXPECT_FALSE(let_by({behind, 6.0, 0.0, 0.1}));  // behind the robot in its own lane
+  EXPECT_FALSE(let_by({behind, 11.6, 0.0, -2.7}));  // on the other side
+}
+
+TEST(GapDecision, theLineIsReachedWhenThoseItLetsByArePast)
+{
+  constexpr double ego_speed = 5.1;
+  const Mover passing{-10.0, 11.6, 0.0, 2.7};
+  // the same car, 1.5 s on: beside the robot, and the line is near
+  auto near_line = situation_at(101.5, ego_speed, Phase::merging);
+  near_line.to_line = 1.0;
+  GapDecision fresh;
+  EXPECT_EQ(ask(fresh, near_line, {passing.at(1.5, ego_speed, "a")}).reason, Reason::beside);
+  GapDecision gap;
+  Verdict verdict;
+  for (double t = 0.0; t < 1.45; t += dt) {
+    verdict = ask(
+      gap, situation_at(100.0 + t, ego_speed, Phase::merging), {passing.at(t, ego_speed, "a")});
+    ASSERT_TRUE(verdict.go) << t;
+    ASSERT_EQ(verdict.lets_by, std::vector<std::string>{"a"}) << t;
+  }
+  verdict = ask(gap, near_line, {passing.at(1.5, ego_speed, "a")});
+  EXPECT_EQ(verdict.reason, Reason::none);
+  EXPECT_EQ(verdict.lets_by, std::vector<std::string>{"a"});
+}
+
+TEST(GapDecision, whoIsHeldIsAtTheLineLaterForTheNextCarToo)
+{
+  // Behind the one that is let by comes another, as fast: he has to be judged by when the robot is
+  // really there.
+  constexpr double ego_speed = 5.1;
+  const auto brake_of_next = [&](const bool is_held) {
+    GapDecision gap;
+    Verdict verdict;
+    for (double t = 0.0; t < 1.05; t += dt) {
+      auto s = situation_at(100.0 + t, ego_speed, Phase::merging);
+      s.to_line = 11.0;
+      s.is_held = is_held && t > 0.0;
+      verdict = ask(
+        gap, s,
+        {Mover{-10.0, 11.6, 0.0, 2.7}.at(t, ego_speed, "a"),
+         Mover{-38.0, 11.6, 0.0, 3.0}.at(t, ego_speed, "b")});
+    }
+    return verdict;
+  };
+  EXPECT_EQ(brake_of_next(false).reason, Reason::none);
+  EXPECT_EQ(brake_of_next(true).reason, Reason::behind_brakes);
+  EXPECT_EQ(brake_of_next(true).car, "b");
+}
+

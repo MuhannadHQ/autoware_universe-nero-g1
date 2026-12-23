@@ -210,6 +210,16 @@ double NormalLaneChange::distance_to_line() const
   if (is_body_over_line()) return 0.0;
   const double side = direction_ == Direction::RIGHT ? -1.0 : 1.0;
   const double half_width = 0.5 * common_data_ptr_->bpp_param_ptr->vehicle_info.vehicle_width_m;
+  if (phase_.is_running() && is_beside(lane_change::SidePlan::Beside::lanes)) {
+    // it stayed for somebody: from there on
+    const auto ramp = finishing_ramp();
+    const double end = ramp.end_station() - memory_->station;
+    const double at_line = 0.5 * gap_lane_width_ - half_width;
+    constexpr double step = 0.5;  // [m]
+    double ahead = 0.0;
+    while (ahead < end && ramp.at(memory_->station + ahead).offset < at_line) ahead += step;
+    return ahead;
+  }
   if (status_.is_valid_path) {
     for (const auto & point : status_.lane_change_path.path.points) {
       const auto place =
@@ -298,6 +308,7 @@ decision::Verdict NormalLaneChange::decide_gap(const decision::Phase phase)
   situation.ego_lateral = ego_lateral();
   situation.ego_half_width = 0.5 * common_data_ptr_->bpp_param_ptr->vehicle_info.vehicle_width_m;
   situation.to_line = distance_to_line();
+  situation.is_held = phase == decision::Phase::merging && phase_.is_staying();
   if (rear_view_) {
     situation.clear_view = rear_view_->length;
     situation.needed_view = needed_view_;

@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <map>
+#include <limits>
 #include <ostream>
 #include <random>
 
@@ -594,4 +595,41 @@ TEST(ChangePhase, itIsCalmWhateverItIsTold)
   }
   EXPECT_GT(times_over, 100);
   EXPECT_GT(times_back, 100);
+}
+
+TEST(ChangePhase, whoPassesIsWaitedForFromTheGoOnNotFromTheLineOn)
+{
+  // 19:38 on 22 December in the simulator, build k52: before the line nobody kept the room to a car
+  // that came past, and the two touched.
+  for (const auto state : {State::look, State::merge}) {
+    auto change = running(state);
+    change.now.keeps_room = true;
+    for (int i = 0; i < 20; ++i) {
+      EXPECT_EQ(change.step(Answer::stay), state);
+      EXPECT_TRUE(change.phase.is_staying());
+      EXPECT_TRUE(change.phase.is_running());
+    }
+    // it is past: the robot is in its own lane, a doubt costs nobody anything there
+    change.now.keeps_room = false;
+    change.step(Answer::yes);
+    EXPECT_FALSE(change.phase.is_staying());
+    // a no about somebody else, too young to count, does not take his room from him
+    change.now.keeps_room = true;
+    EXPECT_EQ(change.step(Answer::no), state);
+    EXPECT_TRUE(change.phase.is_staying());
+    // and one that counts still means to wait again
+    change.now.is_danger = true;
+    EXPECT_EQ(change.step(Answer::no), State::lean);
+    EXPECT_FALSE(change.phase.is_staying());
+  }
+}
+
+TEST(ChangePhase, aCycleWithoutItsPlaceDoesNotEndAStayAcrossTheLanes)
+{
+  auto change = running(State::commit);
+  change.step(Answer::stay);
+  ASSERT_TRUE(change.phase.is_staying());
+  change.now.over_line = std::numeric_limits<double>::lowest();  // no lanes in this cycle
+  change.step(Answer::yes);
+  EXPECT_TRUE(change.phase.is_staying());
 }

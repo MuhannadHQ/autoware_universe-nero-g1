@@ -83,6 +83,7 @@ struct Situation
   double ego_lateral{0.0};              ///< [m] from the ego lane's centre, + to the target lane
   double ego_half_width{0.6};           ///< [m]
   double to_line{0.0};                  ///< [m] to drive until the body of the ego touches the line
+  bool is_held{false};                  ///< it stays at its place until those it lets by are past
   std::optional<double> clear_view{};   ///< [m] of the target lane that is seen behind the ego
   std::optional<double> needed_view{};  ///< [m] that has to be seen before the change starts
   /// The lane stays hidden from here on: the ego leans out as far as its lane goes, or the road
@@ -116,6 +117,7 @@ struct Demand
   /// [m/s2] the brake that only just avoids a touch, without the room a driver likes to keep. Above
   /// `hard_brake` there is no patience.
   double brake_to_touch{0.0};
+  bool comes_past{false};  ///< behind or beside the ego now, and out of its way at the line
 
   static constexpr double no_room = 99.0;
 };
@@ -146,6 +148,9 @@ struct Verdict
   double limit{0.0};
   double safe_for{0.0};     ///< [s]
   double blocked_for{0.0};  ///< [s]
+  /// Who comes past on the way to the line. The ego goes in behind them, and until then they need
+  /// their room beside it.
+  std::vector<std::string> lets_by{};
 };
 
 /// [m] to drive until the body touches the line, when only the start and the end of the sideways
@@ -158,6 +163,11 @@ struct Verdict
 /// It is behind the ego and as good as in its way: it can only follow, or go around on the far
 /// side.
 [[nodiscard]] bool has_no_room_to_pass(
+  const FilteredCar & car, const Situation & situation, const GapDecisionParameters & p);
+
+/// Seconds until a car that is behind or beside is far enough ahead for a running change. Nothing
+/// when it does not come past.
+[[nodiscard]] std::optional<double> time_until_past(
   const FilteredCar & car, const Situation & situation, const GapDecisionParameters & p);
 
 /// One car, one question. No memory, no map.
@@ -208,6 +218,7 @@ private:
   std::optional<double> blocked_since_;
   std::optional<double> last_decided_;
   std::optional<double> taken_back_;  // [s] when a running change was last taken back
+  std::vector<std::string> lets_by_;  // of the last answer to a running change
 };
 }  // namespace autoware::behavior_path_planner::lane_change::decision
 
