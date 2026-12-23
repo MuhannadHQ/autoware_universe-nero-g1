@@ -443,6 +443,11 @@ protected:
     const std::vector<std::vector<int64_t>> & sorted_lane_ids,
     LaneChangePaths & candidate_paths) const;
 
+  /// [m] The room that a path which is chosen has to leave something that stands. The margin says how
+  /// near a path may bring the robot: where a vehicle is nearer already, the path may not bring the
+  /// robot nearer still.
+  double room_to_leave(const ExtendedPredictedObject & object) const;
+
   /// Something stands beside the path of the change with less than the margin.
   bool passes_standing_object_closely(const LaneChangePath & path) const;
 

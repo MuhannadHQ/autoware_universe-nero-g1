@@ -36,6 +36,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace autoware::behavior_path_planner
@@ -188,6 +189,18 @@ lane_change::TargetObjects NormalLaneChange::get_target_objects(
   return {leading, trailing};
 }
 
+double NormalLaneChange::room_to_leave(const ExtendedPredictedObject & object) const
+{
+  constexpr double jitter = 0.05;  // [m] of the box of something that stands
+  const auto & p = *lane_change_parameters_;
+  if (!is_standing_vehicle(object)) return p.passed_object_margin;
+  const auto body = utils::lane_change::get_ego_footprint(
+    getEgoPose(), common_data_ptr_->bpp_param_ptr->vehicle_info);
+  const double now = boost::geometry::distance(body, object.initial_polygon);
+  const double least = p.safety.rss_params_for_abort.lateral_distance_max_threshold;
+  return std::max(least, std::min(p.passed_object_margin, now - jitter));
+}
+
 bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & change) const
 {
   // An object that stands beside or just behind the robot's front is neither leading nor trailing:
@@ -196,7 +209,7 @@ bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & cha
   constexpr double farthest_ahead = 5.0;    // [m]
   const auto & lanes_polygon = *common_data_ptr_->lanes_polygon_ptr;
   const auto stopped_speed = lane_change_parameters_->safety.th_stopped_object_velocity;
-  std::vector<const ExtendedPredictedObject *> passed;
+  std::vector<std::pair<const ExtendedPredictedObject *, double>> passed;  // the room to leave it
   for (const auto * objects :
        {&filtered_objects_.others, &filtered_objects_.target_lane_leading.stopped,
         &filtered_objects_.target_lane_leading.stopped_at_bound}) {
@@ -206,18 +219,17 @@ bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & cha
       const auto & speed = object.initial_twist.linear;
       if (std::hypot(speed.x, speed.y) > stopped_speed) continue;
       if (boost::geometry::disjoint(object.initial_polygon, lanes_polygon.target)) continue;
-      passed.push_back(&object);
+      passed.emplace_back(&object, room_to_leave(object));
     }
   }
   const auto & points = change.path.points;
   if (passed.empty() || points.size() < 2) return false;
 
   const auto & vehicle = common_data_ptr_->bpp_param_ptr->vehicle_info;
-  const double margin = lane_change_parameters_->passed_object_margin;
   for (auto i = mu::findNearestIndex(points, getEgoPosition()); i < points.size(); ++i) {
     const auto & pose = points.at(i).point.pose;
     const auto body = utils::lane_change::get_ego_footprint(pose, vehicle);
-    for (const auto * object : passed) {
+    for (const auto & [object, margin] : passed) {
       const double room = boost::geometry::distance(body, object->initial_polygon);
       if (room >= margin) continue;
       decision_trace_.event(
@@ -497,7 +509,7 @@ std::optional<bool> NormalLaneChange::passes_standing_vehicle_closely(
   const auto & p = *lane_change_parameters_;
   const double least_room = is_approved
                               ? p.safety.rss_params_for_abort.lateral_distance_max_threshold
-                              : p.passed_object_margin;
+                              : room_to_leave(object);
   const double least_ahead =
     (is_approved ? p.gap_decision.continue_behind : p.gap_decision.start_behind).min_gap;
   auto checked = utils::path_safety_checker::createObjectDebug(object);

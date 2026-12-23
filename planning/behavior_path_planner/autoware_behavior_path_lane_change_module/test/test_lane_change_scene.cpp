@@ -86,6 +86,7 @@ public:
   using NormalLaneChange::memory_;
   using NormalLaneChange::needed_view_;
   using NormalLaneChange::NormalLaneChange;
+  using NormalLaneChange::passes_standing_object_closely;
   using NormalLaneChange::path_search_;
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
@@ -717,6 +718,63 @@ TEST_F(TestNormalLaneChange, whoeverStandsIsPassedWithRoomNotWithABox)
         ObjectClassification::MOTORCYCLE, ObjectClassification::UNKNOWN}) {
     EXPECT_FALSE(ask(label, 0.0, 4.0, 1.0, -2.0, 10.0)) << static_cast<int>(label);
   }
+}
+
+TEST_F(TestNormalLaneChange, whoIsNearerAlreadyIsNoReasonToStay)
+{
+  // The room is measured from where the robot is: beside a truck with 0.9 m, where 1.0 m is asked for,
+  // it would have found no path for good (seen for a second at 19:40, build k48).
+  using autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebugMap;
+  using autoware_perception_msgs::msg::ObjectClassification;
+  lc_param_ptr_->safety.th_stopped_object_velocity = 0.3;
+  lc_param_ptr_->safety.rss_params_for_abort.lateral_distance_max_threshold = 0.5;
+  lc_param_ptr_->passed_object_margin = 1.0;
+  constexpr double truck_front = 56.0;
+  constexpr double truck_side = -1.35;  // it stands at the far side of its lane
+  // the robot stands `beside` it, and the path goes `nearer` before it is past the truck
+  const auto refuses = [&](const std::uint8_t label, const double beside, const double nearer) {
+    const auto & vehicle = planner_data_->parameters.vehicle_info;
+    const double y = truck_side + beside + vehicle.vehicle_width_m / 2.0;
+    ego_pose_ = autoware::test_utils::createPose(truck_front - 6.0, y, 0.0, 0.0, 0.0, 0.0);
+    planner_data_->self_odometry = set_odometry(ego_pose_);
+    const auto object = object_at(label, truck_front - 2.85, truck_side - 1.05, 0.0);
+    auto objects = std::make_shared<PredictedObjects>();
+    objects->objects = {object};
+    planner_data_->dynamic_object = objects;
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+    auto change = change_at(y, truck_front + 1.0 + vehicle.rear_overhang_m, 12.0, 2.0);
+    for (auto & point : change.path.points) {
+      auto & position = point.point.pose.position;
+      if (position.x > ego_pose_.position.x + 1.0 && position.x < truck_front) position.y -= nearer;
+    }
+    const auto seen =
+      autoware::behavior_path_planner::utils::lane_change::transform(object, *lc_param_ptr_);
+    CollisionCheckDebugMap checked;
+    constexpr bool is_running = false;
+    const bool is_near = normal_lane_change_->passes_standing_object_closely(change);
+    const bool is_safe =
+      normal_lane_change_
+        ->isLaneChangePathSafe(
+          change, {{{0.0, ego_pose_, 0.0}}}, {{seen}, {}}, lc_param_ptr_->safety.rss_params, 0.0,
+          checked, is_running)
+        .is_safe;
+    return std::pair{is_near, !is_safe};
+  };
+  constexpr auto truck = ObjectClassification::TRUCK;
+  const std::pair both{true, true};
+  const std::pair none{false, false};
+  EXPECT_EQ(refuses(truck, 1.2, 0.0), none);
+  EXPECT_EQ(refuses(truck, 0.9, 0.0), none);
+  EXPECT_EQ(refuses(truck, 0.6, 0.0), none);
+  EXPECT_EQ(refuses(truck, 0.45, 0.0), both);  // with less than a running change keeps nobody starts
+  EXPECT_EQ(refuses(truck, 1.2, 0.3), both);
+  EXPECT_EQ(refuses(truck, 0.9, 0.2), both);
+  // for a person the robot waits
+  EXPECT_TRUE(refuses(ObjectClassification::PEDESTRIAN, 0.9, 0.0).first);
+  EXPECT_FALSE(refuses(ObjectClassification::PEDESTRIAN, 1.2, 0.0).first);
 }
 
 TEST_F(TestNormalLaneChange, withoutAPathNobodyIsPassed)
