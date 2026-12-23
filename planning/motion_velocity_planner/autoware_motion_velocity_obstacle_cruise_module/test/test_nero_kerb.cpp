@@ -452,6 +452,50 @@ TEST_F(NeroKerbTest, whoComesFromBehindIsJudgedAtOnce)
   EXPECT_DOUBLE_EQ(asked.front().speed, 0.0) << text(asked);
 }
 
+// He stood 17 m to the side, crosses the robot's way at 6 m/s and is across long before the robot is there.
+TEST_F(NeroKerbTest, whoCrossesIsNotHeldOnTheRobotsWay)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -200.0; x <= 200.0; x += 1.0) plan.push_back({x, 0.0, 0.0, 5.5});
+  Place other{0.0, 17.0, -M_PI_2, 0.0};
+  double robot_x = -200.0;
+  for (int i = 0; i < 160; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::min(6.0, other.v + 0.2);
+      other.y -= 0.1 * other.v;
+    }
+    // the robot's nose is 16 m short of his way when he reaches the middle of its lane (4.4 s after he moved off)
+    robot_x = -16.0 - 1.25 - 0.95 + 5.5 * (t - 10.4);
+    std::vector<Place> way;
+    for (double ahead = 0.0; ahead <= 40.0; ahead += 1.0) way.push_back({other.x, other.y - ahead});
+    if (const auto a = cycle(t, {robot_x, 0.0, 0.0, 5.5}, plan, other, {4.5 + 0.01 * (i % 3), 1.9}, way)) {
+      asked.push_back(*a);
+    }
+  }
+  EXPECT_LT(other.y, -20.0);
+  EXPECT_TRUE(asked.empty()) << text(asked);
+}
+
+// One stood at the kerb and his track is lost. Another car that drives past his place is not the one who stood there.
+TEST_F(NeroKerbTest, whoDrivesPastAPlaceDidNotStandThere)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -200.0; x <= 200.0; x += 1.0) plan.push_back({x, 0.0, 0.0, 5.5});
+  const Box box{4.5, 1.9};
+  const auto robot_at = [](const double t) { return Place{-30.0 + 5.5 * (t - 7.0), 0.0, 0.0, 5.5}; };
+  for (double t = 0.0; t < 6.0; t += 0.1) cycle(t, robot_at(t), plan, {0.0, -2.9, 0.0, 0.0}, box);
+  id_ = static_cast<uint8_t>(id_ + 100);  // somebody else, 9 m behind that place at 3.8 m/s
+  for (int i = 0; i < 100; ++i) {
+    const double t = 6.1 + 0.1 * i;
+    const Place other{-9.0 + 3.8 * (t - 6.1), -2.9, 0.0, 3.8};
+    if (const auto a = cycle(t, robot_at(t), plan, other, {4.5 + 0.01 * (i % 3), 1.9})) asked.push_back(*a);
+  }
+  EXPECT_TRUE(asked.empty()) << text(asked);
+}
+
 // Two lanes through a bend of 25 m radius. The car in the inner one stood before the bend, now it has turned with the road.
 TEST_F(NeroKerbTest, whoTurnsWithTheRoadIsNotPullingOut)
 {

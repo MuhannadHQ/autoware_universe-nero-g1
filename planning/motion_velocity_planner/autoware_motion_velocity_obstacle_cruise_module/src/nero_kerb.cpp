@@ -608,7 +608,7 @@ void nero_kerb(
       for (auto it = S.vanished.begin(); it != S.vanished.end(); ++it) {
         const auto & [tl, va] = it->second;
         if (
-          t - tl <= 3.0 && std::hypot(va.x - x, va.y - y) < 1.2 &&
+          t - tl <= 3.0 && std::hypot(va.x - x, va.y - y) < 1.2 && std::hypot(va.x - H.front().x, va.y - H.front().y) < 1.2 &&
           std::abs(std::remainder(yaw - va.yaw, M_PI)) < 30.0 * M_PI / 180.0) {
           tr.a = va;
           S.vanished.erase(it);
@@ -896,7 +896,7 @@ void nero_kerb(
       // his own way at his speed; toward the robot's way by what he shows beyond keeping his lane
       const Path own = way_of(po, x, y, yaw);
       const auto [s_w, d_w] = own.frenet(x, y);
-      const double comes_over = kKeepsLane * vpos < vlat_m ? vlat_m : 0.0;
+      const double comes_over = kKeepsLane * vpos < vlat_m && p10 && T.frenet(p10->x, p10->y).second * d_o > 0.0 ? vlat_m : 0.0;
       for (int k = 1; k <= n; ++k) {
         auto b = own.pose_beyond(s_w + v0o * k * kDt);
         b[0] -= d_w * std::sin(b[2]);
@@ -905,7 +905,7 @@ void nero_kerb(
         const double plan_yaw = T.pose(s_k)[2];
         // the nearer to the plan of the two: where his way leads, and where his measured motion does
         const double beside = std::max(std::abs(d_o) - comes_over * k * kDt, 0.0);
-        const double over = comes_over > 0.0 ? std::copysign(std::max(std::abs(d_k) - beside, 0.0), d_k) : 0.0;
+        const double over = comes_over > 0.0 && d_k * d_o > 0.0 ? std::copysign(std::max(std::abs(d_k) - beside, 0.0), d_k) : 0.0;
         claim.push_back(make_box(b[0] + over * std::sin(plan_yaw), b[1] - over * std::cos(plan_yaw), b[2], l / 2, l / 2, w));
       }
     } else if ((st.conf || poss_fast) && par) {
