@@ -114,4 +114,21 @@ WayPast way_past(const std::vector<Body> & way, const Body & standing)
   }
   return past;
 }
+
+WayUpTo way_up_to(const std::vector<Body> & way, const Body & other)
+{
+  WayUpTo up_to{std::numeric_limits<double>::max(), {}, {}};
+  double driven = 0.0;
+  for (std::size_t i = 0; i < way.size(); ++i) {
+    const auto & body = way.at(i);
+    if (i > 0) driven += std::hypot(body.x - way.at(i - 1).x, body.y - way.at(i - 1).y);
+    up_to.room = std::min(up_to.room, room_between(other, body));
+    const auto part = part_in_strip(corners_seen_from(body, other), body.half_width);
+    if (!part || part->back() < -body.rear) continue;
+    const double clear = std::max(0.0, part->front() - body.front);
+    up_to.clear = std::min(up_to.clear.value_or(clear), clear);
+    if (i + 1 == way.size()) up_to.until = driven + clear;
+  }
+  return up_to;
+}
 }  // namespace autoware::behavior_path_planner::lane_change::decision

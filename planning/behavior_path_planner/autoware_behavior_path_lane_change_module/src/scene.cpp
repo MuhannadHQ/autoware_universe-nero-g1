@@ -418,6 +418,10 @@ lane_change::trace::Reason NormalLaneChange::what_check_found(
     return Reason{
       "too close beside it, it stands", "", check.inter_vehicle_distance, check.rss_longitudinal};
   }
+  if (check.unsafe_reason == close_behind_slow) {
+    return Reason{
+      "too close behind it, it is slow", "", check.inter_vehicle_distance, check.rss_longitudinal};
+  }
   if (check.unsafe_reason == "overlap_polygon") {
     return Reason{"the bodies would touch", "", std::max(0.0, gap)};
   }

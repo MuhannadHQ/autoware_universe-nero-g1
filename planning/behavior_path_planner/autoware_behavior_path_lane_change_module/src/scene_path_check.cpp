@@ -440,7 +440,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   const auto & safety = lane_change_parameters_->safety;
   std::vector<lane_change::decision::Body> way;
   const auto collides = [&](const auto & object, const auto & ego_predicted_path) {
-    if (is_standing_vehicle(object)) {
+    if (is_vehicle_with_a_box(object)) {
       if (way.empty()) {
         way = way_of_change(
           lane_change_path, getEgoPose(), common_data_ptr_->bpp_param_ptr->vehicle_info);
@@ -448,8 +448,10 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
       const auto passed_closely =
         passes_standing_vehicle_closely(object, way, is_approved, debug_data);
       if (passed_closely) return *passed_closely;
+      const auto is_close_behind = ends_closely_behind(object, way, is_approved, debug_data);
+      if (is_close_behind) return *is_close_behind;
     }
-    // who stands and is not passed: the change ends behind or beside it
+    // people, bicycles, unknown objects, and vehicles that may be anywhere when the robot is there
     const auto is_parked = object.initial_twist.linear.x <= safety.th_stopped_object_velocity;
     const auto & selected_rss_param =
       is_parked && !is_approved ? safety.rss_params_for_parked : rss_params;
@@ -481,7 +483,7 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   return {!is_behind_colliding && !is_ahead_colliding, is_behind_moving};
 }
 
-bool NormalLaneChange::is_standing_vehicle(const ExtendedPredictedObject & object) const
+bool NormalLaneChange::is_vehicle_with_a_box(const ExtendedPredictedObject & object) const
 {
   using autoware_perception_msgs::msg::ObjectClassification;
   using autoware_perception_msgs::msg::Shape;
@@ -489,9 +491,67 @@ bool NormalLaneChange::is_standing_vehicle(const ExtendedPredictedObject & objec
   const bool is_car_or_larger =
     label == ObjectClassification::CAR || label == ObjectClassification::TRUCK ||
     label == ObjectClassification::BUS || label == ObjectClassification::TRAILER;
+  return is_car_or_larger && object.shape.type == Shape::BOUNDING_BOX;
+}
+
+bool NormalLaneChange::is_standing_vehicle(const ExtendedPredictedObject & object) const
+{
   const auto & speed = object.initial_twist.linear;
-  return is_car_or_larger && object.shape.type == Shape::BOUNDING_BOX &&
+  return is_vehicle_with_a_box(object) &&
          std::hypot(speed.x, speed.y) <= lane_change_parameters_->safety.th_stopped_object_velocity;
+}
+
+bool NormalLaneChange::is_slow_vehicle_ahead(
+  const ExtendedPredictedObject & object, const lane_change::decision::Body & end) const
+{
+  if (is_standing_vehicle(object)) return true;
+  if (!is_vehicle_with_a_box(object)) return false;
+  const auto & twist = object.initial_twist.linear;
+  const double speed = std::hypot(twist.x, twist.y);
+  const double course =
+    tf2::getYaw(object.initial_pose.orientation) + std::atan2(twist.y, twist.x) - end.yaw;
+  const auto & p = *lane_change_parameters_;
+  return speed < p.gap_decision.min_car_speed && std::cos(course) > 0.0 &&
+         std::abs(speed * std::sin(course)) <= p.safety.th_stopped_object_velocity;
+}
+
+std::optional<bool> NormalLaneChange::ends_closely_behind(
+  const ExtendedPredictedObject & object, const std::vector<lane_change::decision::Body> & way,
+  const bool is_approved, CollisionCheckDebugMap & debug_data) const
+{
+  // For a car ahead that drives the gap decision asks how hard the robot would have to brake. The
+  // same question here, with the same limits. That it creeps on is no credit: it counts as
+  // standing.
+  if (!is_slow_vehicle_ahead(object, way.back())) return {};
+  const auto & size = object.shape.dimensions;
+  const auto body = to_body(object.initial_pose, size.x / 2.0, size.x / 2.0, size.y / 2.0);
+  if (lane_change::decision::way_past(way, body).is_passed) return {};
+
+  const auto & p = *lane_change_parameters_;
+  const auto & limits = is_approved ? p.gap_decision.continue_ahead : p.gap_decision.start_ahead;
+  const double least_room = is_approved
+                              ? p.safety.rss_params_for_abort.lateral_distance_max_threshold
+                              : room_to_leave(object);
+  const double speed = getEgoVelocity();
+  const double to_stop = limits.min_gap + speed * speed / (2.0 * limits.brake);
+  const auto up_to = lane_change::decision::way_up_to(way, body);
+  auto checked = utils::path_safety_checker::createObjectDebug(object);
+  auto & debug = checked.second;
+  const auto refuse = [&debug](const char * reason, const double value, const double limit) {
+    debug.unsafe_reason = reason;
+    debug.inter_vehicle_distance = value;
+    debug.rss_longitudinal = limit;
+  };
+  if (up_to.clear && *up_to.clear < limits.min_gap) {
+    refuse(close_behind_slow, *up_to.clear, limits.min_gap);
+  } else if (up_to.until && *up_to.until < to_stop) {
+    refuse(close_behind_slow, *up_to.until, to_stop);
+  } else if (up_to.room < least_room) {
+    refuse(close_beside_standing, up_to.room, least_room);
+  }
+  const bool is_close = !debug.unsafe_reason.empty();
+  utils::path_safety_checker::updateCollisionCheckDebugMap(debug_data, checked, !is_close);
+  return is_close;
 }
 
 std::optional<bool> NormalLaneChange::passes_standing_vehicle_closely(
@@ -501,6 +561,7 @@ std::optional<bool> NormalLaneChange::passes_standing_vehicle_closely(
   // It does not move while the robot passes: nothing has to be guessed about its speed, what counts
   // is where the body goes. The time gap of the other check is for somebody who drives up from
   // behind.
+  if (!is_standing_vehicle(object)) return {};
   const auto & size = object.shape.dimensions;
   const auto past = lane_change::decision::way_past(
     way, to_body(object.initial_pose, size.x / 2.0, size.x / 2.0, size.y / 2.0));

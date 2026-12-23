@@ -720,6 +720,105 @@ TEST_F(TestNormalLaneChange, whoeverStandsIsPassedWithRoomNotWithABox)
   }
 }
 
+TEST_F(TestNormalLaneChange, behindSomebodySlowTheRobotCanBrake)
+{
+  // 13:59 on 20 December in the simulator, build k44, 73.5 and 78.7 s: a car crept 14.8 and 12.8 m
+  // ahead in the target lane, the change ended 7 m behind it, and it was taken back as "too close
+  // behind it". Ahmed, both times: "Go now". The check let the robot speed up and never brake.
+  using autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebugMap;
+  using autoware::behavior_path_planner::utils::path_safety_checker::PoseWithVelocityStamped;
+  using autoware_perception_msgs::msg::ObjectClassification;
+  auto & safety = lc_param_ptr_->safety;
+  safety.th_stopped_object_velocity = 0.3;
+  safety.rss_params_for_abort.lateral_distance_max_threshold = 0.5;
+  safety.rss_params_for_abort.longitudinal_distance_min_threshold = 2.0;
+  safety.rss_params_for_abort.longitudinal_velocity_delta_time = 0.8;
+  safety.rss_params_for_abort.rear_vehicle_reaction_time = 0.8;
+  safety.rss_params_for_abort.rear_vehicle_safety_time_margin = 0.4;
+  safety.rss_params_for_abort.rear_vehicle_deceleration = -2.5;
+  lc_param_ptr_->passed_object_margin = 1.0;
+  struct Moment
+  {
+    double gap;           // [m] from the robot's front to it, now
+    double object_speed;  // [m/s] along its heading
+    double speed;         // [m/s] of the robot, now
+    double rest;          // [m] until the change ends
+    double heading{0.0};  // [rad] of the object
+    std::uint8_t label{ObjectClassification::CAR};
+  };
+  const auto ask = [&](const Moment & now, const bool is_running) {
+    constexpr double x = 40.0;
+    constexpr double y = 1.75;
+    const double front = planner_data_->parameters.vehicle_info.max_longitudinal_offset_m;
+    ego_pose_ = autoware::test_utils::createPose(x, y, 0.0, 0.0, 0.0, 0.0);
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = now.speed;
+    planner_data_->self_odometry = odometry;
+    planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+
+    const double half_along =
+      now.heading == 0.0 ? 2.85 : 1.05;  // it stands along the lane or across
+    auto object = object_at(now.label, x + front + now.gap + half_along, -1.75, now.object_speed);
+    object.kinematics.initial_pose_with_covariance.pose = autoware::test_utils::createPose(
+      x + front + now.gap + half_along, -1.75, 0.0, 0.0, 0.0, now.heading);
+    const auto change = change_at(y, x, now.rest, 4.0);
+    // the robot as it is predicted for a running change: it speeds up and never brakes
+    std::vector<PoseWithVelocityStamped> drive;
+    double driven = 0.0;
+    double v = now.speed;
+    for (double t = 0.0; driven < now.rest + 2.0 * v; t += 0.5) {
+      drive.emplace_back(
+        t, autoware::motion_utils::calcInterpolatedPose(change.path.points, x - 20.0 + driven), v);
+      v = std::min(std::max(now.speed, 4.0), v + 0.165);
+      driven += 0.5 * v;
+    }
+    const auto seen =
+      autoware::behavior_path_planner::utils::lane_change::transform(object, *lc_param_ptr_);
+    CollisionCheckDebugMap checked;
+    return normal_lane_change_
+      ->isLaneChangePathSafe(
+        change, {drive}, {{seen}, {}}, is_running ? safety.rss_params_for_abort : safety.rss_params,
+        0.0, checked, is_running)
+      .is_safe;
+  };
+  constexpr bool running = true;
+  constexpr bool choosing = false;
+  // his two marks, and 19:40 of the same build: a car that stands
+  for (const auto & moment :
+       {Moment{14.8, 0.9, 0.73, 7.0}, Moment{12.8, 0.4, 1.15, 6.3}, Moment{12.6, 0.0, 4.3, 9.0}}) {
+    EXPECT_TRUE(ask(moment, running)) << moment.gap << " m ahead";
+    EXPECT_TRUE(ask(moment, choosing)) << moment.gap << " m ahead";
+  }
+  // the change does not end before it: a queue that stands 8 m ahead
+  EXPECT_FALSE(ask({8.0, 0.0, 3.0, 10.0}, running));
+  EXPECT_FALSE(ask({8.0, 0.0, 3.0, 10.0}, choosing));
+  // it ends just behind it: 2.0 m to begin, 1.5 m to go on
+  EXPECT_TRUE(ask({11.2, 0.0, 2.0, 9.0}, choosing));
+  EXPECT_FALSE(ask({10.8, 0.0, 2.0, 9.0}, choosing));
+  EXPECT_TRUE(ask({10.8, 0.0, 2.0, 9.0}, running));
+  EXPECT_FALSE(ask({10.3, 0.0, 2.0, 9.0}, running));
+  // it would have to brake with 1.3, then with 2.9 m/s2
+  EXPECT_FALSE(ask({11.0, 0.0, 4.8, 8.0}, choosing));
+  EXPECT_TRUE(ask({11.0, 0.0, 4.8, 8.0}, running));
+  EXPECT_FALSE(ask({9.5, 0.0, 6.8, 7.0}, running));
+  // it creeps across the way or comes toward the robot: nobody knows where it will be
+  EXPECT_FALSE(ask({12.6, 0.6, 4.3, 9.0, M_PI_2}, running));
+  EXPECT_FALSE(ask({12.6, -0.6, 4.3, 9.0}, running));
+  // it stands across the lane
+  EXPECT_TRUE(ask({12.6, 0.0, 4.3, 9.0, M_PI_2}, running));
+  EXPECT_FALSE(ask({10.3, 0.0, 2.0, 9.0, M_PI_2}, running));
+  // people, bicycles, motorcycles, unknown objects: as before
+  for (const auto label :
+       {ObjectClassification::PEDESTRIAN, ObjectClassification::BICYCLE,
+        ObjectClassification::MOTORCYCLE, ObjectClassification::UNKNOWN}) {
+    EXPECT_FALSE(ask({12.6, 0.0, 4.3, 9.0, 0.0, label}, running)) << static_cast<int>(label);
+  }
+}
+
 TEST_F(TestNormalLaneChange, whoIsNearerAlreadyIsNoReasonToStay)
 {
   // The room is measured from where the robot is: beside a truck with 0.9 m, where 1.0 m is asked for,

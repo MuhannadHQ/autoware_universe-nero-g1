@@ -477,10 +477,22 @@ protected:
     bool first_is_enough = true) const;
 
   /// A car or something larger. People, bicycles, motorcycles and unknown objects never count as it.
+  bool is_vehicle_with_a_box(const ExtendedPredictedObject & object) const;
   bool is_standing_vehicle(const ExtendedPredictedObject & object) const;
 
+  /// It stands, or it creeps on in the direction in which the change ends.
+  bool is_slow_vehicle_ahead(
+    const ExtendedPredictedObject & object, const lane_change::decision::Body & end) const;
+
+  /// Does the change come too close to a slow vehicle that it does not pass: beside it, before the
+  /// change ends, or because the robot could not stop behind it any more? Nothing for everybody
+  /// else.
+  std::optional<bool> ends_closely_behind(
+    const ExtendedPredictedObject & object, const std::vector<lane_change::decision::Body> & way,
+    bool is_approved, CollisionCheckDebugMap & debug_data) const;
+
   /// Does the robot's body come too close to a vehicle that stands and that the change passes?
-  /// Nothing when it does not pass it: then the robot has to be able to stop for it (is_colliding).
+  /// Nothing when it does not pass it (ends_closely_behind).
   std::optional<bool> passes_standing_vehicle_closely(
     const ExtendedPredictedObject & object, const std::vector<lane_change::decision::Body> & way,
     bool is_approved, CollisionCheckDebugMap & debug_data) const;
@@ -518,6 +530,7 @@ protected:
   // inter_vehicle_distance is the room that is left, rss_longitudinal the one that is needed
   static constexpr auto close_in_front_of_standing = "close in front of a standing vehicle";
   static constexpr auto close_beside_standing = "close beside a standing vehicle";
+  static constexpr auto close_behind_slow = "close behind a slow vehicle";
 
   std::vector<PathPointWithLaneId> path_after_intersection_;
   double stop_time_{0.0};

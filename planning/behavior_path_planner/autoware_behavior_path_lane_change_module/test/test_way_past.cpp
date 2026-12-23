@@ -22,6 +22,7 @@
 using autoware::behavior_path_planner::lane_change::decision::Body;
 using autoware::behavior_path_planner::lane_change::decision::room_between;
 using autoware::behavior_path_planner::lane_change::decision::way_past;
+using autoware::behavior_path_planner::lane_change::decision::way_up_to;
 
 namespace
 {
@@ -107,4 +108,43 @@ TEST(WayPast, itStandsOnTheRobotsWay)
   const auto past = way_past({robot(-8.0, 0.0), robot(-1.0, 0.0), robot(8.0, 0.0)}, truck);
   EXPECT_TRUE(past.is_passed);
   EXPECT_DOUBLE_EQ(past.room, 0.0);
+}
+
+TEST(WayUpTo, itEndsBehindIt)
+{
+  const auto up_to =
+    way_up_to({robot(-20.0, 3.0), robot(-16.0, 2.0, -0.3), robot(-10.0, 0.0)}, truck);
+  ASSERT_TRUE(up_to.clear);
+  ASSERT_TRUE(up_to.until);
+  EXPECT_NEAR(*up_to.clear, 10.0 - 1.25 - 2.88, 1e-9);
+  EXPECT_NEAR(up_to.room, 10.0 - 1.25 - 2.88, 1e-9);
+  EXPECT_NEAR(*up_to.until, std::hypot(4.0, 1.0) + std::hypot(6.0, 2.0) + 10.0 - 1.25 - 2.88, 1e-9);
+}
+
+TEST(WayUpTo, itStandsAcrossTheRoad)
+{
+  // its own strip lies beside the road: what counts is what the robot has in front of it
+  auto across = truck;
+  across.yaw = M_PI_2;
+  const auto up_to = way_up_to({robot(-10.0, 0.0), robot(-4.0, 0.0)}, across);
+  ASSERT_TRUE(up_to.clear);
+  EXPECT_NEAR(*up_to.clear, 4.0 - 1.25 - 1.07, 1e-9);
+}
+
+TEST(WayUpTo, itStandsBesideTheWay)
+{
+  const auto up_to = way_up_to({robot(-10.0, 2.7), robot(0.0, 2.7)}, truck);
+  EXPECT_NEAR(up_to.room, 2.7 - 0.41 - 1.07, 1e-9);
+  EXPECT_FALSE(up_to.clear);
+  EXPECT_FALSE(up_to.until);
+}
+
+TEST(WayUpTo, theWayGoesIntoItOrIsNone)
+{
+  const auto into = way_up_to({robot(-10.0, 0.0), robot(-3.0, 0.0)}, truck);
+  EXPECT_DOUBLE_EQ(into.room, 0.0);
+  EXPECT_DOUBLE_EQ(into.clear.value_or(-1.0), 0.0);
+  EXPECT_FALSE(way_up_to({}, truck).clear);
+  // what lies behind the robot is not ahead of it
+  EXPECT_FALSE(way_up_to({robot(8.0, 0.0)}, truck).clear);
 }

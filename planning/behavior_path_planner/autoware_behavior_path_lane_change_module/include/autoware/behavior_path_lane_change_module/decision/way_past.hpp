@@ -43,6 +43,17 @@ struct WayPast
 
 /// `room` and `ahead` are only worked out for something that is passed.
 [[nodiscard]] WayPast way_past(const std::vector<Body> & way, const Body & standing);
+
+/// How near the robot's way comes to something ahead that it does not pass. Straight ahead is what
+/// lies in front of the robot, as wide as the robot is.
+struct WayUpTo
+{
+  double room;                  // [m] the least between the two bodies
+  std::optional<double> clear;  // [m] the least that is free straight ahead, while it lies there
+  std::optional<double> until;  // [m] along the way and straight on from its end, until it is there
+};
+
+[[nodiscard]] WayUpTo way_up_to(const std::vector<Body> & way, const Body & other);
 }  // namespace autoware::behavior_path_planner::lane_change::decision
 
 #endif  // AUTOWARE__BEHAVIOR_PATH_LANE_CHANGE_MODULE__DECISION__WAY_PAST_HPP_
