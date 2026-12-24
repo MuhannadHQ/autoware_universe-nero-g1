@@ -480,6 +480,53 @@ TEST_F(NeroKerbTest, whoBrakesHardBesideTheRobotDoesNotJustDriveOn)
   EXPECT_LT(first->t, brakes + 0.9) << text(asked);
 }
 
+// He has passed the robot and slows down gently in his lane, from 6.5 to 5.5 m/s: he will still be in traffic when a brake of the robot
+// has built up. Looked at twice as far ahead he would count as somebody at the kerb.
+TEST_F(NeroKerbTest, whoSlowsGentlyInHisLaneIsStillInTraffic)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -200.0; x <= 300.0; x += 1.0) plan.push_back({x, 0.0, 0.0, 5.5});
+  Place other{0.0, -3.2, 0.0, 0.0};
+  constexpr double robot_speed = 5.5;
+  const double meets = 17.4;  // [s] his rear is 5 m ahead of the robot's nose, 60 m from his place
+  for (int i = 0; i < 240; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = other.x < 60.0 ? std::min(6.5, other.v + 0.15) : std::max(5.5, other.v - 0.05);
+      other.x += 0.1 * other.v;
+    }
+    const Place robot{60.0 - 2.25 - 5.0 - 1.25 + robot_speed * (t - meets), 0.0, 0.0, robot_speed};
+    if (const auto a = cycle(t, robot, plan, other, {4.5 + 0.01 * (i % 3), 1.9})) asked.push_back(*a);
+  }
+  const auto first = std::find_if(asked.begin(), asked.end(), [&](const Asked & a) { return meets < a.t; });
+  EXPECT_EQ(first, asked.end()) << text(asked);
+}
+
+// The tracker turns the sign of his speed for one cycle while he drives on steadily: that is no braking.
+TEST_F(NeroKerbTest, aTurnedSignOfTheSpeedIsNoBraking)
+{
+  std::vector<Asked> asked;
+  std::vector<Place> plan;
+  for (double x = -200.0; x <= 300.0; x += 1.0) plan.push_back({x, 0.0, 0.0, 5.5});
+  Place other{0.0, -3.2, 0.0, 0.0};
+  constexpr double robot_speed = 5.5;
+  const double meets = 17.4;
+  for (int i = 0; i < 220; ++i) {
+    const double t = 0.1 * i;
+    if (6.0 < t) {
+      other.v = std::min(6.5, other.v + 0.15);
+      other.x += 0.1 * other.v;
+    }
+    const Place robot{60.0 - 2.25 - 5.0 - 1.25 + robot_speed * (t - meets), 0.0, 0.0, robot_speed};
+    auto seen = other;
+    if (i == 180) seen.v = -other.v;
+    if (const auto a = cycle(t, robot, plan, seen, {4.5 + 0.01 * (i % 3), 1.9})) asked.push_back(*a);
+  }
+  const auto first = std::find_if(asked.begin(), asked.end(), [&](const Asked & a) { return meets < a.t; });
+  EXPECT_EQ(first, asked.end()) << text(asked);
+}
+
 // He stood 17 m to the side, crosses the robot's way at 6 m/s and is across long before the robot is there.
 TEST_F(NeroKerbTest, whoCrossesIsNotHeldOnTheRobotsWay)
 {
