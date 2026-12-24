@@ -199,6 +199,17 @@ public:
     return node_->trajectory_;
   }
 
+  // a cycle of the timer with the robot at the plan's point `index`: the plan after it
+  Trajectory cycle_at(const size_t index)
+  {
+    node_->current_pose_.pose = node_->trajectory_.points.at(index).pose;
+    node_->occupancy_grid_ = std::make_shared<OccupancyGrid>(costmap_);
+    node_->neroExitAddReturn();
+    node_->partial_trajectory_ = autoware::freespace_planner::utils::get_partial_trajectory(
+      node_->trajectory_, node_->prev_target_index_, node_->target_index_, node_->get_clock());
+    return node_->trajectory_;
+  }
+  void unblock() { std::fill(costmap_.data.begin(), costmap_.data.end(), 0); }
   // the plan's pieces: each is driven to a stop before the next
   size_t pieces() const { return node_->reversing_indices_.size() + 1; }
 
@@ -356,6 +367,41 @@ TEST_F(TestFreespacePlanner, SomethingOnTheMiddleKeepsTheMoveAsItWas)
   EXPECT_NEAR(plan.points.back().pose.position.x, spot_x + 8.0, 0.02);
   EXPECT_NEAR(lat(plan.points.back().pose), swing, 0.02);
   EXPECT_EQ(pieces(), 2U);
+}
+
+// A car was driving there when the move was planned and is gone a little later: the way back is added while the robot rolls out, and
+// up to where it begins not a point of the plan moves.
+TEST_F(TestFreespacePlanner, TheWayBackIsAddedOnceItIsFree)
+{
+  const auto full = plan_from_spot();
+  for (const size_t index : {0U, 20U, 40U}) {
+    block_middle_at(27.5);
+    const auto before = plan_from_spot();
+    ASSERT_EQ(pieces(), 2U);
+    EXPECT_EQ(cycle_at(index).points.size(), before.points.size());  // still there
+    unblock();
+    const auto after = cycle_at(index);
+    EXPECT_EQ(pieces(), 1U);
+    EXPECT_NEAR(lat(after.points.back().pose), 0.0, 0.02);
+    ASSERT_EQ(after.points.size(), full.points.size());
+    for (size_t i = 0; i < after.points.size(); ++i) {
+      EXPECT_LT(autoware_utils::calc_distance2d(after.points.at(i), full.points.at(i)), 1e-3) << i;
+      if (heading_deg(after.points.at(i).pose) < 0.5) continue;  // past the arc
+      EXPECT_LT(autoware_utils::calc_distance2d(after.points.at(i), before.points.at(i)), 1e-3) << i;
+    }
+  }
+}
+
+// Past the arc it is too late for it, and what stays there keeps the move as it was.
+TEST_F(TestFreespacePlanner, TheWayBackIsNotAddedPastTheArc)
+{
+  block_middle_at(27.5);
+  const auto before = plan_from_spot();
+  size_t past = 0;
+  while (heading_deg(before.points.at(past).pose) >= 0.5) ++past;
+  unblock();
+  EXPECT_EQ(cycle_at(past + 2).points.size(), before.points.size());
+  EXPECT_EQ(cycle_at(0).points.size(), before.points.size());  // nor later
 }
 
 // A lane far enough from the spot for the wide arc to end on its middle (the way out to the left at home): as it was.

@@ -200,8 +200,8 @@ private:
   Trajectory trajectory_;
   Trajectory partial_trajectory_;
   std::vector<size_t> reversing_indices_;
-  size_t prev_target_index_;
-  size_t target_index_;
+  size_t prev_target_index_ = 0;
+  size_t target_index_ = 0;
   bool is_completed_ = false;
   bool reset_in_progress_ = false;
   bool is_new_parking_cycle_ = true;
@@ -308,6 +308,11 @@ private:
   std::vector<std::array<double, 2>> nero_exit_line_;  // [m] the route's centre line from its first lanelet on (map)
   double nero_exit_goal_s_ = 0.0;                      // [m] the route's goal along that line
   std::optional<geometry_msgs::msg::Pose> nero_exit_via_;  // the pose beside the middle, once goal_pose_ is the way back's end
+  // the way back onto the middle did not fit: the move that ends beside it, and where its final straight begins; the way back is added
+  // once it fits
+  void neroExitAddReturn();
+  std::optional<autoware::freespace_planning_algorithms::PlannerWaypoints> nero_exit_short_;
+  size_t nero_exit_short_from_ = 0;
   // Standing in the spot with a makeshift instead of the one move out of it: the one move is tried again, and taken when it fits.
   // true = the vehicle waits this cycle (now_s [s]: the node's time)
   bool neroAwaitOneMove(const double now_s);

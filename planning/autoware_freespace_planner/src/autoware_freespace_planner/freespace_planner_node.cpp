@@ -2028,6 +2028,30 @@ bool FreespacePlannerNode::neroExitReturn(
   return true;
 }
 
+// The way back onto the middle did not fit when the move was planned: a car was driving there. The move that ends beside the middle is
+// driven, and the way back is added as soon as it fits, up to where it begins. The way until there stays as it is, point by point: no
+// new plan for a vehicle that rolls. What stands there for good keeps the move as it is.
+void FreespacePlannerNode::neroExitAddReturn()
+{
+  if (!nero_exit_short_ || prev_target_index_ != 0) return;
+  if (
+    autoware::motion_utils::findNearestIndex(trajectory_.points, current_pose_.pose.position) >= nero_exit_short_from_) {
+    nero_exit_short_.reset();
+    return;
+  }
+  algo_->setMap(nero_half_cell() ? nero_half_cell_grid(*occupancy_grid_) : *occupancy_grid_);
+  auto way = *nero_exit_short_;
+  nero_one_move_straight_from_ = nero_exit_short_from_;
+  std::string why;
+  if (!neroExitReturn(way, why)) return;
+  const double kmh = nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity;
+  trajectory_ = utils::create_trajectory(current_pose_, way, kmh);
+  reversing_indices_ = utils::get_reversing_indices(trajectory_);
+  target_index_ = utils::get_next_target_index(trajectory_.points.size(), reversing_indices_, prev_target_index_);
+  nero_exit_short_.reset();
+  RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_EXIT] the way is free now: %s", why.c_str());
+}
+
 void FreespacePlannerNode::onOdometry(const Odometry::ConstSharedPtr msg)
 {
   odom_ = msg;
@@ -2194,6 +2218,7 @@ void FreespacePlannerNode::onTimer()
   }
 
   // Update partial trajectory
+  neroExitAddReturn();
   updateTargetIndex();
   partial_trajectory_ =
     utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
@@ -3111,6 +3136,7 @@ bool FreespacePlannerNode::neroKeepPlan()
   const int k_lead_end = nero_lead_end_;
   const bool k_lead_back = nero_lead_back_;
   const size_t k_swing_end = nero_swing_fwd_end_;
+  const auto k_exit_short = nero_exit_short_;
   const bool k_lead_unstartable = nero_lead_unstartable_;
   neroPlanWithHold();
   if (trajectory_.points.size() > 1) {
@@ -3133,6 +3159,7 @@ bool FreespacePlannerNode::neroKeepPlan()
   nero_lead_end_ = k_lead_end;
   nero_lead_back_ = k_lead_back;
   nero_swing_fwd_end_ = k_swing_end;
+  nero_exit_short_ = k_exit_short;
   nero_lead_unstartable_ = k_lead_unstartable;
   is_completed_ = false;
   RCLCPP_INFO(
@@ -3148,6 +3175,7 @@ void FreespacePlannerNode::planTrajectory()
     return;
   }
   // of the last plan
+  nero_exit_short_.reset();
   nero_lead_unstartable_ = false;
 
   if (nero_predicted_hold_moving() && get_clock()->now().seconds() - nero_failed_search_t_ < 1.0) {
@@ -3338,6 +3366,8 @@ void FreespacePlannerNode::planTrajectory()
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_EXIT] no way back onto the lane's middle (%s): the move ends beside it",
           back.c_str());
+        nero_exit_short_ = om;
+        nero_exit_short_from_ = nero_one_move_straight_from_;
       }
     } else if (to_the_end) {
       one_move = neroOneMove(plan_start, goal_pose_in_costmap_frame, om, why);
@@ -3701,6 +3731,7 @@ void FreespacePlannerNode::reset()
   nero_swing_plan_ = false;  // NERO_PARK_SWING
   nero_pass_plan_ = false;   // NERO_PARK_PASS
   nero_lead_end_ = -1;
+  nero_exit_short_.reset();
   trajectory_ = Trajectory();
   partial_trajectory_ = Trajectory();
   is_completed_ = false;
