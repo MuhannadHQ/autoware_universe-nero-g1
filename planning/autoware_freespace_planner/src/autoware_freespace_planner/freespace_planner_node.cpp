@@ -545,6 +545,8 @@ const NeroOneMove & nero_one_move()
 // only when the costmap has an obstacle within <side> metres beside the vehicle where it stands (a car parked next to the
 // spot hides the street from its lidars until the nose is out); with nothing beside it, it drives out at the move's speed.
 // Replaces the bridge's unconditional NERO_PULLOUT_LEG1_ZONE creep (DECISIONS PULLOUT a). Unset = no creep here.
+// Asked every cycle over those metres (neroCreepOut), not once for the plan: a person who stood beside it then and has gone is not
+// there any more (2026-12-24, 23 Dec 19:17 in the simulator: 9 s for the first 2.5 m, for a person 7 m away).
 struct NeroCreep
 {
   bool on = false;
@@ -2222,6 +2224,7 @@ void FreespacePlannerNode::onTimer()
   updateTargetIndex();
   partial_trajectory_ =
     utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
+  neroCreepOut(get_clock()->now().seconds());
 
   // NERO_FREESPACE_STRAIGHT_FWD_MIN_M: a segment (not the last) the vehicle cannot start from standstill - forward
   // shorter than the MPC/PID need, reversing under the velocity smoother's 0.5 m engage distance - is planned again
@@ -3030,6 +3033,37 @@ int FreespacePlannerNode::neroViewBlockers(const geometry_msgs::msg::Pose & star
   return n;
 }
 
+// NERO_FREESPACE_ONE_MOVE_CREEP: see the switch. The creep ends once nothing has been beside the start for as long as a hold for a road
+// user takes to end (NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S): a flickering lidar return does not make the vehicle speed up and slow down
+void FreespacePlannerNode::neroCreepOut(const double now_s)
+{
+  if (!nero_creep_from_ || prev_target_index_ != 0 || partial_trajectory_.points.size() < 2) return;
+  const auto & cr = nero_one_move_creep();
+  auto & points = partial_trajectory_.points;
+  const size_t nearest = autoware::motion_utils::findNearestIndex(points, current_pose_.pose.position);
+  if (autoware::motion_utils::calcSignedArcLength(points, 0, nearest) > cr.len) {
+    nero_creep_from_.reset();
+    return;
+  }
+  const int blockers = neroViewBlockers(*nero_creep_from_, cr.side);
+  if (blockers > 0) nero_creep_seen_ = now_s;
+  const bool creep = now_s - nero_creep_seen_ <= nero_predicted_hold_release_s();
+  if (creep) {
+    double along = 0.0;
+    for (size_t i = 0; i < points.size() && along <= cr.len; ++i) {
+      points.at(i).longitudinal_velocity_mps =
+        std::min(points.at(i).longitudinal_velocity_mps, static_cast<float>(cr.kmh / 3.6));
+      if (i + 1 < points.size()) along += autoware_utils::calc_distance2d(points.at(i), points.at(i + 1));
+    }
+  }
+  if (creep != nero_creeping_) {
+    RCLCPP_INFO(
+      get_logger(), "[NERO_FREESPACE_ONE_MOVE_CREEP] %d occupied cells within %.1f m beside where the vehicle stood: %s",
+      blockers, cr.side, creep ? "creeping out" : "at the move's speed");
+  }
+  nero_creeping_ = creep;
+}
+
 // NERO_FREESPACE_SEARCH_HOLD: see the switch
 void FreespacePlannerNode::neroPlanWithHold()
 {
@@ -3136,6 +3170,8 @@ bool FreespacePlannerNode::neroKeepPlan()
   const int k_lead_end = nero_lead_end_;
   const bool k_lead_back = nero_lead_back_;
   const size_t k_swing_end = nero_swing_fwd_end_;
+  const auto k_creep_from = nero_creep_from_;
+  const bool k_creeping = nero_creeping_;
   const auto k_exit_short = nero_exit_short_;
   const bool k_lead_unstartable = nero_lead_unstartable_;
   neroPlanWithHold();
@@ -3159,6 +3195,8 @@ bool FreespacePlannerNode::neroKeepPlan()
   nero_lead_end_ = k_lead_end;
   nero_lead_back_ = k_lead_back;
   nero_swing_fwd_end_ = k_swing_end;
+  nero_creep_from_ = k_creep_from;
+  nero_creeping_ = k_creeping;
   nero_exit_short_ = k_exit_short;
   nero_lead_unstartable_ = k_lead_unstartable;
   is_completed_ = false;
@@ -3175,6 +3213,7 @@ void FreespacePlannerNode::planTrajectory()
     return;
   }
   // of the last plan
+  nero_creep_from_.reset();
   nero_exit_short_.reset();
   nero_lead_unstartable_ = false;
 
@@ -3379,24 +3418,9 @@ void FreespacePlannerNode::planTrajectory()
       nero_lead_end_ = -1;
       const double kmh = nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity;
       trajectory_ = utils::create_trajectory(current_pose_, om, kmh);
-      if (const auto & cr = nero_one_move_creep(); cr.on && !om.waypoints.empty() && !om.waypoints.front().is_back) {
-        const int nb = neroViewBlockers(plan_start, cr.side);
-        if (nb > 0) {
-          double d = 0.0;
-          for (size_t i = 0; i < trajectory_.points.size(); ++i) {
-            if (i > 0) d += autoware_utils::calc_distance2d(trajectory_.points.at(i - 1), trajectory_.points.at(i));
-            if (d > cr.len) break;
-            trajectory_.points.at(i).longitudinal_velocity_mps = cr.kmh / 3.6;
-          }
-          RCLCPP_INFO(
-            get_logger(),
-            "[NERO_FREESPACE_ONE_MOVE_CREEP] %d occupied cells within %.1f m beside the vehicle: the first %.1f m at %.1f "
-            "km/h",
-            nb, cr.side, cr.len, cr.kmh);
-        } else {
-          RCLCPP_INFO(
-            get_logger(), "[NERO_FREESPACE_ONE_MOVE_CREEP] nothing within %.1f m beside the vehicle: no creep", cr.side);
-        }
+      if (nero_one_move_creep().on && !om.waypoints.empty() && !om.waypoints.front().is_back) {
+        nero_creep_from_ = plan_start;
+        nero_creep_seen_ = -1e9;
       }
       reversing_indices_ = utils::get_reversing_indices(trajectory_);
       if (neroOwnStraight() && nero_one_move_straight_from_ > 0) {
@@ -3731,6 +3755,8 @@ void FreespacePlannerNode::reset()
   nero_swing_plan_ = false;  // NERO_PARK_SWING
   nero_pass_plan_ = false;   // NERO_PARK_PASS
   nero_lead_end_ = -1;
+  nero_creep_from_.reset();
+  nero_creeping_ = false;
   nero_exit_short_.reset();
   trajectory_ = Trajectory();
   partial_trajectory_ = Trajectory();

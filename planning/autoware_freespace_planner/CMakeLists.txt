@@ -40,6 +40,20 @@ if(BUILD_TESTING)
   target_link_libraries(test_way_out_of_spot
     freespace_planner_node
   )
+
+  # with the creep out of a spot (read from the environment once per process)
+  ament_add_ros_isolated_gtest(test_creep_out
+    test/creep_out/test_creep_out.cpp
+    ENV
+      NERO_FREESPACE_ONE_MOVE_CREEP=1.0,2.0,2.5
+      NERO_FREESPACE_KEEP_PLAN=1.0
+      NERO_FREESPACE_PREDICTED_HOLD_S=8,3
+      NERO_FREESPACE_PREDICTED_HOLD_MOVING=1
+      NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S=1.0
+  )
+  target_link_libraries(test_creep_out
+    freespace_planner_node
+  )
 endif()
 
 ament_auto_package(
