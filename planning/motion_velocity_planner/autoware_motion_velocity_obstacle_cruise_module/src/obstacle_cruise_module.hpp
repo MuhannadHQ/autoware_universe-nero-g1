@@ -88,6 +88,8 @@ private:
     const rclcpp::Time & predicted_objects_stamp, const bool is_driving_forward,
     const VehicleInfo & vehicle_info,
     const TrajectoryPolygonCollisionCheck & trajectory_polygon_collision_check);
+  void add_cut_in_factor(
+    const std::vector<TrajectoryPoint> & traj_points, const Odometry & odometry, const std::vector<CutInYield> & yields);
   void publish_debug_info();
   std::optional<CruiseObstacle> create_cruise_obstacle(
     const Odometry & odometry, const std::vector<TrajectoryPoint> & traj_points,

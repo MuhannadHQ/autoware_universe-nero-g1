@@ -39,6 +39,7 @@ namespace
 constexpr double dt = 0.1;                 // [s] of the look ahead
 constexpr double deceleration_step = 0.25;  // [m/s2]
 constexpr double same_conflict = 0.25;      // [s] between two cycles that belong together
+constexpr double same_yield = 1.0;          // [s] a pause shorter than this is the same yield in the log
 
 double offset_from_line(const std::vector<std::pair<double, double>> & line, const double x, const double y)
 {
@@ -226,16 +227,53 @@ double CutInRule::moved_across_lane(
     toward);
 }
 
-void CutInRule::plan(
-  const std::vector<TrajectoryPoint> & traj_points, const PlannerData & planner_data,
-  const std::vector<Polygon2d> & traj_polys, const rclcpp::Time & stamp, VelocityPlanningResult & result)
+void CutInRule::tell(
+  const std::vector<CutInYield> & yields, const double now, const double robot_speed, const rclcpp::Logger & logger)
 {
-  if (traj_points.size() < 2) return;
+  for (const auto & y : yields) {
+    const auto id = autoware_utils::to_hex_string(y.object_id);
+    const auto [it, is_new] = told_.try_emplace(id, Told{now, now, y.room_then, y.deceleration});
+    auto & told = it->second;
+    told.last = now;
+    told.least_room = std::min(told.least_room, y.room_then);
+    told.max_deceleration = std::max(told.max_deceleration, y.deceleration);
+    if (is_new) {
+      RCLCPP_INFO(
+        logger,
+        "[cut_in] begins: %s %s, %.2f m beside the way at %.1f m/s; %.2f m of room foreseen (limit %.2f), eases off with "
+        "%.2f m/s2 from %.1f m/s",
+        id.substr(0, 8).c_str(), y.is_turning_in ? "turns in" : "comes over", y.room_now, y.speed, y.room_then,
+        p_.side_room, y.deceleration, robot_speed);
+    }
+  }
+  for (auto it = told_.begin(); it != told_.end();) {
+    if (now - it->second.last < same_yield) {
+      ++it;
+      continue;
+    }
+    RCLCPP_INFO(
+      logger, "[cut_in] ended: %s after %.1f s; least room foreseen %.2f m, at most %.2f m/s2, now %.1f m/s",
+      it->first.substr(0, 8).c_str(), it->second.last - it->second.begin, it->second.least_room,
+      it->second.max_deceleration, robot_speed);
+    it = told_.erase(it);
+  }
+}
+
+std::vector<CutInYield> CutInRule::plan(
+  const std::vector<TrajectoryPoint> & traj_points, const PlannerData & planner_data,
+  const std::vector<Polygon2d> & traj_polys, const rclcpp::Time & stamp, const rclcpp::Logger & logger,
+  VelocityPlanningResult & result)
+{
+  std::vector<CutInYield> yields;
+  if (traj_points.size() < 2) return yields;
   const double now = stamp.seconds();
   forget_old(now);
   const auto & ego = planner_data.current_odometry.pose.pose;
   const double v0 = planner_data.current_odometry.twist.twist.linear.x;
-  if (v0 < 1.0) return;  // standing or creeping: obstacle_stop's ground
+  if (v0 < 1.0) {  // standing or creeping: obstacle_stop's ground
+    tell(yields, now, v0, logger);
+    return yields;
+  }
   const double nose = planner_data.vehicle_info_.max_longitudinal_offset_m;
   const double s0 = autoware::motion_utils::calcSignedArcLength(traj_points, 0, ego.position);
   RobotMotion robot(
@@ -369,7 +407,10 @@ void CutInRule::plan(
     conflict.yielded = now;
     auto & largest = is_turning_in ? turns_in : comes_over;
     largest = std::max(largest, step);
+    yields.push_back(
+      {predicted.object_id, pose, is_turning_in, speed, room_now, room_driving_on, deceleration_step * step});
   }
+  tell(yields, now, v0, logger);
 
   if (0 < comes_over) {
     // Be 1 s x the deceleration slower 1 s ahead, judged again every cycle, as a slow stretch of the trajectory: the smoother keeps
@@ -396,5 +437,6 @@ void CutInRule::plan(
       result.velocity_limit = limit;
     }
   }
+  return yields;
 }
 }  // namespace autoware::motion_velocity_planner

@@ -22,6 +22,8 @@
 #include <autoware/motion_velocity_planner_common/velocity_planning_result.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include <unique_identifier_msgs/msg/uuid.hpp>
+
 #include <deque>
 #include <string>
 #include <unordered_map>
@@ -65,6 +67,18 @@ struct CutInParam
   explicit CutInParam(rclcpp::Node & node);
 };
 
+// somebody the robot eases off for in this cycle
+struct CutInYield
+{
+  unique_identifier_msgs::msg::UUID object_id;
+  geometry_msgs::msg::Pose pose;
+  bool is_turning_in{false};
+  double speed{};         // [m/s]
+  double room_now{};      // [m] between his box and the robot's way
+  double room_then{};     // [m] between the bodies within the horizon if the robot drives on
+  double deceleration{};  // [m/s2] asked for
+};
+
 // A vehicle beside the robot that comes into its way, before it is there (DESIGN-cutin.md). Stock cruise keeps him in his own lane
 // until he is in the way, and the safe distance to somebody faster is about nothing. His box is carried on along the robot's way with
 // the speed and the heading he has now (autoware_core #517; in the trajectory's frame, so that who follows a bend beside the robot
@@ -79,10 +93,11 @@ public:
   {
   }
 
-  // adds a slow stretch of the trajectory (who comes over) or a velocity limit (who turns in) to the result
-  void plan(
+  // Adds a slow stretch of the trajectory (who comes over) or a velocity limit (who turns in) to the result, and names everybody it
+  // does this for. One log line when it begins and one when it ends.
+  std::vector<CutInYield> plan(
     const std::vector<TrajectoryPoint> & traj_points, const PlannerData & planner_data,
-    const std::vector<Polygon2d> & traj_polys, const rclcpp::Time & now, VelocityPlanningResult & result);
+    const std::vector<Polygon2d> & traj_polys, const rclcpp::Time & now, const rclcpp::Logger & logger, VelocityPlanningResult & result);
 
 private:
   struct Conflict
@@ -91,6 +106,12 @@ private:
     int cycles{0};
     double yielded{-1e9};  // [s] the last cycle the robot eased off for him
   };
+  struct Told
+  {
+    double begin, last;       // [s]
+    double least_room;        // [m] foreseen
+    double max_deceleration;  // [m/s2]
+  };
   struct Place
   {
     double t, x, y;
@@ -98,6 +119,7 @@ private:
 
   bool is_target(const uint8_t label) const;
   void forget_old(const double now);
+  void tell(const std::vector<CutInYield> & yields, const double now, const double robot_speed, const rclcpp::Logger & logger);
   // metres he moved across his own lane toward the robot (+1 left, -1 right) since `moved_within` ago
   double moved_across_lane(
     const std::string & id, const double now, const geometry_msgs::msg::Pose & pose, const int toward,
@@ -109,6 +131,7 @@ private:
   CommonParam common_param_;
   std::unordered_map<std::string, Conflict> conflicts_;
   std::unordered_map<std::string, std::deque<Place>> places_;
+  std::unordered_map<std::string, Told> told_;
 };
 }  // namespace autoware::motion_velocity_planner
 

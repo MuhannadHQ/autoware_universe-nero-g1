@@ -60,6 +60,7 @@ using autoware_utils::Point2d;
 using autoware_utils::Polygon2d;
 using PointCloud = pcl::PointCloud<pcl::PointXYZ>;
 using autoware_internal_planning_msgs::msg::PlanningFactor;
+using autoware_internal_planning_msgs::msg::SafetyFactor;
 using autoware_internal_planning_msgs::msg::SafetyFactorArray;
 }  // namespace autoware::motion_velocity_planner
 

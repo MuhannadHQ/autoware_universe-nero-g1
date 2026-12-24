@@ -11,7 +11,7 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
 
 if(BUILD_TESTING)
   find_package(ament_cmake_ros REQUIRED)
-  ament_add_ros_isolated_gtest(test_${PROJECT_NAME} test/test_nero_kerb.cpp)
+  ament_add_ros_isolated_gtest(test_${PROJECT_NAME} test/test_cut_in.cpp test/test_nero_kerb.cpp)
   target_link_libraries(test_${PROJECT_NAME} ${PROJECT_NAME})
   target_compile_definitions(test_${PROJECT_NAME} PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
 endif()

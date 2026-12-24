@@ -27,6 +27,7 @@
 #include <autoware_utils/ros/update_param.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <memory>
@@ -180,8 +181,10 @@ VelocityPlanningResult ObstacleCruiseModule::plan(
     planner_data, raw_trajectory_points, cruise_obstacles, debug_data_ptr_,
     planning_factor_interface_, result.velocity_limit);
 
-  // a car that comes into the robot's way from beside it, before it is in the way
-  cut_in_rule_->plan(raw_trajectory_points, *planner_data, debug_data_ptr_->decimated_traj_polys, clock_->now(), result);
+  // a vehicle that comes into the robot's way from beside it, before it is in the way
+  const auto yields = cut_in_rule_->plan(
+    raw_trajectory_points, *planner_data, debug_data_ptr_->decimated_traj_polys, clock_->now(), logger_, result);
+  add_cut_in_factor(raw_trajectory_points, planner_data->current_odometry, yields);
   // NERO_CRUISE_KERB (nero_kerb.hpp): a vehicle that stood beside the robot's way and starts to move; unset = stock
   nero_kerb(raw_trajectory_points, planner_data, common_param_.limit_min_jerk, common_param_.max_jerk, logger_, result);
 
@@ -290,6 +293,38 @@ std::vector<CruiseObstacle> ObstacleCruiseModule::filter_cruise_obstacle_for_pre
   prev_cruise_object_obstacles_ = cruise_obstacles;
 
   return cruise_obstacles;
+}
+
+void ObstacleCruiseModule::add_cut_in_factor(
+  const std::vector<TrajectoryPoint> & traj_points, const Odometry & odometry, const std::vector<CutInYield> & yields)
+{
+  if (yields.empty()) return;
+  const auto & hardest = *std::max_element(
+    yields.begin(), yields.end(), [](const auto & a, const auto & b) { return a.deceleration < b.deceleration; });
+  SafetyFactorArray objects;
+  objects.header.frame_id = "map";
+  objects.header.stamp = clock_->now();
+  objects.is_safe = false;
+  for (const auto & y : yields) {
+    SafetyFactor factor;
+    factor.type = SafetyFactor::OBJECT;
+    factor.object_id = y.object_id;
+    factor.points.push_back(y.pose.position);
+    factor.is_safe = false;
+    objects.factors.push_back(factor);
+  }
+  const double speed = odometry.twist.twist.linear.x;
+  char detail[96];
+  std::snprintf(
+    detail, sizeof(detail), "cut-in: %s, %.2f m of room foreseen, %.2f m/s2",
+    hardest.is_turning_in ? "turns in" : "comes over", hardest.room_then, hardest.deceleration);
+  const auto & ego = odometry.pose.pose;
+  const double ahead = std::max(speed, 2.0);  // the slow stretch begins one second ahead
+  const auto pose = autoware::motion_utils::calcLongitudinalOffsetPose(
+    traj_points, ego.position, ahead);
+  planning_factor_interface_->add(
+    traj_points, ego, pose ? *pose : ego, PlanningFactor::SLOW_DOWN, objects, true,
+    std::max(0.0, speed - hardest.deceleration), 0.0, detail);
 }
 
 void ObstacleCruiseModule::publish_debug_info()
