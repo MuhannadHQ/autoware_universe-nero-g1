@@ -316,6 +316,9 @@ private:
   // the way back onto the middle did not fit: the move that ends beside it, and where its final straight begins; the way back is added
   // once it fits
   void neroExitAddReturn();
+  // faster on the way back and on the middle, from this point of the trajectory on
+  void neroExitInLaneSpeed();
+  size_t nero_exit_return_from_ = 0;
   std::optional<autoware::freespace_planning_algorithms::PlannerWaypoints> nero_exit_short_;
   size_t nero_exit_short_from_ = 0;
   // Standing in the spot with a makeshift instead of the one move out of it: the one move is tried again, and taken when it fits.

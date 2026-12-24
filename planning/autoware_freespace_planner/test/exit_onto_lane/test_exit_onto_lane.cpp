@@ -259,6 +259,19 @@ TEST_F(TestFreespacePlanner, TheWayOutIsOnePiece)
   }
 }
 
+// Slowly out of the spot, faster once it is in the lane and drives along it.
+TEST_F(TestFreespacePlanner, InTheLaneItIsFaster)
+{
+  const auto plan = plan_from_spot();
+  ASSERT_GT(plan.points.size(), 2U);
+  size_t in_lane = 0;
+  while (heading_deg(plan.points.at(in_lane).pose) >= 0.5) ++in_lane;
+  for (size_t i = 0; i < plan.points.size(); ++i) {
+    if (i + 2 >= in_lane && i <= in_lane + 2) continue;
+    EXPECT_NEAR(plan.points.at(i).longitudinal_velocity_mps, i < in_lane ? 1.0 : 2.0, 1e-3) << i;
+  }
+}
+
 // Out of the spot nothing changes: the same wide arc, no further out than before.
 TEST_F(TestFreespacePlanner, TheArcOutOfTheSpotIsTheSame)
 {

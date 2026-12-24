@@ -618,6 +618,9 @@ const NeroExit & nero_exit()
 constexpr double kNeroExitReturnMPerM = 7.0;
 // [m] Closer to the middle than this, the move ends on it (NERO_FREESPACE_EXIT swings out from the same 0.05 m on).
 constexpr double kNeroExitOnMiddleM = 0.05;
+// [m/s] on the way back and on the middle: the vehicle is in the lane by then and drives along it. As fast as it can still stop from
+// within the selector's window before the move's end (4.5 m at 0.6 m/s2: 2.3 m/s). 2026-12-24: 9 s of the way out were 1 m/s in the lane.
+constexpr double kNeroExitInLaneMps = 2.0;
 // [deg] The move runs along the lane where the way back begins (neroOneMove's own "aligned").
 constexpr double kNeroExitAlongLaneDeg = 3.0;
 // [m] The way back follows the route's centre line averaged over this length. A lanelet's centre line is made from its
@@ -2019,6 +2022,7 @@ bool FreespacePlannerNode::neroExitReturn(
     om.waypoints.push_back(wp);
   }
   nero_one_move_straight_from_ = 0;  // one piece
+  nero_exit_return_from_ = from + 1;
   if (!nero_exit_via_) nero_exit_via_ = goal_pose_.pose;
   goal_pose_.pose = back.poses.back();
   std::snprintf(
@@ -2028,6 +2032,13 @@ bool FreespacePlannerNode::neroExitReturn(
     std::abs(beside), back_m, autoware_utils::rad2deg(std::atan(1.875 / kNeroExitReturnMPerM)), on_middle_m);
   why = b;
   return true;
+}
+
+void FreespacePlannerNode::neroExitInLaneSpeed()
+{
+  for (size_t i = nero_exit_return_from_; i < trajectory_.points.size(); ++i) {
+    trajectory_.points.at(i).longitudinal_velocity_mps = kNeroExitInLaneMps;
+  }
 }
 
 // The way back onto the middle did not fit when the move was planned: a car was driving there. The move that ends beside the middle is
@@ -2048,6 +2059,7 @@ void FreespacePlannerNode::neroExitAddReturn()
   if (!neroExitReturn(way, why)) return;
   const double kmh = nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity;
   trajectory_ = utils::create_trajectory(current_pose_, way, kmh);
+  neroExitInLaneSpeed();
   reversing_indices_ = utils::get_reversing_indices(trajectory_);
   target_index_ = utils::get_next_target_index(trajectory_.points.size(), reversing_indices_, prev_target_index_);
   nero_exit_short_.reset();
@@ -3397,9 +3409,11 @@ void FreespacePlannerNode::planTrajectory()
     // long as one move reaches it (planned again before or on the arc), past it the move goes straight on to that end.
     const bool to_the_end = nero_exit_active_ && nero_exit_via_;
     bool one_move = neroOneMove(plan_start, to_the_end ? *nero_exit_via_ : goal_pose_in_costmap_frame, om, why);
+    bool returns = false;
     if (one_move && nero_exit_active_) {
       std::string back;
-      if (neroExitReturn(om, back)) {
+      returns = neroExitReturn(om, back);
+      if (returns) {
         why += ", " + back;
       } else if (!back.empty()) {
         RCLCPP_INFO(
@@ -3418,6 +3432,7 @@ void FreespacePlannerNode::planTrajectory()
       nero_lead_end_ = -1;
       const double kmh = nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity;
       trajectory_ = utils::create_trajectory(current_pose_, om, kmh);
+      if (returns) neroExitInLaneSpeed();
       if (nero_one_move_creep().on && !om.waypoints.empty() && !om.waypoints.front().is_back) {
         nero_creep_from_ = plan_start;
         nero_creep_seen_ = -1e9;
