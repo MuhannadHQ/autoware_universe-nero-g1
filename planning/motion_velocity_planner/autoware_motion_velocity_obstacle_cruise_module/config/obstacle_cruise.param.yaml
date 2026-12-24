@@ -73,6 +73,33 @@
           over_a_weight:  5000.0
           over_j_weight:  10000.0
 
+      # a vehicle beside the robot that comes into its way, before it is there (DESIGN-cutin.md)
+      cut_in:
+        horizon: 3.0           # [s] he and the robot are carried on this far
+        side_room: 1.2         # [m] between the bodies: who comes nearer than this within the horizon is yielded to
+        reach: 2.0             # [m] beside the robot's way; who is farther away is not looked at
+        max_heading: 12.0      # [deg] against the robot's way
+        max_deceleration: 2.0  # [m/ss]
+        cycles: 2              # in a row before the robot eases off
+        least_gain: 0.2        # [m] when no brake keeps the room, easing off begins only if it makes this much more ...
+        critical_room: 0.5     # [m] ... or he would come nearer than this
+        taper: 0.1             # [m] ... with the smallest brake that is within this of the best one
+        hold_gain: 0.05        # [m] a brake that makes less than this is not asked for
+        from_behind:           # who is faster and still partly behind the robot counts by his places across his own lane
+          reach_behind: 1.5      # [m] his front behind the robot's rear axle
+          reach: 2.5             # [m] beside the robot's way
+          faster_by: 0.5         # [m/s]
+          moved: 0.05            # [m] across his lane toward the robot ...
+          moved_within: 0.5      # [s] ... in this time
+          sideways_speed: 0.5    # [m/s] at least this until he is over
+          max_deceleration: 1.0  # [m/ss] while his front is behind the robot's rear axle
+        turning_in:            # who turns in or crosses ahead of the nose and can no longer stop before the robot's way
+          min_heading: 40.0      # [deg]
+          max_heading: 90.0      # [deg]
+          stops_with: 3.0        # [m/ss] a driver who gives way stops with this
+          reach: 6.0             # [m] beside the robot's way
+          max_deceleration: 2.5  # [m/ss]
+
       obstacle_filtering:
         object_type:
           inside:
