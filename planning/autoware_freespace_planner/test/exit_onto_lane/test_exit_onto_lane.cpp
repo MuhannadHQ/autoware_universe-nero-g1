@@ -51,7 +51,8 @@ namespace
 // the car's switches for the way out (nero_switches.sh)
 const bool switches_set = setenv("NERO_FREESPACE_EXIT", "8,3.9,0.2,20", 1) == 0 &&
                           setenv("NERO_FREESPACE_ONE_MOVE", "2.4,4.0,1.5,3.6,0,1,0.25", 1) == 0 &&
-                          setenv("NERO_SCSEL_EXIT_ROLL", "4.5,15,1.5,0.3", 1) == 0;
+                          setenv("NERO_SCSEL_EXIT_ROLL", "4.5,15,1.5,0.3", 1) == 0 &&
+                          setenv("NERO_FREESPACE_PREDICTED_HOLD_S", "8,3", 1) == 0;
 
 // the place: a lane along +x with its middle at y = 20 m, 3.29 m to each edge (Izdihar home: lanelet
 // 2185223), in two lanelets; the spot on its right, the robot in it pointing across the lane
@@ -210,6 +211,25 @@ public:
     return node_->trajectory_;
   }
   void unblock() { std::fill(costmap_.data.begin(), costmap_.data.end(), 0); }
+  // something stands on the way, as far as the robot looks (the plan's only piece, `ahead` from the robot along it)
+  bool blocked_at(const size_t robot, const double ahead)
+  {
+    cycle_at(robot);
+    size_t i = robot;
+    for (double d = 0.0; d < ahead; ++i) {
+      d += autoware_utils::calc_distance2d(node_->trajectory_.points.at(i), node_->trajectory_.points.at(i + 1));
+    }
+    const auto & p = node_->trajectory_.points.at(i).pose.position;
+    auto grid = costmap_;
+    grid.data.at(
+      static_cast<size_t>(p.y / grid.info.resolution) * grid.info.width +
+      static_cast<size_t>(p.x / grid.info.resolution)) = 100;
+    node_->occupancy_grid_ = std::make_shared<OccupancyGrid>(grid);
+    node_->node_param_.th_obstacle_time_sec = -1.0;  // at once
+    return node_->checkCurrentTrajectoryCollision();
+  }
+  void set_leaving(const bool leaving) { node_->nero_exit_active_ = leaving; }
+
   // the plan's pieces: each is driven to a stop before the next
   size_t pieces() const { return node_->reversing_indices_.size() + 1; }
 
@@ -415,6 +435,19 @@ TEST_F(TestFreespacePlanner, TheWayBackIsNotAddedPastTheArc)
   unblock();
   EXPECT_EQ(cycle_at(past + 2).points.size(), before.points.size());
   EXPECT_EQ(cycle_at(0).points.size(), before.points.size());  // nor later
+}
+
+// Looked at is where the robot can be in the 4 s it needs to stop (and its length), and only on the way out of a spot.
+TEST_F(TestFreespacePlanner, WhatStandsOnTheWayCountsOnceItIsNear)
+{
+  ASSERT_GT(plan_from_spot().points.size(), 2U);
+  for (const size_t robot : {0U, 30U}) {
+    EXPECT_TRUE(blocked_at(robot, 3.0)) << robot;
+    EXPECT_TRUE(blocked_at(robot, 5.0)) << robot;
+    EXPECT_FALSE(blocked_at(robot, 13.0)) << robot;
+  }
+  set_leaving(false);
+  EXPECT_TRUE(blocked_at(0, 14.0));
 }
 
 // A lane far enough from the spot for the wide arc to end on its middle (the way out to the left at home): as it was.

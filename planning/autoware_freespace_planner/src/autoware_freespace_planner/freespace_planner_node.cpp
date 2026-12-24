@@ -700,6 +700,25 @@ const NeroFollower & nero_predicted_hold_follower()
   return p;
 }
 
+constexpr double kExitClearS = 2.0;           // [s] a car must have left a place that long before the vehicle can be there
+constexpr double kExitCarBrakesMps2 = 3.0;    // [m/s2] a car that has just driven past can stop like that
+constexpr double kExitRollBackM = 3.5;        // [m] and back up that far: into a parking space it has just passed
+constexpr double kExitStandingCarS = 10.0;    // [s] one that has stood that long stays there: the vehicle comes out behind it
+constexpr double kExitCarMovesMps = 1.0;      // [m/s] a parked car's track says up to 0.6
+constexpr double kExitAlongDeg = 5.0;         // [deg] the vehicle's way runs along the car's
+constexpr double kFollowerSameWayDeg = 30.0;  // [deg] the way back onto the lane's middle runs at up to 15 degrees to the lane
+// in a car, truck, bus or trailer whose box is known
+bool nero_in_a_car(const autoware_perception_msgs::msg::PredictedObject & object)
+{
+  using autoware_perception_msgs::msg::ObjectClassification;
+  const auto label = std::max_element(
+    object.classification.begin(), object.classification.end(),
+    [](const auto & a, const auto & b) { return a.probability < b.probability; });
+  return object.shape.type == autoware_perception_msgs::msg::Shape::BOUNDING_BOX && label != object.classification.end() &&
+         (label->label == ObjectClassification::CAR || label->label == ObjectClassification::TRUCK ||
+          label->label == ObjectClassification::BUS || label->label == ObjectClassification::TRAILER);
+}
+
 // NERO_PARK_SWING=<R m>,<end straight m>,<gap s>,<km/h> (nero, izpark-6 2026-12-13; Ahmed ~17:00: "coming from north to
 // south it should go into the opposite a little past the parking spot then back up into it"; behavior_path_planner reads
 // the same line and stops lane driving BEFORE such a spot, at the swing's start): a park into a registered spot whose
@@ -1050,9 +1069,7 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
   if (nero_predicted_hold_s() > 0.0) {
     nero_objects_sub_ = create_subscription<autoware_perception_msgs::msg::PredictedObjects>(
       "/perception/object_recognition/objects", rclcpp::QoS{1},
-      [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr msg) {
-        nero_objects_ = msg;
-      });
+      [this](const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr msg) { neroOnObjects(msg); });
   }
   if (nero_stall_s() > 0.0 || nero_exit().on) {
     nero_op_sub_ = create_subscription<autoware_adapi_v1_msgs::msg::OperationModeState>(
@@ -1221,6 +1238,20 @@ bool FreespacePlannerNode::isPlanRequired()
   return false;
 }
 
+// The earliest the vehicle can be at each point of partial_trajectory_ from `nearest` on: [s] from now. At the one move's speed at least:
+// a creep (NERO_FREESPACE_ONE_MOVE_CREEP) can end at any moment
+std::vector<double> FreespacePlannerNode::neroEarliestAt(const size_t nearest) const
+{
+  const auto & points = partial_trajectory_.points;
+  const double slowest = (nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity) / 3.6;
+  std::vector<double> times{0.0};
+  for (size_t i = nearest; i + 1 < points.size(); ++i) {
+    const double v = std::max(slowest, std::abs(static_cast<double>(points.at(i).longitudinal_velocity_mps)));
+    times.push_back(times.back() + autoware_utils::calc_distance2d(points.at(i), points.at(i + 1)) / v);
+  }
+  return times;
+}
+
 bool FreespacePlannerNode::checkCurrentTrajectoryCollision()
 {
   // NERO_FREESPACE_MIN_SEGMENT: no partial trajectory (a plan of one point) is no collision; findNearestIndex() would
@@ -1231,7 +1262,16 @@ bool FreespacePlannerNode::checkCurrentTrajectoryCollision()
 
   const size_t nearest_index_partial = autoware::motion_utils::findNearestIndex(
     partial_trajectory_.points, current_pose_.pose.position);
-  const size_t end_index_partial = partial_trajectory_.points.size() - 1;
+  size_t end_index_partial = partial_trajectory_.points.size() - 1;
+  if (nero_exit_active_ && nero_predicted_hold_s() > 0.0) {
+    // The way out of a spot is one piece of 20 m, and all of it was free when it was planned. What is on it now counts once the vehicle
+    // would be there in the time it needs to stop: 3.3 s from kNeroExitInLaneMps at 0.6 m/s2, and a few cycles. Until then it may have
+    // gone: a car that has driven past is on the way until it has left all 20 m. (Who moves is judged in neroPredictedHold.)
+    constexpr double stop_s = 4.0;  // [s]
+    const auto times = neroEarliestAt(nearest_index_partial);
+    const auto later = std::upper_bound(times.begin(), times.end(), stop_s);
+    end_index_partial = nearest_index_partial + static_cast<size_t>(later - times.begin()) - 1;
+  }
   const auto forward_trajectory = utils::get_partial_trajectory(
     partial_trajectory_, nearest_index_partial, end_index_partial, get_clock());
 
@@ -1402,6 +1442,39 @@ bool FreespacePlannerNode::neroPredictedHold()
   for (size_t i = nearest; i < partial_trajectory_.points.size(); ++i) {
     path_fp.push_back(nero_quad(partial_trajectory_.points.at(i).pose, front, rear, half_w));
   }
+  // On the way out of a spot (one piece of 20 m) a road user counts where it is on the way when the vehicle can be there: not where it
+  // has been and gone <margin> s before that. A car that drives past and away is let go once it is past; one that comes towards the
+  // vehicle counts all along the way, however far it is.
+  const auto path_t = neroEarliestAt(nearest);
+  const auto comes_towards = [&](const size_t i, const double user_way) {  // where they meet, not where the vehicle points now
+    return nero_exit_active_ && i < path_t.size() &&
+           std::cos(tf2::getYaw(partial_trajectory_.points.at(nearest + i).pose.orientation) - user_way) < 0.0;
+  };
+  // Before the vehicle has left the spot: a car in the lane ahead that has just stopped, or would stand if it braked now, has not left. Is
+  // there room for the vehicle behind it, also when it backs up? If not, the vehicle waits in the spot and not in the lane. The way counts
+  // up to where it runs along the car's. A parked car has not driven past: it does not count, nor one that points across the lane.
+  const bool in_spot =
+    nero_exit_active_ && neroInRegisteredSpot(current_pose_.pose.position.x, current_pose_.pose.position.y);
+  const auto no_room_behind = [&](const autoware_perception_msgs::msg::PredictedObject & car, const double v, const double drift) {
+    auto stands = car.kinematics.initial_pose_with_covariance.pose;
+    const double way = tf2::getYaw(stands.orientation) + drift;
+    stands.position.x += v * v / (2.0 * kExitCarBrakesMps2) * std::cos(way);
+    stands.position.y += v * v / (2.0 * kExitCarBrakesMps2) * std::sin(way);
+    stands.orientation = autoware_utils::create_quaternion_from_yaw(way);
+    const double lane = tf2::getYaw(partial_trajectory_.points.back().pose.orientation);
+    if (std::cos(way - lane) < std::cos(autoware_utils::deg2rad(kFollowerSameWayDeg))) return false;
+    const double half_length = 0.5 * car.shape.dimensions.x;
+    const auto body = nero_quad(stands, half_length, half_length + kExitRollBackM, 0.5 * car.shape.dimensions.y);
+    for (size_t i = 0; i < path_fp.size(); ++i) {
+      if (nero_overlap(body, path_fp.at(i))) return true;
+      const double off = tf2::getYaw(partial_trajectory_.points.at(nearest + i).pose.orientation) - way;
+      if (std::cos(off) > std::cos(autoware_utils::deg2rad(kExitAlongDeg))) break;
+    }
+    return false;
+  };
+  const auto meets = [&](const size_t i, const double t, const double user_way, const double margin) {
+    return !nero_exit_active_ || i >= path_t.size() || t >= path_t.at(i) - margin || comes_towards(i, user_way);
+  };
   // NERO_PARK_SWING: at the swing's start (< 0.5 m into it, standing or still rolling in from lane driving: with
   // NERO_SCSEL_PARK_ROLL + NERO_FREESPACE_ROLL_IN the robot can roll straight into the swing), the crossing is judged
   // whole: every footprint of the swing AND of the reverse after it, against <gap s> of each road user's predicted path
@@ -1435,7 +1508,15 @@ bool FreespacePlannerNode::neroPredictedHold()
     const auto & k = o.kinematics;
     const double v = std::hypot(
       k.initial_twist_with_covariance.twist.linear.x, k.initial_twist_with_covariance.twist.linear.y);
-    if (v < 0.5) continue;  // standing / creeping: the costmap check handles it
+    const double drift = v < 0.5 ? 0.0 : std::atan2(
+                                           k.initial_twist_with_covariance.twist.linear.y,
+                                           k.initial_twist_with_covariance.twist.linear.x);
+    const auto moved = nero_car_moved_at_.find(o.object_id.uuid);
+    const bool drives_or_did =
+      v >= 0.5 || (moved != nero_car_moved_at_.end() && get_clock()->now().seconds() - moved->second < kExitStandingCarS);
+    const bool no_room =
+      in_spot && drives_or_did && nero_in_a_car(o) && std::cos(drift) > 0.0 && no_room_behind(o, v, drift);
+    if (v < 0.5 && !no_room) continue;  // standing / creeping: the costmap check handles it
     if (const auto & fo = nero_predicted_hold_follower();
         fo.on && partial_trajectory_.points.at(nearest).longitudinal_velocity_mps >= 0.0) {
       // NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER, forward moves only (a reverse keeps every hold: the 10-24 must-keep):
@@ -1479,13 +1560,20 @@ bool FreespacePlannerNode::neroPredictedHold()
     bool in_now = false;
     double t_hit = 0.0;
     std::vector<NeroQuad> way;
+    // (people and two-wheelers do not keep to a lane nor to a prediction, and a car may have none: everywhere the vehicle can be in the
+    // seconds it looks ahead)
+    const double margin = nero_in_a_car(o) && best && best->path.size() > 1 ? kExitClearS : horizon;
+    bool towards = false;
     for (const auto & [t, pose] : poses) {
       const auto oq = nero_quad(pose, ol, ol, ow);
       way.push_back(oq);
       if (nero_overlap(oq, now_fp)) in_now = true;
       if (!in_path) {
-        for (const auto & q : (v < nero_predicted_hold_ahead_mps() ? path_fp_ahead : path_fp)) {
-          if (nero_overlap(oq, q)) {
+        const auto & fps = v < nero_predicted_hold_ahead_mps() ? path_fp_ahead : path_fp;
+        const double user_way = tf2::getYaw(pose.orientation) + drift;
+        for (size_t i = 0; i < fps.size(); ++i) {
+          if (nero_overlap(oq, fps.at(i)) && meets(i, t, user_way, margin)) {
+            towards = towards || comes_towards(i, user_way);
             in_path = true;
             t_hit = t;
             break;
@@ -1523,8 +1611,13 @@ bool FreespacePlannerNode::neroPredictedHold()
         "(%zu -> %zu of %zu): %s",
         v, d_now, d_next, ahead, nearest, k, partial_trajectory_.points.size(), deeper ? "holding" : "going on");
     }
-    if (in_path && (!in_now || deeper)) {
-      if (!nero_holding_) {
+    const bool in_its_way = in_path && (!in_now || deeper || towards);
+    if (no_room || in_its_way) {
+      if (!nero_holding_ && !in_its_way) {
+        RCLCPP_INFO(
+          get_logger(), "[NERO_FREESPACE_PREDICTED_HOLD_S] holding: no room yet behind the car ahead (%.1f m/s, %.1f m away)", v,
+          autoware_utils::calc_distance2d(k.initial_pose_with_covariance.pose, current_pose_.pose));
+      } else if (!nero_holding_) {
         RCLCPP_INFO(
           get_logger(),
           "[NERO_FREESPACE_PREDICTED_HOLD_S] holding: a road user (label %d, %.1f m/s, %.1f m away) "
@@ -1534,7 +1627,8 @@ bool FreespacePlannerNode::neroPredictedHold()
           t_hit, swing_gap ? " [NERO_PARK_SWING] (the swing + the reverse, waiting for a gap)" : "");
       }
       nero_holding_ = true;
-      nero_hold_last_t_ = get_clock()->now().seconds();
+      // (the room behind a car that drives away only grows: going on needs no NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S)
+      if (in_its_way) nero_hold_last_t_ = get_clock()->now().seconds();
       if (swing_gap) nero_hold_swing_ = true;
       return true;
     }
@@ -1764,6 +1858,19 @@ bool FreespacePlannerNode::neroStallGuard()
   reset_in_progress_ = true;
   nero_lead_in_now_ = true;
   return true;
+}
+
+void FreespacePlannerNode::neroOnObjects(const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr msg)
+{
+  nero_objects_ = msg;
+  const double now_s = get_clock()->now().seconds();
+  for (const auto & object : msg->objects) {
+    const auto & twist = object.kinematics.initial_twist_with_covariance.twist;
+    if (std::hypot(twist.linear.x, twist.linear.y) >= kExitCarMovesMps) nero_car_moved_at_[object.object_id.uuid] = now_s;
+  }
+  for (auto it = nero_car_moved_at_.begin(); it != nero_car_moved_at_.end();) {
+    it = now_s - it->second > kExitStandingCarS ? nero_car_moved_at_.erase(it) : std::next(it);
+  }
 }
 
 void FreespacePlannerNode::onRoute(const LaneletRoute::ConstSharedPtr msg)

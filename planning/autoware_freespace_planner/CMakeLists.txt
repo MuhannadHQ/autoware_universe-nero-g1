@@ -41,6 +41,19 @@ if(BUILD_TESTING)
     freespace_planner_node
   )
 
+  # with the holds for road users (read from the environment once per process)
+  ament_add_ros_isolated_gtest(test_car_behind
+    test/car_behind/test_car_behind.cpp
+    ENV
+      NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S=1.0
+      NERO_FREESPACE_ONE_MOVE=2.4,4.0,1.5,3.6,0,1,0.25
+      NERO_FREESPACE_PREDICTED_HOLD_S=8,3
+      NERO_FREESPACE_PREDICTED_HOLD_MOVING=1
+  )
+  target_link_libraries(test_car_behind
+    freespace_planner_node
+  )
+
   # with the creep out of a spot (read from the environment once per process)
   ament_add_ros_isolated_gtest(test_creep_out
     test/creep_out/test_creep_out.cpp

@@ -71,6 +71,7 @@
 #include <mutex>
 #include <iostream>
 #include <memory>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -259,6 +260,10 @@ private:
   bool neroStraightFree(const geometry_msgs::msg::Pose & start, const bool back, const double len);
   // NERO_FREESPACE_ONE_MOVE: the current trajectory is a one-move plan; its published copy runs on at both ends
   bool nero_one_move_plan_ = false;
+  // the earliest the vehicle can be at each point of partial_trajectory_ from `nearest` on: [s] from now
+  std::vector<double> neroEarliestAt(const size_t nearest) const;
+  void neroOnObjects(const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr msg);
+  std::map<std::array<uint8_t, 16>, double> nero_car_moved_at_;  // [s] road users (uuid) that drove in the last seconds, and when last
   int neroViewBlockers(const geometry_msgs::msg::Pose & start, const double side) const;
   // the move out of the spot creeps while something is beside where the vehicle stood (now_s [s]: the node's time)
   void neroCreepOut(const double now_s);
