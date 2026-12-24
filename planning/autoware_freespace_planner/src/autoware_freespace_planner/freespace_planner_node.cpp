@@ -622,6 +622,8 @@ constexpr double kNeroExitAlongLaneDeg = 3.0;
 // two edges' points in turn and has corners: at Izdihar home (lanelet 2185221, right after the spot's lane) it turns
 // 5 degrees left and right from one 1.2 m piece to the next. Two pieces long takes that out and leaves the lane's bends.
 constexpr double kNeroExitLineAverageM = 2.4;
+// [m] ... from the spot on: the way out ends 20 m along the lane
+constexpr double kNeroExitLineAheadM = 60.0;
 
 // [m] The scenario selector takes the robot over for lane driving within this distance of the parking move's end: the
 // first value of its NERO_SCSEL_EXIT_ROLL. The way out runs that far on the lane's middle, so the robot is on the
@@ -1919,9 +1921,17 @@ bool FreespacePlannerNode::neroExitGoal(
       }
       prev = ll;
     }
-    nero_exit_line_ = nero_line_averaged(nero_exit_line_, kNeroExitLineAverageM);
     double goal_left = 0.0;
     nero_line_project(nero_exit_line_, gp.x(), gp.y(), nero_exit_goal_s_, goal_left);
+    // (only what the way out can use: averaging a line of kilometres takes seconds)
+    double spot_s = 0.0, spot_left = 0.0, line_s = 0.0;
+    nero_line_project(nero_exit_line_, st.position.x, st.position.y, spot_s, spot_left);
+    for (size_t i = 1; i < nero_exit_line_.size(); ++i) {
+      line_s += std::hypot(
+        nero_exit_line_[i][0] - nero_exit_line_[i - 1][0], nero_exit_line_[i][1] - nero_exit_line_[i - 1][1]);
+      if (line_s > spot_s + kNeroExitLineAheadM) nero_exit_line_.resize(i + 1);
+    }
+    nero_exit_line_ = nero_line_averaged(nero_exit_line_, kNeroExitLineAverageM);
   }
   char b[360];
   std::snprintf(
