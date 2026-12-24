@@ -31,6 +31,15 @@ if(BUILD_TESTING)
   target_link_libraries(test_exit_onto_lane
     freespace_planner_node
   )
+
+  # with the one move out of a spot (read from the environment once per process)
+  ament_add_ros_isolated_gtest(test_way_out_of_spot
+    test/way_out_of_spot/test_way_out_of_spot.cpp
+    ENV NERO_FREESPACE_ONE_MOVE=2.4,4.0,1.5,3.6,0,1,0.25
+  )
+  target_link_libraries(test_way_out_of_spot
+    freespace_planner_node
+  )
 endif()
 
 ament_auto_package(

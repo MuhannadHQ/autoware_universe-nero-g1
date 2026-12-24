@@ -1049,9 +1049,9 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
         nero_objects_ = msg;
       });
   }
-  if (nero_stall_s() > 0.0) {
+  if (nero_stall_s() > 0.0 || nero_exit().on) {
     nero_op_sub_ = create_subscription<autoware_adapi_v1_msgs::msg::OperationModeState>(
-      "/system/operation_mode/state", rclcpp::QoS{1},
+      "/system/operation_mode/state", rclcpp::QoS{1}.transient_local(),
       [this](const autoware_adapi_v1_msgs::msg::OperationModeState::ConstSharedPtr msg) { nero_op_ = msg; });
     nero_cmd_sub_ = create_subscription<autoware_control_msgs::msg::Control>(
       "/control/trajectory_follower/control_cmd", rclcpp::QoS{1},
@@ -1776,6 +1776,7 @@ void FreespacePlannerNode::onRoute(const LaneletRoute::ConstSharedPtr msg)
   nero_stall_recoveries_ = 0;
   nero_unstartable_replans_ = 0;
   nero_lead_in_now_ = false;
+  nero_one_move_wait_since_ = -1.0;
 
   // NERO_FREESPACE_EXIT: a route out of the spot to a destination on the road: the goal here is its first lane
   nero_exit_active_ = false;
@@ -2276,6 +2277,15 @@ void FreespacePlannerNode::onTimer()
     }
   }
 
+  if (neroAwaitOneMove(get_clock()->now().seconds())) {
+    const auto stop = utils::create_stop_trajectory(partial_trajectory_);
+    trajectory_pub_->publish(stop);
+    debug_pose_array_pub_->publish(utils::trajectory_to_pose_array(trajectory_));
+    debug_partial_pose_array_pub_->publish(utils::trajectory_to_pose_array(stop));
+    is_new_parking_cycle_ = false;
+    return;
+  }
+
   if (nero_predicted_hold_s() > 0.0 && neroPredictedHold()) {
     const auto hold = utils::create_stop_trajectory(partial_trajectory_);
     trajectory_pub_->publish(hold);
@@ -2342,6 +2352,46 @@ void FreespacePlannerNode::onTimer()
   processing_time_msg.stamp = get_clock()->now();
   processing_time_msg.data = stop_watch.toc();
   processing_time_pub_->publish(processing_time_msg);
+}
+
+// The way out of a spot is planned the moment the route arrives. If something is in the way just then - a person in front, a stray lidar
+// return - the one move is refused and a makeshift is planned: A* with its gear changes, or a straight move away from what blocks the
+// start and A* from there. It used to be kept to the end, although the vehicle stood on for seconds and what was in the way had long
+// gone: 2026-12-23 19:17 it backed half a metre further into the spot first, 20:47 it wound its way out.
+// So no makeshift is final while the vehicle stands in the spot: every cycle the one move is tried again, and taken when it fits. That
+// one is final. Before the vehicle may drive the makeshift does not start; from then on it waits wait_s for the one move, once per route.
+// What is still in the way after that does not lock the vehicle in: the makeshift starts, with the checks it always had.
+// A plan that begins with a straight move because the vehicle did not start with the one before (NERO_FREESPACE_STALL_S, _MIN_SEGMENT) is
+// no makeshift for something in the way: it is driven, or the vehicle stands there with the same one move for ever.
+bool FreespacePlannerNode::neroAwaitOneMove(const double now_s)
+{
+  constexpr double wait_s = 10.0;  // [s] a person who stands in front has seen by then that the vehicle wants to go
+  if (
+    !nero_one_move().on || !nero_exit_active_ || nero_one_move_plan_ || nero_lead_unstartable_ || is_completed_ || trajectory_.points.size() <= 1 ||
+    !utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps) ||
+    !neroInRegisteredSpot(current_pose_.pose.position.x, current_pose_.pose.position.y)) {
+    return false;
+  }
+
+  algo_->setMap(nero_half_cell() ? nero_half_cell_grid(*occupancy_grid_) : *occupancy_grid_);
+  const auto & frame = occupancy_grid_->header.frame_id;
+  autoware::freespace_planning_algorithms::PlannerWaypoints way;
+  std::string why;
+  // (to where it turns along the lane, as planTrajectory() does once the way back onto the lane's middle has moved the goal)
+  const auto & goal = nero_exit_via_ ? *nero_exit_via_ : goal_pose_.pose;
+  if (neroOneMove(
+        utils::transform_pose(current_pose_.pose, getTransform(frame, current_pose_.header.frame_id)),
+        utils::transform_pose(goal, getTransform(frame, goal_pose_.header.frame_id)), way, why)) {
+    RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_ONE_MOVE] standing in the spot and the one move fits now: planning again");
+    reset();
+    reset_in_progress_ = true;
+    return true;
+  }
+  const bool may_drive = !nero_op_ || (nero_op_->mode == autoware_adapi_v1_msgs::msg::OperationModeState::AUTONOMOUS &&
+                                       nero_op_->is_autoware_control_enabled);
+  if (!may_drive) return true;
+  if (nero_one_move_wait_since_ < 0.0) nero_one_move_wait_since_ = now_s;
+  return now_s - nero_one_move_wait_since_ < wait_s;
 }
 
 // NERO_FREESPACE_ONE_MOVE: straight + arc + straight from `start` to `goal` in one direction of travel (see the switch)
@@ -3061,6 +3111,7 @@ bool FreespacePlannerNode::neroKeepPlan()
   const int k_lead_end = nero_lead_end_;
   const bool k_lead_back = nero_lead_back_;
   const size_t k_swing_end = nero_swing_fwd_end_;
+  const bool k_lead_unstartable = nero_lead_unstartable_;
   neroPlanWithHold();
   if (trajectory_.points.size() > 1) {
     partial_trajectory_ =
@@ -3082,6 +3133,7 @@ bool FreespacePlannerNode::neroKeepPlan()
   nero_lead_end_ = k_lead_end;
   nero_lead_back_ = k_lead_back;
   nero_swing_fwd_end_ = k_swing_end;
+  nero_lead_unstartable_ = k_lead_unstartable;
   is_completed_ = false;
   RCLCPP_INFO(
     get_logger(),
@@ -3095,6 +3147,8 @@ void FreespacePlannerNode::planTrajectory()
   if (occupancy_grid_ == nullptr) {
     return;
   }
+  // of the last plan
+  nero_lead_unstartable_ = false;
 
   if (nero_predicted_hold_moving() && get_clock()->now().seconds() - nero_failed_search_t_ < 1.0) {
     // NERO_FREESPACE_PREDICTED_HOLD_MOVING: a full A* search that found nothing used its whole time limit inside this
@@ -3222,6 +3276,7 @@ void FreespacePlannerNode::planTrajectory()
           start_blocked ? "NERO_FREESPACE_START_ESCAPE" : "NERO_FREESPACE_STALL_S", why.c_str());
       }
     }
+    nero_lead_unstartable_ = nero_lead_in_now_;
     nero_lead_in_now_ = false;
   }
 

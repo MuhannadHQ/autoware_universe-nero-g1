@@ -179,6 +179,7 @@ private:
   double nero_stall_last_t_ = -1.0;  // when the guard last saw a moving partial trajectory published (s)
   int nero_stall_recoveries_ = 0;   // since the last move
   bool nero_lead_in_now_ = false;   // the next plan starts with a straight move the vehicle can start
+  bool nero_lead_unstartable_ = false;  // this plan does: the vehicle did not start with the last one
   double nero_start_blocked_since_ = -1.0;  // NERO_FREESPACE_START_ESCAPE hold: since when the start is blocked (s)
   int nero_lead_end_ = -1;          // index in trajectory_ where that straight move ends (-1: none)
   bool nero_lead_back_ = false;     // its direction
@@ -307,6 +308,10 @@ private:
   std::vector<std::array<double, 2>> nero_exit_line_;  // [m] the route's centre line from its first lanelet on (map)
   double nero_exit_goal_s_ = 0.0;                      // [m] the route's goal along that line
   std::optional<geometry_msgs::msg::Pose> nero_exit_via_;  // the pose beside the middle, once goal_pose_ is the way back's end
+  // Standing in the spot with a makeshift instead of the one move out of it: the one move is tried again, and taken when it fits.
+  // true = the vehicle waits this cycle (now_s [s]: the node's time)
+  bool neroAwaitOneMove(const double now_s);
+  double nero_one_move_wait_since_ = -1.0;  // [s] waiting for it since then, once per route; -1 = not begun
   // NERO_FREESPACE_ROLL_IN (izpark-4 2026-12-13): the next plan is the first since the scenario became active
   bool nero_first_plan_ = true;
   bool nero_roll_in_hold_ = false;  // NERO_FREESPACE_ROLL_IN: 0 m/s out until the robot stands
