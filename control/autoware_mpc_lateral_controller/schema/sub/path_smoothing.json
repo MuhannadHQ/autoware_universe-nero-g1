@@ -25,6 +25,12 @@
           "type": "integer",
           "description": "index distance of points used in curvature calculation for reference steering command: p(i-num), p(i), p(i+num). Larger num makes less noisy values.",
           "default": 15
+        },
+        "curvature_smoothing_num_parking": {
+          "type": "integer",
+          "description": "index distance used for both in the Parking scenario, where the plan is made of short arcs.",
+          "default": 5,
+          "minimum": 1
         }
       },
       "required": [

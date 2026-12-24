@@ -65,6 +65,7 @@ nero_diag::Gate & neroMpcDiagGate(const void * controller)
 struct NeroMpcScenario
 {
   std::atomic<int> scenario{0};  // 0 = no message yet, 1 = LaneDriving, 2 = other
+  int parking_curvature_num{0};  // curvature_smoothing_num_parking; here for the same reason
   rclcpp::Subscription<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr sub;
 };
 NeroMpcScenario & neroMpcScenario(const void * controller)
@@ -144,6 +145,12 @@ MpcLateralController::MpcLateralController(
   p_filt.path_filter_moving_ave_num = dp_int("path_filter_moving_ave_num");
   p_filt.curvature_smoothing_num_traj = dp_int("curvature_smoothing_num_traj");
   p_filt.curvature_smoothing_num_ref_steer = dp_int("curvature_smoothing_num_ref_steer");
+  // The curvature of the reference is taken from three points, num x traj_resample_dist apart. Lane driving needs the long window (its
+  // path is noisy, its curves are long). A parking plan is made of arcs of 0.5 m: over 2 x 1.5 m they average out, the wheels started
+  // at 0 to 8 deg where the plan began with 16, and the body left the plan by up to 0.4 m within 2 m. 5 = one arc to either side;
+  // from 1 to 6 the plan is followed equally well.
+  neroMpcScenario(this).parking_curvature_num = std::max(
+    1, static_cast<int>(node.declare_parameter<int>("curvature_smoothing_num_parking", 5)));
   p_filt.traj_resample_dist = dp_double("traj_resample_dist");
   p_filt.extend_trajectory_for_end_yaw_control = dp_bool("extend_trajectory_for_end_yaw_control");
 
@@ -233,8 +240,8 @@ MpcLateralController::MpcLateralController(
     node.create_publisher<Float32MultiArrayStamped>("~/output/lateral_diagnostic", 1);
   m_pub_steer_offset = node.create_publisher<Float32Stamped>("~/output/estimated_steer_offset", 1);
 
-  // [nero] NERO_MPC_CONVERGE_WINDOW: the planning scenario (the window acts in LaneDriving only)
-  if (neroMpcConvergeWindow() < 1.0 || neroMpcParkSteady() > 0.0) {
+  // [nero] the planning scenario: the steadiness window acts in LaneDriving only, the short curvature window in Parking only
+  {
     auto & ns = neroMpcScenario(this);
     const auto logger = logger_;
     ns.sub = node.create_subscription<autoware_internal_planning_msgs::msg::Scenario>(
@@ -507,7 +514,14 @@ void MpcLateralController::setTrajectory(
     return;
   }
 
-  m_mpc->setReferenceTrajectory(msg, m_trajectory_filtering_param, current_kinematics);
+  auto filtering_param = m_trajectory_filtering_param;
+  if (const auto & ns = neroMpcScenario(this); ns.scenario == 2) {
+    filtering_param.curvature_smoothing_num_traj =
+      std::min(filtering_param.curvature_smoothing_num_traj, ns.parking_curvature_num);
+    filtering_param.curvature_smoothing_num_ref_steer =
+      std::min(filtering_param.curvature_smoothing_num_ref_steer, ns.parking_curvature_num);
+  }
+  m_mpc->setReferenceTrajectory(msg, filtering_param, current_kinematics);
 
   // update trajectory buffer to check the trajectory shape change.
   m_trajectory_buffer.push_back(m_current_trajectory);

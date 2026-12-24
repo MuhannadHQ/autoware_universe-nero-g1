@@ -32,10 +32,13 @@ if(BUILD_TESTING)
     test/test_mpc.cpp
     test/test_mpc_utils.cpp
     test/test_lowpass_filter.cpp
+    test/test_parking_tracking.cpp
   )
   set(TEST_LATERAL_CONTROLLER_EXE test_lateral_controller)
   ament_add_ros_isolated_gtest(${TEST_LATERAL_CONTROLLER_EXE} ${TEST_LAT_SOURCES})
   target_link_libraries(${TEST_LATERAL_CONTROLLER_EXE} ${MPC_LAT_CON_LIB})
+  target_compile_definitions(${TEST_LATERAL_CONTROLLER_EXE} PRIVATE
+    DEFAULT_PARAM_FILE="${CMAKE_CURRENT_SOURCE_DIR}/param/lateral_controller_defaults.param.yaml")
 endif()
 
 ament_auto_package(INSTALL_TO_SHARE
