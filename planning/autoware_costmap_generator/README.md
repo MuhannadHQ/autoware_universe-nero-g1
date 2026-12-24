@@ -52,7 +52,7 @@ None
 | `grid_position_y`            | int    | offset from coordinate in y direction                                                          |
 | `maximum_lidar_height_thres` | double | maximum height threshold for pointcloud data (relative to the vehicle_frame)                   |
 | `minimum_lidar_height_thres` | double | minimum height threshold for pointcloud data (relative to the vehicle_frame)                   |
-| `expand_rectangle_size`      | double | expand object's rectangle with this value                                                      |
+| `expand_polygon_size`        | double | [m] a box grows by this in length and in width, an outline by this outwards on all sides       |
 | `size_of_expansion_kernel`   | int    | kernel size for blurring effect on object's costmap                                            |
 
 ### Flowchart

@@ -45,6 +45,8 @@
 #include "autoware/costmap_generator/utils/objects_to_costmap.hpp"
 
 #include <autoware/grid_map_utils/polygon_iterator.hpp>
+#include <autoware_utils/geometry/boost_geometry.hpp>
+#include <autoware_utils/geometry/boost_polygon_utils.hpp>
 #include <grid_map_core/TypeDefs.hpp>
 
 #include <Eigen/src/Core/util/Constants.h>
@@ -53,6 +55,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace autoware::costmap_generator
 {
@@ -105,47 +108,55 @@ grid_map::Polygon ObjectsToCostmap::makePolygonFromObjectBox(
   return polygon;
 }
 
-geometry_msgs::msg::Point ObjectsToCostmap::makeExpandedPoint(
-  const geometry_msgs::msg::Point & in_centroid,
-  const geometry_msgs::msg::Point32 & in_corner_point, const double expand_polygon_size)
+namespace
 {
-  geometry_msgs::msg::Point expanded_point;
-
-  if (expand_polygon_size == 0) {
-    expanded_point.x = in_corner_point.x;
-    expanded_point.y = in_corner_point.y;
-    return expanded_point;
+// everything within the radius of the line from a to b, its round ends drawn with straight pieces
+grid_map::Polygon make_strip(
+  const autoware_utils::Point2d & a, const autoware_utils::Point2d & b, const double radius)
+{
+  constexpr int pieces = 8;  // per half circle
+  const double heading = std::atan2(b.y() - a.y(), b.x() - a.x());
+  grid_map::Polygon strip;
+  for (int i = 0; i <= pieces; ++i) {
+    const double angle = heading - M_PI_2 + M_PI * i / pieces;
+    strip.addVertex(
+      grid_map::Position(b.x() + radius * std::cos(angle), b.y() + radius * std::sin(angle)));
   }
-
-  double theta = std::atan2(in_corner_point.y - in_centroid.y, in_corner_point.x - in_centroid.x);
-  double delta_x = expand_polygon_size * std::cos(theta);
-  double delta_y = expand_polygon_size * std::sin(theta);
-  expanded_point.x = in_centroid.x + in_corner_point.x + delta_x;
-  expanded_point.y = in_centroid.y + in_corner_point.y + delta_y;
-
-  return expanded_point;
+  for (int i = 0; i <= pieces; ++i) {
+    const double angle = heading + M_PI_2 + M_PI * i / pieces;
+    strip.addVertex(
+      grid_map::Position(a.x() + radius * std::cos(angle), a.y() + radius * std::sin(angle)));
+  }
+  return strip;
 }
+}  // namespace
 
-grid_map::Polygon ObjectsToCostmap::makePolygonFromObjectConvexHull(
-  const std_msgs::msg::Header & header,
+std::vector<grid_map::Polygon> ObjectsToCostmap::makePolygonsFromObjectOutline(
   const autoware_perception_msgs::msg::PredictedObject & in_object,
   const double expand_polygon_size)
 {
-  grid_map::Polygon polygon;
-  polygon.setFrameId(header.frame_id);
-
-  double initial_z = in_object.shape.footprint.points[0].z;
-  for (size_t index = 0; index < in_object.shape.footprint.points.size(); index++) {
-    if (in_object.shape.footprint.points[index].z == initial_z) {
-      geometry_msgs::msg::Point centroid =
-        in_object.kinematics.initial_pose_with_covariance.pose.position;
-      geometry_msgs::msg::Point expanded_point =
-        makeExpandedPoint(centroid, in_object.shape.footprint.points[index], expand_polygon_size);
-      polygon.addVertex(grid_map::Position(expanded_point.x, expanded_point.y));
-    }
+  std::vector<grid_map::Polygon> polygons;
+  if (in_object.shape.footprint.points.empty()) {
+    return polygons;
   }
 
-  return polygon;
+  // the outline is in the object's own frame: turn it by the object's heading, move it to its place
+  const auto outline = autoware_utils::to_polygon2d(in_object).outer();  // closed
+  polygons.emplace_back();
+  for (const auto & point : outline) {
+    polygons.back().addVertex(grid_map::Position(point.x(), point.y()));
+  }
+
+  // The same distance outwards all round: a strip along every edge, on top of the outline itself.
+  // That holds for every outline, convex or not, also for one that crosses itself or has no width.
+  // (autoware_utils::expand_polygon is for convex outlines only, and boost::geometry::buffer now and
+  // then loses part of a plain rectangle: an object must not leave the map.)
+  if (expand_polygon_size > 0.0) {
+    for (size_t i = 0; i + 1 < outline.size(); ++i) {
+      polygons.push_back(make_strip(outline[i], outline[i + 1], expand_polygon_size));
+    }
+  }
+  return polygons;
 }
 
 void ObjectsToCostmap::setCostInPolygon(
@@ -204,20 +215,22 @@ grid_map::Matrix ObjectsToCostmap::makeCostmapFromObjects(
   objects_costmap.add(OBJECTS_COSTMAP_LAYER_, 0);
 
   for (const auto & object : in_objects->objects) {
-    grid_map::Polygon polygon;
+    std::vector<grid_map::Polygon> polygons;
     if (object.shape.type == autoware_perception_msgs::msg::Shape::POLYGON) {
-      polygon = makePolygonFromObjectConvexHull(in_objects->header, object, expand_polygon_size);
+      polygons = makePolygonsFromObjectOutline(object, expand_polygon_size);
     } else if (object.shape.type == autoware_perception_msgs::msg::Shape::BOUNDING_BOX) {  // NOLINT
-      polygon = makePolygonFromObjectBox(in_objects->header, object, expand_polygon_size);
+      polygons = {makePolygonFromObjectBox(in_objects->header, object, expand_polygon_size)};
     } else if (object.shape.type == autoware_perception_msgs::msg::Shape::CYLINDER) {
       // TODO(Kenji Miyake): Add makePolygonFromObjectCylinder and remove NOLINT
-      polygon = makePolygonFromObjectBox(in_objects->header, object, expand_polygon_size);
+      polygons = {makePolygonFromObjectBox(in_objects->header, object, expand_polygon_size)};
     }
     const auto highest_probability_label = *std::max_element(
       object.classification.begin(), object.classification.end(),
       [](const auto & c1, const auto & c2) { return c1.probability < c2.probability; });
-    setCostInPolygon(
-      polygon, OBJECTS_COSTMAP_LAYER_, highest_probability_label.probability, objects_costmap);
+    for (const auto & polygon : polygons) {
+      setCostInPolygon(
+        polygon, OBJECTS_COSTMAP_LAYER_, highest_probability_label.probability, objects_costmap);
+    }
   }
   // a lower cost around the objects; the objects' own cells keep theirs
   if (size_of_expansion_kernel > 1) {

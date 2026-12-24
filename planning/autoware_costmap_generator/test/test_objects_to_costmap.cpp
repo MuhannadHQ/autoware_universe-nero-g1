@@ -16,22 +16,30 @@
 #include <autoware_utils/geometry/geometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 
-#include <gtest/gtest.h>
+#include <boost/geometry.hpp>
 
-#include <algorithm>
+#include <gtest/gtest.h>
 #include <tf2/utils.h>
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
+#include <ostream>
+#include <random>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace
 {
-geometry_msgs::msg::Point32 toPoint32(const geometry_msgs::msg::Pose & pose)
+geometry_msgs::msg::Polygon make_outline(const std::vector<std::pair<double, double>> & points)
 {
-  geometry_msgs::msg::Point32 point;
-  point.x = pose.position.x;
-  point.y = pose.position.y;
-  point.z = pose.position.z;
-  return point;
+  geometry_msgs::msg::Polygon outline;
+  for (const auto & [x, y] : points) {
+    outline.points.push_back(geometry_msgs::build<geometry_msgs::msg::Point32>().x(x).y(y).z(0.0));
+  }
+  return outline;
 }
 }  // namespace
 
@@ -102,17 +110,12 @@ PredictedObject ObjectsToCostMapTest::get_object(
 
   object.shape.type = autoware_perception_msgs::msg::Shape::POLYGON;
 
-  object.shape.footprint.points.emplace_back(
-    toPoint32(autoware_utils::calc_offset_pose(pose, -0.5 * dimension.x, -0.5 * dimension.y, 0.0)));
-
-  object.shape.footprint.points.emplace_back(
-    toPoint32(autoware_utils::calc_offset_pose(pose, -0.5 * dimension.x, 0.5 * dimension.y, 0.0)));
-
-  object.shape.footprint.points.emplace_back(
-    toPoint32(autoware_utils::calc_offset_pose(pose, 0.5 * dimension.x, 0.5 * dimension.y, 0.0)));
-
-  object.shape.footprint.points.emplace_back(
-    toPoint32(autoware_utils::calc_offset_pose(pose, 0.5 * dimension.x, -0.5 * dimension.y, 0.0)));
+  // the outline is in the object's own frame
+  object.shape.footprint = make_outline(
+    {{-0.5 * dimension.x, -0.5 * dimension.y},
+     {-0.5 * dimension.x, 0.5 * dimension.y},
+     {0.5 * dimension.x, 0.5 * dimension.y},
+     {0.5 * dimension.x, -0.5 * dimension.y}});
 
   return object;
 }
@@ -286,6 +289,251 @@ TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_ExpansionKernel)
       }
       EXPECT_NEAR(expanded(i, j), std::max<double>(plain(i, j), sum / n), 1e-6);
     }
+  }
+}
+
+// An outline is in the object's own frame. A cell is occupied when its centre is not further from
+// the outline, turned and moved by the object's pose, than the widening.
+struct OutlineCase
+{
+  std::string name;
+  std::vector<std::pair<double, double>> outline;  // [m] in the object's frame
+  friend void PrintTo(const OutlineCase & c, std::ostream * os) { *os << c.name; }
+};
+
+class OutlineToCostmapTest
+: public ::testing::TestWithParam<std::tuple<OutlineCase, double, double>>  // heading, widening
+{
+};
+
+TEST_P(OutlineToCostmapTest, CellsMatchTheTurnedOutline)
+{
+  const auto & [outline_case, heading_deg, expand_polygon_size] = GetParam();
+  constexpr float probability = 1.0;
+  constexpr double tolerance = 0.02;  // [m] round corners are drawn with straight pieces
+
+  // far from the map's origin, as on a real map
+  PredictedObject object;
+  object.kinematics.initial_pose_with_covariance.pose = autoware_utils::calc_offset_pose(
+    geometry_msgs::msg::Pose{}, 72865.37, 41392.39, 0.0, heading_deg * M_PI / 180.0);
+  object.classification.resize(1);
+  object.classification.front().label = LABEL::UNKNOWN;
+  object.classification.front().probability = probability;
+  object.shape.type = Shape::POLYGON;
+  object.shape.footprint = make_outline(outline_case.outline);
+  auto objects = std::make_shared<PredictedObjects>();
+  objects->header.frame_id = "map";
+  objects->objects.push_back(object);
+
+  grid_map::GridMap grid;
+  grid.setFrameId("map");
+  grid.setGeometry(grid_map::Length(20.0, 20.0), 0.1, grid_map::Position(72864.0, 41394.0));
+  grid.add("objects", 0.0);
+  const auto costmap =
+    ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, objects);
+
+  autoware_utils::Polygon2d outline;
+  for (const auto & [x, y] : outline_case.outline) {
+    outline.outer().emplace_back(x, y);
+  }
+  boost::geometry::correct(outline);
+  const autoware_utils::LineString2d edge(outline.outer().begin(), outline.outer().end());
+
+  int occupied = 0;
+  int missing = 0;
+  int wrong = 0;
+  for (int i = 0; i < costmap.rows(); ++i) {
+    for (int j = 0; j < costmap.cols(); ++j) {
+      grid_map::Position position;
+      grid.getPosition(grid_map::Index(i, j), position);
+      const auto in_object_frame = autoware_utils::inverse_transform_point(
+        autoware_utils::create_point(position.x(), position.y(), 0.0),
+        object.kinematics.initial_pose_with_covariance.pose);
+      const autoware_utils::Point2d center(in_object_frame.x, in_object_frame.y);
+      // to the outline's edge, negative inside
+      const double distance = boost::geometry::distance(center, edge) *
+                              (boost::geometry::within(center, outline) ? -1.0 : 1.0);
+      const bool is_occupied = costmap(i, j) >= probability;
+      occupied += is_occupied;
+      missing += !is_occupied && distance < expand_polygon_size - tolerance;
+      wrong += is_occupied && distance > expand_polygon_size + tolerance;
+    }
+  }
+  EXPECT_GT(occupied, 0);
+  EXPECT_EQ(missing, 0) << "cells of the object that are free on the map";
+  EXPECT_EQ(wrong, 0) << "cells beside the object that are occupied on the map";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  Outlines, OutlineToCostmapTest,
+  ::testing::Combine(
+    ::testing::Values(
+      OutlineCase{"wall", {{-6.0, -0.25}, {6.0, -0.25}, {6.0, 0.25}, {-6.0, 0.25}}},
+      OutlineCase{"starts_mid_edge", {{0.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}, {-1.0, -1.0}}},
+      OutlineCase{"wall_clockwise", {{-6.0, 0.25}, {6.0, 0.25}, {6.0, -0.25}, {-6.0, -0.25}}},
+      OutlineCase{"pointed_wall", {{-6.0, 0.0}, {5.0, -0.3}, {5.0, 0.3}}},
+      OutlineCase{
+        "corner", {{0.0, 0.0}, {5.0, 0.0}, {5.0, 0.4}, {0.4, 0.4}, {0.4, 4.0}, {0.0, 4.0}}}),
+    ::testing::Values(0.0, 120.0, -150.0), ::testing::Values(0.0, 0.3)),
+  [](const auto & info) {
+    const int heading = static_cast<int>(std::get<1>(info.param));
+    return std::get<0>(info.param).name + (heading < 0 ? "_minus" : "_") +
+           std::to_string(std::abs(heading)) + "deg_" +
+           std::to_string(static_cast<int>(std::lround(std::get<2>(info.param) * 100.0))) + "cm";
+  });
+
+// Many plain shapes at many places and headings: no cell of any of them may be missing or wrong.
+TEST(RandomOutlineToCostmapTest, NoShapeLosesACell)
+{
+  constexpr double expand_polygon_size = 0.3;
+  constexpr double tolerance = 0.02;
+  std::mt19937 engine(20261224);
+  const auto random = [&engine](const double from, const double to) {
+    return std::uniform_real_distribution<double>(from, to)(engine);
+  };
+  for (int k = 0; k < 1500; ++k) {
+    std::vector<std::pair<double, double>> points;
+    if (k % 3 == 0) {  // a rectangle, every other one with its first point on a straight side
+      const double x = random(0.1, 6.0);
+      const double y = random(0.1, 3.0);
+      points = {{-x, -y}, {x, -y}, {x, y}, {-x, y}};
+      if (k % 2 == 0) points.insert(points.begin(), {-x, random(-y, y)});
+    } else {  // a star shape, convex or not
+      const int corners = 3 + k % 12;
+      for (int i = 0; i < corners; ++i) {
+        const double angle = 2.0 * M_PI * (i + random(0.1, 0.9)) / corners;
+        const double radius = random(0.5, 6.0);
+        points.emplace_back(radius * std::cos(angle), radius * std::sin(angle));
+      }
+    }
+    PredictedObject object;
+    object.kinematics.initial_pose_with_covariance.pose = autoware_utils::calc_offset_pose(
+      geometry_msgs::msg::Pose{}, 72865.0 + random(-2.0, 2.0), 41392.0 + random(-2.0, 2.0), 0.0,
+      random(-M_PI, M_PI));
+    object.classification.resize(1);
+    object.classification.front().probability = 1.0;
+    object.shape.type = Shape::POLYGON;
+    object.shape.footprint = make_outline(points);
+    auto objects = std::make_shared<PredictedObjects>();
+    objects->objects.push_back(object);
+
+    grid_map::GridMap grid;
+    grid.setGeometry(grid_map::Length(20.0, 20.0), 0.25, grid_map::Position(72865.0, 41392.0));
+    grid.add("objects", 0.0);
+    const auto costmap =
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, objects);
+
+    autoware_utils::Polygon2d outline;
+    for (const auto & point : object.shape.footprint.points) {
+      outline.outer().emplace_back(point.x, point.y);
+    }
+    boost::geometry::correct(outline);
+    const autoware_utils::LineString2d edge(outline.outer().begin(), outline.outer().end());
+    int missing = 0;
+    int wrong = 0;
+    for (int i = 0; i < costmap.rows(); ++i) {
+      for (int j = 0; j < costmap.cols(); ++j) {
+        grid_map::Position position;
+        grid.getPosition(grid_map::Index(i, j), position);
+        const auto in_object_frame = autoware_utils::inverse_transform_point(
+          autoware_utils::create_point(position.x(), position.y(), 0.0),
+          object.kinematics.initial_pose_with_covariance.pose);
+        const autoware_utils::Point2d center(in_object_frame.x, in_object_frame.y);
+        const double distance = boost::geometry::distance(center, edge) *
+                                (boost::geometry::within(center, outline) ? -1.0 : 1.0);
+        missing += costmap(i, j) < 1.0 && distance < expand_polygon_size - tolerance;
+        wrong += costmap(i, j) >= 1.0 && distance > expand_polygon_size + tolerance;
+      }
+    }
+    ASSERT_EQ(missing, 0) << "shape " << k;
+    ASSERT_EQ(wrong, 0) << "shape " << k;
+  }
+}
+
+// An outline that is no proper polygon: whatever it encloses, the cells near its edge belong to it,
+// so the object never vanishes from the map, and nothing beside its hull does.
+TEST(BrokenOutlineToCostmapTest, TheCellsNearTheEdgeAreOccupied)
+{
+  constexpr double expand_polygon_size = 0.3;
+  constexpr double tolerance = 0.02;
+  const std::vector<OutlineCase> cases{
+    {"two corners swapped", {{-6.0, -0.25}, {6.0, -0.25}, {-6.0, 0.25}, {6.0, 0.25}}},
+    {"crosses itself",
+     {{1.126, -0.594}, {-1.633, 0.418}, {-0.516, -0.279}, {-1.746, 0.057}, {-0.899, -0.803},
+      {-0.853, 0.646}}},
+    {"thinner than a millimetre", {{0.0, 0.0}, {1.0, 0.0002}, {2.0, 0.0}}},
+    {"on one line", {{0.0, 0.0}, {1.0, 0.0}, {3.0, 0.0}}},
+    {"two points", {{-1.0, 0.0}, {1.0, 0.5}}},
+    {"one point", {{0.5, 0.5}}}};
+  for (const auto & outline_case : cases) {
+    PredictedObject object;
+    object.kinematics.initial_pose_with_covariance.pose = autoware_utils::calc_offset_pose(
+      geometry_msgs::msg::Pose{}, 72865.37, 41392.39, 0.0, 0.7);
+    object.classification.resize(1);
+    object.classification.front().probability = 1.0;
+    object.shape.type = Shape::POLYGON;
+    object.shape.footprint = make_outline(outline_case.outline);
+    auto objects = std::make_shared<PredictedObjects>();
+    objects->objects.push_back(object);
+
+    grid_map::GridMap grid;
+    grid.setGeometry(grid_map::Length(20.0, 20.0), 0.1, grid_map::Position(72864.0, 41394.0));
+    grid.add("objects", 0.0);
+    const auto costmap =
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, objects);
+
+    autoware_utils::LineString2d edge;
+    for (const auto & [x, y] : outline_case.outline) {
+      edge.emplace_back(x, y);
+    }
+    edge.push_back(edge.front());
+    autoware_utils::Polygon2d hull;
+    boost::geometry::convex_hull(edge, hull);
+
+    int missing = 0;
+    int wrong = 0;
+    for (int i = 0; i < costmap.rows(); ++i) {
+      for (int j = 0; j < costmap.cols(); ++j) {
+        grid_map::Position position;
+        grid.getPosition(grid_map::Index(i, j), position);
+        const auto in_object_frame = autoware_utils::inverse_transform_point(
+          autoware_utils::create_point(position.x(), position.y(), 0.0),
+          object.kinematics.initial_pose_with_covariance.pose);
+        const autoware_utils::Point2d center(in_object_frame.x, in_object_frame.y);
+        const bool is_occupied = costmap(i, j) >= 1.0;
+        missing += !is_occupied &&
+                   boost::geometry::distance(center, edge) < expand_polygon_size - tolerance;
+        wrong +=
+          is_occupied && boost::geometry::distance(center, hull) > expand_polygon_size + tolerance &&
+          boost::geometry::distance(center, edge) > expand_polygon_size + tolerance;
+      }
+    }
+    EXPECT_EQ(missing, 0) << outline_case.name;
+    EXPECT_EQ(wrong, 0) << outline_case.name;
+  }
+}
+
+// an outline without points draws nothing and does no harm to the other objects
+TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_PolygonWithoutPoints)
+{
+  geometry_msgs::msg::Vector3 dimension;
+  dimension.x = 5;
+  dimension.y = 3;
+  dimension.z = 2;
+  geometry_msgs::msg::Pose pose;
+  pose.orientation.w = 1;
+  auto empty = get_object(pose, dimension, false);
+  empty.shape.footprint.points.clear();
+  const auto grid = construct_gridmap();
+
+  auto box_only = std::make_shared<PredictedObjects>();
+  box_only->objects = {get_object(pose, dimension)};
+  auto both = std::make_shared<PredictedObjects>();
+  both->objects = {empty, get_object(pose, dimension)};
+  for (const double expand_polygon_size : {0.0, 0.3}) {
+    EXPECT_EQ(
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, both),
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, box_only));
   }
 }
 }  // namespace autoware::costmap_generator

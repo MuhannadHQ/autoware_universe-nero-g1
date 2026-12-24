@@ -56,6 +56,7 @@
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 
 #include <string>
+#include <vector>
 
 namespace autoware::costmap_generator
 {
@@ -97,21 +98,11 @@ private:
     const autoware_perception_msgs::msg::PredictedObject & in_object,
     const double expand_rectangle_size);
 
-  /// \brief make expanded point from convex hull's point
-  /// \param[in] in_centroid: object's centroid
-  /// \param[in] in_corner_point one of convex hull points
-  /// \param[in] expand_polygon_size  the param for expanding convex_hull points
-  /// \param[out] expanded point
-  static geometry_msgs::msg::Point makeExpandedPoint(
-    const geometry_msgs::msg::Point & in_centroid,
-    const geometry_msgs::msg::Point32 & in_corner_point, const double expand_polygon_size);
-
-  /// \brief make polygon(grid_map::Polygon) from convex hull points
-  /// \param[in] in_centroid: object's centroid
-  /// \param[in] expand_polygon_size: expanding convex_hull points
-  /// \param[out] polygon object with convex hull points
-  static grid_map::Polygon makePolygonFromObjectConvexHull(
-    const std_msgs::msg::Header & header,
+  /// \brief make polygons that together cover an object's outline and everything near it
+  /// \param[in] in_object: one of PredictedObjects, its outline is in the object's own frame
+  /// \param[in] expand_polygon_size: distance [m] by which the outline grows outwards on all sides
+  /// \param[out] the outline at the object's pose and a strip along each edge, none without points
+  static std::vector<grid_map::Polygon> makePolygonsFromObjectOutline(
     const autoware_perception_msgs::msg::PredictedObject & in_object,
     const double expand_polygon_size);
 
