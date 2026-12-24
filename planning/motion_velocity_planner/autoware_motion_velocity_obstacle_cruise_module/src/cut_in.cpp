@@ -379,6 +379,7 @@ std::vector<CutInYield> CutInRule::plan(
     const int max_step = is_turning_in ? steps(p_.turning_in.max_deceleration)
                          : is_behind   ? steps(std::min(p_.max_deceleration, p_.from_behind.max_deceleration))
                                        : steps(p_.max_deceleration);
+    if (max_step < 1) continue;  // a deceleration of 0 takes this part of the rule out
     std::vector<double> rooms;  // with step 1, 2, ... until one keeps the room
     while (static_cast<int>(rooms.size()) < max_step && (rooms.empty() || rooms.back() < room)) {
       rooms.push_back(robot.nearest(static_cast<int>(rooms.size()) + 1, object_polys).first);
