@@ -577,6 +577,11 @@ const NeroCreep & nero_one_move_creep()
 // lanelet), looked for <search_m> along the axis. Lane driving takes over on the lane (NERO_SCSEL_EXIT_ROLL: while
 // rolling), so the bridge sends the destination at once, no leg swap. Needs /map/vector_map. Unset = upstream (the
 // planner plans to the route's goal).
+// Out of a registered spot the move does not end beside the lane's middle (2026-12-24, sim 1224-181055: it ended 1.15 m
+// beside it, lane driving's plan was on the middle, the selector refused it, the robot stood 3.1 s and then steered
+// -0.31 rad to close the 1.16 m): from where the move turns along the lane it comes back onto the middle
+// (neroExitReturn) and runs on there for the selector's window, all in one piece. No room for that = the move as
+// described above.
 struct NeroExit
 {
   bool on = false;
@@ -602,6 +607,34 @@ const NeroExit & nero_exit()
     return q;
   }();
   return p;
+}
+
+// The way back onto the lane's middle, in metres along the lane per metre beside the middle. The offset falls along a
+// quintic (no step in heading or curvature at either end), which is steepest at 1.875 / this: 15 degrees to the lane,
+// and curves at most 5.77 / (this^2 x offset): 0.10 1/m for 1.15 m, against 0.27 1/m on the arc out of the spot. Each
+// metre of it is a second at this planner's speed on a lane with traffic, so no longer than that.
+constexpr double kNeroExitReturnMPerM = 7.0;
+// [m] Closer to the middle than this, the move ends on it (NERO_FREESPACE_EXIT swings out from the same 0.05 m on).
+constexpr double kNeroExitOnMiddleM = 0.05;
+// [deg] The move runs along the lane where the way back begins (neroOneMove's own "aligned").
+constexpr double kNeroExitAlongLaneDeg = 3.0;
+// [m] The way back follows the route's centre line averaged over this length. A lanelet's centre line is made from its
+// two edges' points in turn and has corners: at Izdihar home (lanelet 2185221, right after the spot's lane) it turns
+// 5 degrees left and right from one 1.2 m piece to the next. Two pieces long takes that out and leaves the lane's bends.
+constexpr double kNeroExitLineAverageM = 2.4;
+
+// [m] The scenario selector takes the robot over for lane driving within this distance of the parking move's end: the
+// first value of its NERO_SCSEL_EXIT_ROLL. The way out runs that far on the lane's middle, so the robot is on the
+// middle when that window opens and no sooner than needed. 0 = no take-over on the roll.
+double nero_exit_takeover_m()
+{
+  static const double m = [] {
+    const char * v = std::getenv("NERO_SCSEL_EXIT_ROLL");
+    double end_m = 0.0;
+    if (v) std::sscanf(v, "%lf", &end_m);
+    return std::max(0.0, end_m);
+  }();
+  return m;
 }
 
 // NERO_FREESPACE_ROLL_IN=<v_max>[,<a_pred>] (nero, izpark-4 2026-12-13): the first plan after the Parking scenario took
@@ -891,6 +924,82 @@ void nero_polyline_at(const lanelet::ConstLineString2d & ls, double s, double & 
       return;
     }
     s -= seg;
+  }
+}
+
+// the same along the route's centre line (neroExitReturn): the point at arc length s, clamped to its ends
+std::array<double, 2> nero_line_at(const std::vector<std::array<double, 2>> & line, double s)
+{
+  for (size_t i = 0; i + 1 < line.size(); ++i) {
+    const double ex = line[i + 1][0] - line[i][0], ey = line[i + 1][1] - line[i][1];
+    const double seg = std::hypot(ex, ey);
+    if (seg < 1e-9) continue;
+    if (s <= seg || i + 2 == line.size()) {
+      const double w = std::clamp(s / seg, 0.0, 1.0);
+      return {line[i][0] + w * ex, line[i][1] + w * ey};
+    }
+    s -= seg;
+  }
+  return line.front();
+}
+
+// its direction at s, over a metre
+double nero_line_yaw(const std::vector<std::array<double, 2>> & line, const double s)
+{
+  const auto a = nero_line_at(line, std::max(0.0, s - 0.5));
+  const auto b = nero_line_at(line, std::max(0.0, s - 0.5) + 1.0);
+  return std::atan2(b[1] - a[1], b[0] - a[0]);
+}
+
+// the line every half metre, each point the average of the line over `window` around it
+std::vector<std::array<double, 2>> nero_line_averaged(
+  const std::vector<std::array<double, 2>> & line, const double window)
+{
+  double length = 0.0;
+  for (size_t i = 0; i + 1 < line.size(); ++i) {
+    length += std::hypot(line[i + 1][0] - line[i][0], line[i + 1][1] - line[i][1]);
+  }
+  constexpr int parts = 8;
+  std::vector<std::array<double, 2>> out;
+  for (double s = 0.0; s < length + 0.5; s += 0.5) {
+    std::array<double, 2> mean{0.0, 0.0};
+    for (int k = 0; k <= parts; ++k) {
+      // (past an end the line runs straight on, so that its ends stay where they are)
+      const double at = std::min(s, length) + window * (static_cast<double>(k) / parts - 0.5);
+      auto p = nero_line_at(line, std::clamp(at, 0.0, length));
+      const double over = at < 0.0 ? at : std::max(0.0, at - length);
+      if (over != 0.0) {
+        const double yaw = nero_line_yaw(line, at < 0.0 ? 0.5 : length - 0.5);
+        p[0] += over * std::cos(yaw);
+        p[1] += over * std::sin(yaw);
+      }
+      const double weight = (k == 0 || k == parts) ? 0.5 : 1.0;
+      mean[0] += weight * p[0] / parts;
+      mean[1] += weight * p[1] / parts;
+    }
+    out.push_back(mean);
+  }
+  return out;
+}
+
+// the nearest point of the line to (x, y): its arc length s and how far (x, y) lies to its left
+void nero_line_project(
+  const std::vector<std::array<double, 2>> & line, const double x, const double y, double & s_out, double & left_out)
+{
+  double best = std::numeric_limits<double>::max();
+  double s_acc = 0.0;
+  for (size_t i = 0; i + 1 < line.size(); ++i) {
+    const double ex = line[i + 1][0] - line[i][0], ey = line[i + 1][1] - line[i][1];
+    const double seg = std::hypot(ex, ey);
+    if (seg < 1e-9) continue;
+    const double w = std::clamp(((x - line[i][0]) * ex + (y - line[i][1]) * ey) / (seg * seg), 0.0, 1.0);
+    const double dx = x - (line[i][0] + w * ex), dy = y - (line[i][1] + w * ey);
+    if (std::hypot(dx, dy) < best) {
+      best = std::hypot(dx, dy);
+      s_out = s_acc + w * seg;
+      left_out = (ex * dy - ey * dx) / seg;
+    }
+    s_acc += seg;
   }
 }
 }  // namespace
@@ -1676,6 +1785,8 @@ void FreespacePlannerNode::onRoute(const LaneletRoute::ConstSharedPtr msg)
 // NERO_FREESPACE_EXIT: set goal_pose_ to the exit pose when the route (and the map) say this is a route out of a spot
 void FreespacePlannerNode::neroApplyExit()
 {
+  nero_exit_line_.clear();
+  nero_exit_via_.reset();
   if (!route_ || !nero_map_) return;
   geometry_msgs::msg::Pose exit_pose;
   std::string why;
@@ -1790,6 +1901,28 @@ bool FreespacePlannerNode::neroExitGoal(
   out.position.y = gy;
   out.position.z = st.position.z;
   out.orientation = autoware_utils::create_quaternion_from_yaw(gyaw);
+  if (in_spot) {
+    // for the way back onto the middle (neroExitReturn): the route's centre line as far as its lanelets follow one
+    // another (a lane change in the route ends it), and the route's goal along it
+    lanelet::ConstLanelet prev = first;
+    for (size_t i = 0; i < route.segments.size(); ++i) {
+      const auto id = route.segments.at(i).preferred_primitive.id;
+      if (!nero_map_->laneletLayer.exists(id)) break;
+      const lanelet::ConstLanelet ll = nero_map_->laneletLayer.get(id);
+      if (i > 0 && !lanelet::geometry::follows(prev, ll)) break;
+      for (const auto & p : lanelet::utils::to2D(ll.centerline())) {
+        if (
+          nero_exit_line_.empty() ||
+          std::hypot(p.x() - nero_exit_line_.back()[0], p.y() - nero_exit_line_.back()[1]) > 1e-3) {
+          nero_exit_line_.push_back({p.x(), p.y()});
+        }
+      }
+      prev = ll;
+    }
+    nero_exit_line_ = nero_line_averaged(nero_exit_line_, kNeroExitLineAverageM);
+    double goal_left = 0.0;
+    nero_line_project(nero_exit_line_, gp.x(), gp.y(), nero_exit_goal_s_, goal_left);
+  }
   char b[360];
   std::snprintf(
     b, sizeof(b),
@@ -1797,6 +1930,89 @@ bool FreespacePlannerNode::neroExitGoal(
     "(%.2f, %.2f, %.1f deg) on lanelet %ld, %.1f m along the route, swung %.2f m out (wanted %.2f)",
     in_spot ? "the registered spot" : "the parking lot", first_id, t, gx, gy, gyaw * 180.0 / M_PI, cur.id(),
     ex.offset, got, std::max(0.0, want));
+  why = b;
+  return true;
+}
+
+// The way out of a registered spot does not end beside the lane's middle. `om` is the one move to the pose
+// NERO_FREESPACE_EXIT swung out past the middle (so that the arc out of the spot is wide). From where that move turns
+// along the lane, its straight is replaced by the way back onto the middle (the offset falls along a quintic over
+// kNeroExitReturnMPerM metres per metre of it, along the route's centre line) and a straight on the middle as long as
+// the selector's window. One piece: no pause where the arc ends. The end is this route's goal from here on (planned
+// again past the arc, the pose beside the middle lies behind the robot).
+// false = `om` as it was: nothing to come back from (why empty), or no room (why says what).
+bool FreespacePlannerNode::neroExitReturn(
+  autoware::freespace_planning_algorithms::PlannerWaypoints & om, std::string & why)
+{
+  why.clear();
+  if (!nero_exit_active_ || nero_exit_line_.size() < 2 || om.waypoints.size() < 2 || om.waypoints.front().is_back) {
+    return false;
+  }
+  char b[320];
+  // where the move turns along the lane: the start of its final straight (all of it, when it is a straight)
+  const size_t from = nero_one_move_straight_from_ > 0 ? nero_one_move_straight_from_ - 1 : 0;
+  const auto & p0 = om.waypoints.at(from).pose.pose;
+  double s0 = 0.0, beside = 0.0;
+  nero_line_project(nero_exit_line_, p0.position.x, p0.position.y, s0, beside);
+  if (std::abs(beside) < kNeroExitOnMiddleM) return false;
+  if (occupancy_grid_->header.frame_id != goal_pose_.header.frame_id) {
+    why = "the costmap is in frame " + occupancy_grid_->header.frame_id + ", the route in " + goal_pose_.header.frame_id;
+    return false;
+  }
+  const double off_lane = autoware_utils::rad2deg(
+    autoware_utils::normalize_radian(tf2::getYaw(p0.orientation) - nero_line_yaw(nero_exit_line_, s0)));
+  if (std::abs(off_lane) > kNeroExitAlongLaneDeg) {
+    std::snprintf(b, sizeof(b), "the move turns %.1f deg off the lane where it should run along it", off_lane);
+    why = b;
+    return false;
+  }
+  const double back_m = kNeroExitReturnMPerM * std::abs(beside);
+  const double on_middle_m = std::max(nero_exit_takeover_m(), nero_one_move().l_min);
+  if (s0 + back_m + on_middle_m > nero_exit_goal_s_) {
+    std::snprintf(
+      b, sizeof(b), "the way back onto the middle ends %.1f m along the route's lanes, they or the goal end at %.1f m",
+      s0 + back_m + on_middle_m, nero_exit_goal_s_);
+    why = b;
+    return false;
+  }
+  constexpr double step = 0.1;  // [m] as neroOneMove's
+  const int n = static_cast<int>(std::ceil((back_m + on_middle_m) / step));
+  geometry_msgs::msg::PoseArray back;
+  for (int i = 1; i <= n; ++i) {
+    const double s = (back_m + on_middle_m) * i / n;
+    const double x = std::min(s / back_m, 1.0);
+    const double left = beside * (1.0 - x * x * x * (10.0 - 15.0 * x + 6.0 * x * x));
+    const double slope = -beside * 30.0 * x * x * (1.0 - x) * (1.0 - x) / back_m;
+    const auto c = nero_line_at(nero_exit_line_, s0 + s);
+    const double yaw = nero_line_yaw(nero_exit_line_, s0 + s);
+    geometry_msgs::msg::Pose p;
+    p.position.x = c[0] - std::sin(yaw) * left;
+    p.position.y = c[1] + std::cos(yaw) * left;
+    p.position.z = p0.position.z;
+    p.orientation = autoware_utils::create_quaternion_from_yaw(yaw + std::atan(slope));
+    back.poses.push_back(p);
+  }
+  if (algo_->hasObstacleOnTrajectory(back)) {
+    std::snprintf(
+      b, sizeof(b), "something stands on the way back onto the middle (%.1f m) or on the %.1f m after it", back_m,
+      on_middle_m);
+    why = b;
+    return false;
+  }
+  auto wp = om.waypoints.at(from);
+  om.waypoints.resize(from + 1);
+  for (const auto & p : back.poses) {
+    wp.pose.pose = p;
+    om.waypoints.push_back(wp);
+  }
+  nero_one_move_straight_from_ = 0;  // one piece
+  if (!nero_exit_via_) nero_exit_via_ = goal_pose_.pose;
+  goal_pose_.pose = back.poses.back();
+  std::snprintf(
+    b, sizeof(b),
+    "then back onto the lane's middle from %.2f m beside it: %.1f m, at most %.0f deg to the lane, and %.1f m on the "
+    "middle, in one piece; lane driving takes over there",
+    std::abs(beside), back_m, autoware_utils::rad2deg(std::atan(1.875 / kNeroExitReturnMPerM)), on_middle_m);
   why = b;
   return true;
 }
@@ -3044,7 +3260,24 @@ void FreespacePlannerNode::planTrajectory()
   if (nero_one_move().on && nero_lead.empty() && !nero_repark_now_) {
     autoware::freespace_planning_algorithms::PlannerWaypoints om;
     std::string why;
-    if (neroOneMove(plan_start, goal_pose_in_costmap_frame, om, why)) {
+    // NERO_FREESPACE_EXIT: the way out of a spot = the move to the pose beside the lane's middle + the way back onto it
+    // (neroExitReturn). Once that was planned the goal is its end; the pose beside the middle still comes first as
+    // long as one move reaches it (planned again before or on the arc), past it the move goes straight on to that end.
+    const bool to_the_end = nero_exit_active_ && nero_exit_via_;
+    bool one_move = neroOneMove(plan_start, to_the_end ? *nero_exit_via_ : goal_pose_in_costmap_frame, om, why);
+    if (one_move && nero_exit_active_) {
+      std::string back;
+      if (neroExitReturn(om, back)) {
+        why += ", " + back;
+      } else if (!back.empty()) {
+        RCLCPP_INFO(
+          get_logger(), "[NERO_FREESPACE_EXIT] no way back onto the lane's middle (%s): the move ends beside it",
+          back.c_str());
+      }
+    } else if (to_the_end) {
+      one_move = neroOneMove(plan_start, goal_pose_in_costmap_frame, om, why);
+    }
+    if (one_move) {
       RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_ONE_MOVE] %s", why.c_str());
       nero_one_move_plan_ = true;
       nero_straight_wait_since_ = -1.0;

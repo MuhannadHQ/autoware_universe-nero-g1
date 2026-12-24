@@ -65,11 +65,13 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <mutex>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -300,6 +302,11 @@ private:
   bool nero_exit_active_ = false;
   void neroApplyExit();
   bool neroExitGoal(const LaneletRoute & route, geometry_msgs::msg::Pose & out, std::string & why);
+  // ... and from where that move turns along the lane, beside its middle, back onto the middle (2026-12-24)
+  bool neroExitReturn(autoware::freespace_planning_algorithms::PlannerWaypoints & om, std::string & why);
+  std::vector<std::array<double, 2>> nero_exit_line_;  // [m] the route's centre line from its first lanelet on (map)
+  double nero_exit_goal_s_ = 0.0;                      // [m] the route's goal along that line
+  std::optional<geometry_msgs::msg::Pose> nero_exit_via_;  // the pose beside the middle, once goal_pose_ is the way back's end
   // NERO_FREESPACE_ROLL_IN (izpark-4 2026-12-13): the next plan is the first since the scenario became active
   bool nero_first_plan_ = true;
   bool nero_roll_in_hold_ = false;  // NERO_FREESPACE_ROLL_IN: 0 m/s out until the robot stands

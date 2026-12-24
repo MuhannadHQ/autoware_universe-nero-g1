@@ -23,6 +23,14 @@ if(BUILD_TESTING)
   target_link_libraries(test_${PROJECT_NAME}
     freespace_planner_node
   )
+
+  # the way out of a parking spot onto a lane (its switches are read once per process: a program of its own)
+  ament_add_ros_isolated_gtest(test_exit_onto_lane
+    test/exit_onto_lane/test_exit_onto_lane.cpp
+  )
+  target_link_libraries(test_exit_onto_lane
+    freespace_planner_node
+  )
 endif()
 
 ament_auto_package(
