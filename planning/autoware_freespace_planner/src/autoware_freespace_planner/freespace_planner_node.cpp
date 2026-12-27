@@ -1522,6 +1522,7 @@ void FreespacePlannerNode::planOnFromTurningPoint()
   nero_lead_in_now_ = tries > 1;  // where the search's own first piece does not fit a straight move may
   neroPlanWithHold();
   at_turning_point_ = false;
+  nero_lead_in_now_ = false;  // asked of this search alone, also when it ended before it began
   if (trajectory_.points.size() > 1) {
     no_way_on_ = false;
     turning_point_tries_ = 0;
@@ -3360,7 +3361,7 @@ FreespacePlannerNode::Plan FreespacePlannerNode::currentPlan() const
     trajectory_,        partial_trajectory_, reversing_indices_,  prev_target_index_, target_index_,
     nero_one_move_plan_, nero_swing_plan_,    nero_pass_plan_,     nero_lead_end_,     nero_lead_back_,
     nero_swing_fwd_end_, nero_creep_from_,    nero_creeping_,      nero_exit_short_,   nero_lead_unstartable_,
-    piece_room_};
+    piece_room_,        turning_point_tries_, turning_point_tried_at_};
 }
 
 void FreespacePlannerNode::takeBack(const Plan & plan)
@@ -3381,6 +3382,8 @@ void FreespacePlannerNode::takeBack(const Plan & plan)
   nero_exit_short_ = plan.exit_short;
   nero_lead_unstartable_ = plan.lead_unstartable;
   piece_room_ = plan.piece_room;
+  turning_point_tries_ = plan.turning_point_tries;
+  turning_point_tried_at_ = plan.turning_point_tried_at;
   is_completed_ = false;
 }
 
@@ -3453,6 +3456,7 @@ void FreespacePlannerNode::planTrajectory()
   nero_creep_from_.reset();
   nero_exit_short_.reset();
   nero_lead_unstartable_ = false;
+  turning_point_tries_ = 0;  // a new plan comes to its turning points for the first time (a kept one gets its own back)
 
   if (nero_predicted_hold_moving() && get_clock()->now().seconds() - nero_failed_search_t_ < 1.0) {
     // NERO_FREESPACE_PREDICTED_HOLD_MOVING: a full A* search that found nothing used its whole time limit inside this

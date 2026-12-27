@@ -363,6 +363,8 @@ private:
     decltype(nero_exit_short_) exit_short;
     bool lead_unstartable;
     std::optional<PieceRoom> piece_room;
+    int turning_point_tries;  // the tries at its turning point belong to the plan they were made for
+    double turning_point_tried_at;
   };
   Plan currentPlan() const;
   void takeBack(const Plan & plan);

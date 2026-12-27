@@ -58,7 +58,18 @@ protected:
       {"astar.use_back", true}, {"astar.search_method", "forward"}, {"astar.expansion_distance", 0.5}});
     node_ = std::make_shared<FreespacePlannerNode>(options);
     set_wall(false);
+    make_plan();
+    node_->current_pose_.header.frame_id = "map";
 
+    auto odom = std::make_shared<nav_msgs::msg::Odometry>();  // it stands
+    node_->odom_ = odom;
+    node_->odom_buffer_.assign(1, odom);
+  }
+
+  // the plan of every test, as a search made it
+  void make_plan()
+  {
+    node_->trajectory_.points.clear();
     TrajectoryPoint point;
     for (size_t i = 0; i <= turn; ++i) {
       point.pose = pose(turn_x + 0.1 * static_cast<double>(turn - i), turn_y, 0.0);
@@ -77,11 +88,6 @@ protected:
     node_->target_index_ = turn;
     node_->goal_pose_.header.frame_id = "map";
     node_->goal_pose_.pose = point.pose;
-    node_->current_pose_.header.frame_id = "map";
-
-    auto odom = std::make_shared<nav_msgs::msg::Odometry>();  // it stands
-    node_->odom_ = odom;
-    node_->odom_buffer_.assign(1, odom);
   }
 
   void TearDown() override
@@ -113,6 +119,21 @@ protected:
     for (auto & point : node_->trajectory_.points) point.longitudinal_velocity_mps = -0.5;
   }
   void at_standstill() { node_->updateTargetIndex(); }
+  // the search that looks for another way while something stands on the path (NERO_FREESPACE_KEEP_PLAN), from where it stands
+  bool other_search_finds_a_way()
+  {
+    node_->neroPlanWithHold();
+    return node_->trajectory_.points.size() > 1;
+  }
+  // the next search is asked to begin with a straight move
+  bool straight_move_asked() const { return node_->nero_lead_in_now_; }
+  // it waits for a blocked straight approach: no search is run in this cycle
+  void waiting_for_the_straight_approach()
+  {
+    const double now = node_->get_clock()->now().seconds();
+    node_->nero_straight_wait_since_ = now;
+    node_->nero_straight_wait_try_ = now;
+  }
 
   geometry_msgs::msg::Pose vehicle() const { return node_->current_pose_.pose; }
 
@@ -203,4 +224,38 @@ TEST_F(TestFreespacePlanner, FarFromTheTurningPointNothingChanges)
   stand_at(turn_x + 0.8, turn_y, 0.0);
   at_standstill();
   EXPECT_TRUE(still_at_the_turning_point());
+}
+
+// The tries at a turning point belong to the plan they were made for. When another search finds a way meanwhile (the one that looks for
+// another way while something stands on the path), the next turning point is that plan's first: it is planned on at once, from where the
+// vehicle stands, with no straight move forced first and no wait left over from the old plan.
+TEST_F(TestFreespacePlanner, AWayFoundByAnotherSearchLeavesNoTriesBehind)
+{
+  stand_at(turn_x + 0.28, turn_y, 0.0);
+  set_wall(true);
+  at_standstill();
+  EXPECT_TRUE(still_at_the_turning_point());
+
+  set_wall(false);
+  ASSERT_TRUE(other_search_finds_a_way());
+
+  make_plan();  // the new plan comes to a turning point of its own
+  at_standstill();
+  EXPECT_FALSE(still_at_the_turning_point());
+  EXPECT_LT(autoware_utils::calc_distance2d(next_start(), vehicle()), 0.05);
+  EXPECT_FALSE(straight_move_asked());
+}
+
+// A search at the turning point that ends before it begins (it waits for a straight approach, or after a search that found nothing)
+// leaves no straight move first to the search after it.
+TEST_F(TestFreespacePlanner, ASearchThatDidNotRunAsksNothingOfTheNext)
+{
+  stand_at(turn_x + 0.28, turn_y, 0.0);
+  set_wall(true);
+  at_standstill();  // first try: nothing
+  rclcpp::sleep_for(std::chrono::milliseconds(1100));
+  waiting_for_the_straight_approach();
+  at_standstill();  // second try, which would have asked for a straight move first
+  EXPECT_TRUE(still_at_the_turning_point());
+  EXPECT_FALSE(straight_move_asked());
 }
