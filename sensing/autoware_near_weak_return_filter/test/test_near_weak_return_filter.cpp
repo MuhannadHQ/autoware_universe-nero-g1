@@ -17,8 +17,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -713,6 +716,328 @@ TEST(HandleStage, ACloudShorterThanItSaysIsLeftAlone)
   ASSERT_TRUE(find_handle_dots(c, HandleParams{}, st).has_value());
   c.width = 10000000;
   EXPECT_FALSE(find_handle_dots(c, HandleParams{}, st).has_value());
+}
+
+// ---- the dots of the robot's own rear right edge in the right Airy
+using autoware::near_weak_return_filter::find_rear_edge_dots;
+using autoware::near_weak_return_filter::RearEdgeParams;
+
+namespace
+{
+struct AiryPt
+{
+  Pt p;
+  uint16_t channel;
+  float azimuth;
+};
+PointCloud2 make_airy_cloud(const std::vector<AiryPt> & pts)
+{
+  std::vector<Pt> xyz;
+  for (const auto & q : pts) xyz.push_back(q.p);
+  auto c = make_cloud(xyz);
+  for (size_t k = 0; k < pts.size(); ++k) {
+    std::memcpy(c.data.data() + k * c.point_step + 14, &pts[k].channel, 2);
+    std::memcpy(c.data.data() + k * c.point_step + 16, &pts[k].azimuth, 4);
+  }
+  return c;
+}
+
+struct Box
+{
+  double x0, x1, y0, y1, z0, z1;  // [m] base_link
+};
+// The right Airy's beams past the robot's rear right corner, read from its recordings of 2026-12-23 and 24: at the body's rear end
+// (x -0.35) channel c on azimuth step k (0.007 rad) passes y -0.352 - 0.0186 (c - 8) + 0.0013 k and z 0.213 + 0.0084 k.
+// phase: a sweep whose steps lie between the usual ones.
+constexpr int kEdgeChannel = 8;
+AiryPt beam_at(int channel, double step, double x, uint8_t intensity = 40)
+{
+  const double lx = 0.609, ly = -0.183, lz = 0.717;  // the Airy's optical centre
+  const double y = -0.352 - 0.0186 * (channel - kEdgeChannel) + 0.0013 * step, z = 0.213 + 0.0084 * step;
+  const double s = (lx - x) / (lx + 0.35);
+  return {
+    {static_cast<float>(x), static_cast<float>(ly + s * (y - ly)), static_cast<float>(lz + s * (z - lz)), intensity},
+    static_cast<uint16_t>(channel),
+    static_cast<float>(-2.079 + 0.007 * step)};
+}
+// The body's shadow: about the lowest step of each channel that came back in at least half of the 1,000 frames of the four recordings
+// of parking in. Channel 8 counts from step 0 on, the beam that grazes the edge; its step 1 came back in one frame of three
+int lowest_step(int channel)
+{
+  switch (channel) {
+    case 4:
+    case 5:
+      return 10;
+    case 6:
+    case 7:
+      return 9;
+    case 8:
+      return 0;
+    case 9:
+    case 10:
+      return -1;
+    case 11:
+      return 2;
+    default:
+      return -19;
+  }
+}
+bool on_edge_beam(const AiryPt & q)
+{
+  return q.channel == kEdgeChannel && q.azimuth > -2.09f && q.azimuth < -2.067f;
+}
+// what those beams return from a thing behind the corner: its near face, or the road (z 0) past it. seen: how many are the thing's,
+// above the road's 0.12 m; they come first
+std::vector<AiryPt> behind_the_corner(const Box & b, double phase, uint8_t intensity, size_t & seen, double share = 1.0, uint32_t seed = 1)
+{
+  std::mt19937 rng(seed);
+  std::vector<AiryPt> thing, road;
+  for (int c = 4; c <= 45; ++c) {
+    for (int k = lowest_step(c); k <= 90; ++k) {
+      const auto far = beam_at(c, k + phase, -6.0).p, rear = beam_at(c, k + phase, -0.35).p;
+      double in = 0.0, out = 1.0;  // the part of the way from the rear end to x -6 that lies inside the thing
+      const double from[3] = {rear.x, rear.y, rear.z}, way[3] = {far.x - rear.x, far.y - rear.y, far.z - rear.z};
+      const double lo[3] = {b.x0, b.y0, b.z0}, hi[3] = {b.x1, b.y1, b.z1};
+      for (int i = 0; i < 3; ++i) {
+        const double a = (lo[i] - from[i]) / way[i], e = (hi[i] - from[i]) / way[i];
+        in = std::max(in, std::min(a, e));
+        out = std::min(out, std::max(a, e));
+      }
+      const double ground = way[2] < 0.0 ? -from[2] / way[2] : 2.0;
+      if (in < out && in < ground) {
+        if (rng() > share * 4294967295.0) continue;  // too dark for this beam
+        const auto q = beam_at(c, k + phase, rear.x + in * way[0], intensity);
+        (q.p.z >= 0.12f ? thing : road).push_back(q);
+      } else if (ground < 1.0) {
+        road.push_back(beam_at(c, k + phase, rear.x + ground * way[0], 30));
+      }
+    }
+  }
+  seen = thing.size();
+  thing.insert(thing.end(), road.begin(), road.end());
+  return thing;
+}
+std::vector<AiryPt> edge_drops(const std::vector<AiryPt> & pts)
+{
+  HandleStats st;
+  const auto d = find_rear_edge_dots(make_airy_cloud(pts), RearEdgeParams{}, st);
+  std::vector<AiryPt> v;
+  for (size_t k = 0; d && k < pts.size(); ++k) {
+    if ((*d)[k]) v.push_back(pts[k]);
+  }
+  EXPECT_EQ(st.dots, v.size());
+  return v;
+}
+}  // namespace
+
+// one a frame, as bright as the road, anywhere from the edge down to the road; the road is on all the other beams
+TEST(RearEdgeStage, DropsTheLoneDotOfTheEdge)
+{
+  size_t seen = 0;
+  const auto road = behind_the_corner({-9.0, -8.0, 0.0, 1.0, 0.0, 1.0}, 0.0, 0, seen);
+  ASSERT_EQ(seen, 0u);
+  ASSERT_GT(road.size(), 1000u);
+  EXPECT_TRUE(edge_drops(road).empty());
+  for (const double x : {-0.27, -0.31, -0.35, -0.40, -0.49}) {
+    for (const double step : {-1.28, -0.7, 0.0, 1.0, 1.57}) {  // azimuth -2.088, -2.084, -2.079, -2.072, -2.068: all that were seen
+      auto pts = road;
+      pts.erase(
+        std::remove_if(pts.begin(), pts.end(), [](const AiryPt & q) { return on_edge_beam(q); }), pts.end());
+      pts.push_back(beam_at(kEdgeChannel, step, x, 34));
+      const auto gone = edge_drops(pts);
+      ASSERT_EQ(gone.size(), 1u) << x << ", step " << step;
+      EXPECT_FLOAT_EQ(gone.front().p.x, static_cast<float>(x));
+    }
+  }
+}
+
+// a lone return on any other beam beside it is no proof of the edge
+TEST(RearEdgeStage, KeepsALoneReturnOnEveryOtherBeam)
+{
+  for (int c = 4; c <= 14; ++c) {
+    for (int k = -6; k <= 10; ++k) {
+      const auto q = beam_at(c, k, -0.40);
+      if (on_edge_beam(q)) continue;
+      EXPECT_TRUE(edge_drops({q}).empty()) << "channel " << c << ", step " << k;
+    }
+  }
+  // just past either limit; the next firing above the edge (-2.065) showed only the road, 1,177 times
+  EXPECT_TRUE(edge_drops({beam_at(kEdgeChannel, (-2.0665 + 2.079) / 0.007, -0.40)}).empty());
+  EXPECT_TRUE(edge_drops({beam_at(kEdgeChannel, (-2.0905 + 2.079) / 0.007, -0.40)}).empty());
+  // 2026-12-23 18:26, frame 108: alone, bright, over the edge
+  EXPECT_TRUE(edge_drops({{{-0.271f, -0.324f, 0.286f, 92}, 6, -2.045f}}).empty());
+}
+
+// Anything real right behind the corner, touching the body or up to 0.6 m from it, at every place across the beams. It can lose one
+// return, the one on the edge's beam: of its far corner, or the nearest one of a shoe. The next one is never far
+TEST(RearEdgeStage, KeepsWhoeverStandsBehindTheCorner)
+{
+  struct Thing
+  {
+    const char * name;
+    double width, depth, height;
+  };
+  const std::vector<Thing> things = {
+    {"a person", 0.45, 0.25, 1.75}, {"a child", 0.25, 0.15, 0.95},  {"a leg", 0.12, 0.12, 0.85},
+    {"a shoe", 0.10, 0.28, 0.16},   {"a cat", 0.12, 0.30, 0.25},    {"a 3 cm pole", 0.03, 0.03, 1.0},
+    {"a cone", 0.15, 0.15, 0.70},   {"a box", 0.40, 0.40, 0.50},    {"a wall", 6.0, 0.20, 2.0}};
+  size_t frames = 0, grazed = 0, fewest = 1000000;
+  double gap = 0.0;      // [m] from a lost return to the thing's next one
+  double further = 0.0;  // [m] by which the thing's nearest return to the robot's rear end moves away
+  for (const auto & t : things) {
+    for (double x = -0.36; x >= -0.96; x -= 0.04) {
+      for (double yc = -0.60; yc <= -0.20; yc += 0.02) {
+        for (const double phase : {0.0, 0.3, 0.6}) {
+          size_t seen = 0;
+          const auto pts = behind_the_corner({x - t.depth, x, yc - t.width / 2, yc + t.width / 2, 0.0, t.height}, phase, 5, seen);
+          if (seen == 0) continue;
+          ++frames;
+          const auto gone = edge_drops(pts);
+          if (gone.empty()) continue;
+          ++grazed;
+          std::ostringstream where;
+          where << t.name << " at " << x << ", y " << yc << ", phase " << phase << ", " << seen << " returns";
+          ASSERT_EQ(gone.size(), 1u) << where.str();
+          ASSERT_TRUE(on_edge_beam(gone.front())) << where.str();
+          double next = 1e9, before = 1e9, after = 1e9;
+          for (size_t k = 0; k < seen; ++k) {
+            const double d = std::hypot(pts[k].p.x - gone.front().p.x, pts[k].p.y - gone.front().p.y, pts[k].p.z - gone.front().p.z);
+            const double to_robot = std::hypot(pts[k].p.x + 0.35, std::max(std::abs(pts[k].p.y) - 0.35, 0.0));
+            before = std::min(before, to_robot);
+            if (d > 0.0) next = std::min(next, d), after = std::min(after, to_robot);
+          }
+          further = std::max(further, after - before);
+          gap = std::max(gap, next);
+          fewest = std::min(fewest, seen);
+        }
+      }
+    }
+  }
+  EXPECT_GT(frames, 5000u);
+  EXPECT_LT(grazed, frames / 1000);
+  EXPECT_LT(gap, 0.20);  // a shoe that shows three returns
+  RecordProperty("lost", static_cast<int>(grazed));
+  RecordProperty("frames", static_cast<int>(frames));
+  RecordProperty("gap_mm", static_cast<int>(gap * 1000));
+  RecordProperty("further_mm", static_cast<int>(further * 1000));
+  RecordProperty("fewest", static_cast<int>(fewest));
+}
+
+// The end of a low thing, 5 mm to 15 cm thick, that just reaches out of the robot's shadow. This is what the stage can lose whole: only
+// while it shows on the edge's beam alone, so its top is below that beam at the rear end and it reaches out by less than one channel
+TEST(RearEdgeStage, ALowEndIsLostOnlyWhileItShowsOnTheEdgesBeamAlone)
+{
+  size_t frames = 0, lost = 0;
+  double top = 0.0, reach = 0.0;  // [m] the highest top and the longest reach past the edge's beam among the lost ones
+  for (const double thick : {0.005, 0.020, 0.050, 0.150}) {
+    for (double x = -0.36; x >= -0.60; x -= 0.04) {
+      for (double tip = -0.340; tip >= -0.420; tip -= 0.004) {
+        for (double z = 0.12; z <= 0.32; z += 0.004) {
+          for (const double phase : {0.0, 0.5}) {
+            size_t seen = 0;
+            const auto pts = behind_the_corner({x - thick, x, tip, 0.5, z - thick, z}, phase, 5, seen);
+            if (seen == 0) continue;
+            ++frames;
+            const auto gone = edge_drops(pts);
+            for (const auto & q : gone) ASSERT_TRUE(on_edge_beam(q)) << "channel " << q.channel << ", azimuth " << q.azimuth;
+            if (gone.size() < seen) continue;
+            ASSERT_EQ(seen, 1u);
+            ++lost;
+            top = std::max(top, z);
+            reach = std::max(reach, (pts.front().p.y - tip) / (0.609 - pts.front().p.x) * 0.959);
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(frames, 10000u);
+  EXPECT_GT(lost, 0u);  // the stage's price: if this is ever 0 the comment on RearEdgeParams is out of date
+  EXPECT_LT(reach, 0.0205);  // one channel (18.6 mm) and what the beam leans on its way
+  EXPECT_LT(top, 0.23);
+  EXPECT_LT(lost, frames / 25);
+  RecordProperty("lost", static_cast<int>(lost));
+  RecordProperty("frames", static_cast<int>(frames));
+  RecordProperty("top_mm", static_cast<int>(top * 1000));
+  RecordProperty("reach_um", static_cast<int>(reach * 1e6));
+}
+
+// a shoe or a cat so dark that only one beam in ten or twenty comes back
+TEST(RearEdgeStage, ADarkLowThingIsLostInAlmostNoFrame)
+{
+  size_t frames = 0, lost = 0;
+  uint32_t seed = 0;
+  for (const auto & [width, depth, height] : std::vector<std::array<double, 3>>{{0.10, 0.28, 0.16}, {0.12, 0.30, 0.25}}) {
+    for (double x = -0.36; x >= -0.60; x -= 0.04) {
+      for (double yc = -0.50; yc <= -0.26; yc += 0.02) {
+        for (const double share : {0.05, 0.10}) {
+          for (int n = 0; n < 40; ++n) {
+            size_t seen = 0;
+            const auto pts =
+              behind_the_corner({x - depth, x, yc - width / 2, yc + width / 2, 0.0, height}, 0.0, 3, seen, share, ++seed);
+            if (seen == 0) continue;
+            ++frames;
+            const auto gone = edge_drops(pts);
+            for (const auto & q : gone) ASSERT_TRUE(on_edge_beam(q)) << "channel " << q.channel << ", azimuth " << q.azimuth;
+            if (gone.size() == seen) ++lost;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(frames, 5000u);
+  RecordProperty("lost", static_cast<int>(lost));
+  RecordProperty("frames", static_cast<int>(frames));
+  EXPECT_LT(lost, frames / 200);
+}
+
+// alone = no other return within 0.1 m, on whatever beam and at whatever height
+TEST(RearEdgeStage, KeepsAReturnThatIsNotAlone)
+{
+  const auto dot = beam_at(kEdgeChannel, 0, -0.40);
+  for (const double away : {0.02, 0.09}) {
+    for (int axis = 0; axis < 3; ++axis) {
+      auto other = beam_at(12, 3, -0.40);
+      other.p = dot.p;
+      (axis == 0 ? other.p.x : axis == 1 ? other.p.y : other.p.z) -= static_cast<float>(away);
+      EXPECT_TRUE(edge_drops({dot, other}).empty()) << away << " along axis " << axis;
+    }
+  }
+  auto other = beam_at(12, 3, -0.40);
+  other.p = dot.p;
+  other.p.y -= 0.11f;
+  EXPECT_EQ(edge_drops({dot, other}).size(), 1u);
+}
+
+TEST(RearEdgeStage, KeepsWhatIsNotBehindTheBodyOrIsTheRoad)
+{
+  EXPECT_TRUE(edge_drops({beam_at(kEdgeChannel, 0, -0.19)}).empty());  // over the body
+  EXPECT_EQ(edge_drops({beam_at(kEdgeChannel, 0, -0.21)}).size(), 1u);  // the edge, moved by the motion correction
+  EXPECT_TRUE(edge_drops({beam_at(kEdgeChannel, 0, -0.535)}).empty());  // z 0.115
+  EXPECT_EQ(edge_drops({beam_at(kEdgeChannel, 0, -0.52)}).size(), 1u);  // z 0.124
+}
+
+TEST(RearEdgeStage, NothingWithoutTheBeamsName)
+{
+  const auto cloud = make_airy_cloud({beam_at(kEdgeChannel, 0, -0.40)});
+  HandleStats st;
+  ASSERT_TRUE(find_rear_edge_dots(cloud, RearEdgeParams{}, st).has_value());
+  for (const auto name : {"x", "y", "z", "channel", "azimuth"}) {
+    auto c = cloud;
+    for (auto & f : c.fields) {
+      if (f.name == name) f.name = "other";
+    }
+    EXPECT_FALSE(find_rear_edge_dots(c, RearEdgeParams{}, st).has_value()) << name;
+    EXPECT_EQ(st.dots, 0u);
+  }
+  EXPECT_FALSE(find_rear_edge_dots(make_airy_cloud({}), RearEdgeParams{}, st).has_value());
+}
+
+TEST(RearEdgeStage, ACloudShorterThanItSaysIsLeftAlone)
+{
+  auto c = make_airy_cloud({beam_at(kEdgeChannel, 0, -0.40)});
+  c.width = 10000000;
+  HandleStats st;
+  EXPECT_FALSE(find_rear_edge_dots(c, RearEdgeParams{}, st).has_value());
 }
 
 // [nero izpark-17 2026-12-21 HANDLEPARK] the gate: the handle stage only while parking into a spot

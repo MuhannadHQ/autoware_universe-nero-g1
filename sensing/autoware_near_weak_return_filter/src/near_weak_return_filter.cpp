@@ -893,6 +893,46 @@ std::optional<std::vector<bool>> find_handle_dots(const PointCloud2 & cloud, con
   return dots;
 }
 
+std::optional<std::vector<bool>> find_rear_edge_dots(
+  const PointCloud2 & cloud, const RearEdgeParams & params, HandleStats & stats)
+{
+  stats = HandleStats{};
+  const auto fx = field(cloud, "x");
+  const auto fy = field(cloud, "y");
+  const auto fz = field(cloud, "z");
+  const auto fa = field(cloud, "azimuth");
+  const auto fc = field(cloud, "channel");
+  for (const auto & f : {fx, fy, fz, fa}) {
+    if (!f || f->datatype != PointField::FLOAT32) return std::nullopt;
+  }
+  if (!fc) return std::nullopt;
+
+  const size_t n = static_cast<size_t>(cloud.width) * cloud.height;
+  if (cloud.point_step == 0 || cloud.data.size() < n * cloud.point_step) return std::nullopt;
+  const auto at = [&cloud](size_t k) { return cloud.data.data() + k * cloud.point_step; };
+  std::vector<bool> dots;
+  for (size_t k = 0; k < n; ++k) {
+    const uint8_t * p = at(k);
+    const double azimuth = read_float(p, *fa);
+    if (!(azimuth > params.min_azimuth && azimuth < params.max_azimuth)) continue;  // NaN too
+    if (read_number(p, *fc) != static_cast<double>(params.channel)) continue;
+    const float x = read_float(p, *fx), y = read_float(p, *fy), z = read_float(p, *fz);
+    if (!(x < params.max_x) || !(z >= params.min_height)) continue;
+    ++stats.candidates;
+    bool alone = true;
+    for (size_t o = 0; o < n && alone; ++o) {
+      const uint8_t * q = at(o);
+      alone = o == k || !(std::hypot(read_float(q, *fx) - x, read_float(q, *fy) - y, read_float(q, *fz) - z) <= params.neighbor_radius);
+    }
+    if (!alone) continue;
+    dots.resize(n, false);
+    dots[k] = true;
+    ++stats.dots;
+  }
+  if (stats.dots == 0) return std::nullopt;
+  return dots;
+}
+
 PointCloud2 remove_points(const PointCloud2 & cloud, const std::vector<bool> & drop, bool keep_dropped)
 {
   PointCloud2 out;
