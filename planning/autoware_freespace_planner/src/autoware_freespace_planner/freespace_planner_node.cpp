@@ -1279,6 +1279,7 @@ bool FreespacePlannerNode::checkCurrentTrajectoryCollision()
 
 void FreespacePlannerNode::updateTargetIndex()
 {
+  no_way_on_ = false;
   // NERO_FREESPACE_ONE_MOVE split: the straight after the arc (the same gear) takes over while the vehicle still rolls
   // slowly into the arc's end, as a driver unwinds the wheel on the move: no standstill (upstream waits th_stopped_time
   // standing, then the steering turns back at standstill, then the chassis breaks away: 3.2 s in the sim)
@@ -1367,11 +1368,53 @@ void FreespacePlannerNode::updateTargetIndex()
     std_msgs::msg::Bool is_completed_msg;
     is_completed_msg.data = is_completed_;
     parking_state_pub_->publish(is_completed_msg);
+  } else if (changesDirectionAt(target_index_) && !(nero_one_move_plan_ || nero_swing_plan_ || nero_pass_plan_)) {
+    planOnFromTurningPoint();
   } else {
     // Switch to next partial trajectory
     prev_target_index_ = target_index_;
     target_index_ = new_target_index;
   }
+}
+
+// (a piece can also end where the plan goes on in the same direction: at the straight into the goal)
+bool FreespacePlannerNode::changesDirectionAt(const size_t index) const
+{
+  const auto & points = trajectory_.points;
+  return index > 0 && index + 1 < points.size() &&
+         (points.at(index - 1).longitudinal_velocity_mps < 0.0) != (points.at(index + 1).longitudinal_velocity_mps < 0.0);
+}
+
+// At a change of direction the vehicle stands up to 0.3 m short of the turning point, and beside it. The search's next piece begins at
+// the turning point: what was planned round something would be driven from a place nobody looked at. So the way on is planned from where
+// the vehicle stands. As long as there is none it stays standing and looks again; the old way is not driven instead.
+// (The moves that are built and not searched - the one move, the swing, the pass - lead into each other as they were built.)
+void FreespacePlannerNode::planOnFromTurningPoint()
+{
+  constexpr double again_after = 1.0;  // [s] a search that finds nothing takes up to its time limit
+  no_way_on_ = true;
+  if (turning_point_tries_ > 0 && get_clock()->now().seconds() - turning_point_tried_at_ < again_after) return;
+
+  const int tries = turning_point_tries_ + 1;
+  const auto kept = currentPlan();
+  trajectory_.points.clear();
+  at_turning_point_ = true;
+  nero_lead_in_now_ = tries > 1;  // where the search's own first piece does not fit a straight move may
+  neroPlanWithHold();
+  at_turning_point_ = false;
+  if (trajectory_.points.size() > 1) {
+    no_way_on_ = false;
+    turning_point_tries_ = 0;
+    RCLCPP_INFO(get_logger(), "change of direction: the way on is planned from where the vehicle stands");
+    return;
+  }
+  takeBack(kept);
+  no_way_on_ = true;
+  turning_point_tries_ = tries;
+  turning_point_tried_at_ = get_clock()->now().seconds();
+  RCLCPP_INFO(
+    get_logger(), "change of direction: no way on from where the vehicle stands (try %d): staying, again in %.0f s", tries,
+    again_after);
 }
 
 bool FreespacePlannerNode::neroPredictedHold()
@@ -2290,6 +2333,14 @@ void FreespacePlannerNode::onTimer()
   partial_trajectory_ =
     utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
   neroCreepOut(get_clock()->now().seconds());
+  if (no_way_on_) {
+    const auto stop = utils::create_stop_trajectory(partial_trajectory_);
+    trajectory_pub_->publish(stop);
+    debug_pose_array_pub_->publish(utils::trajectory_to_pose_array(trajectory_));
+    debug_partial_pose_array_pub_->publish(utils::trajectory_to_pose_array(stop));
+    is_new_parking_cycle_ = false;
+    return;
+  }
 
   // NERO_FREESPACE_STRAIGHT_FWD_MIN_M: a segment (not the last) the vehicle cannot start from standstill - forward
   // shorter than the MPC/PID need, reversing under the velocity smoother's 0.5 m engage distance - is planned again
@@ -3183,6 +3234,34 @@ void FreespacePlannerNode::neroHoldTick()
   ++nero_hold_count_;
 }
 
+FreespacePlannerNode::Plan FreespacePlannerNode::currentPlan() const
+{
+  return {
+    trajectory_,        partial_trajectory_, reversing_indices_,  prev_target_index_, target_index_,
+    nero_one_move_plan_, nero_swing_plan_,    nero_pass_plan_,     nero_lead_end_,     nero_lead_back_,
+    nero_swing_fwd_end_, nero_creep_from_,    nero_creeping_,      nero_exit_short_,   nero_lead_unstartable_};
+}
+
+void FreespacePlannerNode::takeBack(const Plan & plan)
+{
+  trajectory_ = plan.trajectory;
+  partial_trajectory_ = plan.partial_trajectory;
+  reversing_indices_ = plan.reversing_indices;
+  prev_target_index_ = plan.prev_target_index;
+  target_index_ = plan.target_index;
+  nero_one_move_plan_ = plan.one_move;
+  nero_swing_plan_ = plan.swing;
+  nero_pass_plan_ = plan.pass;
+  nero_lead_end_ = plan.lead_end;
+  nero_lead_back_ = plan.lead_back;
+  nero_swing_fwd_end_ = plan.swing_fwd_end;
+  nero_creep_from_ = plan.creep_from;
+  nero_creeping_ = plan.creeping;
+  nero_exit_short_ = plan.exit_short;
+  nero_lead_unstartable_ = plan.lead_unstartable;
+  is_completed_ = false;
+}
+
 bool FreespacePlannerNode::neroKeepPlan()
 {
   if (
@@ -3224,21 +3303,7 @@ bool FreespacePlannerNode::neroKeepPlan()
   // still blocked, standing: look for another way from here; the kept plan stays until one is found
   nero_keep_try_t_ = now;
   ++nero_keep_tries_;
-  const auto k_traj = trajectory_;
-  const auto k_partial = partial_trajectory_;
-  const auto k_rev = reversing_indices_;
-  const auto k_prev = prev_target_index_;
-  const auto k_target = target_index_;
-  const bool k_one = nero_one_move_plan_;
-  const bool k_swing = nero_swing_plan_;
-  const bool k_pass = nero_pass_plan_;
-  const int k_lead_end = nero_lead_end_;
-  const bool k_lead_back = nero_lead_back_;
-  const size_t k_swing_end = nero_swing_fwd_end_;
-  const auto k_creep_from = nero_creep_from_;
-  const bool k_creeping = nero_creeping_;
-  const auto k_exit_short = nero_exit_short_;
-  const bool k_lead_unstartable = nero_lead_unstartable_;
+  const auto kept = currentPlan();
   neroPlanWithHold();
   if (trajectory_.points.size() > 1) {
     partial_trajectory_ =
@@ -3249,22 +3314,7 @@ bool FreespacePlannerNode::neroKeepPlan()
     nero_blocked_since_ = -1.0;
     return true;
   }
-  trajectory_ = k_traj;
-  partial_trajectory_ = k_partial;
-  reversing_indices_ = k_rev;
-  prev_target_index_ = k_prev;
-  target_index_ = k_target;
-  nero_one_move_plan_ = k_one;
-  nero_swing_plan_ = k_swing;
-  nero_pass_plan_ = k_pass;
-  nero_lead_end_ = k_lead_end;
-  nero_lead_back_ = k_lead_back;
-  nero_swing_fwd_end_ = k_swing_end;
-  nero_creep_from_ = k_creep_from;
-  nero_creeping_ = k_creeping;
-  nero_exit_short_ = k_exit_short;
-  nero_lead_unstartable_ = k_lead_unstartable;
-  is_completed_ = false;
+  takeBack(kept);
   RCLCPP_INFO(
     get_logger(),
     "[NERO_FREESPACE_KEEP_PLAN] blocked %.1f s: no other way from here yet (try %d): the plan is kept, again in %.1f s",
@@ -3351,7 +3401,8 @@ void FreespacePlannerNode::planTrajectory()
   }
 
   // NERO_FREESPACE_PARKED_BOX: a vehicle already standing parked at the goal (a route sent again at home) is done
-  if (nero_parked_box().on && !nero_repark_now_) {
+  // (not in the middle of a move that goes on to the goal)
+  if (nero_parked_box().on && !nero_repark_now_ && !at_turning_point_) {
     std::string why;
     if (neroParkedEnough(current_pose_.pose, goal_pose_.pose, why)) {
       RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_PARKED_BOX] already parked at the goal (%s): done", why.c_str());
@@ -3819,6 +3870,8 @@ Trajectory FreespacePlannerNode::neroExtendForMpc(
 
 void FreespacePlannerNode::reset()
 {
+  no_way_on_ = false;
+  turning_point_tries_ = 0;
   nero_one_move_plan_ = false;
   nero_swing_plan_ = false;  // NERO_PARK_SWING
   nero_pass_plan_ = false;   // NERO_PARK_PASS

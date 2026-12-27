@@ -41,6 +41,14 @@ if(BUILD_TESTING)
     freespace_planner_node
   )
 
+  # what happens at a change of direction
+  ament_add_ros_isolated_gtest(test_turning_point
+    test/turning_point/test_turning_point.cpp
+  )
+  target_link_libraries(test_turning_point
+    freespace_planner_node
+  )
+
   # with the holds for road users (read from the environment once per process)
   ament_add_ros_isolated_gtest(test_car_behind
     test/car_behind/test_car_behind.cpp

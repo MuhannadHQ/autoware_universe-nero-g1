@@ -334,6 +334,36 @@ private:
   bool nero_first_plan_ = true;
   bool nero_roll_in_hold_ = false;  // NERO_FREESPACE_ROLL_IN: 0 m/s out until the robot stands
 
+  // a plan with all that belongs to it, to be put aside while another one is looked for
+  struct Plan
+  {
+    Trajectory trajectory;
+    Trajectory partial_trajectory;
+    std::vector<size_t> reversing_indices;
+    size_t prev_target_index;
+    size_t target_index;
+    bool one_move;
+    bool swing;
+    bool pass;
+    int lead_end;
+    bool lead_back;
+    size_t swing_fwd_end;
+    decltype(nero_creep_from_) creep_from;
+    bool creeping;
+    decltype(nero_exit_short_) exit_short;
+    bool lead_unstartable;
+  };
+  Plan currentPlan() const;
+  void takeBack(const Plan & plan);
+
+  // the rest of a searched plan, at a change of direction
+  bool changesDirectionAt(const size_t index) const;
+  void planOnFromTurningPoint();
+  bool at_turning_point_ = false;  // while it plans on from there
+  bool no_way_on_ = false;         // it stands there and has none
+  int turning_point_tries_ = 0;
+  double turning_point_tried_at_ = 0.0;  // [s]
+
   /**
    * @brief Checks if current trajectory is colliding with an object.
    * @details Will check if an obstacle exists along the current trajectory,

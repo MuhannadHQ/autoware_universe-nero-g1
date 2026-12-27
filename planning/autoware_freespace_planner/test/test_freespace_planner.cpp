@@ -191,6 +191,7 @@ public:
     freespace_planner_->odom_buffer_.push_back(freespace_planner_->odom_);
     freespace_planner_->current_pose_.pose = odom.pose.pose;
 
+    freespace_planner_->nero_one_move_plan_ = true;  // built, not searched: its next piece is driven as it is
     freespace_planner_->updateTargetIndex();
 
     return {freespace_planner_->prev_target_index_, freespace_planner_->target_index_};
