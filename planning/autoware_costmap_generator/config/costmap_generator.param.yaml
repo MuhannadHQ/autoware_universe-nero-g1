@@ -19,4 +19,5 @@
     use_objects: true
     use_points: true
     expand_polygon_size: 0.5
+    expand_person_size: 0.4  # [m] kept free around a person, on all sides, on top of the planner's own margin (0.2 m a side): 0.5 m to a person + 0.1 m for how far the vehicle leaves its path
     size_of_expansion_kernel: 9

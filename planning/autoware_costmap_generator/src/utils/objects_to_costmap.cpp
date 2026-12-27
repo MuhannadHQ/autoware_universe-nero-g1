@@ -136,7 +136,9 @@ std::vector<grid_map::Polygon> ObjectsToCostmap::makePolygonsFromObjectOutline(
   const double expand_polygon_size)
 {
   std::vector<grid_map::Polygon> polygons;
-  if (in_object.shape.footprint.points.empty()) {
+  if (
+    in_object.shape.type == autoware_perception_msgs::msg::Shape::POLYGON &&
+    in_object.shape.footprint.points.empty()) {
     return polygons;
   }
 
@@ -173,6 +175,28 @@ void ObjectsToCostmap::setCostInPolygon(
 
 namespace
 {
+using autoware_perception_msgs::msg::ObjectClassification;
+using autoware_perception_msgs::msg::PredictedObject;
+
+const ObjectClassification & most_likely_class(const PredictedObject & object)
+{
+  return *std::max_element(
+    object.classification.begin(), object.classification.end(),
+    [](const auto & c1, const auto & c2) { return c1.probability < c2.probability; });
+}
+
+// Somebody on foot, or on or beside a two-wheeler: the tracker takes one for the other (14 of 115 recorded people were called a
+// two-wheeler for a while). Now and then it also calls a parked car or truck a person for a few messages: recorded people and riders are
+// at most 2.0 m long, those vehicles at least 4.0 m.
+bool is_person(const PredictedObject & object)
+{
+  constexpr double max_length = 3.0;  // [m]
+  const auto label = most_likely_class(object).label;
+  return (label == ObjectClassification::PEDESTRIAN || label == ObjectClassification::BICYCLE ||
+          label == ObjectClassification::MOTORCYCLE) &&
+         std::max(object.shape.dimensions.x, object.shape.dimensions.y) < max_length;
+}
+
 // mean over the kernel around each cell, over the part inside the grid at its edges. With a table of
 // sums over all cells before a corner (summed-area table) a cell costs four reads, whatever the
 // kernel's size.
@@ -208,13 +232,25 @@ grid_map::Matrix mean_filter(const grid_map::Matrix & input, const int kernel_si
 
 grid_map::Matrix ObjectsToCostmap::makeCostmapFromObjects(
   const grid_map::GridMap & costmap, const double expand_polygon_size,
-  const int64_t size_of_expansion_kernel,
+  const double expand_person_size, const int64_t size_of_expansion_kernel,
   const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr in_objects)
 {
   grid_map::GridMap objects_costmap = costmap;
   objects_costmap.add(OBJECTS_COSTMAP_LAYER_, 0);
 
   for (const auto & object : in_objects->objects) {
+    // How sure the tracker is that somebody is a person says nothing about whether there is somebody:
+    // the place is taken, whatever the class probability, and the distance to keep is a person's.
+    if (is_person(object)) {
+      constexpr float taken = 1.0;
+      // every cell that reaches into it, not only those with their middle inside
+      const double expand = expand_person_size + 0.5 * costmap.getResolution();
+      for (const auto & polygon : makePolygonsFromObjectOutline(object, expand)) {
+        setCostInPolygon(polygon, OBJECTS_COSTMAP_LAYER_, taken, objects_costmap);
+      }
+      continue;
+    }
+
     std::vector<grid_map::Polygon> polygons;
     if (object.shape.type == autoware_perception_msgs::msg::Shape::POLYGON) {
       polygons = makePolygonsFromObjectOutline(object, expand_polygon_size);
@@ -224,12 +260,9 @@ grid_map::Matrix ObjectsToCostmap::makeCostmapFromObjects(
       // TODO(Kenji Miyake): Add makePolygonFromObjectCylinder and remove NOLINT
       polygons = {makePolygonFromObjectBox(in_objects->header, object, expand_polygon_size)};
     }
-    const auto highest_probability_label = *std::max_element(
-      object.classification.begin(), object.classification.end(),
-      [](const auto & c1, const auto & c2) { return c1.probability < c2.probability; });
     for (const auto & polygon : polygons) {
       setCostInPolygon(
-        polygon, OBJECTS_COSTMAP_LAYER_, highest_probability_label.probability, objects_costmap);
+        polygon, OBJECTS_COSTMAP_LAYER_, most_likely_class(object).probability, objects_costmap);
     }
   }
   // a lower cost around the objects; the objects' own cells keep theirs

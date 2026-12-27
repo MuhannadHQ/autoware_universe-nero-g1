@@ -53,6 +53,7 @@ None
 | `maximum_lidar_height_thres` | double | maximum height threshold for pointcloud data (relative to the vehicle_frame)                   |
 | `minimum_lidar_height_thres` | double | minimum height threshold for pointcloud data (relative to the vehicle_frame)                   |
 | `expand_polygon_size`        | double | [m] a box grows by this in length and in width, an outline by this outwards on all sides       |
+| `expand_person_size`         | double | [m] a person grows by this outwards on all sides, whatever the class probability               |
 | `size_of_expansion_kernel`   | int    | kernel size for blurring effect on object's costmap                                            |
 
 ### Flowchart

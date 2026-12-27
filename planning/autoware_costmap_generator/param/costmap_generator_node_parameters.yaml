@@ -56,6 +56,12 @@ costmap_generator_node:
   expand_polygon_size:
     type: double
     description: Expand object's rectangle with this value
+  expand_person_size:
+    type: double
+    default_value: 0.4
+    description: Distance [m] kept free around a person, on all sides, on top of the planner's own margin
+    validation:
+      gt_eq<>: [0.0]
   size_of_expansion_kernel:
     type: int
     description: Kernel size for blurring effect on object's costmap

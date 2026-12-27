@@ -68,12 +68,13 @@ public:
   /// \brief calculate cost from PredictedObjects
   /// \param[in] costmap: initialized gridmap
   /// \param[in] expand_polygon_size: expand object's costmap polygon
+  /// \param[in] expand_person_size: distance [m] by which a person grows outwards on all sides
   /// \param[in] size_of_expansion_kernel: kernel size for blurring cost
   /// \param[in] in_objects: subscribed PredictedObjects
   /// \param[out] calculated cost in grid_map::Matrix format
   grid_map::Matrix makeCostmapFromObjects(
     const grid_map::GridMap & costmap, const double expand_polygon_size,
-    const int64_t size_of_expansion_kernel,
+    const double expand_person_size, const int64_t size_of_expansion_kernel,
     const autoware_perception_msgs::msg::PredictedObjects::ConstSharedPtr in_objects);
 
 private:
@@ -99,7 +100,7 @@ private:
     const double expand_rectangle_size);
 
   /// \brief make polygons that together cover an object's outline and everything near it
-  /// \param[in] in_object: one of PredictedObjects, its outline is in the object's own frame
+  /// \param[in] in_object: one of PredictedObjects, of any shape
   /// \param[in] expand_polygon_size: distance [m] by which the outline grows outwards on all sides
   /// \param[out] the outline at the object's pose and a strip along each edge, none without points
   static std::vector<grid_map::Polygon> makePolygonsFromObjectOutline(

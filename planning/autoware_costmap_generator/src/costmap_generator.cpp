@@ -417,7 +417,8 @@ grid_map::Matrix CostmapGenerator::generateObjectsCostmap(
     transformObjects(tf_buffer_, in_objects, param_->costmap_frame, object_frame);
 
   grid_map::Matrix objects_costmap = objects2costmap_.makeCostmapFromObjects(
-    costmap_, param_->expand_polygon_size, param_->size_of_expansion_kernel, transformed_objects);
+    costmap_, param_->expand_polygon_size, param_->expand_person_size,
+    param_->size_of_expansion_kernel, transformed_objects);
 
   return objects_costmap;
 }

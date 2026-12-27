@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <autoware/costmap_generator/utils/objects_to_costmap.hpp>
+#include <autoware_utils/geometry/boost_polygon_utils.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 
@@ -156,7 +157,7 @@ TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_BoxType)
   const double expand_polygon_size = 0.0;
   const double size_of_expansion_kernel = 1;  // do not expand for easy test check
   grid_map::Matrix objects_costmap = objectsToCostmap.makeCostmapFromObjects(
-    gridmap, expand_polygon_size, size_of_expansion_kernel, objs);
+    gridmap, expand_polygon_size, 0.0, size_of_expansion_kernel, objs);
 
   // yaw = 0,so we can just calculate like this easily
   int expected_non_empty_cost_grid_num =
@@ -220,7 +221,7 @@ TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_PolygonType)
   const double expand_polygon_size = 0.0;
   const double size_of_expansion_kernel = 1;  // do not expand for easy test check
   grid_map::Matrix objects_costmap = objectsToCostmap.makeCostmapFromObjects(
-    gridmap, expand_polygon_size, size_of_expansion_kernel, objs);
+    gridmap, expand_polygon_size, 0.0, size_of_expansion_kernel, objs);
 
   // yaw = 0,so we can just calculate like this easily
   int expected_non_empty_cost_grid_num =
@@ -275,8 +276,8 @@ TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_ExpansionKernel)
 
   const grid_map::GridMap gridmap = construct_gridmap();
   ObjectsToCostmap objects_to_costmap;
-  const auto plain = objects_to_costmap.makeCostmapFromObjects(gridmap, 0.0, 1, objs);
-  const auto expanded = objects_to_costmap.makeCostmapFromObjects(gridmap, 0.0, 5, objs);
+  const auto plain = objects_to_costmap.makeCostmapFromObjects(gridmap, 0.0, 0.0, 1, objs);
+  const auto expanded = objects_to_costmap.makeCostmapFromObjects(gridmap, 0.0, 0.0, 5, objs);
   for (int i = 0; i < plain.rows(); ++i) {
     for (int j = 0; j < plain.cols(); ++j) {
       double sum = 0.0;
@@ -330,7 +331,7 @@ TEST_P(OutlineToCostmapTest, CellsMatchTheTurnedOutline)
   grid.setGeometry(grid_map::Length(20.0, 20.0), 0.1, grid_map::Position(72864.0, 41394.0));
   grid.add("objects", 0.0);
   const auto costmap =
-    ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, objects);
+    ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 0.0, 1, objects);
 
   autoware_utils::Polygon2d outline;
   for (const auto & [x, y] : outline_case.outline) {
@@ -421,7 +422,7 @@ TEST(RandomOutlineToCostmapTest, NoShapeLosesACell)
     grid.setGeometry(grid_map::Length(20.0, 20.0), 0.25, grid_map::Position(72865.0, 41392.0));
     grid.add("objects", 0.0);
     const auto costmap =
-      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, objects);
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 0.0, 1, objects);
 
     autoware_utils::Polygon2d outline;
     for (const auto & point : object.shape.footprint.points) {
@@ -480,7 +481,7 @@ TEST(BrokenOutlineToCostmapTest, TheCellsNearTheEdgeAreOccupied)
     grid.setGeometry(grid_map::Length(20.0, 20.0), 0.1, grid_map::Position(72864.0, 41394.0));
     grid.add("objects", 0.0);
     const auto costmap =
-      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, objects);
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 0.0, 1, objects);
 
     autoware_utils::LineString2d edge;
     for (const auto & [x, y] : outline_case.outline) {
@@ -532,8 +533,96 @@ TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_PolygonWithoutPoints)
   both->objects = {empty, get_object(pose, dimension)};
   for (const double expand_polygon_size : {0.0, 0.3}) {
     EXPECT_EQ(
-      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, both),
-      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 1, box_only));
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 0.0, 1, both),
+      ObjectsToCostmap().makeCostmapFromObjects(grid, expand_polygon_size, 0.0, 1, box_only));
   }
 }
+
+// A person is occupied space however sure the tracker is of the class, and everything nearer than the
+// person's own widening with them. The recorded boxes on the vehicle are never entirely sure (at most
+// 0.999, often 0.6), and only what is certain on the map keeps the planner away.
+class PersonToCostmapTest
+: public ::testing::TestWithParam<std::tuple<float, uint8_t, double, uint8_t>>
+{  // class probability, shape, heading, class
+};
+
+TEST_P(PersonToCostmapTest, ThePlaceIsTakenWithTheDistanceAround)
+{
+  const auto & [probability, shape, heading_deg, label] = GetParam();
+  constexpr double expand_polygon_size = 0.3;
+  constexpr double expand_person_size = 0.4;
+  constexpr double tolerance = 0.02;  // [m] round corners are drawn with straight pieces
+
+  PredictedObject person;
+  person.kinematics.initial_pose_with_covariance.pose = autoware_utils::calc_offset_pose(
+    geometry_msgs::msg::Pose{}, 72865.37, 41392.39, 0.0, heading_deg * M_PI / 180.0);
+  person.classification.resize(2);
+  person.classification.at(0).label = LABEL::CAR;
+  person.classification.at(0).probability = 1.0F - probability;
+  person.classification.at(1).label = label;
+  person.classification.at(1).probability = probability;
+  person.shape.type = shape;
+  person.shape.dimensions.x = 0.9;  // as recorded
+  person.shape.dimensions.y = shape == Shape::CYLINDER ? 0.9 : 0.75;
+  person.shape.dimensions.z = 1.7;
+  auto objects = std::make_shared<PredictedObjects>();
+  objects->header.frame_id = "map";
+  objects->objects.push_back(person);
+
+  grid_map::GridMap grid;
+  grid.setFrameId("map");
+  grid.setGeometry(grid_map::Length(6.0, 6.0), 0.1, grid_map::Position(72865.0, 41392.0));
+  grid.add("objects", 0.0);
+  const auto costmap = ObjectsToCostmap().makeCostmapFromObjects(
+    grid, expand_polygon_size, expand_person_size, 1, objects);
+
+  const auto body = autoware_utils::to_polygon2d(person);
+  constexpr double half_cell = 0.05;
+  int missing = 0;
+  int wrong = 0;
+  for (int i = 0; i < costmap.rows(); ++i) {
+    for (int j = 0; j < costmap.cols(); ++j) {
+      grid_map::Position position;
+      grid.getPosition(grid_map::Index(i, j), position);
+      const double distance =  // 0 inside
+        boost::geometry::distance(autoware_utils::Point2d(position.x(), position.y()), body);
+      missing += costmap(i, j) < 1.0 && distance < expand_person_size + half_cell - tolerance;
+      wrong += costmap(i, j) > 0.0 && distance > expand_person_size + half_cell + tolerance;
+    }
+  }
+  EXPECT_EQ(missing, 0) << "cells too near to the person that are free on the map";
+  EXPECT_EQ(wrong, 0) << "cells far enough from the person that are not free on the map";
+}
+
+// a parked truck that the tracker calls a person for a moment (recorded: 6.6 m long, 0.39 sure) is
+// treated as the truck it is
+TEST_F(ObjectsToCostMapTest, TestMakeCostmapFromObjects_VehicleCalledAPerson)
+{
+  geometry_msgs::msg::Vector3 dimension;
+  dimension.x = 6.6;
+  dimension.y = 2.5;
+  dimension.z = 2.9;
+  geometry_msgs::msg::Pose pose;
+  pose.orientation.w = 1;
+  auto truck = get_object(pose, dimension);
+  truck.classification.front().label = LABEL::TRUCK;
+  truck.classification.front().probability = 0.39;
+  auto person = truck;
+  person.classification.front().label = LABEL::PEDESTRIAN;
+  auto as_truck = std::make_shared<PredictedObjects>();
+  as_truck->objects = {truck};
+  auto as_person = std::make_shared<PredictedObjects>();
+  as_person->objects = {person};
+  const auto grid = construct_gridmap();
+  EXPECT_EQ(
+    ObjectsToCostmap().makeCostmapFromObjects(grid, 0.3, 0.4, 1, as_person),
+    ObjectsToCostmap().makeCostmapFromObjects(grid, 0.3, 0.4, 1, as_truck));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  AsTheTrackerReportsThem, PersonToCostmapTest,
+  ::testing::Combine(
+    ::testing::Values(0.51F, 0.6F, 0.999F, 1.0F),
+    ::testing::Values(Shape::BOUNDING_BOX, Shape::CYLINDER), ::testing::Values(0.0, 30.0, -150.4),
+    ::testing::Values(LABEL::PEDESTRIAN, LABEL::BICYCLE, LABEL::MOTORCYCLE)));
 }  // namespace autoware::costmap_generator
