@@ -671,35 +671,6 @@ const NeroRollIn & nero_roll_in()
   return p;
 }
 
-// NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER=<deg>,<lat_m> (nero, izpark-4 2026-12-13; DELIVERY 12-11 open item 3, a safety
-// trade-off: OFF on the car, DECISIONS.md D4): NERO_FREESPACE_PREDICTED_HOLD_S stops the vehicle for any road user whose
-// predicted path crosses the next move, including a car BEHIND it going its way (S11: a car tailgating 2-3 m behind made
-// the robot stop 7 times in front of it while it pulled out). With the switch, a road user whose centre is behind the
-// vehicle's tail on a FORWARD move, within <lat_m> of its track and moving within <deg> of the vehicle's heading is a
-// follower, not a crosser: no hold for it (stopping in front of it helps nothing). Everything else as before: a road user
-// ahead, crossing or beside, every road user while the vehicle turns more than <deg> across it, and every reverse move.
-struct NeroFollower
-{
-  bool on = false;
-  double deg = 30.0, lat = 1.5;
-};
-const NeroFollower & nero_predicted_hold_follower()
-{
-  static const NeroFollower p = [] {
-    NeroFollower q;
-    const char * v = std::getenv("NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER");
-    if (!v || !*v || std::string(v) == "0") return q;
-    double a[2] = {30.0, 1.5};
-    const int n = std::sscanf(v, "%lf,%lf", &a[0], &a[1]);
-    if (n < 1 || a[0] <= 0.0 || a[0] > 60.0 || a[1] < 0.0 || a[1] > 3.0) return q;
-    q.on = true;
-    q.deg = a[0];
-    q.lat = a[1];
-    return q;
-  }();
-  return p;
-}
-
 constexpr double kExitClearS = 2.0;           // [s] a car must have left a place that long before the vehicle can be there
 constexpr double kExitCarBrakesMps2 = 3.0;    // [m/s2] a car that has just driven past can stop like that
 constexpr double kExitRollBackM = 3.5;        // [m] and back up that far: into a parking space it has just passed
@@ -1517,31 +1488,6 @@ bool FreespacePlannerNode::neroPredictedHold()
     const bool no_room =
       in_spot && drives_or_did && nero_in_a_car(o) && std::cos(drift) > 0.0 && no_room_behind(o, v, drift);
     if (v < 0.5 && !no_room) continue;  // standing / creeping: the costmap check handles it
-    if (const auto & fo = nero_predicted_hold_follower();
-        fo.on && partial_trajectory_.points.at(nearest).longitudinal_velocity_mps >= 0.0) {
-      // NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER, forward moves only (a reverse keeps every hold: the 10-24 must-keep):
-      // behind the vehicle's tail, in its track, going its way
-      const double hyaw = tf2::getYaw(current_pose_.pose.orientation);
-      const double ux = std::cos(hyaw), uy = std::sin(hyaw);
-      const auto & op = k.initial_pose_with_covariance.pose;
-      const double dx = op.position.x - current_pose_.pose.position.x;
-      const double dy = op.position.y - current_pose_.pose.position.y;
-      const double lon = ux * dx + uy * dy;
-      const double lat = -uy * dx + ux * dy;
-      const double trail = rear;
-      const double oyaw = tf2::getYaw(op.orientation) + std::atan2(
-                                                         k.initial_twist_with_covariance.twist.linear.y,
-                                                         k.initial_twist_with_covariance.twist.linear.x);
-      const double dir = std::abs(autoware_utils::normalize_radian(oyaw - hyaw));
-      if (lon < -trail && std::abs(lat) <= fo.lat && dir <= fo.deg * M_PI / 180.0) {
-        RCLCPP_INFO_THROTTLE(
-          get_logger(), *get_clock(), 1000,
-          "[NERO_FREESPACE_PREDICTED_HOLD_FOLLOWER] a road user %.1f m behind (%.1f m aside, %.1f m/s, %.0f deg off "
-          "the vehicle's way): following it, not crossing: no hold for it",
-          -lon - trail, lat, v, dir * 180.0 / M_PI);
-        continue;
-      }
-    }
     const double ol = o.shape.dimensions.x / 2.0 + 0.3;
     const double ow = o.shape.dimensions.y / 2.0 + 0.3;
     std::vector<std::pair<double, geometry_msgs::msg::Pose>> poses{
