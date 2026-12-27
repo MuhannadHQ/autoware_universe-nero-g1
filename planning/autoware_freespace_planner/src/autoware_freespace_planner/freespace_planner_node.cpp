@@ -1470,6 +1470,7 @@ void FreespacePlannerNode::updateTargetIndex()
         const auto finished_reversing = reversing_indices_;
         const auto finished_prev = prev_target_index_;
         const auto finished_target = target_index_;
+        const auto finished_swing_end = nero_exit_swing_end_;
         nero_repark_now_ = true;
         neroPlanWithHold();  // NERO_FREESPACE_SEARCH_HOLD
         nero_repark_now_ = false;
@@ -1479,6 +1480,7 @@ void FreespacePlannerNode::updateTargetIndex()
         reversing_indices_ = finished_reversing;
         prev_target_index_ = finished_prev;
         target_index_ = finished_target;
+        nero_exit_swing_end_ = finished_swing_end;
         RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_REPARK_DEG] no plan: staying");
       }
     }
@@ -1538,6 +1540,21 @@ void FreespacePlannerNode::planOnFromTurningPoint()
     again_after);
 }
 
+// How many points of the partial trajectory from `nearest` on are the swing out of the spot: up to where the one move is split from its
+// straight, and never past the pose beside the middle, where every way out ended before it went on along the lane.
+size_t FreespacePlannerNode::neroExitSwingAhead(const size_t nearest) const
+{
+  // (nero_exit_swing_end_ counts in the whole trajectory, the partial one starts at prev_target_index_)
+  const size_t end = nero_exit_swing_end_ > prev_target_index_ ? nero_exit_swing_end_ - prev_target_index_ : 0;
+  const auto & points = partial_trajectory_.points;
+  size_t i = nearest;
+  while (i < std::min(end, points.size()) &&
+         !(nero_exit_via_ && autoware_utils::calc_longitudinal_deviation(*nero_exit_via_, points.at(i).pose.position) > 0.0)) {
+    ++i;
+  }
+  return i - nearest;
+}
+
 bool FreespacePlannerNode::neroPredictedHold()
 {
   const auto release = [this]() {
@@ -1577,10 +1594,15 @@ bool FreespacePlannerNode::neroPredictedHold()
   for (size_t i = nearest; i < partial_trajectory_.points.size(); ++i) {
     path_fp.push_back(nero_quad(partial_trajectory_.points.at(i).pose, front, rear, half_w));
   }
-  // On the way out of a spot (one piece of 20 m) a road user counts where it is on the way when the vehicle can be there: not where it
-  // has been and gone <margin> s before that. A car that drives past and away is let go once it is past; one that comes towards the
-  // vehicle counts all along the way, however far it is.
+  // On the way out of a spot (one piece of 20 m), along the lane a road user counts where it is on the way when the vehicle can be there:
+  // not where it has been and gone <margin> s before that. A car that drives on ahead is let go once it is past; one that comes towards
+  // the vehicle counts all along the way, however far it is.
+  // The swing out of the spot is judged whole, as the first move was before the way out became one piece: whoever is on it in the seconds
+  // looked ahead counts, so a car that has driven past is waited for until it has left the swing. (Reviewer's program, 2400 runs with a
+  // second car seen late: started 0.7 s sooner, by the time rule alone, 20 contacts and 79 drivers braking over 4 m/s2; judged whole 2
+  // and 23, the same runs as with the first move of its own.)
   const auto path_t = neroEarliestAt(nearest);
+  const size_t swing_ahead = neroExitSwingAhead(nearest);
   const auto comes_towards = [&](const size_t i, const double user_way) {  // where they meet, not where the vehicle points now
     return nero_exit_active_ && i < path_t.size() &&
            std::cos(tf2::getYaw(partial_trajectory_.points.at(nearest + i).pose.orientation) - user_way) < 0.0;
@@ -1608,7 +1630,8 @@ bool FreespacePlannerNode::neroPredictedHold()
     return false;
   };
   const auto meets = [&](const size_t i, const double t, const double user_way, const double margin) {
-    return !nero_exit_active_ || i >= path_t.size() || t >= path_t.at(i) - margin || comes_towards(i, user_way);
+    return !nero_exit_active_ || i < swing_ahead || i >= path_t.size() || t >= path_t.at(i) - margin ||
+           comes_towards(i, user_way);
   };
   // NERO_PARK_SWING: at the swing's start (< 0.5 m into it, standing or still rolling in from lane driving: with
   // NERO_SCSEL_PARK_ROLL + NERO_FREESPACE_ROLL_IN the robot can roll straight into the swing), the crossing is judged
@@ -2828,6 +2851,14 @@ bool FreespacePlannerNode::neroOwnStraight() const
   return nero_one_move().split && !(nero_goal_slid_ && nero_short_reverse_m() > 0.0);
 }
 
+// the point of trajectory_ where the one move is split from its straight, which begins at straight_from (0 = none); 0 = not split
+size_t FreespacePlannerNode::neroOneMoveSplit(const size_t straight_from) const
+{
+  if (!neroOwnStraight() || straight_from == 0) return 0;
+  const size_t cut = nero_straight_cut(trajectory_, straight_from);
+  return cut + 5 < trajectory_.points.size() && cut > 5 ? cut : 0;
+}
+
 // NERO_PARK_SWING: see the switch. start / goal in the costmap frame (= map, checked)
 bool FreespacePlannerNode::neroSwing(
   const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
@@ -3361,7 +3392,7 @@ FreespacePlannerNode::Plan FreespacePlannerNode::currentPlan() const
     trajectory_,        partial_trajectory_, reversing_indices_,  prev_target_index_, target_index_,
     nero_one_move_plan_, nero_swing_plan_,    nero_pass_plan_,     nero_lead_end_,     nero_lead_back_,
     nero_swing_fwd_end_, nero_creep_from_,    nero_creeping_,      nero_exit_short_,   nero_lead_unstartable_,
-    piece_room_,        turning_point_tries_, turning_point_tried_at_};
+    piece_room_,        turning_point_tries_, turning_point_tried_at_, nero_exit_swing_end_};
 }
 
 void FreespacePlannerNode::takeBack(const Plan & plan)
@@ -3384,6 +3415,7 @@ void FreespacePlannerNode::takeBack(const Plan & plan)
   piece_room_ = plan.piece_room;
   turning_point_tries_ = plan.turning_point_tries;
   turning_point_tried_at_ = plan.turning_point_tried_at;
+  nero_exit_swing_end_ = plan.exit_swing_end;
   is_completed_ = false;
 }
 
@@ -3455,6 +3487,7 @@ void FreespacePlannerNode::planTrajectory()
   // of the last plan
   nero_creep_from_.reset();
   nero_exit_short_.reset();
+  nero_exit_swing_end_ = std::numeric_limits<size_t>::max();  // (set with the one move, below)
   nero_lead_unstartable_ = false;
   turning_point_tries_ = 0;  // a new plan comes to its turning points for the first time (a kept one gets its own back)
 
@@ -3639,6 +3672,7 @@ void FreespacePlannerNode::planTrajectory()
     // long as one move reaches it (planned again before or on the arc), past it the move goes straight on to that end.
     const bool to_the_end = nero_exit_active_ && nero_exit_via_;
     bool one_move = neroOneMove(plan_start, to_the_end ? *nero_exit_via_ : goal_pose_in_costmap_frame, om, why);
+    size_t straight_from = nero_one_move_straight_from_;  // (the way back replaces its final straight, from the same point)
     bool returns = false;
     if (one_move && nero_exit_active_) {
       std::string back;
@@ -3654,6 +3688,7 @@ void FreespacePlannerNode::planTrajectory()
       }
     } else if (to_the_end) {
       one_move = neroOneMove(plan_start, goal_pose_in_costmap_frame, om, why);
+      straight_from = nero_one_move_straight_from_;
     }
     if (one_move) {
       RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_ONE_MOVE] %s", why.c_str());
@@ -3668,9 +3703,9 @@ void FreespacePlannerNode::planTrajectory()
         nero_creep_seen_ = -1e9;
       }
       reversing_indices_ = utils::get_reversing_indices(trajectory_);
-      if (neroOwnStraight() && nero_one_move_straight_from_ > 0) {
-        const size_t cut = nero_straight_cut(trajectory_, nero_one_move_straight_from_);
-        if (cut + 5 < trajectory_.points.size() && cut > 5) {
+      if (const size_t cut = neroOneMoveSplit(straight_from); cut > 0) {
+        nero_exit_swing_end_ = cut + 1;
+        if (!returns) {  // (with the way back the move goes on in one piece)
           reversing_indices_.push_back(cut);
           RCLCPP_INFO(
             get_logger(), "[NERO_FREESPACE_ONE_MOVE] the straight into the goal as its own segment: %.2f m",
@@ -4006,6 +4041,7 @@ void FreespacePlannerNode::reset()
   nero_creep_from_.reset();
   nero_creeping_ = false;
   nero_exit_short_.reset();
+  nero_exit_swing_end_ = std::numeric_limits<size_t>::max();
   trajectory_ = Trajectory();
   partial_trajectory_ = Trajectory();
   is_completed_ = false;

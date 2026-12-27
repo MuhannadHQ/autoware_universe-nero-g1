@@ -72,6 +72,7 @@
 #include <iostream>
 #include <memory>
 #include <map>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -272,6 +273,7 @@ private:
   bool nero_creeping_ = false;
   bool nero_goal_slid_ = false;  // NERO_PARK_SHORT_REVERSE: the goal of this plan was moved out of a blocked spot
   bool neroOwnStraight() const;
+  size_t neroOneMoveSplit(const size_t straight_from) const;
   size_t nero_one_move_straight_from_ = 0;  // index of the final straight's first point in the last one-move plan
   Trajectory neroExtendForMpc(const Trajectory & in, const bool last_segment, const int run_on_dm = 20) const;
   // NERO_FREESPACE_ONE_MOVE (izpark 2026-11-29): straight + arc + straight in one direction of travel
@@ -326,6 +328,11 @@ private:
   size_t nero_exit_return_from_ = 0;
   std::optional<autoware::freespace_planning_algorithms::PlannerWaypoints> nero_exit_short_;
   size_t nero_exit_short_from_ = 0;
+  // The swing out of the spot: whoever is on it in the seconds looked ahead counts (neroPredictedHold), the time rule holds only along the
+  // lane after it. It ends before this point of the trajectory, where the one move is split from its straight (also when the way back onto
+  // the middle follows in one piece), and at the latest at the pose beside the middle (nero_exit_via_).
+  size_t neroExitSwingAhead(const size_t nearest) const;
+  size_t nero_exit_swing_end_ = std::numeric_limits<size_t>::max();
   // Standing in the spot with a makeshift instead of the one move out of it: the one move is tried again, and taken when it fits.
   // true = the vehicle waits this cycle (now_s [s]: the node's time)
   bool neroAwaitOneMove(const double now_s);
@@ -365,6 +372,7 @@ private:
     std::optional<PieceRoom> piece_room;
     int turning_point_tries;  // the tries at its turning point belong to the plan they were made for
     double turning_point_tried_at;
+    size_t exit_swing_end;
   };
   Plan currentPlan() const;
   void takeBack(const Plan & plan);

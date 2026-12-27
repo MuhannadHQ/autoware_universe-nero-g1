@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -104,10 +105,37 @@ protected:
     }
     node_->trajectory_ = way;
     node_->target_index_ = way.points.size() - 1;
+    node_->nero_exit_swing_end_ = 0;  // the way back onto the middle: the swing out of the spot lies behind
     drive_to(20);
   }
 
+  // out of a spot left of the lane: an arc of 3 m from pointing across the lane (-y) to along it, at y = 1.15 from
+  // x = 3 on, then straight along the lane to x = 15; the swing here = the arc
+  void set_way_out_of_spot()
+  {
+    auto & way = node_->partial_trajectory_;
+    way.points.clear();
+    constexpr double r = 3.0;
+    for (double a = 0.0; a < M_PI_2; a += 0.1 / r) {
+      TrajectoryPoint point;
+      point.pose = pose(r - r * std::cos(a), 1.15 + r - r * std::sin(a), a - M_PI_2);
+      point.longitudinal_velocity_mps = 1.0;
+      way.points.push_back(point);
+    }
+    node_->nero_exit_swing_end_ = way.points.size();
+    for (double x = r; x <= 15.0; x += 0.1) {
+      TrajectoryPoint point;
+      point.pose = pose(x, 1.15, 0.0);
+      point.longitudinal_velocity_mps = 1.0;
+      way.points.push_back(point);
+    }
+    node_->trajectory_ = way;
+    node_->target_index_ = way.points.size() - 1;
+    drive_to(0);
+  }
+
   void drive_to(const size_t index) { node_->current_pose_.pose = node_->partial_trajectory_.points.at(index).pose; }
+  size_t way_points() const { return node_->partial_trajectory_.points.size(); }
   void node_objects_arrive() { node_->neroOnObjects(node_->nero_objects_); }
   void set_in_spot(const bool in_spot)
   {
@@ -124,6 +152,7 @@ protected:
       autoware_utils::create_quaternion_from_yaw(heading_deg * M_PI / 180.0);
   }
   void set_leaving(const bool leaving) { node_->nero_exit_active_ = leaving; }
+  void set_swing_end(const size_t index) { node_->nero_exit_swing_end_ = index; }
 
   // a road user that keeps its way and speed for 8 s
   bool holds_for(
@@ -279,4 +308,35 @@ TEST_F(TestFreespacePlanner, PeopleAndTwoWheelersAreWaitedFor)
     EXPECT_TRUE(holds_for(pose(x, -0.3, 0.0), 3.0, ObjectClassification::BICYCLE, 1.8, 0.6)) << x;
     EXPECT_TRUE(holds_for(pose(x, -0.3, 0.0), 1.5, ObjectClassification::MOTORCYCLE, 2.0, 0.8)) << x;
   }
+}
+
+// Standing in the spot, the swing out is judged whole, as the first move was: a car that has driven past counts until
+// it has left the swing (the second car behind it may be seen late: reviewer's program, 20 contacts in 2400 runs when it
+// was let go 0.7 s earlier, 2 with the start as it was). Along the lane the time rule stays: a car that drives on ahead does not stop the vehicle.
+TEST_F(TestFreespacePlanner, ACarThatHasDrivenPastIsWaitedForUntilItHasLeftTheSwingOut)
+{
+  set_way_out_of_spot();
+  // the swing's last footprints reach x = 3 + 1.25 + 0.25; a car's box reaches 2.3 + 0.3 behind its middle
+  EXPECT_TRUE(holds_for(pose(6.5, 0.0, 0.0), 7.8));    // its tail still beside the end of the swing
+  EXPECT_TRUE(holds_for(pose(6.5, 0.0, 0.0), 3.0));
+  EXPECT_FALSE(holds_for(pose(7.5, 0.0, 0.0), 7.8));   // gone from the swing, on the lane ahead
+  EXPECT_FALSE(holds_for(pose(12.0, 0.0, 0.0), 3.0));
+}
+
+TEST_F(TestFreespacePlanner, PastTheSwingOutTheTimeRuleStays)
+{
+  set_way_out_of_spot();
+  const size_t along = way_points() - 90;  // x = 6.1, along the lane
+  drive_to(along);
+  EXPECT_FALSE(holds_for(pose(14.0, 0.0, 0.0), 7.8));  // drives on ahead, on the way
+  EXPECT_FALSE(holds_for(pose(16.0, 0.0, 0.0), 3.0));
+}
+
+// Without the one move (a searched way out) and as long as no way back onto the middle was planned, the plan ends beside
+// the middle: the whole way is judged as one move, as before the way out became one piece.
+TEST_F(TestFreespacePlanner, WithoutTheOneMoveTheWholeWayIsJudgedWhole)
+{
+  set_swing_end(std::numeric_limits<size_t>::max());
+  EXPECT_TRUE(holds_for(pose(7.0, 0.0, 0.0), 3.0));  // has passed the vehicle, still on its way
+  EXPECT_FALSE(holds_for(pose(20.0, 0.0, 0.0), 3.0));  // gone from it
 }
