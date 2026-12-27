@@ -706,6 +706,15 @@ TEST(HandleStage, WithoutIntensityTheCapDropsNothing)
   EXPECT_TRUE(find_handle_dots(c, no_cap, st).has_value());
 }
 
+TEST(HandleStage, ACloudShorterThanItSaysIsLeftAlone)
+{
+  auto c = make_cloud({on_beam(-0.6, -0.25, 0.65)});
+  HandleStats st;
+  ASSERT_TRUE(find_handle_dots(c, HandleParams{}, st).has_value());
+  c.width = 10000000;
+  EXPECT_FALSE(find_handle_dots(c, HandleParams{}, st).has_value());
+}
+
 // [nero izpark-17 2026-12-21 HANDLEPARK] the gate: the handle stage only while parking into a spot
 namespace
 {

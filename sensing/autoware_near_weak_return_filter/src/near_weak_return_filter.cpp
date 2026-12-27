@@ -814,6 +814,7 @@ std::optional<std::vector<bool>> find_handle_dots(const PointCloud2 & cloud, con
   };
   constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
   const size_t n = static_cast<size_t>(cloud.width) * cloud.height;
+  if (cloud.point_step == 0 || cloud.data.size() < n * cloud.point_step) return std::nullopt;
   std::vector<Return> all(n);
   std::vector<uint32_t> maybe;
   for (size_t k = 0; k < n; ++k) {
