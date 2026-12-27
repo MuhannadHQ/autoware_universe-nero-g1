@@ -1267,6 +1267,8 @@ bool FreespacePlannerNode::checkCurrentTrajectoryCollision()
     is_obs_found = algo_->hasObstacleOnTrajectory(utils::trajectory_to_pose_array(forward_trajectory));
   }
 
+  is_obs_found = is_obs_found || realBodyMeetsObstacle();
+
   if (!is_obs_found) {
     obs_found_time_ = {};
     return false;
@@ -1275,6 +1277,124 @@ bool FreespacePlannerNode::checkCurrentTrajectoryCollision()
   if (!obs_found_time_) obs_found_time_ = get_clock()->now();
 
   return (get_clock()->now() - obs_found_time_.get()).seconds() > node_param_.th_obstacle_time_sec;
+}
+
+// The plan is free with vehicle_shape_margin_m / 2 on every side of the vehicle, but the vehicle is not exactly on it: after a change of
+// direction up to 0.3 m beside it were measured, more than that margin. So the vehicle's own body is looked at too: as it stands beside
+// the plan now it is carried along it for as far as it needs to stop, and half of the plan's margin has to stay free around it.
+// What it covers already (a person who has stepped close, a return on its own body) cannot be avoided any more and does not count. A side
+// on which something was nearer than that margin already when this piece of the plan began (a parked neighbour, the wall it leaves) must
+// only not get any nearer than it was then: measured once for the piece, or it would creep up to it cycle by cycle.
+bool FreespacePlannerNode::realBodyMeetsObstacle()
+{
+  constexpr double reaction = 0.5;      // [s] from a new map to the brake
+  constexpr double deceleration = 0.6;  // [m/s2] of the stop when something is on the path, measured on the vehicle
+  constexpr double jitter = 0.03;       // [m] nearer by less than this is the noise of position and cells
+  constexpr double step = 0.1;          // [m] a cell: the points of a searched plan are 0.5 m apart
+
+  const auto & points = partial_trajectory_.points;
+  if (!occupancy_grid_ || points.size() < 2) return false;
+  const size_t nearest = autoware::motion_utils::findNearestIndex(points, current_pose_.pose.position);
+  const double speed = std::max(
+    odom_ ? std::abs(odom_->twist.twist.linear.x) : 0.0,
+    std::abs(static_cast<double>(points.at(nearest).longitudinal_velocity_mps)));
+  const double stop = speed * reaction + speed * speed / (2.0 * deceleration);
+
+  // the plan from beside the vehicle to where it can stand
+  std::vector<double> length{0.0};
+  for (size_t i = 1; i < points.size(); ++i) {
+    length.push_back(length.back() + autoware_utils::calc_distance2d(points.at(i - 1), points.at(i)));
+  }
+  const auto plan_at = [&points, &length](const double s) {
+    const size_t i = std::clamp<size_t>(
+      std::upper_bound(length.begin(), length.end(), s) - length.begin(), 1, points.size() - 1);
+    const double piece = length.at(i) - length.at(i - 1);
+    return autoware_utils::calc_interpolated_pose(
+      points.at(i - 1).pose, points.at(i).pose, piece > 1e-6 ? (s - length.at(i - 1)) / piece : 1.0, false);
+  };
+  double begin = length.at(nearest);
+  for (double s = std::max(0.0, begin - 0.5); s <= std::min(length.back(), length.at(nearest) + 0.5); s += 0.02) {
+    const auto & here = current_pose_.pose;
+    if (autoware_utils::calc_distance2d(plan_at(s), here) < autoware_utils::calc_distance2d(plan_at(begin), here)) begin = s;
+  }
+  const double end = std::min(length.back(), begin + stop);
+
+  // the body's middle and heading now and at the plan's points up to there
+  struct Body
+  {
+    double x, y, c, s;
+  };
+  const double front = vehicle_shape_.length - vehicle_shape_.base2back;
+  const double middle = 0.5 * (front - vehicle_shape_.base2back);
+  const auto body_at = [middle](const geometry_msgs::msg::Pose & pose) {
+    const double yaw = tf2::getYaw(pose.orientation);
+    return Body{
+      pose.position.x + middle * std::cos(yaw), pose.position.y + middle * std::sin(yaw), std::cos(yaw), std::sin(yaw)};
+  };
+  const auto beside_plan = autoware_utils::inverse_transform_pose(current_pose_.pose, plan_at(begin));
+  const auto now = body_at(current_pose_.pose);
+  std::vector<Body> way;
+  for (double s = begin; s < end + step; s += step) {
+    way.push_back(body_at(autoware_utils::transform_pose(beside_plan, plan_at(std::min(s, end)))));
+  }
+
+  // how far a place is from the body, and on which side of it: what is beside its line of travel is passed, what is on it is met
+  enum Side : size_t { LEFT, RIGHT, FRONT, REAR };
+  const double half_length = 0.5 * vehicle_shape_.length;
+  const double half_width = 0.5 * vehicle_shape_.width;
+  const auto look = [half_length, half_width](const Body & at_pose, const std::array<double, 2> & at) {
+    const double u = at_pose.c * (at[0] - at_pose.x) + at_pose.s * (at[1] - at_pose.y);
+    const double v = -at_pose.s * (at[0] - at_pose.x) + at_pose.c * (at[1] - at_pose.y);
+    const double distance = std::hypot(std::max(0.0, std::abs(u) - half_length), std::max(0.0, std::abs(v) - half_width));
+    const Side side = std::abs(v) > half_width ? (v > 0.0 ? LEFT : RIGHT) : (u > 0.0 ? FRONT : REAR);
+    return std::make_pair(distance, side);
+  };
+
+  // the occupied cells it could reach, without those under the body now
+  const auto & info = occupancy_grid_->info;
+  const double room = 0.25 * node_param_.vehicle_shape_margin_m + 0.5 * info.resolution;  // to a cell's middle
+  const double reach = stop + std::hypot(half_length, half_width) + room;
+  const double grid_yaw = tf2::getYaw(info.origin.orientation);
+  const double gc = std::cos(grid_yaw);
+  const double gs = std::sin(grid_yaw);
+  const double dx = now.x - info.origin.position.x;
+  const double dy = now.y - info.origin.position.y;
+  const auto first = [&](const double at) { return std::max(0, static_cast<int>((at - reach) / info.resolution)); };
+  const auto last = [&](const double at, const unsigned size) {
+    return std::min(static_cast<int>(size) - 1, static_cast<int>((at + reach) / info.resolution));
+  };
+  const double column = gc * dx + gs * dy;
+  const double row = -gs * dx + gc * dy;
+  const int threshold = static_cast<int>(get_parameter("obstacle_threshold").as_int());
+  std::vector<std::array<double, 2>> taken;  // their middles
+  std::array<double, 4> keep{room, room, room, room};
+  for (int j = first(row); j <= last(row, info.height); ++j) {
+    for (int i = first(column); i <= last(column, info.width); ++i) {
+      const int8_t cost = occupancy_grid_->data[j * info.width + i];
+      if (cost >= 0 && cost < threshold) continue;
+      const double lx = (i + 0.5) * info.resolution;
+      const double ly = (j + 0.5) * info.resolution;
+      const std::array<double, 2> at{
+        info.origin.position.x + gc * lx - gs * ly, info.origin.position.y + gs * lx + gc * ly};
+      const auto [distance, side] = look(now, at);
+      if (distance <= 0.0) continue;
+      keep[side] = std::min(keep[side], distance - jitter);
+      taken.push_back(at);
+    }
+  }
+
+  // what each side had when this piece of the plan began
+  const auto & plan_stamp = trajectory_.header.stamp;
+  if (!piece_room_ || piece_room_->plan != rclcpp::Time(plan_stamp).nanoseconds() || piece_room_->from != prev_target_index_) {
+    piece_room_ = PieceRoom{rclcpp::Time(plan_stamp).nanoseconds(), prev_target_index_, keep};
+  }
+
+  return std::any_of(way.begin(), way.end(), [&](const Body & body) {
+    return std::any_of(taken.begin(), taken.end(), [&](const auto & at) {
+      const auto [distance, side] = look(body, at);
+      return distance <= 0.0 || distance < piece_room_->keep[side];
+    });
+  });
 }
 
 void FreespacePlannerNode::updateTargetIndex()
@@ -3239,7 +3359,8 @@ FreespacePlannerNode::Plan FreespacePlannerNode::currentPlan() const
   return {
     trajectory_,        partial_trajectory_, reversing_indices_,  prev_target_index_, target_index_,
     nero_one_move_plan_, nero_swing_plan_,    nero_pass_plan_,     nero_lead_end_,     nero_lead_back_,
-    nero_swing_fwd_end_, nero_creep_from_,    nero_creeping_,      nero_exit_short_,   nero_lead_unstartable_};
+    nero_swing_fwd_end_, nero_creep_from_,    nero_creeping_,      nero_exit_short_,   nero_lead_unstartable_,
+    piece_room_};
 }
 
 void FreespacePlannerNode::takeBack(const Plan & plan)
@@ -3259,6 +3380,7 @@ void FreespacePlannerNode::takeBack(const Plan & plan)
   nero_creeping_ = plan.creeping;
   nero_exit_short_ = plan.exit_short;
   nero_lead_unstartable_ = plan.lead_unstartable;
+  piece_room_ = plan.piece_room;
   is_completed_ = false;
 }
 
@@ -3872,6 +3994,7 @@ void FreespacePlannerNode::reset()
 {
   no_way_on_ = false;
   turning_point_tries_ = 0;
+  piece_room_.reset();
   nero_one_move_plan_ = false;
   nero_swing_plan_ = false;  // NERO_PARK_SWING
   nero_pass_plan_ = false;   // NERO_PARK_PASS

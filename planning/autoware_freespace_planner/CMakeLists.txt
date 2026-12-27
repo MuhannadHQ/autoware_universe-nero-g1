@@ -49,6 +49,14 @@ if(BUILD_TESTING)
     freespace_planner_node
   )
 
+  # where the vehicle really stands, beside its plan
+  ament_add_ros_isolated_gtest(test_real_body
+    test/real_body/test_real_body.cpp
+  )
+  target_link_libraries(test_real_body
+    freespace_planner_node
+  )
+
   # with the holds for road users (read from the environment once per process)
   ament_add_ros_isolated_gtest(test_car_behind
     test/car_behind/test_car_behind.cpp

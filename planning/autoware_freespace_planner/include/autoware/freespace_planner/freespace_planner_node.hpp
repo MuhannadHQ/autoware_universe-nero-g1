@@ -334,6 +334,16 @@ private:
   bool nero_first_plan_ = true;
   bool nero_roll_in_hold_ = false;  // NERO_FREESPACE_ROLL_IN: 0 m/s out until the robot stands
 
+  // the room beside the vehicle when a piece of a plan began
+  struct PieceRoom
+  {
+    int64_t plan;  // its stamp
+    size_t from;   // its first point
+    std::array<double, 4> keep;  // [m] to the middle of an occupied cell: left, right, front, rear
+  };
+
+  std::optional<PieceRoom> piece_room_;
+
   // a plan with all that belongs to it, to be put aside while another one is looked for
   struct Plan
   {
@@ -352,6 +362,7 @@ private:
     bool creeping;
     decltype(nero_exit_short_) exit_short;
     bool lead_unstartable;
+    std::optional<PieceRoom> piece_room;
   };
   Plan currentPlan() const;
   void takeBack(const Plan & plan);
@@ -374,6 +385,8 @@ private:
    *         obs_found_time_ exceeds the parameter th_obstacle_time_sec
    */
   bool checkCurrentTrajectoryCollision();
+  // the vehicle where it really stands, carried along partial_trajectory_ over the way it needs to stop, gets nearer to something
+  bool realBodyMeetsObstacle();
 
   TransformStamped getTransform(const std::string & from, const std::string & to);
 
