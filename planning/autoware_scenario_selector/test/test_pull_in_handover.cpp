@@ -1,0 +1,245 @@
+// Copyright 2026 Nero
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Who drives at a customer: lane driving to the stop, then the parking planner pulls in beside the
+// lane. Only over the topics, as on the vehicle.
+
+#include "autoware/scenario_selector/node.hpp"
+
+#include <autoware_lanelet2_extension/utility/message_conversion.hpp>
+#include <autoware_utils/geometry/geometry.hpp>
+
+#include <gtest/gtest.h>
+#include <lanelet2_core/LaneletMap.h>
+#include <lanelet2_core/primitives/Lanelet.h>
+#include <lanelet2_core/utility/Utilities.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+using autoware::scenario_selector::ScenarioSelectorNode;
+using autoware_adapi_v1_msgs::msg::OperationModeState;
+using autoware_internal_planning_msgs::msg::Scenario;
+using autoware_planning_msgs::msg::LaneletRoute;
+using autoware_planning_msgs::msg::Trajectory;
+
+namespace
+{
+constexpr double lane_y = 20.0;  // [m] a lane along +x, 3 m to either side
+constexpr double goal_x = 60.0;  // [m]
+geometry_msgs::msg::Pose pose_at(const double x, const double y)
+{
+  geometry_msgs::msg::Pose p;
+  p.position.x = x;
+  p.position.y = y;
+  p.orientation.w = 1.0;
+  return p;
+}
+}  // namespace
+
+class TestPullInHandover : public ::testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    rclcpp::init(0, nullptr);
+    auto options = rclcpp::NodeOptions{};
+    options.append_parameter_override("update_rate", 10.0);
+    options.append_parameter_override("th_max_message_delay_sec", 1.0);
+    options.append_parameter_override("th_arrived_distance_m", 1.0);
+    options.append_parameter_override("th_stopped_time_sec", 1.0);
+    options.append_parameter_override("th_stopped_velocity_mps", 0.01);
+    options.append_parameter_override("enable_mode_switching", true);
+    node_ = std::make_shared<ScenarioSelectorNode>(options);
+    helper_ = std::make_shared<rclcpp::Node>("vehicle");
+    const auto latched = rclcpp::QoS{1}.transient_local();
+    map_pub_ = helper_->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
+      "input/lanelet_map", latched);
+    route_pub_ = helper_->create_publisher<LaneletRoute>("input/route", latched);
+    mode_pub_ =
+      helper_->create_publisher<OperationModeState>("input/operation_mode_state", latched);
+    odom_pub_ = helper_->create_publisher<nav_msgs::msg::Odometry>("input/odometry", 100);
+    lane_pub_ = helper_->create_publisher<Trajectory>("input/lane_driving/trajectory", 1);
+    parking_pub_ = helper_->create_publisher<Trajectory>("input/parking/trajectory", 1);
+    done_pub_ = helper_->create_publisher<std_msgs::msg::Bool>("is_parking_completed", 1);
+    scenario_sub_ = helper_->create_subscription<Scenario>(
+      "output/scenario", 1, [this](const Scenario & s) { scenario_ = s.current_scenario; });
+    executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+    executor_->add_node(node_);
+    executor_->add_node(helper_);
+    OperationModeState mode;
+    mode.mode = OperationModeState::AUTONOMOUS;
+    mode.is_autoware_control_enabled = true;
+    mode_pub_->publish(mode);
+  }
+  void TearDown() override
+  {
+    executor_ = nullptr;
+    node_ = nullptr;
+    helper_ = nullptr;
+    rclcpp::shutdown();
+  }
+
+  // the street, with or without a parking lot at the customer, and the route that ends there
+  void route_to_customer(const bool lot)
+  {
+    const auto point = [](const double x, const double y) {
+      return lanelet::Point3d(lanelet::utils::getId(), x, y, 0.0);
+    };
+    lanelet::Lanelet lane(
+      100,
+      lanelet::LineString3d(
+        lanelet::utils::getId(), {point(0.0, lane_y + 3.0), point(100.0, lane_y + 3.0)}),
+      lanelet::LineString3d(
+        lanelet::utils::getId(), {point(0.0, lane_y - 3.0), point(100.0, lane_y - 3.0)}));
+    for (const auto & a : std::vector<std::pair<std::string, std::string>>{
+           {"type", "lanelet"},
+           {"subtype", "road"},
+           {"location", "urban"},
+           {"one_way", "yes"},
+           {"participant:vehicle", "yes"},
+           {"speed_limit", "20"}}) {
+      lane.attributes()[a.first] = a.second;
+    }
+    auto map = std::make_shared<lanelet::LaneletMap>();
+    map->add(lane);
+    if (lot) {
+      lanelet::Polygon3d area(
+        lanelet::utils::getId(),
+        {point(goal_x - 15.0, lane_y - 6.0), point(goal_x + 15.0, lane_y - 6.0),
+         point(goal_x + 15.0, lane_y + 3.0), point(goal_x - 15.0, lane_y + 3.0)});
+      area.attributes()["type"] = "parking_lot";
+      map->add(area);
+    }
+    autoware_map_msgs::msg::LaneletMapBin bin;
+    lanelet::utils::conversion::toBinMsg(map, &bin);
+    bin.header.frame_id = "map";
+    map_pub_->publish(bin);
+    LaneletRoute route;
+    route.header.frame_id = "map";
+    route.header.stamp = helper_->now();
+    route.start_pose = pose_at(5.0, lane_y);
+    route.goal_pose = pose_at(goal_x, lane_y);
+    route.uuid.uuid[0] = ++routes_;
+    autoware_planning_msgs::msg::LaneletSegment segment;
+    segment.preferred_primitive.id = 100;
+    segment.preferred_primitive.primitive_type = "lane";
+    segment.primitives.push_back(segment.preferred_primitive);
+    route.segments.push_back(segment);
+    route_pub_->publish(route);
+  }
+
+  // the robot at (x, y) for some seconds; the lane plan stops at `stop_x`. How long until the
+  // scenario was `wanted`
+  // (-1 = never)
+  double hold(
+    const double seconds, const double x, const double y, const double speed, const double stop_x,
+    const std::string & wanted = "", const bool done = false)
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto passed = [&]() {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    scenario_.clear();
+    while (passed() < seconds) {
+      nav_msgs::msg::Odometry odom;
+      odom.header.frame_id = "map";
+      odom.header.stamp = helper_->now();
+      odom.pose.pose = pose_at(x, y);
+      odom.twist.twist.linear.x = speed;
+      odom_pub_->publish(odom);
+      Trajectory lane, parking;
+      lane.header = parking.header = odom.header;
+      for (int i = 30; i >= 0; --i) {
+        autoware_planning_msgs::msg::TrajectoryPoint p;
+        p.pose = pose_at(stop_x - 0.5 * i, lane_y);
+        p.longitudinal_velocity_mps = i == 0 ? 0.0 : 1.0;
+        lane.points.push_back(p);
+      }
+      for (int i = 0; i < 5; ++i) {
+        autoware_planning_msgs::msg::TrajectoryPoint p;
+        p.pose = pose_at(x + 0.1 * i, y);
+        parking.points.push_back(p);
+      }
+      lane_pub_->publish(lane);
+      parking_pub_->publish(parking);
+      std_msgs::msg::Bool completed;
+      completed.data = done;
+      done_pub_->publish(completed);
+      for (int i = 0; i < 5; ++i) {
+        executor_->spin_some();
+        rclcpp::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (!wanted.empty() && scenario_ == wanted) return passed();
+    }
+    return wanted.empty() ? passed() : -1.0;
+  }
+
+  std::shared_ptr<ScenarioSelectorNode> node_;
+  std::shared_ptr<rclcpp::Node> helper_;
+  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;  // (needs rclcpp::init)
+  rclcpp::Publisher<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr map_pub_;
+  rclcpp::Publisher<LaneletRoute>::SharedPtr route_pub_;
+  rclcpp::Publisher<OperationModeState>::SharedPtr mode_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  rclcpp::Publisher<Trajectory>::SharedPtr lane_pub_, parking_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr done_pub_;
+  rclcpp::Subscription<Scenario>::SharedPtr scenario_sub_;
+  std::string scenario_;
+  uint8_t routes_ = 0;
+};
+
+TEST_F(TestPullInHandover, TheParkingPlannerTakesOverAtTheStopAndKeepsTheRobot)
+{
+  route_to_customer(true);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+  // within 3 s of standing: after that the bridge counts a robot in lane driving as arrived
+  const double after = hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING);
+  EXPECT_GE(after, 0.0);
+  EXPECT_LT(after, 2.5);
+
+  // past the place, still in the lane; then parked in it, which this wide lane covers too
+  hold(1.5, goal_x + 6.0, lane_y, 0.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
+  hold(2.5, goal_x, lane_y - 2.0, 0.0, goal_x, "", true);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
+}
+
+TEST_F(TestPullInHandover, WhileItRollsToTheStop)
+{
+  route_to_customer(true);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  const double after = hold(1.0, goal_x - 0.2, lane_y, 0.3, goal_x, Scenario::PARKING);
+  EXPECT_GE(after, 0.0);
+  EXPECT_LT(after, 0.5);
+}
+
+// a person crosses in front of it, 8 m before the customer and inside the parking lot
+TEST_F(TestPullInHandover, AStopOnTheWayIsNotTheCustomer)
+{
+  route_to_customer(true);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_LT(hold(7.0, goal_x - 8.0, lane_y, 0.0, goal_x - 7.9, Scenario::PARKING), 0.0);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+}
+
+TEST_F(TestPullInHandover, WithoutAParkingLotAsBefore)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_LT(hold(7.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+}

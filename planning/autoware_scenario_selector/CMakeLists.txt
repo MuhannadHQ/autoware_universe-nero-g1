@@ -20,6 +20,15 @@ if(BUILD_TESTING)
   target_link_libraries(test_${PROJECT_NAME}
     ${PROJECT_NAME}
   )
+
+  # pulling in at a customer, with the vehicle's switch for the hand-over on the roll (read once per process)
+  ament_add_ros_isolated_gtest(test_pull_in_handover
+    test/test_pull_in_handover.cpp
+    ENV NERO_SCSEL_PARK_ROLL=0.25,0.45
+  )
+  target_link_libraries(test_pull_in_handover
+    ${PROJECT_NAME}
+  )
 endif()
 
 ament_auto_package(INSTALL_TO_SHARE

@@ -76,6 +76,10 @@ private:
   bool isEmptyParkingTrajectory() const;
   bool isSwitchToLaneDriving();
   bool isSwitchToParking(const bool is_stopped);
+  // a route that ends with the vehicle pulling in beside the lane (a goal on a lane inside a parking lot)
+  bool endsWithPullIn();
+  bool isAtPullIn();        // ... and the vehicle has come to that goal
+  bool isInGoalsParkingLot() const;
 
   inline bool isCurrentLaneDriving() const
   {
@@ -128,6 +132,7 @@ private:
   double th_stopped_velocity_mps_;
   bool enable_mode_switching_;
   bool is_parking_completed_;
+  boost::optional<bool> ends_with_pull_in_;  // of the current route and map; none = not asked yet
 
   boost::optional<rclcpp::Time> lane_driving_stop_time_;
   boost::optional<rclcpp::Time> empty_parking_trajectory_time_;
