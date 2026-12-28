@@ -306,11 +306,14 @@ protected:
   void stand_at(const Pose & pose) { node_->current_pose_.pose = pose; }
   void register_spot_at_the_stop()
   {
-    node_->nero_spots_.push_back(
-      {{stop_x - 2.0, lane_y - 1.0},
-       {stop_x + 2.0, lane_y - 1.0},
-       {stop_x + 2.0, lane_y + 1.0},
-       {stop_x - 2.0, lane_y + 1.0}});
+    const auto id = [] { return lanelet::utils::getId(); };
+    lanelet::LineString3d spot(
+      id(), {lanelet::Point3d(id(), stop_x - 1.0, lane_y, 0.0),
+             lanelet::Point3d(id(), stop_x + 1.0, lane_y, 0.0)});
+    spot.attributes()["type"] = "parking_space";
+    spot.attributes()["width"] = "1.2";
+    spot.attributes()["nero_spot"] = "test";
+    node_->nero_map_->add(spot);
   }
 
   std::shared_ptr<FreespacePlannerNode> node_;

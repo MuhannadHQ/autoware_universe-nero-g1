@@ -30,6 +30,7 @@
 
 #include "autoware/freespace_planner/freespace_planner_node.hpp"
 
+#include "autoware/freespace_planner/ends_with_pull_in.hpp"
 #include "autoware/freespace_planner/utils.hpp"
 #include "autoware/freespace_planning_algorithms/abstract_algorithm.hpp"
 
@@ -3785,20 +3786,11 @@ void FreespacePlannerNode::neroStay()
 
 bool FreespacePlannerNode::neroPullsIn()
 {
-  constexpr double near = 2.0;  // [m] lane driving stops within a metre of the goal
+  constexpr double near = 6.0;  // [m] at the goal, or in a place beside it
   if (!route_ || !nero_map_ || !occupancy_grid_ || occupancy_grid_->header.frame_id != "map") return false;
   auto & p = nero_pull_in_;
   if (!p.wanted) {
-    const lanelet::BasicPoint2d goal(route_->goal_pose.position.x, route_->goal_pose.position.y);
-    const auto lots = lanelet::utils::query::getAllParkingLots(nero_map_);
-    const bool in_lot = std::any_of(lots.begin(), lots.end(), [&](const auto & lot) {
-      return boost::geometry::within(goal, lanelet::utils::to2D(lot).basicPolygon());
-    });
-    const auto lanes = lanelet::geometry::findWithin2d(nero_map_->laneletLayer, goal, 0.0);
-    const bool on_lane = std::any_of(lanes.begin(), lanes.end(), [](const auto & l) {
-      return l.second.attributeOr(lanelet::AttributeName::Subtype, "") == std::string("road");
-    });
-    p.wanted = in_lot && on_lane && !neroInRegisteredSpot(goal.x(), goal.y()) && neroGoalLane().size() > 1;
+    p.wanted = ends_with_pull_in(nero_map_, route_->goal_pose.position) && neroGoalLane().size() > 1;
   }
   return *p.wanted &&
          (p.stop || autoware_utils::calc_distance2d(current_pose_.pose, route_->goal_pose) < near);
@@ -3836,6 +3828,22 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     RCLCPP_INFO(get_logger(), "[pull_in] in its place (%s): done", why.c_str());
     neroStay();
     return;
+  }
+
+  if (!p.stop) {
+    // the same route once more, and it stands beside the lane already: at least as far as the nearest place, less what it stops beside it
+    constexpr double beside = 1.0;                       // [m]
+    const double along = autoware_utils::deg2rad(15.0);  // [rad] as a place counts as reached (NERO_FREESPACE_PARKED_BOX)
+    const auto & line = neroGoalLane();
+    double s = 0.0, left = 0.0, s_goal = 0.0, left_goal = 0.0;
+    nero_line_project(line, start.position.x, start.position.y, s, left);
+    nero_line_project(line, route_->goal_pose.position.x, route_->goal_pose.position.y, s_goal, left_goal);
+    const double turned = autoware_utils::normalize_radian(tf2::getYaw(start.orientation) - nero_line_yaw(line, s));
+    if (left_goal - left > beside && std::abs(turned) < along) {
+      RCLCPP_INFO(get_logger(), "[pull_in] it stands %.1f m beside the lane already: done", left_goal - left);
+      neroStay();
+      return;
+    }
   }
 
   // blocked with a plan (neroKeepPlan asks), or without one

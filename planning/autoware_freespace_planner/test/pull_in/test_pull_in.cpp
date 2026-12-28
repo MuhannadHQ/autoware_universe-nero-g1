@@ -210,9 +210,18 @@ TEST_F(TestPullIn, InItsPlaceItIsDone)
   EXPECT_TRUE(stays());
 }
 
+// the same route sent again while it stands in its place
+TEST_F(TestPullIn, BesideTheLaneAlreadyItStays)
+{
+  arrive(pose_at(stop_x + 3.0, lane_y - 1.9, 0.05));
+  ASSERT_TRUE(pulls_in());
+  look(100.0);
+  EXPECT_TRUE(stays());
+}
+
 TEST_F(TestPullIn, OnlyAtTheEndOfARouteOnALaneInsideAParkingLot)
 {
-  arrive(pose_at(stop_x - 6.0, lane_y, 0.0));
+  arrive(pose_at(stop_x - 7.0, lane_y, 0.0));
   EXPECT_FALSE(pulls_in());  // not there yet
   arrive();
   EXPECT_TRUE(pulls_in());
