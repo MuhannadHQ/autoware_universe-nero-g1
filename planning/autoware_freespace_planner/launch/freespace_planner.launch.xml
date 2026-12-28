@@ -1,6 +1,7 @@
 <launch>
   <arg name="input_route" default="input_route"/>
   <arg name="input_occupancy_grid" default="input_occupancy_grid"/>
+  <arg name="input_seen_ground" default="input_seen_ground"/>
   <arg name="input_scenario" default="input_scenario"/>
   <arg name="input_odometry" default="/localization/kinematic_state"/>
   <arg name="output_trajectory" default="output_trajectory"/>
@@ -14,6 +15,7 @@
   <node pkg="autoware_freespace_planner" exec="freespace_planner" name="freespace_planner" output="screen">
     <remap from="~/input/route" to="$(var input_route)"/>
     <remap from="~/input/occupancy_grid" to="$(var input_occupancy_grid)"/>
+    <remap from="~/input/seen_ground" to="$(var input_seen_ground)"/>
     <remap from="~/input/scenario" to="$(var input_scenario)"/>
     <remap from="~/input/odometry" to="$(var input_odometry)"/>
     <remap from="~/output/trajectory" to="$(var output_trajectory)"/>

@@ -6,6 +6,7 @@ autoware_package()
 
 ament_auto_add_library(freespace_planner_node SHARED
   src/autoware_freespace_planner/freespace_planner_node.cpp
+  src/autoware_freespace_planner/ground_seen.cpp
   src/autoware_freespace_planner/utils.cpp
 )
 
@@ -67,6 +68,19 @@ if(BUILD_TESTING)
       NERO_FREESPACE_PREDICTED_HOLD_MOVING=1
   )
   target_link_libraries(test_car_behind
+    freespace_planner_node
+  )
+
+  # a place along the lane, with the vehicle's switches for one move (read from the environment once per process)
+  ament_add_ros_isolated_gtest(test_place_along_lane
+    test/place_along_lane/test_place_along_lane.cpp
+    ENV
+      NERO_FREESPACE_ONE_MOVE=2.4,4.0,1.5,3.6,0,1,0.25
+      NERO_BPP_PARK_PAST=2.7,2.0,0.8,1.0
+      NERO_PARK_SWING=3.0,1.0,12,5.4,0
+      NERO_PARK_PASS=0.5,4,3.6
+  )
+  target_link_libraries(test_place_along_lane
     freespace_planner_node
   )
 
