@@ -108,6 +108,18 @@
           "minimum": 0.0,
           "description": "Distance [m] kept free around a person, on all sides, on top of the planner's own margin."
         },
+        "seen_ground_radius": {
+          "type": "number",
+          "default": 0.2,
+          "minimum": 0.0,
+          "description": "Distance [m] around a lidar return within which the ground counts as seen, along either axis."
+        },
+        "seen_ground_memory": {
+          "type": "number",
+          "default": 0.6,
+          "minimum": 0.0,
+          "description": "Time [s] after which a lidar return no longer counts for the seen ground."
+        },
         "size_of_expansion_kernel": {
           "type": "integer",
           "default": 9,

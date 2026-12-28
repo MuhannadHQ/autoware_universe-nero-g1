@@ -48,6 +48,7 @@
 #include "autoware/costmap_generator/utils/object_map_utils.hpp"
 #include "autoware/costmap_generator/utils/objects_to_costmap.hpp"
 #include "autoware/costmap_generator/utils/points_to_costmap.hpp"
+#include "autoware/costmap_generator/utils/seen_ground.hpp"
 #include "costmap_generator_node_parameters.hpp"
 
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
@@ -99,6 +100,7 @@ private:
 
   rclcpp::Publisher<grid_map_msgs::msg::GridMap>::SharedPtr pub_costmap_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr pub_occupancy_grid_;
+  rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr pub_seen_ground_;
   rclcpp::Publisher<autoware_utils::ProcessingTimeDetail>::SharedPtr pub_processing_time_;
   rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr
     pub_processing_time_ms_;
@@ -106,6 +108,9 @@ private:
   rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr sub_lanelet_bin_map_;
   autoware_utils::InterProcessPollingSubscriber<sensor_msgs::msg::PointCloud2> sub_points_{
     this, "~/input/points_no_ground", autoware_utils::single_depth_sensor_qos()};
+  autoware_utils::InterProcessPollingSubscriber<
+    sensor_msgs::msg::PointCloud2, autoware_utils::polling_policy::Newest>
+    sub_all_points_{this, "~/input/points", autoware_utils::single_depth_sensor_qos()};
   autoware_utils::InterProcessPollingSubscriber<PredictedObjects> sub_objects_{
     this, "~/input/objects"};
   autoware_utils::InterProcessPollingSubscriber<autoware_internal_planning_msgs::msg::Scenario>
@@ -120,6 +125,7 @@ private:
 
   PointsToCostmap points2costmap_{};
   ObjectsToCostmap objects2costmap_;
+  std::unique_ptr<SeenGround> seen_ground_;
 
   autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr scenario_;
 
@@ -157,9 +163,11 @@ private:
 
   /// \brief publish ros msg: grid_map::GridMap, and nav_msgs::OccupancyGrid
   /// \param[in] gridmap with calculated cost
+  /// \param[in] header: header of the messages
   /// \param[in] tf costmap frame to vehicle frame transform
   void publishCostmap(
-    const grid_map::GridMap & costmap, const geometry_msgs::msg::TransformStamped & tf);
+    const grid_map::GridMap & costmap, const std_msgs::msg::Header & header,
+    const geometry_msgs::msg::TransformStamped & tf);
 
   /// \brief fill a vector with road area polygons
   /// \param [in] lanelet_map input lanelet map
@@ -180,6 +188,12 @@ private:
   /// \param[in] vehicle_to_map_z: z value of the ego vehicle in the costmap frame
   grid_map::Matrix generatePointsCostmap(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points, const double vehicle_to_map_z);
+
+  /// \brief take in the newest pointcloud with the ground in it, if there is one, and publish which
+  /// cells of the costmap a lidar has seen lately: 0 = seen, 100 = not seen
+  /// \param[in] header: header of the costmap made in the same cycle
+  /// \param[in] vehicle_to_map_z: z value of the ego vehicle in the costmap frame
+  void updateSeenGround(const std_msgs::msg::Header & header, const double vehicle_to_map_z);
 
   /// \brief calculate cost from DynamicObjectArray
   /// \param[in] in_objects: subscribed DynamicObjectArray

@@ -62,6 +62,18 @@ costmap_generator_node:
     description: Distance [m] kept free around a person, on all sides, on top of the planner's own margin
     validation:
       gt_eq<>: [0.0]
+  seen_ground_radius:
+    type: double
+    default_value: 0.2
+    description: Distance [m] around a lidar return within which the ground counts as seen, along either axis
+    validation:
+      gt_eq<>: [0.0]
+  seen_ground_memory:
+    type: double
+    default_value: 0.6
+    description: Time [s] after which a lidar return no longer counts for the seen ground
+    validation:
+      gt_eq<>: [0.0]
   size_of_expansion_kernel:
     type: int
     description: Kernel size for blurring effect on object's costmap

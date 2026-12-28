@@ -20,4 +20,6 @@
     use_points: true
     expand_polygon_size: 0.5
     expand_person_size: 0.4  # [m] kept free around a person, on all sides, on top of the planner's own margin (0.2 m a side): 0.5 m to a person + 0.1 m for how far the vehicle leaves its path
+    seen_ground_radius: 0.2  # [m] the ground this far around a lidar return counts as seen. Measured at 18 recorded stops: a return in the cell itself under 87 % of the way in, within 0.2 m under all of it
+    seen_ground_memory: 0.6  # [s] a lidar return older than this no longer counts: the time those stops were measured with
     size_of_expansion_kernel: 9

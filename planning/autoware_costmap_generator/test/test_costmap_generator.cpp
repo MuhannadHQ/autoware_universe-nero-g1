@@ -18,8 +18,12 @@
 #include <autoware_test_utils/autoware_test_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
 
-#include <gtest/gtest.h>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 
+#include <gtest/gtest.h>
+#include <tf2_ros/static_transform_broadcaster.h>
+
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -191,4 +195,84 @@ TEST_F(TestCostmapGenerator, testIsActive)
   EXPECT_TRUE(test_is_active_by_scenario());
   EXPECT_FALSE(test_is_active_by_scenario(false));
   EXPECT_FALSE(test_is_active_by_scenario(true, true));
+}
+
+// Only over the topics, as the vehicle has it: standing in a parking lot, a lidar return on the
+// ground 3 m ahead and nowhere else.
+TEST_F(TestCostmapGenerator, testPublishesTheSeenGroundBesideTheParkingMap)
+{
+  const auto helper = std::make_shared<rclcpp::Node>("test_seen_ground");
+  const auto name = std::string("/costmap_generator/");
+  tf2_ros::StaticTransformBroadcaster tf(helper);
+  geometry_msgs::msg::TransformStamped pose;
+  pose.header.frame_id = "map";
+  pose.child_frame_id = "base_link";
+  pose.transform.translation.x = 3697.07;
+  pose.transform.translation.y = 73735.49;
+  pose.transform.rotation.w = 1.0;
+  tf.sendTransform(pose);
+
+  const auto pub_map = helper->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
+    name + "input/vector_map", rclcpp::QoS{1}.transient_local());
+  pub_map->publish(
+    autoware::test_utils::make_map_bin_msg(
+      autoware::test_utils::get_absolute_path_to_lanelet_map(
+        "autoware_test_utils", "overlap_map.osm"),
+      5.0));
+  const auto pub_points = helper->create_publisher<sensor_msgs::msg::PointCloud2>(
+    name + "input/points", rclcpp::SensorDataQoS().keep_last(1));
+
+  std::map<int64_t, nav_msgs::msg::OccupancyGrid> parking_maps;
+  std::vector<nav_msgs::msg::OccupancyGrid> seen_grounds;
+  const auto stamp = [](const nav_msgs::msg::OccupancyGrid & g) {
+    return rclcpp::Time(g.header.stamp).nanoseconds();
+  };
+  const auto sub_map = helper->create_subscription<nav_msgs::msg::OccupancyGrid>(
+    name + "output/occupancy_grid", 10,
+    [&](const nav_msgs::msg::OccupancyGrid & g) { parking_maps[stamp(g)] = g; });
+  const auto sub_seen = helper->create_subscription<nav_msgs::msg::OccupancyGrid>(
+    name + "output/seen_ground", 10,
+    [&](const nav_msgs::msg::OccupancyGrid & g) { seen_grounds.push_back(g); });
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(helper);
+  executor.add_node(costmap_generator_);
+  for (int i = 0; i < 30; ++i) {
+    sensor_msgs::msg::PointCloud2 cloud;
+    cloud.header.frame_id = "base_link";
+    cloud.header.stamp = helper->now();
+    sensor_msgs::PointCloud2Modifier(cloud).setPointCloud2FieldsByString(1, "xyz");
+    sensor_msgs::PointCloud2Modifier(cloud).resize(1);
+    sensor_msgs::PointCloud2Iterator<float> p(cloud, "x");
+    p[0] = 3.0F;
+    p[1] = 0.0F;
+    p[2] = 0.0F;
+    pub_points->publish(cloud);
+    executor.spin_some();
+    rclcpp::sleep_for(std::chrono::milliseconds(50));
+  }
+
+  ASSERT_GT(parking_maps.size(), 5ul);
+  ASSERT_GT(seen_grounds.size(), 5ul);
+  const auto & seen = seen_grounds.back();
+  ASSERT_EQ(parking_maps.count(stamp(seen)), 1ul);  // made in the same cycle
+  const auto & parking_map = parking_maps[stamp(seen)];
+  EXPECT_EQ(seen.info.width, parking_map.info.width);
+  EXPECT_EQ(seen.info.height, parking_map.info.height);
+  EXPECT_FLOAT_EQ(seen.info.resolution, parking_map.info.resolution);
+  EXPECT_DOUBLE_EQ(seen.info.origin.position.x, parking_map.info.origin.position.x);
+  EXPECT_DOUBLE_EQ(seen.info.origin.position.y, parking_map.info.origin.position.y);
+
+  const auto at = [&](const double ahead, const double left) {
+    const auto c = [&](const double v, const double o) {
+      return static_cast<int>(std::floor((v - o) / seen.info.resolution));
+    };
+    const int i = c(3697.07 + ahead, seen.info.origin.position.x);
+    const int j = c(73735.49 + left, seen.info.origin.position.y);
+    return static_cast<int>(seen.data.at(j * seen.info.width + i));
+  };
+  EXPECT_EQ(at(3.0, 0.0), 0);
+  EXPECT_EQ(at(5.0, 0.0), 100);
+  EXPECT_EQ(at(-3.0, 0.0), 100);
+  EXPECT_EQ(at(3.0, 2.0), 100);
 }

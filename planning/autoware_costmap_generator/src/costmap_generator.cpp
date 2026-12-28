@@ -199,6 +199,8 @@ CostmapGenerator::CostmapGenerator(const rclcpp::NodeOptions & node_options)
   pub_costmap_ = this->create_publisher<grid_map_msgs::msg::GridMap>("~/output/grid_map", 1);
   pub_occupancy_grid_ =
     this->create_publisher<nav_msgs::msg::OccupancyGrid>("~/output/occupancy_grid", 1);
+  pub_seen_ground_ =
+    this->create_publisher<nav_msgs::msg::OccupancyGrid>("~/output/seen_ground", 1);
   pub_processing_time_ =
     create_publisher<autoware_utils::ProcessingTimeDetail>("processing_time", 1);
   time_keeper_ = std::make_shared<autoware_utils::TimeKeeper>(pub_processing_time_);
@@ -213,6 +215,8 @@ CostmapGenerator::CostmapGenerator(const rclcpp::NodeOptions & node_options)
 
   // Initialize
   initGridmap();
+  seen_ground_ =
+    std::make_unique<SeenGround>(param_->seen_ground_radius, param_->seen_ground_memory);
 }
 
 void CostmapGenerator::loadRoadAreasFromLaneletMap(
@@ -341,7 +345,14 @@ void CostmapGenerator::onTimer()
     costmap_[LayerName::combined] = generateCombinedCostmap();
   }
 
-  publishCostmap(costmap_, tf);
+  std_msgs::msg::Header header;
+  header.frame_id = param_->costmap_frame;
+  header.stamp = this->now();
+  {
+    autoware_utils::ScopedTimeTrack st("updateSeenGround()", *time_keeper_);
+    updateSeenGround(header, tf.transform.translation.z);
+  }
+  publishCostmap(costmap_, header, tf);
 }
 
 void CostmapGenerator::set_grid_center(const geometry_msgs::msg::TransformStamped & tf)
@@ -409,6 +420,34 @@ grid_map::Matrix CostmapGenerator::generatePointsCostmap(
   return points_costmap;
 }
 
+void CostmapGenerator::updateSeenGround(
+  const std_msgs::msg::Header & header, const double vehicle_to_map_z)
+{
+  if (const auto points = sub_all_points_.take_data()) {
+    // where the vehicle was when they were measured: a return must not mark the ground beside it
+    try {
+      const auto points2costmap = tf_buffer_.lookupTransform(
+        param_->costmap_frame, points->header.frame_id, tf2_ros::fromMsg(points->header.stamp));
+      seen_ground_->add(
+        getTransformedPointCloud(*points, points2costmap.transform),
+        rclcpp::Time(points->header.stamp).seconds(),
+        param_->maximum_lidar_height_thres + vehicle_to_map_z, costmap_);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000, "seen ground, pointcloud left out: %s", ex.what());
+    }
+  }
+
+  grid_map::GridMap grid({"unseen"});
+  grid.setGeometry(costmap_.getLength(), costmap_.getResolution(), costmap_.getPosition());
+  grid["unseen"] = seen_ground_->unseen(costmap_, rclcpp::Time(header.stamp).seconds());
+  nav_msgs::msg::OccupancyGrid message;
+  grid_map::GridMapRosConverter::toOccupancyGrid(grid, "unseen", 0.0, 1.0, message);
+  message.header = header;
+  message.info.origin.position.z = vehicle_to_map_z;
+  pub_seen_ground_->publish(message);
+}
+
 PredictedObjects::ConstSharedPtr transformObjects(
   const tf2_ros::Buffer & tf_buffer, const PredictedObjects::ConstSharedPtr in_objects,
   const std::string & target_frame_id, const std::string & src_frame_id)
@@ -467,13 +506,13 @@ grid_map::Matrix CostmapGenerator::generatePrimitivesCostmap()
   // only the areas the grid can touch: the circle around it, seen from the map frame
   tf2::Transform map2costmap;
   tf2::fromMsg(primitives2costmap.transform, map2costmap);
-  const auto grid_center = map2costmap.inverse() *
-                           tf2::Vector3(costmap_.getPosition().x(), costmap_.getPosition().y(), 0.0);
+  const auto grid_center =
+    map2costmap.inverse() *
+    tf2::Vector3(costmap_.getPosition().x(), costmap_.getPosition().y(), 0.0);
   const double grid_radius =
     0.5 * std::hypot(costmap_.getLength().x(), costmap_.getLength().y()) + costmap_.getResolution();
   const auto transformed_primitives = getTransformedPrimitives(
-    object_map::select_areas_near(
-      primitives_areas_, grid_center.x(), grid_center.y(), grid_radius),
+    object_map::select_areas_near(primitives_areas_, grid_center.x(), grid_center.y(), grid_radius),
     primitives2costmap);
 
   object_map::fill_polygon_areas(
@@ -503,13 +542,9 @@ grid_map::Matrix CostmapGenerator::generateCombinedCostmap()
 }
 
 void CostmapGenerator::publishCostmap(
-  const grid_map::GridMap & costmap, const geometry_msgs::msg::TransformStamped & tf)
+  const grid_map::GridMap & costmap, const std_msgs::msg::Header & header,
+  const geometry_msgs::msg::TransformStamped & tf)
 {
-  // Set header
-  std_msgs::msg::Header header;
-  header.frame_id = param_->costmap_frame;
-  header.stamp = this->now();
-
   // Publish OccupancyGrid
   nav_msgs::msg::OccupancyGrid out_occupancy_grid;
   grid_map::GridMapRosConverter::toOccupancyGrid(

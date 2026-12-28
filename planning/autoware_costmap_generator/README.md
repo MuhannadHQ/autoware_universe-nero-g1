@@ -10,6 +10,7 @@ This node reads `PointCloud` and/or `DynamicObjectArray` and creates an `Occupan
 | ------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------- |
 | `~input/objects`          | autoware_perception_msgs::PredictedObjects | predicted objects, for obstacles areas                                       |
 | `~input/points_no_ground` | sensor_msgs::PointCloud2                   | ground-removed points, for obstacle areas which can't be detected as objects |
+| `~input/points`           | sensor_msgs::PointCloud2                   | all lidar points, the ground's too, for the seen ground                      |
 | `~input/vector_map`       | autoware_map_msgs::msg::LaneletMapBin      | vector map, for drivable areas                                               |
 | `~input/scenario`         | tier4_planning_msgs::Scenario              | scenarios to be activated, for node activation                               |
 
@@ -19,6 +20,7 @@ This node reads `PointCloud` and/or `DynamicObjectArray` and creates an `Occupan
 | ------------------------ | ----------------------- | -------------------------------------------------- |
 | `~output/grid_map`       | grid_map_msgs::GridMap  | costmap as GridMap, values are from 0.0 to 1.0     |
 | `~output/occupancy_grid` | nav_msgs::OccupancyGrid | costmap as OccupancyGrid, values are from 0 to 100 |
+| `~output/seen_ground`    | nav_msgs::OccupancyGrid | the same cells: 0 = a lidar has seen the ground, 100 = none has |
 
 ### Output TFs
 
@@ -58,6 +60,8 @@ This map is for the parking moves. The vehicle stands among its own parts when t
 | `minimum_lidar_height_thres` | double | minimum height threshold for pointcloud data (relative to the vehicle_frame)                   |
 | `expand_polygon_size`        | double | [m] a box grows by this in length and in width, an outline by this outwards on all sides       |
 | `expand_person_size`         | double | [m] a person grows by this outwards on all sides, whatever the class probability               |
+| `seen_ground_radius`         | double | [m] the ground this far around a lidar return counts as seen, along either axis                |
+| `seen_ground_memory`         | double | [s] a lidar return older than this no longer counts for the seen ground                        |
 | `size_of_expansion_kernel`   | int    | kernel size for blurring effect on object's costmap                                            |
 
 ### Flowchart
