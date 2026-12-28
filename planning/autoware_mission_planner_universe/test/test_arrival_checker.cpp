@@ -1,0 +1,128 @@
+// Copyright 2026 Nero
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// When has the vehicle arrived: at a goal in a lane, and at one where it pulls in beside the lane.
+
+#include "../src/mission_planner/arrival_checker.hpp"
+
+#include <nav_msgs/msg/odometry.hpp>
+
+#include <gtest/gtest.h>
+
+#include <memory>
+
+using autoware::mission_planner_universe::ArrivalChecker;
+using autoware_internal_planning_msgs::msg::Scenario;
+
+class TestArrivalChecker : public ::testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    rclcpp::init(0, nullptr);
+    auto options = rclcpp::NodeOptions{};
+    options.append_parameter_override("arrival_check_angle_deg", 45.0);
+    options.append_parameter_override("arrival_check_distance", 1.0);
+    options.append_parameter_override("arrival_check_duration", 1.0);
+    node_ = std::make_shared<rclcpp::Node>("mission_planner", options);
+    checker_ = std::make_unique<ArrivalChecker>(node_.get());
+    odom_pub_ =
+      node_->create_publisher<nav_msgs::msg::Odometry>("/localization/kinematic_state", 1);
+    scenario_pub_ = node_->create_publisher<Scenario>("/planning/scenario_planning/scenario", 1);
+    done_pub_ = node_->create_publisher<std_msgs::msg::Bool>(
+      "/planning/scenario_planning/parking/is_completed", 1);
+  }
+  void TearDown() override
+  {
+    checker_ = nullptr;
+    node_ = nullptr;
+    rclcpp::shutdown();
+  }
+  static ArrivalChecker::PoseStamped at(const double x, const double y)
+  {
+    ArrivalChecker::PoseStamped p;
+    p.header.frame_id = "map";
+    p.pose.position.x = x;
+    p.pose.position.y = y;
+    p.pose.orientation.w = 1.0;
+    return p;
+  }
+  void set_goal(const bool ends_with_pull_in)
+  {
+    ArrivalChecker::PoseWithUuidStamped goal;
+    goal.header.frame_id = "map";
+    goal.pose = at(0.0, 0.0).pose;
+    checker_->set_goal(goal, ends_with_pull_in);
+  }
+  // standing for a little longer than the check asks for
+  void stand(const std::string & scenario, const bool done, const double speed = 0.0)
+  {
+    for (int i = 0; i < 70; ++i) {
+      nav_msgs::msg::Odometry odom;
+      odom.header.stamp = node_->now();
+      odom.header.frame_id = "map";
+      odom.twist.twist.linear.x = speed;
+      odom_pub_->publish(odom);
+      Scenario s;
+      s.current_scenario = scenario;
+      scenario_pub_->publish(s);
+      std_msgs::msg::Bool b;
+      b.data = done;
+      done_pub_->publish(b);
+      rclcpp::sleep_for(std::chrono::milliseconds(20));
+      rclcpp::spin_some(node_);
+    }
+  }
+  std::shared_ptr<rclcpp::Node> node_;
+  std::unique_ptr<ArrivalChecker> checker_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  rclcpp::Publisher<Scenario>::SharedPtr scenario_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr done_pub_;
+};
+
+TEST_F(TestArrivalChecker, PullingInItHasArrivedWhenParkingIsDoneAndNotBefore)
+{
+  set_goal(true);
+  stand(Scenario::LANEDRIVING, false);
+  EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));  // at the stop in the lane
+  stand(Scenario::PARKING, false);
+  EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));
+  EXPECT_FALSE(checker_->is_arrived(at(6.0, 0.0)));  // at the gear change past the place
+  stand(Scenario::PARKING, true, 0.5);
+  EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));  // still rolling
+  stand(Scenario::PARKING, true);
+  EXPECT_TRUE(checker_->is_arrived(at(4.0, -2.2)));  // in its place, 4.6 m from the goal
+  EXPECT_TRUE(checker_->is_arrived(at(0.1, 0.0)));   // or nothing was free: in the lane
+}
+
+TEST_F(TestArrivalChecker, TheParkingOfTheRouteBeforeDoesNotCount)
+{
+  set_goal(true);
+  stand(Scenario::PARKING, true);
+  EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
+  set_goal(true);
+  EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
+}
+
+TEST_F(TestArrivalChecker, AGoalInTheLaneAsBefore)
+{
+  set_goal(false);
+  stand(Scenario::LANEDRIVING, false);
+  EXPECT_TRUE(checker_->is_arrived(at(0.5, 0.0)));
+  EXPECT_FALSE(checker_->is_arrived(at(1.5, 0.0)));
+  stand(Scenario::PARKING, false);
+  EXPECT_FALSE(checker_->is_arrived(at(0.5, 0.0)));
+  stand(Scenario::PARKING, true);
+  EXPECT_TRUE(checker_->is_arrived(at(0.5, 0.0)));
+}

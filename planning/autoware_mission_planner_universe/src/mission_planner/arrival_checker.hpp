@@ -36,7 +36,9 @@ public:
   using PoseStamped = geometry_msgs::msg::PoseStamped;
   explicit ArrivalChecker(rclcpp::Node * node);
   void set_goal();
-  void set_goal(const PoseWithUuidStamped & goal);
+  /// \param[in] ends_with_pull_in: the vehicle pulls in beside the lane at this goal: it has arrived when the
+  /// parking planner is done, wherever that is, and never before
+  void set_goal(const PoseWithUuidStamped & goal, const bool ends_with_pull_in);
   bool is_arrived(const PoseStamped & pose) const;
 
 private:
@@ -44,11 +46,12 @@ private:
   double angle_;
   double duration_;
   std::optional<PoseWithUuidStamped> goal_with_uuid_;
+  bool ends_with_pull_in_ = false;
   rclcpp::Subscription<PoseWithUuidStamped>::SharedPtr sub_goal_;
   autoware::motion_utils::VehicleStopChecker vehicle_stop_checker_;
 
-  // NERO_MISSION_ARRIVAL_WAIT_PARKING (nero, 2026-10-24; upstream autoware_universe #11170):
-  // created only with the switch set
+  // NERO_MISSION_ARRIVAL_WAIT_PARKING (nero, 2026-10-24; upstream autoware_universe #11170)
+  bool nero_wait_parking_ = false;
   rclcpp::Subscription<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr nero_sub_scenario_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr nero_sub_parking_state_;
   std::string nero_scenario_;

@@ -47,6 +47,15 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_${PROJECT_NAME}
     autoware_test_utils
   )
+
+  # when it has arrived, with the vehicle's switch that lets the arrival wait for parking
+  ament_add_ros_isolated_gtest(test_arrival_checker
+    test/test_arrival_checker.cpp
+    ENV NERO_MISSION_ARRIVAL_WAIT_PARKING=1
+  )
+  target_link_libraries(test_arrival_checker
+    ${PROJECT_NAME}_component
+  )
 endif()
 
 ament_auto_package(

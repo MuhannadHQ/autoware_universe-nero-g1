@@ -16,6 +16,7 @@
 
 #include "service_utils.hpp"
 
+#include <autoware/freespace_planner/ends_with_pull_in.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <autoware_lanelet2_extension/utility/route_checker.hpp>
@@ -649,7 +650,8 @@ void MissionPlanner::change_route(const LaneletRoute & route)
 
   current_route_ = std::make_shared<LaneletRoute>(route);
   planner_->updateRoute(route);
-  arrival_checker_.set_goal(goal);
+  arrival_checker_.set_goal(
+    goal, autoware::freespace_planner::ends_with_pull_in(lanelet_map_ptr_, goal.pose.position));
 
   pub_route_->publish(route);
   pub_marker_->publish(planner_->visualize(route));

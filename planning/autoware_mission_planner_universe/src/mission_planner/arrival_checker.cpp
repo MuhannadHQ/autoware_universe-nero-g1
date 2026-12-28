@@ -36,19 +36,18 @@ ArrivalChecker::ArrivalChecker(rclcpp::Node * node) : vehicle_stop_checker_(node
   // autoware_universe #11170): in the Parking scenario the route is ARRIVED only once the
   // freespace planner reports parking completed. Without it ARRIVED came while the vehicle stood
   // between two parking segments within 1 m / 45 deg of the goal (a re-park was cut off; parking
-  // sims 2026-10-24). Unset = upstream (no subscriptions).
+  // sims 2026-10-24). Unset = upstream.
   const char * v = std::getenv("NERO_MISSION_ARRIVAL_WAIT_PARKING");
-  if (v && std::atoi(v) == 1) {
-    nero_sub_scenario_ = node->create_subscription<autoware_internal_planning_msgs::msg::Scenario>(
-      "/planning/scenario_planning/scenario", rclcpp::QoS{1},
-      [this](const autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr msg) {
-        nero_scenario_ = msg->current_scenario;
-      });
-    nero_sub_parking_state_ = node->create_subscription<std_msgs::msg::Bool>(
-      "/planning/scenario_planning/parking/is_completed", rclcpp::QoS{1},
-      [this](const std_msgs::msg::Bool::ConstSharedPtr msg) {
-        nero_parking_completed_ = msg->data;
-      });
+  nero_wait_parking_ = v && std::atoi(v) == 1;
+  nero_sub_scenario_ = node->create_subscription<autoware_internal_planning_msgs::msg::Scenario>(
+    "/planning/scenario_planning/scenario", rclcpp::QoS{1},
+    [this](const autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr msg) {
+      nero_scenario_ = msg->current_scenario;
+    });
+  nero_sub_parking_state_ = node->create_subscription<std_msgs::msg::Bool>(
+    "/planning/scenario_planning/parking/is_completed", rclcpp::QoS{1},
+    [this](const std_msgs::msg::Bool::ConstSharedPtr msg) { nero_parking_completed_ = msg->data; });
+  if (nero_wait_parking_) {
     RCLCPP_INFO(
       node->get_logger(), "[NERO_MISSION_ARRIVAL_WAIT_PARKING] arrival waits for parking completed");
   }
@@ -60,10 +59,12 @@ void ArrivalChecker::set_goal()
   goal_with_uuid_ = std::nullopt;
 }
 
-void ArrivalChecker::set_goal(const PoseWithUuidStamped & goal)
+void ArrivalChecker::set_goal(const PoseWithUuidStamped & goal, const bool ends_with_pull_in)
 {
   // Ignore the modified goal for the previous route using uuid.
   goal_with_uuid_ = goal;
+  ends_with_pull_in_ = ends_with_pull_in;
+  nero_parking_completed_ = false;  // that was the parking of the previous route
 }
 
 bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
@@ -76,6 +77,14 @@ bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
   // Check frame id
   if (goal.header.frame_id != pose.header.frame_id) {
     return false;
+  }
+
+  const bool parking =
+    nero_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING;
+  if (ends_with_pull_in_) {
+    // It stops at the goal first and moves on from there: ARRIVED there would end autonomous driving
+    // and the trip before it has pulled in. Its place lies 2 to 6 m from the goal.
+    return parking && nero_parking_completed_ && vehicle_stop_checker_.isVehicleStopped(duration_);
   }
 
   // Check distance.
@@ -91,10 +100,7 @@ bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
     return false;
   }
 
-  if (
-    nero_sub_parking_state_ &&
-    nero_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING &&
-    !nero_parking_completed_) {
+  if (nero_wait_parking_ && parking && !nero_parking_completed_) {
     return false;
   }
 
