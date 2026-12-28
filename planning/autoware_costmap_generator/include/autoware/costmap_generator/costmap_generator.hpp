@@ -94,6 +94,8 @@ private:
   lanelet::LaneletMapPtr lanelet_map_;
   PredictedObjects::ConstSharedPtr objects_;
   sensor_msgs::msg::PointCloud2::ConstSharedPtr points_;
+  sensor_msgs::msg::PointCloud2::ConstSharedPtr points_waiting_;  // measured later than the vehicle's last known position
+  pcl::PointCloud<pcl::PointXYZ> placed_points_;                  // the last ones with a known position, in costmap_frame
 
   grid_map::GridMap costmap_;
   std::shared_ptr<autoware_utils::TimeKeeper> time_keeper_;
@@ -184,10 +186,13 @@ private:
     std::vector<geometry_msgs::msg::Polygon> & area_polygons);
 
   /// \brief calculate cost from pointcloud data
-  /// \param[in] in_points: subscribed pointcloud data
   /// \param[in] vehicle_to_map_z: z value of the ego vehicle in the costmap frame
-  grid_map::Matrix generatePointsCostmap(
-    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points, const double vehicle_to_map_z);
+  grid_map::Matrix generatePointsCostmap(const double vehicle_to_map_z);
+
+  /// \brief puts the points where the vehicle was when they were measured, not where it is now
+  /// \details Placed with the position of now, everything beside a vehicle that turns moves with it, by a cell or more.
+  /// Points newer than the last known position wait for theirs; those before them stay until then.
+  void placePoints(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points);
 
   /// \brief take in the newest pointcloud with the ground in it, if there is one, and publish which
   /// cells of the costmap a lidar has seen lately: 0 = seen, 100 = not seen

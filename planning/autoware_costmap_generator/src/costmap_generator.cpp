@@ -337,7 +337,8 @@ void CostmapGenerator::onTimer()
 
   if (param_->use_points && points_) {
     autoware_utils::ScopedTimeTrack st("generatePointsCostmap()", *time_keeper_);
-    costmap_[LayerName::points] = generatePointsCostmap(points_, tf.transform.translation.z);
+    placePoints(points_);
+    costmap_[LayerName::points] = generatePointsCostmap(tf.transform.translation.z);
   }
 
   {
@@ -397,25 +398,41 @@ void CostmapGenerator::initGridmap()
   costmap_.add(LayerName::combined, param_->grid_min_value);
 }
 
-grid_map::Matrix CostmapGenerator::generatePointsCostmap(
-  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points, const double vehicle_to_map_z)
+void CostmapGenerator::placePoints(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points)
 {
-  geometry_msgs::msg::TransformStamped points2costmap;
-  try {
-    points2costmap = tf_buffer_.lookupTransform(
-      param_->costmap_frame, in_points->header.frame_id, tf2::TimePointZero);
-  } catch (const tf2::TransformException & ex) {
-    RCLCPP_ERROR_THROTTLE(
-      rclcpp::get_logger("costmap_generator"), *get_clock(), 1000, "%s", ex.what());
+  std::string why;
+  const auto place = [this, &why](const sensor_msgs::msg::PointCloud2 & points) {
+    try {
+      const auto points2costmap = tf_buffer_.lookupTransform(
+        param_->costmap_frame, points.header.frame_id, tf2_ros::fromMsg(points.header.stamp));
+      placed_points_ = getTransformedPointCloud(points, points2costmap.transform);
+      return true;
+    } catch (const tf2::TransformException & ex) {
+      why = ex.what();
+      return false;
+    }
+  };
+
+  if (place(*in_points)) {
+    points_waiting_.reset();
+    return;
   }
+  // the one that has waited since the last cycle has its position by now
+  if (points_waiting_ && !place(*points_waiting_)) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 1000, "no position for the obstacle points, those before them stay: %s", why.c_str());
+  }
+  points_waiting_ = in_points;
+}
 
-  const auto transformed_points = getTransformedPointCloud(*in_points, points2costmap.transform);
-
+grid_map::Matrix CostmapGenerator::generatePointsCostmap(const double vehicle_to_map_z)
+{
   const auto maximum_height_thres = param_->maximum_lidar_height_thres + vehicle_to_map_z;
   const auto minimum_height_thres = param_->minimum_lidar_height_thres + vehicle_to_map_z;
   grid_map::Matrix points_costmap = points2costmap_.makeCostmapFromPoints(
     maximum_height_thres, minimum_height_thres, param_->grid_min_value, param_->grid_max_value,
-    costmap_, LayerName::points, transformed_points);
+    costmap_, LayerName::points, placed_points_);
 
   return points_costmap;
 }

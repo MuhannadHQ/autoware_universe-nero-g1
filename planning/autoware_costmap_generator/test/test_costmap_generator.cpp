@@ -22,7 +22,9 @@
 
 #include <gtest/gtest.h>
 #include <tf2_ros/static_transform_broadcaster.h>
+#include <tf2_ros/transform_broadcaster.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -275,4 +277,155 @@ TEST_F(TestCostmapGenerator, testPublishesTheSeenGroundBesideTheParkingMap)
   EXPECT_EQ(at(5.0, 0.0), 100);
   EXPECT_EQ(at(-3.0, 0.0), 100);
   EXPECT_EQ(at(3.0, 2.0), 100);
+}
+
+// Only over the topics: a vehicle that drives in a parking lot, one return 1 m high, 3 m ahead of where it was then.
+class TestPointsOfAMovingVehicle : public TestCostmapGenerator
+{
+public:
+  static constexpr double x0 = 3697.07, y0 = 73735.49;
+
+  void SetUp() override
+  {
+    TestCostmapGenerator::SetUp();
+    helper_ = std::make_shared<rclcpp::Node>("test_points_of_a_moving_vehicle");
+    const auto name = std::string("/costmap_generator/");
+    tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(helper_);
+    pub_map_ = helper_->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
+      name + "input/vector_map", rclcpp::QoS{1}.transient_local());
+    pub_map_->publish(
+      autoware::test_utils::make_map_bin_msg(
+        autoware::test_utils::get_absolute_path_to_lanelet_map(
+          "autoware_test_utils", "overlap_map.osm"),
+        5.0));
+    pub_points_ = helper_->create_publisher<sensor_msgs::msg::PointCloud2>(
+      name + "input/points_no_ground", rclcpp::SensorDataQoS().keep_last(1));
+    sub_map_ = helper_->create_subscription<nav_msgs::msg::OccupancyGrid>(
+      name + "output/occupancy_grid", 1,
+      [this](const nav_msgs::msg::OccupancyGrid::ConstSharedPtr g) { parking_map_ = g; });
+    executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+    executor_->add_node(helper_);
+    executor_->add_node(costmap_generator_);
+  }
+
+  void vehicle_at(const double ahead, const rclcpp::Time & time)
+  {
+    geometry_msgs::msg::TransformStamped pose;
+    pose.header.frame_id = "map";
+    pose.header.stamp = time;
+    pose.child_frame_id = "base_link";
+    pose.transform.translation.x = x0 + ahead;
+    pose.transform.translation.y = y0;
+    pose.transform.rotation.w = 1.0;
+    tf_->sendTransform(pose);
+  }
+
+  void measured(const float ahead, const rclcpp::Time & time)
+  {
+    sensor_msgs::msg::PointCloud2 cloud;
+    cloud.header.frame_id = "base_link";
+    cloud.header.stamp = time;
+    sensor_msgs::PointCloud2Modifier(cloud).setPointCloud2FieldsByString(1, "xyz");
+    sensor_msgs::PointCloud2Modifier(cloud).resize(1);
+    sensor_msgs::PointCloud2Iterator<float> p(cloud, "x");
+    p[0] = ahead;
+    p[1] = 0.0F;
+    p[2] = 1.0F;
+    pub_points_->publish(cloud);
+  }
+
+  void run(const double seconds)
+  {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < end) {
+      executor_->spin_some();
+      rclcpp::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+
+  // the parking map's highest value in the cells round a place so far ahead of where the vehicle was first (upstream's
+  // rounding puts a point one cell beside the one it lies in)
+  [[nodiscard]] int at(const double ahead) const
+  {
+    const auto c = [&](const double v, const double o) {
+      return static_cast<int>(std::floor((v - o) / parking_map_->info.resolution));
+    };
+    const int i = c(x0 + ahead, parking_map_->info.origin.position.x);
+    const int j = c(y0, parking_map_->info.origin.position.y);
+    int highest = 0;
+    for (int dj = -1; dj <= 1; ++dj) {
+      for (int di = -1; di <= 1; ++di) {
+        const auto k = (j + dj) * static_cast<int>(parking_map_->info.width) + i + di;
+        highest = std::max(highest, static_cast<int>(parking_map_->data.at(k)));
+      }
+    }
+    return highest;
+  }
+
+  void TearDown() override
+  {
+    executor_.reset();
+    sub_map_.reset();
+    pub_points_.reset();
+    pub_map_.reset();
+    tf_.reset();
+    helper_.reset();
+    TestCostmapGenerator::TearDown();
+  }
+
+  std::shared_ptr<rclcpp::Node> helper_;
+  std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
+  rclcpp::Publisher<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr pub_map_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_points_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr sub_map_;
+  nav_msgs::msg::OccupancyGrid::ConstSharedPtr parking_map_;
+  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;  // made once rclcpp runs
+};
+
+TEST_F(TestPointsOfAMovingVehicle, pointsStayWhereTheyWereMeasured)
+{
+  run(0.5);  // the subscriptions find each other
+  const auto then = helper_->now();
+  vehicle_at(0.0, then);
+  run(0.5);
+  ASSERT_TRUE(parking_map_);
+  ASSERT_EQ(at(3.0), 0);  // free ground, before anything is measured
+  ASSERT_EQ(at(3.9), 0);
+
+  measured(3.0F, then);
+  run(0.4);
+  EXPECT_EQ(at(3.0), 100);
+
+  vehicle_at(0.9, helper_->now());  // it drives on, the points are still the same ones
+  run(0.4);
+  EXPECT_EQ(at(3.0), 100);
+  EXPECT_EQ(at(3.9), 0);
+
+  measured(3.0F, then);  // measured before it drove on, but only here now
+  run(0.4);
+  EXPECT_EQ(at(3.0), 100);
+  EXPECT_EQ(at(3.9), 0);
+}
+
+TEST_F(TestPointsOfAMovingVehicle, pointsNewerThanThePositionWaitForIt)
+{
+  run(0.5);
+  const auto then = helper_->now();
+  vehicle_at(0.0, then);
+  measured(3.0F, then);
+  run(0.5);
+  ASSERT_TRUE(parking_map_);
+  ASSERT_EQ(at(3.0), 100);
+  ASSERT_EQ(at(3.9), 0);
+
+  const auto later = helper_->now();
+  measured(3.0F, later);  // where the vehicle was then is not known yet: what was there stays
+  run(0.4);
+  EXPECT_EQ(at(3.0), 100);
+  EXPECT_EQ(at(3.9), 0);
+
+  vehicle_at(0.9, later);
+  run(0.4);
+  EXPECT_EQ(at(3.0), 0);
+  EXPECT_EQ(at(3.9), 100);
 }
