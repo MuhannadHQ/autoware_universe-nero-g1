@@ -23,10 +23,18 @@ In other words, the output trajectory doesn't include both forward and backward 
 
 ### Output topics
 
-| Name                 | Type                               | Description                                |
-| -------------------- | ---------------------------------- | ------------------------------------------ |
-| `~output/trajectory` | autoware_planning_msgs::Trajectory | trajectory to be followed                  |
-| `is_completed`       | bool (implemented as rosparam)     | whether all split trajectory are published |
+| Name                                 | Type                               | Description                                             |
+| ------------------------------------ | ---------------------------------- | ------------------------------------------------------- |
+| `~output/trajectory`                 | autoware_planning_msgs::Trajectory | trajectory to be followed                               |
+| `is_completed`                       | bool (implemented as rosparam)     | whether all split trajectory are published              |
+| `/planning/planning_factors/pull_in` | PlanningFactorArray                | why the vehicle stands without a way while it pulls in  |
+
+### Pulling in
+
+A route that ends on a lane inside a parking lot, not in a registered spot: at the end of the route the vehicle looks for a place to the
+right of the lane itself, parallel to it, 2 m away and nearest to the stop first, drives past it and backs into it once. It never uses the
+search for this. Nobody who waits is stood in front of, and the reverse goes only over ground a lidar has seen. Without a place it stays in
+the lane and has arrived. The place changes once at most; half-way into it the vehicle never says it has arrived.
 
 ### Output TFs
 

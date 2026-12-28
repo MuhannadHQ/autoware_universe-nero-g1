@@ -7,6 +7,7 @@ autoware_package()
 ament_auto_add_library(freespace_planner_node SHARED
   src/autoware_freespace_planner/freespace_planner_node.cpp
   src/autoware_freespace_planner/ground_seen.cpp
+  src/autoware_freespace_planner/pull_in.cpp
   src/autoware_freespace_planner/utils.cpp
 )
 
@@ -81,6 +82,20 @@ if(BUILD_TESTING)
       NERO_PARK_PASS=0.5,4,3.6
   )
   target_link_libraries(test_place_along_lane
+    freespace_planner_node
+  )
+
+  # pulling in at a customer, with the vehicle's switches for one move (read from the environment once per process)
+  ament_add_ros_isolated_gtest(test_pull_in
+    test/pull_in/test_pull_in.cpp
+    ENV
+      NERO_FREESPACE_ONE_MOVE=2.4,4.0,1.5,3.6,0,1,0.25
+      NERO_FREESPACE_PARKED_BOX=0.6,0.9,15
+      NERO_BPP_PARK_PAST=2.7,2.0,0.8,1.0
+      NERO_PARK_SWING=3.0,1.0,12,5.4,0
+      NERO_PARK_PASS=0.5,4,3.6
+  )
+  target_link_libraries(test_pull_in
     freespace_planner_node
   )
 

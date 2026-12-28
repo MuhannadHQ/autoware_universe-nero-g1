@@ -32,10 +32,12 @@
 #define AUTOWARE__FREESPACE_PLANNER__FREESPACE_PLANNER_NODE_HPP_
 
 #include "autoware/freespace_planner/ground_seen.hpp"
+#include "autoware/freespace_planner/pull_in.hpp"
 #include "autoware_utils/ros/logger_level_configure.hpp"
 
 #include <autoware/freespace_planning_algorithms/astar_search.hpp>
 #include <autoware/freespace_planning_algorithms/rrtstar.hpp>
+#include <autoware/planning_factor_interface/planning_factor_interface.hpp>
 #include <autoware_utils/ros/polling_subscriber.hpp>
 #include <autoware_vehicle_info_utils/vehicle_info_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -318,6 +320,15 @@ private:
   std::optional<std::vector<std::array<double, 2>>> nero_goal_lane_;
   bool neroAlongGoalLane(const geometry_msgs::msg::Pose & place);
   GroundSeen ground_seen_;  // since the parking scenario began, on this route
+  // A route that ends on a lane inside a parking lot (a customer): at its end the robot picks a place to the right of the lane itself and
+  // backs into it once. Never the search: it would back up first. No place, no way: it stays in the lane and has arrived.
+  bool neroPullsIn();                                                               // ... on this route, and the robot is there
+  void neroPullIn(const geometry_msgs::msg::Pose & start, const double now_s);      // one look for a way (now_s [s]: the node's time)
+  bool neroStillInItsLine(const geometry_msgs::msg::Pose & pose);                   // it has not turned out of the lane yet
+  void neroPublishPullIn(const double now_s);                                       // why it stands, readable from outside
+  void neroStay();                                                                  // done where it stands
+  pull_in::State nero_pull_in_;
+  std::unique_ptr<autoware::planning_factor_interface::PlanningFactorInterface> nero_pull_in_factor_;
   bool nero_pass_plan_ = false;       // the current trajectory is that plan (nero_swing_plan_ is on too)
   double nero_pass_wait_since_ = -1.0;  // [s] something stands on it since
   bool nero_swing_plan_ = false;      // the current trajectory is a swing + reverse
