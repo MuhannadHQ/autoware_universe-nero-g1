@@ -3327,11 +3327,6 @@ bool FreespacePlannerNode::neroPassAlong(
   double line_end = 0.0;
   for (size_t i = 0; i + 1 < line.size(); ++i) line_end += std::hypot(line[i + 1][0] - line[i][0], line[i + 1][1] - line[i][1]);
   const double front = vehicle_shape_.length - vehicle_shape_.base2back;
-  const auto across = [&](const double x, const double y) {
-    double s = 0.0, left = 0.0;
-    nero_line_project(line, x, y, s, left);
-    return street * left;
-  };
   for (const double end : ends) {
     for (const double R : radii) {
       for (const double between : betweens) {
@@ -3356,6 +3351,14 @@ bool FreespacePlannerNode::neroPassAlong(
         P.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
         const auto back = reverse(P, lead, end, R);
         if (back.empty() || !free(back, at)) continue;
+        // how far to the street the way ahead gets, measured from the piece of the lane beside it: from all 60 m of the line,
+        // for each point of each way, it is most of the time a look at all places takes
+        const auto beside_it = nero_line_between(line, s0 - 1.0, past + lead + 1.0);
+        const auto across = [&](const double x, const double y) {
+          double s = 0.0, left = 0.0;
+          nero_line_project(beside_it, x, y, s, left);
+          return street * left;
+        };
         const auto fwd = neroForwardTo(start, P, straight_end, across, street * own + swings_out, at, tried, blocked);
         if (!fwd) continue;
         begin();
