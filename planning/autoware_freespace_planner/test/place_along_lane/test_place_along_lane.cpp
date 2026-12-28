@@ -33,6 +33,20 @@ TEST_F(TestFreespacePlanner, PastItThenOneReverse)
   }
 }
 
+// A lane that bends a little at the stop: the way ahead is then two turns the same way round, no S
+TEST_F(TestFreespacePlanner, PastItOnALaneThatBends)
+{
+  for (const double bend : {-0.4, 0.4, -3.0, 3.0}) {  // [deg]
+    set_map(false, false, false, bend);
+    const auto place = pose_at(stop_x, lane_y - 2.0, 0.0);
+    ASSERT_TRUE(way_into(place)) << bend << " " << why_;
+    EXPECT_EQ(changes(), 1u);
+    EXPECT_FALSE(way_.waypoints.front().is_back);
+    expect_in(place);
+    expect_drivable();
+  }
+}
+
 TEST_F(TestFreespacePlanner, AlreadyPastItOnlyTheReverse)
 {
   const auto place = pose_at(stop_x - 6.0, lane_y - 2.0, 0.0);

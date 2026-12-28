@@ -116,22 +116,31 @@ protected:
   }
 
   // two lanelets one after the other; `turns`: the second one belongs to a junction; `spot`: a
-  // registered spot across the lane at stop_x + 3
-  void set_map(const bool turns = false, const bool spot = false, const bool lot = false)
+  // registered spot across the lane at stop_x + 3; `bend`: [deg] the lane turns that far to the left
+  // 1 m after the stop
+  void set_map(
+    const bool turns = false, const bool spot = false, const bool lot = false,
+    const double bend = 0.0)
   {
     const auto point = [](const double x, const double y) {
       return lanelet::Point3d(lanelet::utils::getId(), x, y, 0.0);
     };
     std::vector<lanelet::Point3d> left, right;
-    for (const double x : {0.0, 20.0, 40.0}) {
-      left.push_back(point(x, lane_y + lane_half));
-      right.push_back(point(x, lane_y - lane_half));
+    const double turn_x = stop_x + 1.0;
+    for (const double x : {0.0, turn_x, 20.0, 40.0}) {
+      const double y = lane_y + std::max(0.0, x - turn_x) * std::tan(bend * M_PI / 180.0);
+      left.push_back(point(x, y + lane_half));
+      right.push_back(point(x, y - lane_half));
     }
     auto map = std::make_shared<lanelet::LaneletMap>();
+    const auto bound = [](const std::vector<lanelet::Point3d> & side, const size_t i) {
+      using Points = std::vector<lanelet::Point3d>;
+      return lanelet::LineString3d(
+        lanelet::utils::getId(),
+        i == 0 ? Points(side.begin(), side.begin() + 3) : Points(side.begin() + 2, side.end()));
+    };
     for (const size_t i : {0, 1}) {
-      lanelet::Lanelet lane(
-        100 + i, lanelet::LineString3d(lanelet::utils::getId(), {left[i], left[i + 1]}),
-        lanelet::LineString3d(lanelet::utils::getId(), {right[i], right[i + 1]}));
+      lanelet::Lanelet lane(100 + i, bound(left, i), bound(right, i));
       lane.attributes()["type"] = "lanelet";
       lane.attributes()["subtype"] = "road";
       if (i == 1 && turns) lane.attributes()["turn_direction"] = "straight";

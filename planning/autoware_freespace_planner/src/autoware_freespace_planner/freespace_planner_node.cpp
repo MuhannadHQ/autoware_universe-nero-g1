@@ -822,29 +822,31 @@ bool nero_park_hazard_on()
   return on;
 }
 
-// NERO_PARK_SWING: Dubins CSC with the first turn to `first_left`'s side and the second the other way (an S), radius R,
-// from (x0, y0, h0) to (x1, y1, h1): poses every `step` m (travel headings); false when the circles overlap
-bool nero_dubins_s(
+// Dubins CSC: a turn to `first_left`'s side, a straight, a turn to `second_left`'s side, both with radius R, from
+// (x0, y0, h0) to (x1, y1, h1): poses every `step` m (travel headings); false when there is none (an S whose circles overlap)
+bool nero_dubins_csc(
   const double x0, const double y0, const double h0, const double x1, const double y1, const double h1,
-  const double R, const bool first_left, const double step, std::vector<std::array<double, 3>> & out,
-  double & arc1, double & mid, double & arc2)
+  const double R, const bool first_left, const bool second_left, const double step,
+  std::vector<std::array<double, 3>> & out, double & arc1, double & mid, double & arc2)
 {
-  const double s1 = first_left ? 1.0 : -1.0;  // +1: counter-clockwise first
+  const double s1 = first_left ? 1.0 : -1.0;  // +1: counter-clockwise
+  const double s2 = second_left ? 1.0 : -1.0;
+  const bool s_shape = first_left != second_left;
   const double c0x = x0 - s1 * R * std::sin(h0), c0y = y0 + s1 * R * std::cos(h0);
-  const double c1x = x1 + s1 * R * std::sin(h1), c1y = y1 - s1 * R * std::cos(h1);
+  const double c1x = x1 - s2 * R * std::sin(h1), c1y = y1 + s2 * R * std::cos(h1);
   const double vx = c1x - c0x, vy = c1y - c0y;
   const double D = std::hypot(vx, vy);
-  if (D < 2.0 * R) return false;
-  const double L = std::sqrt(D * D - 4.0 * R * R);
-  // inner tangent: V = L u(psi) + 2R s1 (sin psi, -cos psi)
-  const double psi = std::atan2(vy, vx) + s1 * std::atan2(2.0 * R, L);
+  if (s_shape && D < 2.0 * R) return false;
+  const double L = s_shape ? std::sqrt(D * D - 4.0 * R * R) : D;
+  // an S: the inner tangent, V = L u(psi) + 2R s1 (sin psi, -cos psi); the same way round twice: the outer one, V = L u(psi)
+  const double psi = std::atan2(vy, vx) + (s_shape ? s1 * std::atan2(2.0 * R, L) : 0.0);
   const auto wrap = [](double a) {
     while (a < 0.0) a += 2.0 * M_PI;
     while (a >= 2.0 * M_PI) a -= 2.0 * M_PI;
     return a;
   };
   arc1 = wrap(s1 * (psi - h0));
-  arc2 = wrap(-s1 * (h1 - psi));
+  arc2 = wrap(s2 * (h1 - psi));
   if (arc1 > 2.0 * M_PI - 1e-6) arc1 = 0.0;
   if (arc2 > 2.0 * M_PI - 1e-6) arc2 = 0.0;
   mid = L;
@@ -859,13 +861,22 @@ bool nero_dubins_s(
   for (int i = 1; i <= nm; ++i) {
     out.push_back({px + i * step * std::cos(psi), py + i * step * std::sin(psi), psi});
   }
-  // the second circle turns the other way (s2 = -s1): a point at heading a is c1 + s2 R (sin a, -cos a)
+  // on a circle that turns with s a point at heading a is c + s R (sin a, -cos a)
   const int n2 = std::max(1, static_cast<int>(std::ceil(R * arc2 / step)));
   for (int i = 1; i <= n2; ++i) {
-    const double a = psi - s1 * arc2 * i / n2;
-    out.push_back({c1x - s1 * R * std::sin(a), c1y + s1 * R * std::cos(a), a});
+    const double a = psi + s2 * arc2 * i / n2;
+    out.push_back({c1x + s2 * R * std::sin(a), c1y - s2 * R * std::cos(a), a});
   }
   return true;
+}
+
+// NERO_PARK_SWING: ... with the second turn the other way (an S)
+bool nero_dubins_s(
+  const double x0, const double y0, const double h0, const double x1, const double y1, const double h1,
+  const double R, const bool first_left, const double step, std::vector<std::array<double, 3>> & out,
+  double & arc1, double & mid, double & arc2)
+{
+  return nero_dubins_csc(x0, y0, h0, x1, y1, h1, R, first_left, !first_left, step, out, arc1, mid, arc2);
 }
 
 // a ray from (x, y) along the unit vector (ux, uy) and a polyline: the nearest crossing at 0 <= t <= max_t -> t and the
@@ -3097,13 +3108,15 @@ std::optional<FreespacePlannerNode::ForwardTo> FreespacePlannerNode::neroForward
   const double p1x = P.position.x - straight_end * std::cos(qyaw);
   const double p1y = P.position.y - straight_end * std::sin(qyaw);
   for (const double R : {8.0, 6.0, 4.5, 3.0}) {
-    // the gentlest S either way round; a robot already lined up gets (nearly) a straight line
+    // the gentlest two turns: the other way round (an S) beside its line, the same way round where the lane bends; a robot
+    // already lined up gets (nearly) a straight line
     std::vector<std::array<double, 3>> pk;
     double turned = 1e9;
-    for (const bool first_left : {true, false}) {
+    for (const auto & [first_left, second_left] :
+         std::initializer_list<std::pair<bool, bool>>{{true, false}, {false, true}, {true, true}, {false, false}}) {
       double b1 = 0.0, bm = 0.0, b2 = 0.0;
       std::vector<std::array<double, 3>> c;
-      if (!nero_dubins_s(sx, sy, ys, p1x, p1y, qyaw, R, first_left, 0.1, c, b1, bm, b2)) continue;
+      if (!nero_dubins_csc(sx, sy, ys, p1x, p1y, qyaw, R, first_left, second_left, 0.1, c, b1, bm, b2)) continue;
       if (b1 > 0.8 || b2 > 0.8 || b1 + b2 >= turned) continue;  // not a loop, not a swing
       turned = b1 + b2;
       pk = c;
