@@ -79,6 +79,8 @@ struct State
   bool changed{false};                            // for another one: that happens once
   double since{-1.0};     // [s] there is neither a plan nor a way since then
   double tried_at{-1e9};  // [s] last looked for a way
+  size_t next{0};         // the place a look goes on with in the next cycle; 0 = no look is going on
+  Refused so_far;         // ... why those before it could not be taken
   std::string reason;     // why there is none
   bool looked{false};     // at all places, and none could be taken
   Refused refused;        // ... why, at the last look

@@ -34,6 +34,7 @@
 #include <tf2/utils.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -286,13 +287,22 @@ protected:
   }
 
   // pulling in at the end of the route
+  // one cycle of a look for a way at the time t: how long it took [s]
+  double cycle(const double t)
+  {
+    const auto begun = std::chrono::steady_clock::now();
+    node_->neroPullIn(node_->current_pose_.pose, t);
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
+  }
+  bool looking() const { return node_->nero_pull_in_.next > 0; }  // it goes on in the next cycle
   // one look for a way at the time t; blocked_since: the robot has a plan and something is on it
   bool look(const double t, const double blocked_since = -1.0)
   {
     node_->nero_blocked_since_ = blocked_since;
     node_->occupancy_grid_ = std::make_shared<OccupancyGrid>(grid_);
     node_->algo_->setMap(grid_);
-    node_->neroPullIn(node_->current_pose_.pose, t);
+    do cycle(t);
+    while (looking());
     return node_->trajectory_.points.size() > 1 && !node_->is_completed_;
   }
   // is there room for this way on the map as it is now: to choose it, and by the margin it is watched with

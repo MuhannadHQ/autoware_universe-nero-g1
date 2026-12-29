@@ -328,6 +328,40 @@ TEST_F(TestPullIn, HowManyPlacesFailedForWhichReason)
   EXPECT_NE(to_text(refused()).find("over ground no lidar has seen"), std::string::npos);
 }
 
+// (T-2052: many free places, no way into any of them. A look at them all took three cycles and more, no path went out meanwhile)
+TEST_F(TestPullIn, ALookLeavesEveryCycleItsTime)
+{
+  for (double x = 0.0; x < 39.9; x += resolution) occupy(x, lane_y - 0.8);  // the places are free, a row stands before them
+  arrive();
+  ASSERT_TRUE(look(100.0) || !looking());
+  const auto whole = refused();
+
+  arrive();
+  double longest = 0.0;
+  int cycles = 0;
+  do {
+    longest = std::max(longest, cycle(100.0 + 0.1 * cycles));
+    EXPECT_FALSE(stays()) << cycles;
+  } while (looking() && ++cycles < 100);
+  EXPECT_LT(longest, 0.1);  // [s] the planner's own cycle on the car
+  EXPECT_FALSE(looking());
+  EXPECT_EQ(to_text(refused()), to_text(whole));
+}
+
+// it does not give up before it has asked all of them: the last one may be free
+TEST_F(TestPullIn, ALookGoesToItsEndBeforeItGivesUp)
+{
+  for (double x = 0.0; x < 39.9; x += resolution) occupy(x, lane_y - 0.8);
+  arrive();
+  look(100.0);
+  int cycles = 0;
+  do {
+    cycle(104.5 + 0.1 * cycles);  // it has waited its time
+    EXPECT_NE(stays(), looking()) << cycles;
+  } while (looking() && ++cycles < 100);
+  EXPECT_TRUE(stays());
+}
+
 TEST_F(TestPullIn, WhatWasInTheWayHasGone)
 {
   fill_beside(0.0, 39.9);

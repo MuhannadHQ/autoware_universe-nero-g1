@@ -3784,6 +3784,7 @@ bool FreespacePlannerNode::neroKeepPlan()
         get_logger(), "[NERO_FREESPACE_KEEP_PLAN] the path is clear again after %.1f s: going on with the plan",
         now - nero_blocked_since_);
       nero_blocked_since_ = -1.0;
+      nero_pull_in_.next = 0;
     }
     return false;
   }
@@ -3804,12 +3805,13 @@ bool FreespacePlannerNode::neroKeepPlan()
       get_logger(), "[NERO_FREESPACE_KEEP_PLAN] something on the path: stopping; the plan is kept and checked every cycle");
   }
   const bool stopped = utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps);
-  if (!stopped || now - nero_blocked_since_ < nero_keep_plan_s() || now - nero_keep_try_t_ < nero_keep_plan_s()) {
+  const bool looking = nero_pull_in_.next > 0;  // neroPullIn: at the places beside the lane, some in each cycle
+  if (!stopped || (!looking && (now - nero_blocked_since_ < nero_keep_plan_s() || now - nero_keep_try_t_ < nero_keep_plan_s()))) {
     return true;
   }
   // still blocked, standing: look for another way from here; the kept plan stays until one is found
   nero_keep_try_t_ = now;
-  ++nero_keep_tries_;
+  nero_keep_tries_ += !looking;
   const auto kept = currentPlan();
   neroPlanWithHold();
   if (trajectory_.points.size() > 1) {
@@ -3822,6 +3824,7 @@ bool FreespacePlannerNode::neroKeepPlan()
     return true;
   }
   takeBack(kept);
+  if (nero_pull_in_.next > 0) return true;  // not looked at all of them yet
   RCLCPP_INFO(
     get_logger(),
     "[NERO_FREESPACE_KEEP_PLAN] blocked %.1f s: no other way from here yet (try %d): the plan is kept, again in %.1f s",
@@ -3917,7 +3920,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
   if (has_plan) {
     p.since = -1.0;
   } else {
-    if (now_s - p.tried_at < again_after && p.since >= 0.0) {
+    if (p.next == 0 && now_s - p.tried_at < again_after && p.since >= 0.0) {
       reset();
       return;
     }
@@ -3931,6 +3934,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
   const auto take = [&](const std::string & what) {
     RCLCPP_INFO(get_logger(), "[pull_in] %s: %s", what.c_str(), why.c_str());
     neroTakePass(way);
+    p.next = 0;
     p.since = -1.0;
     p.reason.clear();
   };
@@ -3949,9 +3953,19 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     double s_goal = 0.0, left_goal = 0.0, s_stop = 0.0, left_stop = 0.0;
     nero_line_project(line, route_->goal_pose.position.x, route_->goal_pose.position.y, s_goal, left_goal);
     nero_line_project(line, p.stop->position.x, p.stop->position.y, s_stop, left_stop);
-    int free = 0, waits = 0;
-    pull_in::Refused refused;
-    for (const auto & o : pull_in::offsets()) {
+    // At a stop with many free places and no way into them, all of them take several cycles, and no path goes out meanwhile (T-2052: one
+    // every 0.3 s, the robot still rolling). So a look has half of each cycle and goes on in the next one with the place it came to.
+    const auto begun = std::chrono::steady_clock::now();
+    const std::chrono::duration<double> share(0.5 / node_param_.update_rate);
+    const auto places = pull_in::offsets();
+    if (p.next == 0) p.so_far = pull_in::Refused();
+    auto & refused = p.so_far;
+    for (size_t asked = 0; p.next < places.size(); ++p.next, ++asked) {
+      if (asked > 0 && std::chrono::steady_clock::now() - begun > share) {
+        reset();
+        return;
+      }
+      const auto & o = places[p.next];
       if (s_goal + o.along < 0.0) continue;  // before the lane this route came on
       const auto m = nero_line_at(line, s_goal + o.along);
       const double yaw = nero_line_yaw(line, s_goal + o.along);
@@ -3963,12 +3977,10 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
         ++refused.taken;
         continue;
       }
-      ++free;
       if (nero_objects_ && std::any_of(nero_objects_->objects.begin(), nero_objects_->objects.end(), [&](const auto & object) {
             return pull_in::somebody_waits(
               object, nero_car_moved_at_.count(object.object_id.uuid) > 0, place, o.right, vehicle_shape_);
           })) {
-        ++waits;
         ++refused.waits;
         continue;
       }
@@ -3984,10 +3996,11 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
       take(b);
       return;
     }
+    p.next = 0;
     if (first) {
-      p.reason = free == 0       ? "no free place beside the lane"
-                 : waits == free ? "somebody waits at every free place beside the lane"
-                                 : "no free way into a place beside the lane";
+      p.reason = refused.blocked + refused.not_seen + refused.no_way > 0 ? "no free way into a place beside the lane"
+                 : refused.waits > 0                                    ? "somebody waits at every free place beside the lane"
+                                                                        : "no free place beside the lane";
     }
     if (const auto text = pull_in::to_text(refused); !p.looked || text != pull_in::to_text(p.refused)) {
       RCLCPP_INFO(get_logger(), "[pull_in] no way into %s: %s", first ? "a place" : "another place", text.c_str());
