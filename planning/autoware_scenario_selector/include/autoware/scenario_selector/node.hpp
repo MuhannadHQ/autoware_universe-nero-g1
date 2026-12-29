@@ -79,6 +79,7 @@ private:
   // a route that ends with the vehicle pulling in beside the lane (a goal on a lane)
   bool endsWithPullIn();
   bool isAtPullIn();  // ... and the vehicle has come to that goal
+  bool isPullingIn();  // ... and the Parking scenario began there: not the way out of the spot the route began in
 
   inline bool isCurrentLaneDriving() const
   {
@@ -132,6 +133,7 @@ private:
   bool enable_mode_switching_;
   bool is_parking_completed_;
   boost::optional<bool> ends_with_pull_in_;  // of the current route and map; none = not asked yet
+  bool parking_from_lane_{false};            // on this route lane driving handed over to the Parking scenario of now
 
   boost::optional<rclcpp::Time> lane_driving_stop_time_;
   boost::optional<rclcpp::Time> empty_parking_trajectory_time_;

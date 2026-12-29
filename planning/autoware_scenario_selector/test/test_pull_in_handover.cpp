@@ -26,6 +26,7 @@
 #include <lanelet2_core/utility/Utilities.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -92,8 +93,9 @@ protected:
     rclcpp::shutdown();
   }
 
-  // the street, with or without a parking lot at the customer, and the route that ends there
-  void route_to_customer(const bool lot)
+  // the street, with or without a parking lot at the customer, and the route that ends there. home_x: it
+  // begins in the vehicle's spot at home, right of the lane in a parking lot of the map
+  void route_to_customer(const bool lot, const std::optional<double> home_x = std::nullopt)
   {
     const auto point = [](const double x, const double y) {
       return lanelet::Point3d(lanelet::utils::getId(), x, y, 0.0);
@@ -123,6 +125,14 @@ protected:
       area.attributes()["type"] = "parking_lot";
       map->add(area);
     }
+    if (home_x) {
+      lanelet::Polygon3d home(
+        lanelet::utils::getId(),
+        {point(*home_x - 4.0, lane_y - 9.0), point(*home_x + 4.0, lane_y - 9.0),
+         point(*home_x + 4.0, lane_y - 3.5), point(*home_x - 4.0, lane_y - 3.5)});
+      home.attributes()["type"] = "parking_lot";
+      map->add(home);
+    }
     autoware_map_msgs::msg::LaneletMapBin bin;
     lanelet::utils::conversion::toBinMsg(map, &bin);
     bin.header.frame_id = "map";
@@ -130,7 +140,7 @@ protected:
     LaneletRoute route;
     route.header.frame_id = "map";
     route.header.stamp = helper_->now();
-    route.start_pose = pose_at(5.0, lane_y);
+    route.start_pose = home_x ? pose_at(*home_x, lane_y - 6.0) : pose_at(5.0, lane_y);
     route.goal_pose = pose_at(goal_x, lane_y);
     route.uuid.uuid[0] = ++routes_;
     autoware_planning_msgs::msg::LaneletSegment segment;
@@ -275,4 +285,34 @@ TEST_F(TestPullInHandover, FromBesideTheLaneToACustomerCloseBy)
   route_to_customer(false);
   hold(2.5, goal_x - 12.0, lane_y - 5.0, 0.0, goal_x);
   EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+}
+
+// (2026-12-29: the simulator's vehicle left home, came to its goal on the street, and the scenario changed ten times a second.) Every
+// trip begins in the spot at home, in a parking lot of the map, and ends where there is none: the hand-over to lane driving on the way
+// out of the spot is not meant for the pull-in at the end of the same route
+TEST_F(TestPullInHandover, ATripFromTheSpotAtHome)
+{
+  constexpr double home_x = 10.0;
+  route_to_customer(false, home_x);
+  hold(1.0, home_x, lane_y - 6.0, 0.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
+  EXPECT_GE(hold(2.0, home_x + 5.0, lane_y, 1.0, home_x + 10.0, Scenario::LANEDRIVING), 0.0);  // on the roll
+
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+  EXPECT_GE(hold(1.0, goal_x - 0.2, lane_y, 0.3, goal_x, Scenario::PARKING), 0.0);
+  EXPECT_LT(hold(2.5, goal_x - 0.3, lane_y, 0.0, goal_x, Scenario::LANEDRIVING), 0.0);  // 0.3 m before the end the lane plan still moves
+  EXPECT_LT(hold(1.5, goal_x + 6.0, lane_y, 0.0, goal_x, Scenario::LANEDRIVING), 0.0);
+  EXPECT_LT(hold(2.5, goal_x, lane_y - 2.0, 0.0, goal_x, Scenario::LANEDRIVING, true), 0.0);
+}
+
+// the customer lives next door: the spot at home and the way out of it lie where the vehicle will pull in
+TEST_F(TestPullInHandover, FromTheSpotAtHomeToTheHouseNextDoor)
+{
+  constexpr double home_x = goal_x - 12.0;
+  route_to_customer(false, home_x);
+  hold(1.0, home_x, lane_y - 6.0, 0.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
+  EXPECT_GE(hold(2.0, home_x + 4.0, lane_y, 0.0, goal_x, Scenario::LANEDRIVING, true), 0.0);
+  EXPECT_GE(hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
 }

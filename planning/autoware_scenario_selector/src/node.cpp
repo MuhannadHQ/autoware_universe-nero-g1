@@ -272,10 +272,7 @@ std::string ScenarioSelectorNode::selectScenarioByPosition()
 
   if (current_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING) {
     // (pulled in, or stayed in the lane because nothing was free: there is nothing left to drive)
-    const bool pulled_in =
-      endsWithPullIn() && autoware::freespace_planner::in_pull_in_area(
-                            route_->goal_pose, current_pose_->pose.pose.position);
-    if (is_parking_completed_ && is_in_lane && !pulled_in) {
+    if (is_parking_completed_ && is_in_lane && !isPullingIn()) {
       if (neroExitWait()) return current_scenario_;  // NERO_SCSEL_EXIT_WAIT
       is_parking_completed_ = false;
       return autoware_internal_planning_msgs::msg::Scenario::LANEDRIVING;
@@ -333,6 +330,7 @@ void ScenarioSelectorNode::updateCurrentScenario()
   }
 
   if (current_scenario_ != prev_scenario) {
+    parking_from_lane_ = isCurrentParking();
     lane_driving_stop_time_ = {};
     empty_parking_trajectory_time_ = {};
     nero_exit_waiting_ = false;  // NERO_SCSEL_EXIT_WAIT
@@ -379,6 +377,15 @@ bool ScenarioSelectorNode::isAtPullIn()
                                route_->goal_pose, current_pose_->pose.pose) < th_arrived_distance_m_;
 }
 
+// A route has two parking moves at most: out of the spot it begins in, and at its end. They can lie in the same place (the customer next
+// door), so the place alone does not tell them apart.
+bool ScenarioSelectorNode::isPullingIn()
+{
+  return isCurrentParking() && parking_from_lane_ && endsWithPullIn() &&
+         autoware::freespace_planner::in_pull_in_area(
+           route_->goal_pose, current_pose_->pose.pose.position);
+}
+
 bool ScenarioSelectorNode::isSwitchToLaneDriving()
 {
   const auto is_along_lane = isAlongLane(route_handler_, current_pose_->pose.pose);
@@ -413,6 +420,7 @@ bool ScenarioSelectorNode::neroExitWait()
   if (nero_roll_.exit_wait_s <= 0.0) return false;
   if (!route_ || !route_handler_ || !route_handler_->isHandlerReady()) return false;
   const auto map = route_handler_->getLaneletMapPtr();
+  if (isPullingIn()) return false;  // this is not the way out of the spot
   if (!isInParkingLot(map, route_->start_pose) || isInParkingLot(map, route_->goal_pose)) return false;
   const auto now = this->now();
   const auto & lt = lane_driving_trajectory_;
@@ -461,6 +469,7 @@ bool ScenarioSelectorNode::neroExitHandover(std::string & why)
   if (!route_ || !current_pose_ || !route_handler_ || !route_handler_->isHandlerReady()) return false;
   const auto map = route_handler_->getLaneletMapPtr();
   const auto & ego = current_pose_->pose.pose;
+  if (isPullingIn()) return false;  // this is not the way out of the spot
   if (!isInParkingLot(map, route_->start_pose) || isInParkingLot(map, route_->goal_pose)) return false;
   if (!isInLane(map, ego.position)) return false;
   lanelet::ConstLanelet ll;
@@ -582,6 +591,7 @@ void ScenarioSelectorNode::onRoute(
   if (!route_handler_ || route_handler_->getRouteUuid() != msg->uuid) {
     current_scenario_ = autoware_internal_planning_msgs::msg::Scenario::EMPTY;
     nero_exit_waiting_ = false;  // NERO_SCSEL_EXIT_WAIT
+    parking_from_lane_ = false;
   }
 
   route_ = msg;

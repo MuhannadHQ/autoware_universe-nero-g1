@@ -21,10 +21,13 @@ if(BUILD_TESTING)
     ${PROJECT_NAME}
   )
 
-  # pulling in at a customer, with the vehicle's switch for the hand-over on the roll (read once per process)
+  # pulling in at a customer, with the vehicle's switches for the hand-overs on the roll (read once per process)
   ament_add_ros_isolated_gtest(test_pull_in_handover
     test/test_pull_in_handover.cpp
-    ENV NERO_SCSEL_PARK_ROLL=0.25,0.45
+    ENV
+      NERO_SCSEL_PARK_ROLL=0.25,0.45
+      NERO_SCSEL_EXIT_ROLL=4.5,15,1.5,0.3
+      NERO_SCSEL_EXIT_WAIT=20
   )
   target_link_libraries(test_pull_in_handover
     ${PROJECT_NAME}
