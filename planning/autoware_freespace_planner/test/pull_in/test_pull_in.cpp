@@ -417,6 +417,16 @@ TEST_F(TestPullIn, AnotherOneWhenTheOneItFoundIsTakenMeanwhile)
   EXPECT_GT(autoware_utils::calc_distance2d(place(), found), 0.3);
 }
 
+// the log says it also when a place is taken: a drive that ended 4 m from the stop did not tell why not nearer
+TEST_F(TestPullIn, SaysWhyNotNearerWhenItTakesOne)
+{
+  for (double x = stop_x - 1.0; x < 39.9; x += resolution) occupy(x, lane_y - 0.8);
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  EXPECT_LT(along(), -1.0);
+  EXPECT_GT(refused().taken + refused().blocked, 0);
+}
+
 // it does not give up before it has asked all of them: the last one may be free
 TEST_F(TestPullIn, ALookGoesToItsEndBeforeItGivesUp)
 {

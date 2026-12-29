@@ -3996,10 +3996,11 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     const auto go_into = [&](const pull_in::Offset & o) {
       p.changed = !first;
       p.place = place_at(o);
+      p.refused = refused;
       char b[120];
       std::snprintf(
         b, sizeof(b), "%s %.1f m to the right, %.1f m along the lane", first ? "a place" : "another place", o.right, o.along);
-      take(b);
+      take(b + std::string(", before it ") + pull_in::to_text(refused));
     };
     // As near to the goal one place with the aim to everybody is better than one further right without it. None: the furthest right that the
     // map leaves (it keeps the hard distance), slowly past them.
