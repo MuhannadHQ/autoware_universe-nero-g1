@@ -99,6 +99,7 @@ if(BUILD_TESTING)
   # once per process)
   ament_add_ros_isolated_gtest(test_pull_in
     test/pull_in/test_pull_in.cpp
+    TIMEOUT 240  # [s] one of its tests stands for 90 s of looking: 60 s in all on the car's computer
     ENV
       NERO_FREESPACE_EXIT=8,3.9,0.2,20
       NERO_FREESPACE_PREDICTED_HOLD_S=8,3
