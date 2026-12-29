@@ -26,7 +26,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -181,14 +180,6 @@ public:
           gate_in_.goal_y = m->goal_pose.position.y;
         }, route_options);
     }
-    // the robot's own rear right edge, seen by the same Airy: only under the parking gate, everywhere else its beam may show something real
-    if (declare_parameter<bool>("handle.rear_edge", false)) {
-      if (handle_gate_) {
-        rear_edge_ = std::make_unique<RearEdgeParams>();
-      } else {
-        RCLCPP_WARN(get_logger(), "handle.rear_edge needs handle.enabled and handle.parking_only: the rear edge's dots stay in the cloud");
-      }
-    }
 
     pub_ = create_publisher<PointCloud2>("output", rclcpp::SensorDataQoS().keep_last(5));
     if (publish_removed) {
@@ -229,14 +220,6 @@ public:
         hp.max_returns, hp.max_intensity, hp.min_height, hp.neighbor_radius, hp.neighbor_angle, hp.max_x, hp.min_y, hp.max_y, hp.min_z,
         hp.max_z, hp.plane_x);
     }
-    if (rear_edge_) {
-      RCLCPP_INFO(
-        get_logger(),
-        "rear edge on: a return on channel %d at azimuth %.3f..%.3f behind x %.2f, above %.2f m and with no other within %.2f m is the "
-        "robot's own; only while parking into a spot",
-        rear_edge_->channel, rear_edge_->min_azimuth, rear_edge_->max_azimuth, rear_edge_->max_x, rear_edge_->min_height,
-        rear_edge_->neighbor_radius);
-    }
     if (handle_gate_) {
       RCLCPP_INFO(
         get_logger(),
@@ -264,7 +247,7 @@ private:
   // [nero 2026-12-17 HANDLEDOTS] every output goes through here: without the handle stage exactly as before
   void emit(const PointCloud2 & cloud)
   {
-    if (auto kept = without_own_returns(cloud)) {
+    if (auto kept = without_handle_dots(cloud)) {
       finish(std::move(kept));
     } else {
       finish(cloud);
@@ -272,11 +255,11 @@ private:
   }
   void emit(std::unique_ptr<PointCloud2> cloud)
   {
-    if (auto kept = without_own_returns(*cloud)) cloud = std::move(kept);
+    if (auto kept = without_handle_dots(*cloud)) cloud = std::move(kept);
     finish(std::move(cloud));
   }
-  // the cloud without the handle's and the rear edge's dots; nullptr = nothing to drop
-  std::unique_ptr<PointCloud2> without_own_returns(const PointCloud2 & cloud)
+  // the cloud without the handle's dots; nullptr = nothing to drop
+  std::unique_ptr<PointCloud2> without_handle_dots(const PointCloud2 & cloud)
   {
     if (!handle_) return nullptr;
     // [nero izpark-17 HANDLEPARK] closed = exactly as without the stage (nothing read, nothing counted)
@@ -288,26 +271,15 @@ private:
       return nullptr;
     }
     HandleStats st;
-    auto dots = find_handle_dots(cloud, *handle_, st);
+    const auto dots = find_handle_dots(cloud, *handle_, st);
     ++handle_frames_;
     if (dots) ++handle_dot_frames_;
     if (st.candidates > st.dots) ++handle_object_frames_;
     handle_dropped_ += st.dots;
-    if (rear_edge_) {
-      HandleStats edge;
-      const auto edge_dots = find_rear_edge_dots(cloud, *rear_edge_, edge);
-      rear_edge_dropped_ += edge.dots;
-      if (!dots) {
-        dots = edge_dots;
-      } else if (edge_dots) {
-        std::transform(dots->begin(), dots->end(), edge_dots->begin(), dots->begin(), std::logical_or<bool>());
-      }
-    }
     RCLCPP_INFO_THROTTLE(
       get_logger(), *get_clock(), 10000,
-      "[NERO_AIRY_HANDLE_MASK] dropped %zu handle dots in %zu of %zu frames; a real object on the handle's beams (all kept) in %zu; "
-      "dropped %zu dots of the robot's rear edge",
-      handle_dropped_, handle_dot_frames_, handle_frames_, handle_object_frames_, rear_edge_dropped_);
+      "[NERO_AIRY_HANDLE_MASK] dropped %zu handle dots in %zu of %zu frames; a real object on the handle's beams (all kept) in %zu",
+      handle_dropped_, handle_dot_frames_, handle_frames_, handle_object_frames_);
     if (!dots) return nullptr;
     if (pub_removed_) pub_removed_->publish(remove_points(cloud, *dots, true));
     return std::make_unique<PointCloud2>(remove_points(cloud, *dots));
@@ -451,7 +423,6 @@ private:
   std::unique_ptr<DustStage> dust_;
   std::unique_ptr<BloomParams> bloom_;
   std::unique_ptr<HandleParams> handle_;
-  std::unique_ptr<RearEdgeParams> rear_edge_;  // nullptr = off
   std::unique_ptr<HandleGate> handle_gate_;  // [nero izpark-17 HANDLEPARK] nullptr = no gate (izpark-16)
   std::mutex gate_mutex_;
   HandleGateInputs gate_in_;
@@ -463,7 +434,6 @@ private:
   size_t handle_dot_frames_{0};
   size_t handle_object_frames_{0};
   size_t handle_dropped_{0};
-  size_t rear_edge_dropped_{0};
   size_t bloom_dropped_{0};
   size_t bloom_frames_{0};
   size_t bloom_calls_{0};

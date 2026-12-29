@@ -251,32 +251,6 @@ struct HandleStats
 std::optional<std::vector<bool>> find_handle_dots(
   const sensor_msgs::msg::PointCloud2 & cloud, const HandleParams & params, HandleStats & stats);
 
-// The robot's own rear right edge in the right Airy (2026-12-28). One beam grazes it, the last one before the body's shadow, and
-// returns a mix of the edge and the road behind: one dot a frame in free air, 0 to 0.3 m behind the robot, as bright as the road. The
-// parking planner takes one dot for an obstacle and stopped for it on 2026-12-23 at 18:26 and 19:42. The rule names that beam by the
-// sensor's own channel and azimuth. Read in 15 recordings of 2026-12-23 and 24 (2,504 frames, 449 dots): 417 on the firing at azimuth
-// -2.079, which reached the road once, 23 on the next one (-2.072) and 9 between -2.088 and -2.068; none of the 1,177 returns at
-// -2.065 is a dot. 3 more were moved forward to x -0.21 by the motion correction. The azimuth includes the channel's trim
-// (NERO_AIRY_AZ_TRIM). If the lidar is moved or changed the beam is another one: nothing is dropped and the dots are back.
-// A dot stands alone: a real thing there returns in beams 1 to 2 cm apart. What cannot be told from it is a thing that shows on this
-// beam alone, and that is the end of anything low, whatever its thickness: its top 0.12 to 0.22 m high, reaching less than one channel
-// (19 mm at the rear end) out of the body's shadow, which hides all lower beams there. The shadow is that much larger with this stage.
-// A shoe on its own can lose its nearest return in the same way, its next one is then up to 0.19 m further away.
-struct RearEdgeParams
-{
-  int channel{8};
-  double min_azimuth{-2.09};     // [rad]
-  double max_azimuth{-2.067};
-  double max_x{-0.2};            // [m] the self-crop's rear end (-0.3) moved by the motion correction: 0.1 s at the 1 m/s of parking
-  double min_height{0.12};       // [m] below: the road
-  double neighbor_radius{0.1};   // [m] no other return this close (measured on the dots: 0.12 m or more)
-};
-
-// true = a dot of the robot's rear edge. std::nullopt when there is nothing to drop or the cloud lacks x / y / z / azimuth as float32
-// or the channel. stats.candidates: the returns on that beam behind the body, above the road.
-std::optional<std::vector<bool>> find_rear_edge_dots(
-  const sensor_msgs::msg::PointCloud2 & cloud, const RearEdgeParams & params, HandleStats & stats);
-
 // [nero izpark-17 2026-12-21 HANDLEPARK] Ahmed 12-20: "can the filter be applied only during parking and it lifts off when not
 // in parking because im concerned it will effect lane changing". handle.parking_only (NERO_AIRY_HANDLE_PARK_ONLY): the handle
 // stage acts only while the robot parks INTO a spot; closed, it is skipped before it reads the cloud, so the output is exactly
