@@ -89,6 +89,9 @@ private:
   std::vector<std::array<int8_t, 4>>
     sides_;  // [cells] from a hole to the patches on both its sides
   std::vector<uint8_t> step_now_, seen_now_, hole_now_;
+  // of the lidars that measure the same step or hole in this moment, the one that has it highest
+  std::vector<GroundScan::Step> highest_step_;
+  std::vector<GroundScan::Sides> highest_hole_;
 };
 }  // namespace autoware::costmap_generator
 

@@ -648,7 +648,8 @@ void GroundScan::find_steps()
       hits_.begin() + from, hits_.begin() + end, [&](const Hit & a, const Hit & b) {
         return square(to.offsets[a.offset]) < square(to.offsets[b.offset]);
       });
-    steps_.push_back({nearest->cell, patches_[nearest->patch].cell});
+    steps_.push_back(
+      {nearest->cell, patches_[nearest->patch].cell, hits_[from + (end - from) / 2].height});
   }
 }
 
@@ -715,28 +716,29 @@ void GroundScan::find_holes()
       if (!q.ground) continue;
       const double here = p.height + (p.slope_x * a + p.slope_y * b) * cell / 2.0;
       const double there = q.height - (q.slope_x * a + q.slope_y * b) * cell / 2.0;
-      if (std::abs(there - here) < min_step) continue;
+      const double height = std::abs(there - here);
+      if (height < min_step) continue;
       p.silent |= to.silent[o];
       q.silent |= to.silent[to.opposite[o]];
-      surfaces_[o].push_back(static_cast<int>(f));
+      surfaces_[o].push_back({static_cast<int>(f), height});
     }
   }
 
   seen_cells_.clear();
   hole_cells_.clear();
-  const auto set_hole = [&](const int k, const int a, const int b) {
+  const auto set_hole = [&](const int k, const Sides & sides) {
     if (hole_[k] == 0) hole_cells_.push_back(k);
     hole_[k] = 1;
-    sides_[k] = {a, b};
+    sides_[k] = sides;
   };
   // what lies near both
   for (size_t o = 0; o < surfaces_.size(); ++o) {
     const auto [a, b] = to.offsets[o];
     for (const auto & [u, v] : to.between[o]) {
-      for (const int f : surfaces_[o]) {
-        const int k = patches_[f].cell;
+      for (const auto & s : surfaces_[o]) {
+        const int k = patches_[s.patch].cell;
         if (!window_.holds(k / nj + u, k % nj + v)) continue;
-        set_hole(k + u * nj + v, k, k + a * nj + b);
+        set_hole(k + u * nj + v, {k, k + a * nj + b, s.height});
       }
     }
   }
@@ -758,13 +760,13 @@ void GroundScan::find_holes()
       const auto [u, v] = near()[n];
       for (const bool other : {false, true}) {
         if (((other ? to.silent[to.opposite[o]] : to.silent[o]) >> n & 1U) == 0) continue;
-        for (const int f : surfaces_[o]) {
-          const int k = patches_[f].cell;
+        for (const auto & s : surfaces_[o]) {
+          const int k = patches_[s.patch].cell;
           const int l = k + a * nj + b;
           const int from = other ? l : k;
           if (!window_.holds(from / nj + u, from % nj + v)) continue;
           const int c = from + u * nj + v;
-          if (seen_[c] == 0 && hole_[c] == 0) set_hole(c, k, l);
+          if (seen_[c] == 0 && hole_[c] == 0) set_hole(c, {k, l, s.height});
         }
       }
     }

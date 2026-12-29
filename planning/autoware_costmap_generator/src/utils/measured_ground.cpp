@@ -19,6 +19,7 @@
 #include <cmath>
 #include <future>
 #include <limits>
+#include <tuple>
 
 namespace autoware::costmap_generator
 {
@@ -114,6 +115,8 @@ void MeasuredGround::add(const std::vector<LidarScan> & scans, const double stam
   step_now_.assign(window_.size(), 0);
   seen_now_.assign(window_.size(), 0);
   hole_now_.assign(window_.size(), 0);
+  highest_step_.resize(window_.size());
+  highest_hole_.resize(window_.size());
   while (scans_.size() < scans.size()) scans_.emplace_back(box_, maximum_height_);
   measured_ = scans.size();
   const int nj = window_.nj;
@@ -129,20 +132,36 @@ void MeasuredGround::add(const std::vector<LidarScan> & scans, const double stam
   }
   if (measured_ > 0) scans_[0].measure(scans[0], window_);
   for (auto & o : others) o.get();
+  // Lidars that measure the same step or hole need not agree on where its two sides are. The one
+  // that has it highest tells: its low ground lies lowest. So the order of the lidars says nothing.
   for (size_t s = 0; s < measured_; ++s) {
     const auto & scan = scans_[s];
     for (const auto & step : scan.steps()) {
+      auto & highest = highest_step_[step.cell];
+      if (
+        step_now_[step.cell] != 0 &&
+        std::tie(step.height, step.foot) <= std::tie(highest.height, highest.foot)) {
+        continue;
+      }
       step_now_[step.cell] = 1;
+      highest = step;
       foot_[step.cell] = away(step.cell, step.foot);
     }
     for (const int k : scan.cells_near_ground()) {
       if (scan.seen(k)) seen_now_[k] = 1;
     }
     for (const int k : scan.holes()) {
+      const auto & sides = scan.sides(k);
+      auto & highest = highest_hole_[k];
+      if (
+        hole_now_[k] != 0 && std::tie(sides.height, sides.first, sides.second) <=
+                               std::tie(highest.height, highest.first, highest.second)) {
+        continue;
+      }
       hole_now_[k] = 1;
-      const auto [a, b] = scan.sides(k);
-      const auto to_a = away(k, a);
-      const auto to_b = away(k, b);
+      highest = sides;
+      const auto to_a = away(k, sides.first);
+      const auto to_b = away(k, sides.second);
       sides_[k] = {to_a[0], to_a[1], to_b[0], to_b[1]};
     }
   }

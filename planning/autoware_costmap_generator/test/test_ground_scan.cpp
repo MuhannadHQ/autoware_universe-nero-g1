@@ -141,7 +141,8 @@ TEST_F(GroundScanTest, theEdgeNoBeamHasMetIsNotKnown)
   // its sides: one patch in the street, one on the pavement
   for (int k = 0; k < window.size(); ++k) {
     if (!scan_.hole(k)) continue;
-    const auto [a, b] = scan_.sides(k);
+    const auto [a, b, height] = scan_.sides(k);
+    EXPECT_GE(height, GroundScan::min_step);
     ASSERT_NE(scan_.patch(a), nullptr);
     ASSERT_NE(scan_.patch(b), nullptr);
     EXPECT_GT(std::abs(scan_.patch(a)->height - scan_.patch(b)->height), 0.1F);

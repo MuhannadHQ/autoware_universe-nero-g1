@@ -109,6 +109,15 @@ public:
   {
     int cell;
     int foot;
+    double height;  // [m]
+  };
+
+  /// \brief the two patches on both sides of a hole
+  struct Sides
+  {
+    int first;
+    int second;
+    double height;  // [m] from the lower ground to the higher, in the middle between them
   };
 
   /// \param[in] box: a cell it cuts has lost returns and is not measured
@@ -131,8 +140,7 @@ public:
   [[nodiscard]] const std::vector<int> & holes() const { return hole_cells_; }
   /// \brief the cells within seen_reach of the ground, some of them can be holes
   [[nodiscard]] const std::vector<int> & cells_near_ground() const { return seen_cells_; }
-  /// \brief the two patches on both sides of a hole
-  [[nodiscard]] std::pair<int, int> sides(const int cell) const { return sides_[cell]; }
+  [[nodiscard]] const Sides & sides(const int cell) const { return sides_[cell]; }
 
   /// \brief the cells within seen_reach of a cell, that one too
   static const std::vector<std::pair<int, int>> & near();
@@ -206,7 +214,7 @@ private:
   std::vector<Step> steps_;
   std::vector<int> seen_cells_, hole_cells_;
   std::vector<uint8_t> seen_, hole_;
-  std::vector<std::pair<int, int>> sides_;
+  std::vector<Sides> sides_;
 
   struct Hit
   {
@@ -216,7 +224,12 @@ private:
     int offset;
   };
   std::vector<Hit> hits_;
-  std::vector<std::vector<int>>
+  struct Surface
+  {
+    int patch;
+    double height;  // [m] between it and the other one
+  };
+  std::vector<std::vector<Surface>>
     surfaces_;  // for every offset the patches that have another surface there
   std::vector<uint64_t> links_;
   std::vector<float> work_;

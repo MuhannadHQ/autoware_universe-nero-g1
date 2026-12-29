@@ -144,6 +144,48 @@ TEST_F(MeasuredGroundTest, twoLidarsWhoseHeightsDiffer)
   EXPECT_EQ(seen(), 10);
 }
 
+TEST_F(MeasuredGroundTest, theOrderOfTheLidarsSaysNothing)
+{
+  // A ridge 0.1 m wide: one lidar measures it from the ground before it, the other from the ground behind it, which
+  // lies 5 cm lower. And a hole: the other one measures its edges farther apart and the step higher.
+  const auto before = street([](double, double y) { return y > -3.0 ? 0.0F : y > -3.1 ? 0.2F : nothing; });
+  const auto behind =
+    street([](double, double y) { return y > -3.0 ? nothing : y > -3.1 ? 0.2F : -0.05F; });
+  const auto wide_hole = street([](double, double y) {
+    return y > -2.95 ? 0.0F : y > -3.35 ? nothing : 0.16F;
+  });
+  // later there is level ground, but not as far as the lower side of the ridge or the far side of the wide hole
+  const auto not_far = street([](double, double y) { return y > -3.1 ? 0.0F : nothing; });
+
+  MeasuredGround other{crop_box, maximum_height};
+  other.move_to(window);
+  const auto both_orders = [&](const int n, const LidarScan & a, const LidarScan & b) {
+    int differ = 0;
+    for (int i = 0; i < n; ++i) {
+      moments(1, {a, b});
+      other.add({b, a}, now_);
+      for (int k = 0; k < window.size(); ++k) {
+        differ += ground_.closed(k) != other.closed(k) || ground_.unknown(k) != other.unknown(k) ||
+                  ground_.seen(k) != other.seen(k);
+      }
+    }
+    return differ;
+  };
+  EXPECT_EQ(both_orders(6, before, behind), 0);
+  const int ridge = closed();
+  ASSERT_GE(ridge, 1);
+  EXPECT_EQ(both_orders(10, not_far, not_far), 0);
+  EXPECT_EQ(closed(), ridge);  // its lower side has not been measured again
+
+  ground_.forget();
+  other.forget();
+  EXPECT_EQ(both_orders(6, hole_, wide_hole), 0);
+  const int hole = unknown();
+  ASSERT_GE(hole, 1);
+  EXPECT_EQ(both_orders(10, not_far, not_far), 0);
+  EXPECT_GE(unknown(), 1);
+}
+
 TEST_F(MeasuredGroundTest, everythingStaysOnItsPlaceWhenTheWindowMoves)
 {
   moments(6, {kerb_});
