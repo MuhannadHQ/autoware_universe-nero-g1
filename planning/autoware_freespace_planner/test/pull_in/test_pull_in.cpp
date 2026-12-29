@@ -542,6 +542,33 @@ TEST_F(TestPullIn, BesideTheLaneAlreadyItStays)
   EXPECT_TRUE(stays());
 }
 
+// Every trip begins in the spot at home. The way out of it has a goal of its own, on the street at home; the ground at the customer is
+// seen on the way to the customer all the same (T-2070, 2026-12-29: "146 only over ground no lidar has seen", all of it had been seen)
+TEST_F(TestPullIn, AfterTheWayOutOfTheSpotAtHome)
+{
+  set_map();
+  new_route_from_home();
+  ASSERT_TRUE(on_the_way_out());
+  stands(pose_at(stop_x, lane_y, 0.0));
+  ASSERT_TRUE(pulls_in());
+  ASSERT_TRUE(look(100.0)) << refused().not_seen << " places only over ground no lidar has seen";
+  EXPECT_NEAR(right(), furthest, 0.02);
+  EXPECT_NEAR(along(), 0.0, 0.02);
+}
+
+// ... and it is over then. On the way out only what the vehicle meets within 4 s counts (it is 20 m long); a pull-in is watched to its end
+TEST_F(TestPullIn, WatchedToItsEndAlsoOnATripFromHome)
+{
+  set_map();
+  new_route_from_home();
+  stands(pose_at(stop_x, lane_y, 0.0));
+  ASSERT_TRUE(look(100.0));
+  EXPECT_FALSE(on_the_way_out());
+  EXPECT_FALSE(something_on_the_way());
+  occupy(place().position.x, place().position.y);
+  EXPECT_TRUE(something_on_the_way());
+}
+
 TEST_F(TestPullIn, OnlyAtTheEndOfARouteOnALane)
 {
   arrive(pose_at(stop_x - 7.0, lane_y, 0.0));

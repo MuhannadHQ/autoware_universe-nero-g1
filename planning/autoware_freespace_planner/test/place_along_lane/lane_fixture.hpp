@@ -211,6 +211,42 @@ protected:
     route.segments.push_back(segment);
     node_->onRoute(std::make_shared<LaneletRoute>(route));
   }
+  // the same stop, but the route begins in a registered spot at home, across a street of its own 14 m beside the
+  // customer's: the planner drives out of the spot first, to a pose on that street
+  void new_route_from_home()
+  {
+    constexpr double street_y = lane_y - 14.0, spot_x = 4.0, spot_y = street_y - 2.75;
+    const auto id = [] { return lanelet::utils::getId(); };
+    const auto point = [&](const double x, const double y) { return lanelet::Point3d(id(), x, y, 0.0); };
+    lanelet::Lanelet street(
+      200, lanelet::LineString3d(id(), {point(0.0, street_y + lane_half), point(14.0, street_y + lane_half)}),
+      lanelet::LineString3d(id(), {point(0.0, street_y - lane_half), point(14.0, street_y - lane_half)}));
+    street.attributes()["type"] = "lanelet";
+    street.attributes()["subtype"] = "road";
+    node_->nero_map_->add(street);
+    lanelet::Polygon3d lot(
+      id(), {point(spot_x - 3.0, spot_y - 2.0), point(spot_x + 3.0, spot_y - 2.0), point(spot_x + 3.0, spot_y + 1.5),
+             point(spot_x - 3.0, spot_y + 1.5)});
+    lot.attributes()["type"] = "parking_lot";
+    node_->nero_map_->add(lot);
+    lanelet::LineString3d spot(id(), {point(spot_x, spot_y - 1.25), point(spot_x, spot_y + 1.25)});
+    spot.attributes()["type"] = "parking_space";
+    spot.attributes()["width"] = "2.0";
+    spot.attributes()["nero_spot"] = "home";
+    node_->nero_map_->add(spot);
+
+    LaneletRoute route;
+    route.header.frame_id = "map";
+    route.start_pose = pose_at(spot_x, spot_y, M_PI_2);
+    route.goal_pose = pose_at(stop_x, lane_y, 0.0);
+    for (const auto lane : {200, 100}) {
+      autoware_planning_msgs::msg::LaneletSegment segment;
+      segment.preferred_primitive.id = lane;
+      route.segments.push_back(segment);
+    }
+    node_->onRoute(std::make_shared<LaneletRoute>(route));
+  }
+  bool on_the_way_out() const { return node_->nero_exit_active_; }
   void stands(const Pose & robot, const bool with_seen = true)
   {
     node_->current_pose_.header.frame_id = "map";

@@ -95,10 +95,13 @@ if(BUILD_TESTING)
     freespace_planner_node
   )
 
-  # pulling in at a customer, with the vehicle's switches for one move (read from the environment once per process)
+  # pulling in at a customer, with the vehicle's switches for one move and for the way out of the spot at home (read from the environment
+  # once per process)
   ament_add_ros_isolated_gtest(test_pull_in
     test/pull_in/test_pull_in.cpp
     ENV
+      NERO_FREESPACE_EXIT=8,3.9,0.2,20
+      NERO_FREESPACE_PREDICTED_HOLD_S=8,3
       NERO_FREESPACE_ONE_MOVE=2.4,4.0,1.5,3.6,0,1,0.25
       NERO_FREESPACE_PARKED_BOX=0.6,0.9,15
       NERO_BPP_PARK_PAST=2.7,2.0,0.8,1.0

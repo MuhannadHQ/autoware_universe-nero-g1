@@ -356,6 +356,7 @@ private:
   lanelet::LaneletMapPtr nero_map_;
   bool nero_exit_active_ = false;
   void neroApplyExit();
+  void neroEndExit();
   bool neroExitGoal(const LaneletRoute & route, geometry_msgs::msg::Pose & out, std::string & why);
   // ... and from where that move turns along the lane, beside its middle, back onto the middle (2026-12-24)
   bool neroExitReturn(autoware::freespace_planning_algorithms::PlannerWaypoints & om, std::string & why);

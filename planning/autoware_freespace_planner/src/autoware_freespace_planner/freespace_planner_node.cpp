@@ -1130,7 +1130,7 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
         nero_pull_in_.wanted.reset();
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_EXIT] lanelet map received (%zu registered spots)", nero_spots_.size());
-        if (nero_exit().on && route_ && !nero_exit_active_) {
+        if (nero_exit().on && route_ && !nero_exit_active_ && !nero_pull_in_.stop) {
           neroApplyExit();
           if (nero_exit_active_) reset();
         }
@@ -2113,6 +2113,17 @@ void FreespacePlannerNode::neroApplyExit()
   }
 }
 
+// The robot is at the end of the route: the way out of the spot it began in is over. Its goal and its rules (neroPredictedHold,
+// checkCurrentTrajectoryCollision: only what the robot meets within the time it needs to stop) are not those of a pull-in.
+void FreespacePlannerNode::neroEndExit()
+{
+  if (!nero_exit_active_) return;
+  nero_exit_active_ = false;
+  nero_exit_line_.clear();
+  nero_exit_via_.reset();
+  goal_pose_.pose = route_->goal_pose;
+}
+
 bool FreespacePlannerNode::neroExitGoal(
   const LaneletRoute & route, geometry_msgs::msg::Pose & out, std::string & why)
 {
@@ -2403,9 +2414,10 @@ void FreespacePlannerNode::updateData()
   }
 
   const auto ground = seen_ground_sub_.take_data();
-  // (an old one can still lie there)
+  // The route's own goal, not goal_pose_: on a route out of a spot that is the end of the way out (neroApplyExit), on another street than the
+  // customer. (An old one can still lie there.)
   if (
-    ground && neroAlongGoalLane(goal_pose_.pose) &&
+    ground && route_ && neroAlongGoalLane(route_->goal_pose) &&
     (get_clock()->now() - ground->header.stamp).seconds() < 1.0) {
     ground_seen_.add(*ground);
   }
@@ -3892,6 +3904,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
   constexpr double give_up = 20.0;     // [s] without a way, still in the lane: it stays there
   const double wait = nero_pass().wait;  // [s] for what is in the way to go, as with a spot across the lane
   auto & p = nero_pull_in_;
+  neroEndExit();
   nero_lead_in_now_ = false;  // (a straight move first helps the search's plans)
   if (nero_repark_now_) {     // it stands in its place
     reset();
