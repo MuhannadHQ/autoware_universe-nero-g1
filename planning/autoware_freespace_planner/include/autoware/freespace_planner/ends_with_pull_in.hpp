@@ -18,6 +18,7 @@
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 
+#include <autoware_internal_planning_msgs/msg/scenario.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 
@@ -58,6 +59,18 @@ inline bool ends_with_pull_in(
            lanelet::utils::lineStringWithWidthToPolygon(space, &spot) &&
            boost::geometry::within(p, lanelet::utils::to2D(spot).basicPolygon());
   });
+}
+
+/// A route that begins in the spot at home has two parking moves: out of the spot, and the pull-in at
+/// its end. Which one the Parking scenario is about, the scenario selector knows from its own states.
+/// It says so in the same message: this word stands beside Parking in activating_scenarios. The
+/// parking planner and the arrival check ask here and do not work it out themselves.
+constexpr char pull_in_scenario[] = "PullIn";
+
+inline bool is_pulling_in(const autoware_internal_planning_msgs::msg::Scenario & scenario)
+{
+  const auto & s = scenario.activating_scenarios;
+  return std::find(s.begin(), s.end(), pull_in_scenario) != s.end();
 }
 
 /// Where the vehicle may drive beside the lanes when it pulls in at this goal, and where the ground

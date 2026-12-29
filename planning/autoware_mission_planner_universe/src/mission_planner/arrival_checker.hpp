@@ -56,7 +56,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr nero_sub_parking_state_;
   std::string nero_scenario_;
   bool nero_parking_completed_ = false;
-  bool parking_from_lane_ = false;  // lane driving handed over to the Parking scenario of now
+  bool pulling_in_ = false;  // the Parking scenario of now is the pull-in at the end of the route
 };
 
 }  // namespace autoware::mission_planner_universe

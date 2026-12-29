@@ -16,6 +16,8 @@
 
 #include "../src/mission_planner/arrival_checker.hpp"
 
+#include <autoware/freespace_planner/ends_with_pull_in.hpp>
+
 #include <nav_msgs/msg/odometry.hpp>
 
 #include <gtest/gtest.h>
@@ -65,8 +67,9 @@ protected:
     goal.pose = at(0.0, 0.0).pose;
     checker_->set_goal(goal, ends_with_pull_in);
   }
-  // standing for a little longer than the check asks for
-  void stand(const std::string & scenario, const bool done, const double speed = 0.0)
+  // standing for a little longer than the check asks for; pull_in: the scenario selector says that this parking is the pull-in
+  void stand(
+    const std::string & scenario, const bool done, const double speed = 0.0, const bool pull_in = false)
   {
     for (int i = 0; i < 70; ++i) {
       nav_msgs::msg::Odometry odom;
@@ -76,6 +79,8 @@ protected:
       odom_pub_->publish(odom);
       Scenario s;
       s.current_scenario = scenario;
+      if (scenario == Scenario::PARKING) s.activating_scenarios.push_back(scenario);
+      if (pull_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario);
       scenario_pub_->publish(s);
       std_msgs::msg::Bool b;
       b.data = done;
@@ -84,6 +89,7 @@ protected:
       rclcpp::spin_some(node_);
     }
   }
+  void pull_in(const bool done, const double speed = 0.0) { stand(Scenario::PARKING, done, speed, true); }
   std::shared_ptr<rclcpp::Node> node_;
   std::unique_ptr<ArrivalChecker> checker_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
@@ -96,12 +102,12 @@ TEST_F(TestArrivalChecker, PullingInItHasArrivedWhenParkingIsDoneAndNotBefore)
   set_goal(true);
   stand(Scenario::LANEDRIVING, false);
   EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));  // at the stop in the lane
-  stand(Scenario::PARKING, false);
+  pull_in(false);
   EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));
   EXPECT_FALSE(checker_->is_arrived(at(6.0, 0.0)));  // at the gear change past the place
-  stand(Scenario::PARKING, true, 0.5);
+  pull_in(true, 0.5);
   EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));  // still rolling
-  stand(Scenario::PARKING, true);
+  pull_in(true);
   EXPECT_TRUE(checker_->is_arrived(at(4.0, -2.2)));  // in its place, 4.6 m from the goal
   EXPECT_TRUE(checker_->is_arrived(at(0.1, 0.0)));   // or nothing was free: in the lane
 }
@@ -116,20 +122,25 @@ TEST_F(TestArrivalChecker, TheWayOutOfTheSpotAtHomeIsNoArrival)
   EXPECT_FALSE(checker_->is_arrived(at(-10.0, 0.0)));  // nor when the customer lives next door
   stand(Scenario::LANEDRIVING, false);
   EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));
-  stand(Scenario::PARKING, false);
+  pull_in(false);
   EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));
-  stand(Scenario::PARKING, true);
+  pull_in(true);
   EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
 }
 
-TEST_F(TestArrivalChecker, TheParkingOfTheRouteBeforeDoesNotCount)
+// The route was sent again at the stop: the selector went through lane driving within one cycle, only Parking is heard. And the parking of
+// the route before does not count
+TEST_F(TestArrivalChecker, TheRouteSentAgainAtTheStop)
 {
   set_goal(true);
-  stand(Scenario::LANEDRIVING, false);
-  stand(Scenario::PARKING, true);
+  pull_in(true);
   EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
   set_goal(true);
   EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
+  pull_in(false);
+  EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
+  pull_in(true);
+  EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
 }
 
 TEST_F(TestArrivalChecker, AGoalInTheLaneAsBefore)

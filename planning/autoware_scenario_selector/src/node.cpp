@@ -703,6 +703,9 @@ void ScenarioSelectorNode::onTimer()
 
   if (current_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING) {
     scenario.activating_scenarios.push_back(current_scenario_);
+    if (isPullingIn()) {
+      scenario.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario);
+    }
   }
 
   pub_scenario_->publish(scenario);

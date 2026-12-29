@@ -17,6 +17,8 @@
 
 #include "autoware/scenario_selector/node.hpp"
 
+#include <autoware/freespace_planner/ends_with_pull_in.hpp>
+
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 
@@ -76,7 +78,10 @@ protected:
     parking_pub_ = helper_->create_publisher<Trajectory>("input/parking/trajectory", 1);
     done_pub_ = helper_->create_publisher<std_msgs::msg::Bool>("is_parking_completed", 1);
     scenario_sub_ = helper_->create_subscription<Scenario>(
-      "output/scenario", 1, [this](const Scenario & s) { scenario_ = s.current_scenario; });
+      "output/scenario", 1, [this](const Scenario & s) {
+        scenario_ = s.current_scenario;
+        pulling_in_ = autoware::freespace_planner::is_pulling_in(s);
+      });
     executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
     executor_->add_node(node_);
     executor_->add_node(helper_);
@@ -208,6 +213,7 @@ protected:
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr done_pub_;
   rclcpp::Subscription<Scenario>::SharedPtr scenario_sub_;
   std::string scenario_;
+  bool pulling_in_ = false;  // it says that this Parking is the pull-in
   uint8_t routes_ = 0;
 };
 
@@ -296,14 +302,32 @@ TEST_F(TestPullInHandover, ATripFromTheSpotAtHome)
   route_to_customer(false, home_x);
   hold(1.0, home_x, lane_y - 6.0, 0.0, goal_x);
   EXPECT_EQ(scenario_, Scenario::PARKING);
+  EXPECT_FALSE(pulling_in_);
   EXPECT_GE(hold(2.0, home_x + 5.0, lane_y, 1.0, home_x + 10.0, Scenario::LANEDRIVING), 0.0);  // on the roll
 
   hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
   EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
   EXPECT_GE(hold(1.0, goal_x - 0.2, lane_y, 0.3, goal_x, Scenario::PARKING), 0.0);
+  EXPECT_TRUE(pulling_in_);
   EXPECT_LT(hold(2.5, goal_x - 0.3, lane_y, 0.0, goal_x, Scenario::LANEDRIVING), 0.0);  // 0.3 m before the end the lane plan still moves
   EXPECT_LT(hold(1.5, goal_x + 6.0, lane_y, 0.0, goal_x, Scenario::LANEDRIVING), 0.0);
   EXPECT_LT(hold(2.5, goal_x, lane_y - 2.0, 0.0, goal_x, Scenario::LANEDRIVING, true), 0.0);
+  EXPECT_TRUE(pulling_in_);
+}
+
+// The route to the same customer is sent again while the vehicle stands at the stop. The selector goes through lane driving within one
+// cycle and nobody hears of it: whoever has to know that this is the pull-in must be told
+TEST_F(TestPullInHandover, TheSameRouteAgainAtTheStop)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_FALSE(pulling_in_);
+  EXPECT_GE(hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  EXPECT_TRUE(pulling_in_);
+  route_to_customer(false);
+  hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
+  EXPECT_TRUE(pulling_in_);
 }
 
 // the customer lives next door: the spot at home and the way out of it lie where the vehicle will pull in
@@ -313,6 +337,8 @@ TEST_F(TestPullInHandover, FromTheSpotAtHomeToTheHouseNextDoor)
   route_to_customer(false, home_x);
   hold(1.0, home_x, lane_y - 6.0, 0.0, goal_x);
   EXPECT_EQ(scenario_, Scenario::PARKING);
+  EXPECT_FALSE(pulling_in_);
   EXPECT_GE(hold(2.0, home_x + 4.0, lane_y, 0.0, goal_x, Scenario::LANEDRIVING, true), 0.0);
   EXPECT_GE(hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  EXPECT_TRUE(pulling_in_);
 }

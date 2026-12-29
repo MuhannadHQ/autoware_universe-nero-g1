@@ -43,12 +43,8 @@ ArrivalChecker::ArrivalChecker(rclcpp::Node * node) : vehicle_stop_checker_(node
   nero_sub_scenario_ = node->create_subscription<autoware_internal_planning_msgs::msg::Scenario>(
     "/planning/scenario_planning/scenario", rclcpp::QoS{1},
     [this](const autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr msg) {
-      using autoware_internal_planning_msgs::msg::Scenario;
-      if (msg->current_scenario != nero_scenario_) {
-        parking_from_lane_ =
-          msg->current_scenario == Scenario::PARKING && nero_scenario_ == Scenario::LANEDRIVING;
-      }
       nero_scenario_ = msg->current_scenario;
+      pulling_in_ = autoware::freespace_planner::is_pulling_in(*msg);
     });
   nero_sub_parking_state_ = node->create_subscription<std_msgs::msg::Bool>(
     "/planning/scenario_planning/parking/is_completed", rclcpp::QoS{1},
@@ -71,7 +67,7 @@ void ArrivalChecker::set_goal(const PoseWithUuidStamped & goal, const bool ends_
   goal_with_uuid_ = goal;
   ends_with_pull_in_ = ends_with_pull_in;
   nero_parking_completed_ = false;  // that was the parking of the previous route
-  parking_from_lane_ = false;
+  pulling_in_ = false;              // until the scenario selector says so on this route
 }
 
 bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
@@ -91,11 +87,8 @@ bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
   if (ends_with_pull_in_) {
     // It stops at the goal first and moves on from there: ARRIVED there would end autonomous driving
     // and the trip before it has pulled in. Its place lies 1 to 7 m from the goal.
-    // The way out of the spot the route began in is a parking move too. As the scenario selector
-    // tells them apart (isPullingIn): lane driving handed over to this one, at the end of the route.
-    const bool pulling_in = parking && parking_from_lane_ &&
-                            autoware::freespace_planner::in_pull_in_area(goal.pose, pose.pose.position);
-    return pulling_in && nero_parking_completed_ &&
+    // The way out of the spot the route began in is a parking move too: the selector says which it is.
+    return pulling_in_ && nero_parking_completed_ &&
            vehicle_stop_checker_.isVehicleStopped(duration_);
   }
 

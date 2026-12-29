@@ -17,6 +17,7 @@
 #ifndef PLACE_ALONG_LANE__LANE_FIXTURE_HPP_
 #define PLACE_ALONG_LANE__LANE_FIXTURE_HPP_
 
+#include "autoware/freespace_planner/ends_with_pull_in.hpp"
 #include "autoware/freespace_planner/freespace_planner_node.hpp"
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
@@ -38,6 +39,7 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -106,6 +108,8 @@ protected:
     seen_pub_ = helper_->create_publisher<OccupancyGrid>("/freespace_planner/input/seen_ground", 1);
     odom_pub_ =
       helper_->create_publisher<nav_msgs::msg::Odometry>("/freespace_planner/input/odometry", 10);
+    scenario_pub_ = helper_->create_publisher<autoware_internal_planning_msgs::msg::Scenario>(
+      "/freespace_planner/input/scenario", 1);
     grid_ = autoware::test_utils::makeCostMapMsg(400, 400, resolution);  // free, in the frame map
     seen_ = grid_;
     set_map();
@@ -213,9 +217,9 @@ protected:
   }
   // the same stop, but the route begins in a registered spot at home, across a street of its own 14 m beside the
   // customer's: the planner drives out of the spot first, to a pose on that street
-  void new_route_from_home()
+  // next_door: [m] the customer lives on the street at home instead, that far along it
+  void new_route_from_home(const std::optional<double> next_door = std::nullopt)
   {
-    constexpr double street_y = lane_y - 14.0, spot_x = 4.0, spot_y = street_y - 2.75;
     const auto id = [] { return lanelet::utils::getId(); };
     const auto point = [&](const double x, const double y) { return lanelet::Point3d(id(), x, y, 0.0); };
     lanelet::Lanelet street(
@@ -238,15 +242,39 @@ protected:
     LaneletRoute route;
     route.header.frame_id = "map";
     route.start_pose = pose_at(spot_x, spot_y, M_PI_2);
-    route.goal_pose = pose_at(stop_x, lane_y, 0.0);
+    route.goal_pose = next_door ? pose_at(spot_x + *next_door, street_y, 0.0) : pose_at(stop_x, lane_y, 0.0);
     for (const auto lane : {200, 100}) {
+      if (next_door && lane == 100) break;
       autoware_planning_msgs::msg::LaneletSegment segment;
       segment.preferred_primitive.id = lane;
       route.segments.push_back(segment);
     }
     node_->onRoute(std::make_shared<LaneletRoute>(route));
   }
+  static constexpr double street_y = lane_y - 14.0, spot_x = 4.0, spot_y = street_y - 2.75;
   bool on_the_way_out() const { return node_->nero_exit_active_; }
+  // the scenario selector's word: Parking, and whether it is the pull-in
+  static autoware_internal_planning_msgs::msg::Scenario parking(const bool pulling_in)
+  {
+    using autoware_internal_planning_msgs::msg::Scenario;
+    Scenario s;
+    s.current_scenario = Scenario::PARKING;
+    s.activating_scenarios = {Scenario::PARKING};
+    if (pulling_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario);
+    return s;
+  }
+  void selector_says(const bool pulling_in)
+  {
+    node_->scenario_ = std::make_shared<autoware_internal_planning_msgs::msg::Scenario>(parking(pulling_in));
+  }
+  // one cycle of the node in Parking; `completed`: the parking move before it was done
+  void cycle_in_parking(const bool pulling_in, const bool completed = false)
+  {
+    node_->is_completed_ = completed;
+    scenario_pub_->publish(parking(pulling_in));
+    rclcpp::sleep_for(std::chrono::milliseconds(50));  // until it has arrived
+    node_->onTimer();
+  }
   void stands(const Pose & robot, const bool with_seen = true)
   {
     node_->current_pose_.header.frame_id = "map";
@@ -263,6 +291,7 @@ protected:
       }
     }
     node_->updateData();
+    selector_says(true);
     node_->occupancy_grid_ = std::make_shared<OccupancyGrid>(grid_);
     node_->algo_->setMap(grid_);
   }
@@ -443,6 +472,7 @@ protected:
   std::shared_ptr<rclcpp::Node> helper_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<OccupancyGrid>::SharedPtr seen_pub_;
+  rclcpp::Publisher<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr scenario_pub_;
   OccupancyGrid grid_, seen_;
   autoware::freespace_planning_algorithms::PlannerWaypoints way_;
   std::string why_;

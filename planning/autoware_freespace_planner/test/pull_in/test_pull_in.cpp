@@ -562,17 +562,43 @@ TEST_F(TestPullIn, WatchedToItsEndAlsoOnATripFromHome)
   set_map();
   new_route_from_home();
   stands(pose_at(stop_x, lane_y, 0.0));
-  ASSERT_TRUE(look(100.0));
+  cycle_in_parking(true);
   EXPECT_FALSE(on_the_way_out());
+  ASSERT_TRUE(look(100.0));
   EXPECT_FALSE(something_on_the_way());
   occupy(place().position.x, place().position.y);
   EXPECT_TRUE(something_on_the_way());
 }
 
+// ... and what was completed was the way out
+TEST_F(TestPullIn, TheWayOutCompletedIsNotThePullInCompleted)
+{
+  set_map();
+  new_route_from_home();
+  stands(pose_at(stop_x, lane_y, 0.0));
+  cycle_in_parking(true, true);
+  EXPECT_FALSE(stays());
+}
+
+// the customer lives 4 m along the street at home: in the spot the vehicle stands where it would pull in, and drives out all the same
+TEST_F(TestPullIn, NextDoorItLeavesTheSpotFirst)
+{
+  set_map();
+  new_route_from_home(4.0);
+  ASSERT_TRUE(on_the_way_out());
+  stands(pose_at(spot_x, spot_y, M_PI_2));
+  cycle_in_parking(false);
+  EXPECT_TRUE(on_the_way_out());
+  stands(pose_at(spot_x, spot_y, M_PI_2));
+  selector_says(false);
+  EXPECT_FALSE(pulls_in());
+}
+
 TEST_F(TestPullIn, OnlyAtTheEndOfARouteOnALane)
 {
-  arrive(pose_at(stop_x - 7.0, lane_y, 0.0));
-  EXPECT_FALSE(pulls_in());  // not there yet
+  arrive();
+  selector_says(false);
+  EXPECT_FALSE(pulls_in());  // Parking, but on the way out of a spot
   arrive();
   EXPECT_TRUE(pulls_in());
 

@@ -1130,7 +1130,7 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
         nero_pull_in_.wanted.reset();
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_EXIT] lanelet map received (%zu registered spots)", nero_spots_.size());
-        if (nero_exit().on && route_ && !nero_exit_active_ && !nero_pull_in_.stop) {
+        if (nero_exit().on && route_ && !nero_exit_active_ && !(scenario_ && is_pulling_in(*scenario_))) {
           neroApplyExit();
           if (nero_exit_active_) reset();
         }
@@ -2113,7 +2113,7 @@ void FreespacePlannerNode::neroApplyExit()
   }
 }
 
-// The robot is at the end of the route: the way out of the spot it began in is over. Its goal and its rules (neroPredictedHold,
+// The robot pulls in at the end of the route: the way out of the spot it began in is over. Its goal and its rules (neroPredictedHold,
 // checkCurrentTrajectoryCollision: only what the robot meets within the time it needs to stop) are not those of a pull-in.
 void FreespacePlannerNode::neroEndExit()
 {
@@ -2458,6 +2458,10 @@ void FreespacePlannerNode::onTimer()
     nero_first_plan_ = true;  // NERO_FREESPACE_ROLL_IN: the next activation's first plan
     nero_roll_in_hold_ = false;
     return;
+  }
+  if (nero_exit_active_ && is_pulling_in(*scenario_)) {
+    neroEndExit();
+    reset();  // and nothing of it is completed here
   }
 
   if (!isDataReady()) {
@@ -3869,17 +3873,8 @@ bool FreespacePlannerNode::neroPullsIn()
   if (!p.wanted) {
     p.wanted = ends_with_pull_in(nero_map_, route_->goal_pose.position) && neroGoalLane().size() > 1;
   }
-  if (!*p.wanted || p.stop) return *p.wanted;
-  // at the goal, or in a place beside it already: where the places lie, and as far as the robot may stand off its place to count as parked
-  const auto & line = neroGoalLane();
-  const auto & at = current_pose_.pose.position;
-  const auto & goal = route_->goal_pose.position;
-  double s = 0.0, left = 0.0, s_goal = 0.0, left_goal = 0.0;
-  nero_line_project(line, at.x, at.y, s, left);
-  nero_line_project(line, goal.x, goal.y, s_goal, left_goal);
-  const auto & box = nero_parked_box();
-  const double right = left_goal - left;
-  return std::abs(s - s_goal) < pull_in::reach + box.front && right > -box.side && right < pull_in::most_right + box.side;
+  // whether this parking move is the pull-in or the way out of the spot at home, the scenario selector says
+  return *p.wanted && scenario_ && is_pulling_in(*scenario_);
 }
 
 bool FreespacePlannerNode::neroStillInItsLine(const geometry_msgs::msg::Pose & pose)
@@ -3904,7 +3899,6 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
   constexpr double give_up = 20.0;     // [s] without a way, still in the lane: it stays there
   const double wait = nero_pass().wait;  // [s] for what is in the way to go, as with a spot across the lane
   auto & p = nero_pull_in_;
-  neroEndExit();
   nero_lead_in_now_ = false;  // (a straight move first helps the search's plans)
   if (nero_repark_now_) {     // it stands in its place
     reset();
