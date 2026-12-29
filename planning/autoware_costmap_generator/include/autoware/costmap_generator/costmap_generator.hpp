@@ -223,7 +223,9 @@ private:
   void updateMeasuredGround();
 
   /// \brief the clouds of a moment where the vehicle was when they were measured, not where it is
-  /// \return false when its position is not known
+  /// \details A cloud nobody can read, or from a lidar nobody knows the place of on the vehicle, is
+  /// as good as none: the others go on.
+  /// \return false when the position of the vehicle is not known
   bool placeScans(const Moment & moment, std::vector<LidarScan> & scans);
 
   /// \brief for every cell of the costmap along an axis, the first cell of the measured ground in it

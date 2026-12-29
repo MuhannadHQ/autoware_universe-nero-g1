@@ -820,3 +820,34 @@ TEST_F(TestGroundAhead, theClockIsSetBack)
   clock_was_ahead(100.0);
   EXPECT_GE(count(ahead_after(street(0.12F, 0.0)), closed), 1);
 }
+
+TEST_F(TestGroundAhead, aLidarThatCannotBePlacedTakesNoOtherWithIt)
+{
+  const auto alone = ahead_after(street(0.12F, 0.0));
+  ASSERT_GE(count(alone, closed), 1);
+  set_up_node();
+  Drive drive;
+  drive.lidars = {"top", "front"};
+  drive.change = [](const std::string & lidar, sensor_msgs::msg::PointCloud2 & cloud) {
+    if (lidar == "front") cloud.header.frame_id = "nobody_knows_where";
+  };
+  EXPECT_EQ(ahead_after(street(0.12F, 0.0), drive), alone);
+}
+
+TEST_F(TestGroundAhead, aCloudWithoutCoordinatesIsNoCloud)
+{
+  const auto alone = ahead_after(street(0.12F, 0.0));
+  ASSERT_GE(count(alone, closed), 1);
+  set_up_node();
+  Drive drive;
+  drive.lidars = {"top", "front"};
+  drive.change = [](const std::string & lidar, sensor_msgs::msg::PointCloud2 & cloud) {
+    if (lidar != "front") return;
+    const auto header = cloud.header;
+    cloud = sensor_msgs::msg::PointCloud2{};
+    cloud.header = header;
+  };
+  std::vector<int> line;
+  EXPECT_NO_THROW(line = ahead_after(street(0.12F, 0.0), drive));
+  EXPECT_EQ(line, alone);
+}

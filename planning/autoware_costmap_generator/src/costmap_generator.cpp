@@ -167,6 +167,16 @@ pcl::PointCloud<pcl::PointXYZ> getTransformedPointCloud(
   return transformed_pointcloud;
 }
 
+bool hasCoordinates(const sensor_msgs::msg::PointCloud2 & cloud)
+{
+  const auto has = [&](const char * name) {
+    return std::any_of(cloud.fields.begin(), cloud.fields.end(), [&](const auto & field) {
+      return field.name == name && field.datatype == sensor_msgs::msg::PointField::FLOAT32;
+    });
+  };
+  return has("x") && has("y") && has("z");
+}
+
 std::vector<geometry_msgs::msg::Polygon> getTransformedPrimitives(
   const std::vector<geometry_msgs::msg::Polygon> & in_polygons,
   const geometry_msgs::msg::TransformStamped & transform)
@@ -491,8 +501,8 @@ void CostmapGenerator::updateMeasuredGround()
   constexpr double memory = MeasuredGround::moments * MeasuredGround::period;
   for (size_t n = 0; n < moments_.size();) {
     auto & moment = moments_[n];
-    const auto missing = std::count(moment.clouds.begin(), moment.clouds.end(), nullptr);
-    if (missing > 0 && !moment.waited && n + 1 == moments_.size()) {
+    const bool complete = std::count(moment.clouds.begin(), moment.clouds.end(), nullptr) == 0;
+    if (!complete && !moment.waited && n + 1 == moments_.size()) {
       moment.waited = true;
       break;
     }
@@ -507,12 +517,12 @@ void CostmapGenerator::updateMeasuredGround()
     }
     taken_in_ = now;
     ++moments_taken_;
-    if (missing > 0) {
+    if (scans.size() < moment.clouds.size()) {
       ++moments_incomplete_;
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 5000,
-        "ground measured without %ld of %zu lidars (%zu of %zu moments so far were incomplete)",
-        missing, moment.clouds.size(), moments_incomplete_, moments_taken_);
+        "ground measured with %zu of %zu lidars (%zu of %zu moments so far were incomplete)",
+        scans.size(), moment.clouds.size(), moments_incomplete_, moments_taken_);
     }
     last_moment_ = moment.stamp;
     // those before it will never have a position: the positions come in the order of their time
@@ -529,23 +539,36 @@ bool CostmapGenerator::placeScans(const Moment & moment, std::vector<LidarScan> 
   autoware_utils::ScopedTimeTrack st("placeScans()", *time_keeper_);
   for (const auto & cloud : moment.clouds) {
     if (!cloud) continue;
+    const auto stamp = tf2_ros::fromMsg(cloud->header.stamp);
     LidarScan scan;
-    Eigen::Isometry3f cloud2vehicle;
     try {
-      const auto stamp = tf2_ros::fromMsg(cloud->header.stamp);
       const auto place =
         tf_buffer_.lookupTransform(param_->costmap_frame, param_->vehicle_frame, stamp).transform;
       scan.x = place.translation.x;
       scan.y = place.translation.y;
       scan.yaw = tf2::getYaw(place.rotation);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000, "no position for the scan of a lidar yet: %s", ex.what());
+      return false;
+    }
+    if (!hasCoordinates(*cloud)) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 5000, "a cloud in %s has no x, y, z: left out",
+        cloud->header.frame_id.c_str());
+      continue;
+    }
+    Eigen::Isometry3f cloud2vehicle;
+    try {
       cloud2vehicle = tf2::transformToEigen(
                         tf_buffer_.lookupTransform(
                           param_->vehicle_frame, cloud->header.frame_id, stamp))
                         .cast<float>();
     } catch (const tf2::TransformException & ex) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 1000, "no position for the scan of a lidar yet: %s", ex.what());
-      return false;
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 5000, "the place of a lidar is not known, left out: %s",
+        ex.what());
+      continue;
     }
     const bool same_frame = cloud->header.frame_id == param_->vehicle_frame;
     scan.returns.reserve(static_cast<size_t>(cloud->width) * cloud->height);
