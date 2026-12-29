@@ -60,6 +60,8 @@
 
 #include <pcl/filters/crop_box.h>
 
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace autoware::pointcloud_preprocessor
@@ -89,6 +91,22 @@ private:
     float max_z;
     bool negative{false};
   } param_;
+
+  // A part of the vehicle that the box cannot hold: it stands in this lidar's view, and a beam that grazes it returns a point
+  // behind it, outside the vehicle. It is known by the lidar's own fields: the beam (channel), the azimuth and the distance.
+  // Its points stay in the cloud and are marked (own_vehicle.hpp): what they mean depends on the manoeuvre, which is not known here.
+  struct OwnPart
+  {
+    uint16_t min_channel;
+    uint16_t max_channel;
+    float middle_azimuth;      // [rad] of the lidar, not of the vehicle
+    float half_width_azimuth;  // [rad]
+    float min_distance;        // [m] from the lidar
+    float max_distance;        // [m]
+  };
+  std::optional<OwnPart> own_part_;  // none: this lidar sees no such part
+
+  std::optional<OwnPart> declareOwnPart();
 
   rclcpp::Publisher<geometry_msgs::msg::PolygonStamped>::SharedPtr crop_box_polygon_pub_;
 

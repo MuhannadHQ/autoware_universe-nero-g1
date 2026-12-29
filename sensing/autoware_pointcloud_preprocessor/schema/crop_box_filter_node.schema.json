@@ -40,6 +40,35 @@
           "type": "boolean",
           "description": "if true, remove points within the box from the pointcloud; otherwise, remove points outside the box.",
           "default": "false"
+        },
+        "own_part": {
+          "type": "object",
+          "description": "a part of the vehicle that stands in this lidar's view and sends points back from behind the box; its points stay in the cloud and get the return type 255 (own vehicle); given by the lidar's own fields, all three or none",
+          "properties": {
+            "channel": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 0 },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "first and last beam on it"
+            },
+            "azimuth": {
+              "type": "array",
+              "items": { "type": "number", "minimum": 0.0, "maximum": 6.283185307179586 },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "smallest and largest azimuth on it, in radians from 0 to 2 pi, in the lidar's own direction of counting; a cloud that counts from -pi to pi is understood"
+            },
+            "distance": {
+              "type": "array",
+              "items": { "type": "number", "minimum": 0.0 },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "smallest and largest distance of its points from the lidar in meters; farther and nearer points are not marked"
+            }
+          },
+          "required": ["channel", "azimuth", "distance"],
+          "additionalProperties": false
         }
       },
       "required": ["min_x", "min_y", "min_z", "max_x", "max_y", "max_z", "negative"],

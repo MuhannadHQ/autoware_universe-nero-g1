@@ -258,6 +258,10 @@ if(BUILD_TESTING)
     test/test_utilities.cpp
   )
 
+  ament_add_gtest(test_crop_box_own_part
+    test/test_crop_box_own_part.cpp
+  )
+
   ament_add_gtest(test_distortion_corrector_node
     test/test_distortion_corrector_node.cpp
   )
@@ -267,6 +271,7 @@ if(BUILD_TESTING)
   )
 
   target_link_libraries(test_utilities pointcloud_preprocessor_filter)
+  target_link_libraries(test_crop_box_own_part pointcloud_preprocessor_filter)
   target_link_libraries(test_distortion_corrector_node pointcloud_preprocessor_filter)
   target_link_libraries(test_concatenate_node_unit pointcloud_preprocessor_filter)
 

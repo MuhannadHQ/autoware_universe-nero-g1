@@ -51,9 +51,16 @@
 
 #include "autoware/pointcloud_preprocessor/crop_box_filter/crop_box_filter_node.hpp"
 
+#include "autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp"
+#include "autoware/pointcloud_preprocessor/utility/memory.hpp"
+
+#include <autoware/point_types/types.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace autoware::pointcloud_preprocessor
@@ -84,6 +91,7 @@ CropBoxFilterComponent::CropBoxFilterComponent(const rclcpp::NodeOptions & optio
     if (tf_input_frame_.empty()) {
       throw std::invalid_argument("Crop box requires non-empty input_frame");
     }
+    own_part_ = declareOwnPart();
   }
 
   // set additional publishers
@@ -100,6 +108,37 @@ CropBoxFilterComponent::CropBoxFilterComponent(const rclcpp::NodeOptions & optio
     set_param_res_ = this->add_on_set_parameters_callback(
       std::bind(&CropBoxFilterComponent::paramCallback, this, _1));
   }
+}
+
+std::optional<CropBoxFilterComponent::OwnPart> CropBoxFilterComponent::declareOwnPart()
+{
+  // read at the start only: how a part of the vehicle is mounted does not change while it drives
+  rcl_interfaces::msg::ParameterDescriptor fixed;
+  fixed.read_only = true;
+  const auto channel =
+    declare_parameter<std::vector<int64_t>>("own_part.channel", std::vector<int64_t>{}, fixed);
+  const auto azimuth =
+    declare_parameter<std::vector<double>>("own_part.azimuth", std::vector<double>{}, fixed);
+  const auto distance =
+    declare_parameter<std::vector<double>>("own_part.distance", std::vector<double>{}, fixed);
+  if (channel.empty() && azimuth.empty() && distance.empty()) return std::nullopt;
+
+  const auto is_range = [](const auto & range, const double largest) {
+    return range.size() == 2 && range[0] >= 0 && range[0] <= range[1] && range[1] <= largest;
+  };
+  if (
+    !is_range(channel, std::numeric_limits<uint16_t>::max()) || !is_range(azimuth, 2.0 * M_PI) ||
+    !is_range(distance, std::numeric_limits<float>::max())) {
+    throw std::invalid_argument(
+      "own_part needs channel, azimuth [rad] and distance [m], each as [smallest, largest], none below 0");
+  }
+  return OwnPart{
+    static_cast<uint16_t>(channel[0]),
+    static_cast<uint16_t>(channel[1]),
+    static_cast<float>((azimuth[0] + azimuth[1]) / 2.0),
+    static_cast<float>((azimuth[1] - azimuth[0]) / 2.0),
+    static_cast<float>(distance[0]),
+    static_cast<float>(distance[1])};
 }
 
 // TODO(sykwer): Temporary Implementation: Delete this function definition when all the filter nodes
@@ -129,6 +168,23 @@ void CropBoxFilterComponent::faster_filter(
   int x_offset = input->fields[pcl::getFieldIndex(*input, "x")].offset;
   int y_offset = input->fields[pcl::getFieldIndex(*input, "y")].offset;
   int z_offset = input->fields[pcl::getFieldIndex(*input, "z")].offset;
+
+  using autoware::point_types::PointXYZIRCAEDT;
+  const bool mark_own_part =
+    own_part_ && utils::is_data_layout_compatible_with_point_xyzircaedt(*input);
+  if (own_part_ && !mark_own_part) {
+    RCLCPP_ERROR_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "The cloud has no channel, azimuth and distance: the vehicle's own part is not marked in it");
+  }
+  const auto is_own_part = [&](const size_t offset) {
+    PointXYZIRCAEDT p;
+    std::memcpy(&p, &input->data[offset], sizeof(p));
+    return p.channel >= own_part_->min_channel && p.channel <= own_part_->max_channel &&
+           p.distance >= own_part_->min_distance && p.distance <= own_part_->max_distance &&
+           std::abs(std::remainder(p.azimuth - own_part_->middle_azimuth, 2.0f * static_cast<float>(M_PI))) <=
+             own_part_->half_width_azimuth;
+  };
 
   output.data.resize(input->data.size());
   size_t output_size = 0;
@@ -162,6 +218,10 @@ void CropBoxFilterComponent::faster_filter(
         std::memcpy(&output.data[output_size + x_offset], &point[0], sizeof(float));
         std::memcpy(&output.data[output_size + y_offset], &point[1], sizeof(float));
         std::memcpy(&output.data[output_size + z_offset], &point[2], sizeof(float));
+      }
+
+      if (mark_own_part && is_own_part(global_offset)) {
+        output.data[output_size + offsetof(PointXYZIRCAEDT, return_type)] = own_vehicle_return_type;
       }
 
       output_size += input->point_step;

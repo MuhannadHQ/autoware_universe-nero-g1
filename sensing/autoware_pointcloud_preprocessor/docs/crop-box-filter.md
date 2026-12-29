@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The `crop_box_filter` is a node that removes points with in a given box region. This filter is used to remove the points that hit the vehicle itself.
+The `crop_box_filter` is a node that removes points with in a given box region. This filter is used to remove the points that hit the vehicle itself. A part of the vehicle that the box cannot hold can be given by the lidar's own fields (`own_part`): its points stay in the cloud and get the return type 255, so that a map for parking can leave them out while everything else still sees them.
 
 ## Inner-workings / Algorithms
 
