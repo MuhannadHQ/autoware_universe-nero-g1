@@ -27,19 +27,24 @@
 /// Pulling in at a stop on a lane inside a parking lot: which place beside the lane
 namespace autoware::freespace_planner::pull_in
 {
-/// A place parallel to the lane, seen from where the vehicle stopped
+/// A place parallel to the lane
 struct Offset
 {
-  double along;  // [m] along the lane, + = ahead
+  double along;  // [m] along the lane from the goal, + = ahead
   double right;  // [m] to the right of the vehicle's own line
 };
 
-/// [m] the place nearest to the lane: closer to it there is no way in with one reverse
+/// [m] the places reach so far along the lane, to either side of the goal
+constexpr double reach = 5.0;
+/// [m] to the right: a place further away lies beside another lane
+constexpr double most_right = 5.0;
+/// [m] the place nearest to the lane: a vehicle that moves to the side by less than its own width
+/// (0.82 m) gets no way with one reverse
 constexpr double least_right = 1.0;
 
 /// The places in the order they are looked at; the first one that can be entered is taken.
-/// The stop is the customer's house, on the right: the nearest to it along the lane comes first,
-/// and there the furthest to the right (Ahmed, 2026-12-29).
+/// The goal is the customer's house, on the right: the nearest to it along the lane comes first,
+/// before it or behind it, and there the furthest to the right (Ahmed, 2026-12-29).
 std::vector<Offset> offsets();
 
 /// Would a vehicle in this place stand in front of somebody who waits?

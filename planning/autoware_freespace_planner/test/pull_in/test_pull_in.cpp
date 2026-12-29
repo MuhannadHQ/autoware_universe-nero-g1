@@ -23,6 +23,8 @@
 #include <vector>
 
 using autoware::freespace_planner::pull_in::least_right;
+using autoware::freespace_planner::pull_in::most_right;
+using autoware::freespace_planner::pull_in::reach;
 using autoware::freespace_planner::pull_in::offsets;
 using autoware::freespace_planner::pull_in::somebody_waits;
 using autoware_perception_msgs::msg::ObjectClassification;
@@ -59,7 +61,8 @@ protected:
 };
 
 // Ahmed, 2026-12-29: "nearest to the goal in terms of vertically. laterally the right the better since its closer to the customer"
-TEST(PullInOffsets, NearestToTheStopFirstAndThereTheFurthestRight)
+// at the same distance before and behind the goal it is one row: the furthest right of both comes first
+TEST(PullInOffsets, NearestToTheGoalFirstAndThereTheFurthestRight)
 {
   const auto all = offsets();
   EXPECT_NEAR(all.front().along, 0.0, 1e-9);
@@ -67,15 +70,18 @@ TEST(PullInOffsets, NearestToTheStopFirstAndThereTheFurthestRight)
   for (size_t i = 0; i < all.size(); ++i) {
     least = std::min(least, all[i].right);
     most = std::max(most, all[i].right);
-    EXPECT_LE(std::abs(all[i].along), 5.0 + 1e-6);
+    EXPECT_LE(std::abs(all[i].along), reach + 1e-6);
     if (i == 0) continue;
     EXPECT_GE(std::abs(all[i].along), std::abs(all[i - 1].along) - 1e-6) << i;
-    if (all[i].along == all[i - 1].along) {
-      EXPECT_LT(all[i].right, all[i - 1].right) << i;
+    if (std::abs(all[i].along) < std::abs(all[i - 1].along) + 1e-6) {
+      EXPECT_LE(all[i].right, all[i - 1].right + 1e-6) << i;
+    }
+    if (all[i].along > 0.0) {
+      EXPECT_NEAR(all[i].along, -all[i - 1].along, 1e-6) << i;  // both sides are asked
     }
   }
   EXPECT_NEAR(least, least_right, 1e-6);
-  EXPECT_NEAR(most, 5.0, 1e-6);
+  EXPECT_NEAR(most, most_right, 1e-6);
 }
 
 TEST(PullInSomebodyWaits, WhoCounts)
@@ -112,6 +118,15 @@ TEST_F(TestPullIn, AtTheStopWithOneReverse)
   EXPECT_NEAR(right(), furthest, 0.02);
   EXPECT_NEAR(along(), 0.0, 0.02);
   EXPECT_EQ(gear_changes(), 1u);
+}
+
+// the goal is the house: where the robot stood when it first looked does not move the place
+TEST_F(TestPullIn, AtTheGoalAlsoWhenItStoppedShortOfIt)
+{
+  arrive(pose_at(stop_x - 0.4, lane_y, 0.0));
+  ASSERT_TRUE(look(100.0));
+  EXPECT_NEAR(along(), 0.0, 0.02);
+  EXPECT_NEAR(right(), furthest, 0.02);
 }
 
 TEST_F(TestPullIn, CloserToTheLaneOnlyWhereThereIsNoMoreRoom)
@@ -160,6 +175,17 @@ TEST_F(TestPullIn, StandsInTheNearestPlaceAlready)
   arrive(pose_at(stop_x, lane_y - (least_right - 0.1), 0.0));
   look(100.0);
   EXPECT_TRUE(stays());
+}
+
+// ... and in the one furthest from the goal: it does not plan back into the lane
+TEST_F(TestPullIn, StandsInTheFurthestPlaceAlready)
+{
+  for (const double ahead : {-reach, reach}) {
+    arrive(pose_at(stop_x + ahead, lane_y - furthest, 0.0));
+    ASSERT_TRUE(pulls_in()) << ahead;
+    look(100.0);
+    EXPECT_TRUE(stays()) << ahead;
+  }
 }
 
 // The map knows an edge no better than a cell: a wall that begins in one cell now begins in the next one a moment later

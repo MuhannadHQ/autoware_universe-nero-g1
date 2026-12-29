@@ -83,7 +83,7 @@ bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
     nero_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING;
   if (ends_with_pull_in_) {
     // It stops at the goal first and moves on from there: ARRIVED there would end autonomous driving
-    // and the trip before it has pulled in. Its place lies 2 to 6 m from the goal.
+    // and the trip before it has pulled in. Its place lies 1 to 7 m from the goal.
     return parking && nero_parking_completed_ && vehicle_stop_checker_.isVehicleStopped(duration_);
   }
 

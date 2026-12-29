@@ -3255,7 +3255,7 @@ bool FreespacePlannerNode::neroPassAlong(
 {
   constexpr double step = 0.1;           // [m]
   constexpr double most_turn = 1.3;      // [rad] an arc of an S; more is a loop
-  constexpr double most_back = 10.0;     // [m] the S to 3.2 m beside with the widest arcs needs 7.5 m
+  constexpr double most_back = 10.0;     // [m] every S to 3.2 m beside is shorter, a third of them to 5 m beside
   constexpr double least_ahead = 1.81;   // [m] the controllers start a move of 1.8 m (as for a spot across the lane)
   constexpr double straight_end = 0.6;   // [m] the wheels stand straight at the gear change (as for a spot across the lane)
   constexpr double swings_out = 0.35;    // [m] of its own line at most (as for a spot across the lane)
@@ -3844,14 +3844,22 @@ void FreespacePlannerNode::neroStay()
 
 bool FreespacePlannerNode::neroPullsIn()
 {
-  constexpr double near = 6.0;  // [m] at the goal, or in a place beside it
   if (!route_ || !nero_map_ || !occupancy_grid_ || occupancy_grid_->header.frame_id != "map") return false;
   auto & p = nero_pull_in_;
   if (!p.wanted) {
     p.wanted = ends_with_pull_in(nero_map_, route_->goal_pose.position) && neroGoalLane().size() > 1;
   }
-  return *p.wanted &&
-         (p.stop || autoware_utils::calc_distance2d(current_pose_.pose, route_->goal_pose) < near);
+  if (!*p.wanted || p.stop) return *p.wanted;
+  // at the goal, or in a place beside it already: where the places lie, and as far as the robot may stand off its place to count as parked
+  const auto & line = neroGoalLane();
+  const auto & at = current_pose_.pose.position;
+  const auto & goal = route_->goal_pose.position;
+  double s = 0.0, left = 0.0, s_goal = 0.0, left_goal = 0.0;
+  nero_line_project(line, at.x, at.y, s, left);
+  nero_line_project(line, goal.x, goal.y, s_goal, left_goal);
+  const auto & box = nero_parked_box();
+  const double right = left_goal - left;
+  return std::abs(s - s_goal) < pull_in::reach + box.front && right > -box.side && right < pull_in::most_right + box.side;
 }
 
 bool FreespacePlannerNode::neroStillInItsLine(const geometry_msgs::msg::Pose & pose)
@@ -3938,15 +3946,15 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
   if (first || (!p.changed && waited >= wait)) {
     if (!p.stop) p.stop = start;
     const auto & line = neroGoalLane();
-    double s_stop = 0.0, left_stop = 0.0, s = 0.0, left = 0.0;
+    double s_goal = 0.0, left_goal = 0.0, s_stop = 0.0, left_stop = 0.0;
+    nero_line_project(line, route_->goal_pose.position.x, route_->goal_pose.position.y, s_goal, left_goal);
     nero_line_project(line, p.stop->position.x, p.stop->position.y, s_stop, left_stop);
-    nero_line_project(line, start.position.x, start.position.y, s, left);
     int free = 0, waits = 0;
     pull_in::Refused refused;
     for (const auto & o : pull_in::offsets()) {
-      if (s_stop + o.along < 0.0) continue;  // before the lane this route came on
-      const auto m = nero_line_at(line, s_stop + o.along);
-      const double yaw = nero_line_yaw(line, s_stop + o.along);
+      if (s_goal + o.along < 0.0) continue;  // before the lane this route came on
+      const auto m = nero_line_at(line, s_goal + o.along);
+      const double yaw = nero_line_yaw(line, s_goal + o.along);
       geometry_msgs::msg::Pose place = start;
       place.position.x = m[0] - (left_stop - o.right) * std::sin(yaw);
       place.position.y = m[1] + (left_stop - o.right) * std::cos(yaw);

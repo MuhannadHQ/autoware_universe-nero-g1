@@ -35,20 +35,17 @@ using geometry_msgs::msg::Pose;
 
 std::vector<Offset> offsets()
 {
-  constexpr double reach = 5.0;       // [m] along the lane, either side of the stop
   constexpr double step = 0.5;        // [m] along the lane: two places within it are equally near
-  constexpr double most = 5.0;        // [m] to the right: further away it lies beside another lane
   constexpr double step_right = 0.2;  // [m]
   const int n = static_cast<int>(std::lround(reach / step));
-  const int m = static_cast<int>(std::lround((most - least_right) / step_right));
+  const int m = static_cast<int>(std::lround((most_right - least_right) / step_right));
   std::vector<Offset> out;
-  const auto add = [&](const double along) {
-    for (int k = m; k >= 0; --k) out.push_back({along, least_right + k * step_right});
-  };
-  add(0.0);
-  for (int i = 1; i <= n; ++i) {
-    add(-i * step);
-    add(i * step);
+  for (int i = 0; i <= n; ++i) {
+    for (int k = m; k >= 0; --k) {
+      const double right = least_right + k * step_right;
+      out.push_back({-i * step, right});
+      if (i > 0) out.push_back({i * step, right});
+    }
   }
   return out;
 }
