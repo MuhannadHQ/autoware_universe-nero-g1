@@ -86,6 +86,40 @@ TEST_F(TestFreespacePlanner, NoReverseOverGroundNoLidarSaw)
   EXPECT_TRUE(way_into(place)) << why_;
 }
 
+TEST_F(TestFreespacePlanner, NoWayAheadOverGroundNoLidarSaw)
+{
+  const auto place = pose_at(stop_x, lane_y - 2.0, 0.0);
+  hide(stop_x + 1.5, stop_x + 1.6, lane_y - 0.05, lane_y + 0.05);  // one cell before its bumper
+  EXPECT_FALSE(way_into(place));
+  EXPECT_TRUE(blocked_);
+  EXPECT_NE(why_.find("ahead over ground no lidar has seen"), std::string::npos) << why_;
+}
+
+// the lidars never see the strip straight before the bumper; they saw it from a metre before
+TEST_F(TestFreespacePlanner, WhatWasSeenOnTheWayInIsKnown)
+{
+  const auto place = pose_at(stop_x, lane_y - 2.0, 0.0);
+  const auto all = seen_;
+  const auto from = [&](const double x) {
+    seen_ = all;
+    hide(x - 0.35, x + 1.6, lane_y - 0.55, lane_y + 0.55);
+  };
+  new_route();
+  for (double x = stop_x - 2.0; x < stop_x - 0.01; x += 0.1) {
+    from(x);
+    cycle_on_the_way_in(pose_at(x, lane_y, 0.0), 2.0);
+  }
+  const auto robot = pose_at(stop_x, lane_y, 0.0);
+  from(stop_x);
+  stands(robot);
+  EXPECT_TRUE(way_from_there(place, robot)) << why_;
+
+  // the next route begins with nothing
+  new_route();
+  stands(robot);
+  EXPECT_FALSE(way_from_there(place, robot));
+}
+
 // it stood there: no lidar sees the ground under the robot's own body
 TEST_F(TestFreespacePlanner, TheGroundItStandsOnIsKnown)
 {

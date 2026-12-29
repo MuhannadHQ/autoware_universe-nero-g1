@@ -103,6 +103,8 @@ protected:
     node_ = std::make_shared<FreespacePlannerNode>(options);
     helper_ = std::make_shared<rclcpp::Node>("lidar");
     seen_pub_ = helper_->create_publisher<OccupancyGrid>("/freespace_planner/input/seen_ground", 1);
+    odom_pub_ =
+      helper_->create_publisher<nav_msgs::msg::Odometry>("/freespace_planner/input/odometry", 10);
     grid_ = autoware::test_utils::makeCostMapMsg(400, 400, resolution);  // free, in the frame map
     seen_ = grid_;
     set_map();
@@ -176,8 +178,28 @@ protected:
       static_cast<size_t>(std::floor(x / resolution)));
   }
 
+  // one cycle of the node while lane driving still drives: the robot is there, the map says `seen_`
+  void cycle_on_the_way_in(const Pose & robot, const double speed)
+  {
+    nav_msgs::msg::Odometry odom;
+    odom.header.frame_id = "map";
+    odom.pose.pose = robot;
+    odom.twist.twist.linear.x = speed;
+    seen_.header.frame_id = "map";
+    odom.header.stamp = seen_.header.stamp = helper_->now();
+    odom_pub_->publish(odom);
+    seen_pub_->publish(seen_);
+    rclcpp::sleep_for(std::chrono::milliseconds(20));  // until it has arrived
+    node_->onTimer();
+  }
+
   // the robot stands at `robot`, the route ends at stop_x on the lane
   void arrive(const Pose & robot = pose_at(stop_x, lane_y, 0.0), const bool with_seen = true)
+  {
+    new_route();
+    stands(robot, with_seen);
+  }
+  void new_route()
   {
     LaneletRoute route;
     route.header.frame_id = "map";
@@ -187,6 +209,9 @@ protected:
     segment.preferred_primitive.id = 100;
     route.segments.push_back(segment);
     node_->onRoute(std::make_shared<LaneletRoute>(route));
+  }
+  void stands(const Pose & robot, const bool with_seen = true)
+  {
     node_->current_pose_.header.frame_id = "map";
     node_->current_pose_.pose = robot;
     auto odom = std::make_shared<nav_msgs::msg::Odometry>();
@@ -211,6 +236,10 @@ protected:
     const bool with_seen = true)
   {
     arrive(robot, with_seen);
+    return way_from_there(place, robot);
+  }
+  bool way_from_there(const Pose & place, const Pose & robot)
+  {
     way_ = autoware::freespace_planning_algorithms::PlannerWaypoints();
     why_.clear();
     blocked_ = false;
@@ -327,6 +356,7 @@ protected:
 
   std::shared_ptr<FreespacePlannerNode> node_;
   std::shared_ptr<rclcpp::Node> helper_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<OccupancyGrid>::SharedPtr seen_pub_;
   OccupancyGrid grid_, seen_;
   autoware::freespace_planning_algorithms::PlannerWaypoints way_;

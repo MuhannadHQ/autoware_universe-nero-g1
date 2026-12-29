@@ -298,12 +298,13 @@ private:
   bool neroPass(  // NERO_PARK_PASS (izpark-15 2026-12-17): the spot's own lane: forward past the spot + the one reverse
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked);
-  // ... into a place along the lane: past it on the robot's own line, then one reverse, an S. Only over ground a lidar has seen.
+  // ... into a place along the lane: past it on the robot's own line, then one reverse, an S. Both only over ground a lidar has seen.
   bool neroPassAlong(
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked);
   // the forward move of both: the gentlest S that is free from start to the stop P, its last metres straight. across(x, y) [m]: how far
-  // a point lies across the lane; no point of the move further than `most`. at: begins what is said in `tried`
+  // a point lies across the lane; no point of the move further than `most`. at: begins what is said in `tried`. free(poses, what): may
+  // the vehicle drive there; it says itself why not
   struct ForwardTo
   {
     std::vector<geometry_msgs::msg::Pose> poses;
@@ -313,13 +314,13 @@ private:
   std::optional<ForwardTo> neroForwardTo(
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & P, const double straight_end,
     const std::function<double(double, double)> & across, const double most, const std::string & at, std::string & tried,
-    bool & blocked) const;
+    const std::function<bool(const std::vector<geometry_msgs::msg::Pose> &, const std::string &)> & free) const;
   // the middle of the lane the route ends on: its last lanelets, and straight on into those that follow until one belongs to a junction
   // or the lane forks. Made once per route and map.
   const std::vector<std::array<double, 2>> & neroGoalLane();
   std::optional<std::vector<std::array<double, 2>>> nero_goal_lane_;
   bool neroAlongGoalLane(const geometry_msgs::msg::Pose & place);
-  GroundSeen ground_seen_;  // since the parking scenario began, on this route
+  GroundSeen ground_seen_;  // on this route, also before the parking scenario begins
   // A route that ends on a lane inside a parking lot (a customer): at its end the robot picks a place to the right of the lane itself and
   // backs into it once. Never the search: it would back up first. No place, no way: it stays in the lane and has arrived.
   bool neroPullsIn();                                                               // ... on this route, and the robot is there

@@ -17,7 +17,7 @@ In other words, the output trajectory doesn't include both forward and backward 
 | ----------------------- | ----------------------------- | --------------------------------------------------------- |
 | `~input/route`          | autoware_planning_msgs::Route | route and goal pose                                       |
 | `~input/occupancy_grid` | nav_msgs::OccupancyGrid       | costmap, for drivable areas                               |
-| `~input/seen_ground`    | nav_msgs::OccupancyGrid       | 0 = a lidar has seen the ground, -1 = an edge may lie there, for a reverse beside it |
+| `~input/seen_ground`    | nav_msgs::OccupancyGrid       | 0 = a lidar has seen the ground, -1 = an edge lies there or may; for all ways off the lane |
 | `~input/odometry`       | nav_msgs::Odometry            | vehicle velocity, for checking whether vehicle is stopped |
 | `~input/scenario`       | tier4_planning_msgs::Scenario | scenarios to be activated, for node activation            |
 
@@ -33,8 +33,9 @@ In other words, the output trajectory doesn't include both forward and backward 
 
 A route that ends on a lane inside a parking lot, not in a registered spot: at the end of the route the vehicle looks for a place to the
 right of the lane itself, parallel to it, 2 m away and nearest to the stop first, drives past it and backs into it once. It never uses the
-search for this. Nobody who waits is stood in front of, and the reverse goes only over ground a lidar has seen. Without a place it stays in
-the lane and has arrived. The place changes once at most; half-way into it the vehicle never says it has arrived.
+search for this. Nobody who waits is stood in front of, and it leaves its line, ahead or back, only over ground a lidar has seen on the way
+there (`GroundSeen`): it keeps the ground seen since the route began, as far as the costmap reaches, and forgets all when the position
+jumps. Without a place it stays in the lane and has arrived. The place changes once at most; half-way into it the vehicle never says it has arrived.
 
 ### Output TFs
 

@@ -2373,6 +2373,7 @@ void FreespacePlannerNode::neroExitAddReturn()
 void FreespacePlannerNode::onOdometry(const Odometry::ConstSharedPtr msg)
 {
   odom_ = msg;
+  ground_seen_.vehicle_at(*msg);
 
   odom_buffer_.push_back(msg);
 
@@ -2393,18 +2394,21 @@ void FreespacePlannerNode::updateData()
 {
   occupancy_grid_ = occupancy_grid_sub_.take_data();
 
-  if (const auto ground = seen_ground_sub_.take_data(); ground && neroAlongGoalLane(goal_pose_.pose)) {
-    // (one from before the scenario began can still lie there)
-    if ((get_clock()->now() - ground->header.stamp).seconds() < 1.0) ground_seen_.add(*ground);
-    if (odom_) ground_seen_.add_body(odom_->pose.pose, vehicle_shape_);
-  }
-
   {
     auto msgs = odom_sub_.take_data();
     for (const auto & msg : msgs) {
       onOdometry(msg);
     }
   }
+
+  const auto ground = seen_ground_sub_.take_data();
+  // (an old one can still lie there)
+  if (
+    ground && neroAlongGoalLane(goal_pose_.pose) &&
+    (get_clock()->now() - ground->header.stamp).seconds() < 1.0) {
+    ground_seen_.add(*ground);
+  }
+  if (odom_) ground_seen_.add_body(odom_->pose.pose, vehicle_shape_);
 }
 
 bool FreespacePlannerNode::isDataReady()
@@ -2433,16 +2437,15 @@ void FreespacePlannerNode::onTimer()
 {
   autoware_utils::StopWatch<std::chrono::milliseconds> stop_watch;
 
+  updateData();  // also before the scenario begins: the ground of a place is seen on the way to it
+
   scenario_ = scenario_sub_.take_data();
   if (!utils::is_active(scenario_)) {
     reset();
-    ground_seen_.clear();
     nero_first_plan_ = true;  // NERO_FREESPACE_ROLL_IN: the next activation's first plan
     nero_roll_in_hold_ = false;
     return;
   }
-
-  updateData();
 
   if (!isDataReady()) {
     return;
@@ -3101,7 +3104,7 @@ bool FreespacePlannerNode::neroSwing(
 std::optional<FreespacePlannerNode::ForwardTo> FreespacePlannerNode::neroForwardTo(
   const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & P, const double straight_end,
   const std::function<double(double, double)> & across, const double most, const std::string & at, std::string & tried,
-  bool & blocked) const
+  const std::function<bool(const std::vector<geometry_msgs::msg::Pose> &, const std::string &)> & free) const
 {
   const double sx = start.position.x, sy = start.position.y, ys = tf2::getYaw(start.orientation);
   const double qyaw = tf2::getYaw(P.orientation);
@@ -3137,14 +3140,7 @@ std::optional<FreespacePlannerNode::ForwardTo> FreespacePlannerNode::neroForward
       nero_add_pose(f.poses, P.position.x - d * std::cos(qyaw), P.position.y - d * std::sin(qyaw), P.position.z, qyaw);
     }
     f.poses.back() = P;
-    geometry_msgs::msg::PoseArray pa;
-    pa.poses = f.poses;
-    if (algo_->hasObstacleOnTrajectory(pa)) {
-      blocked = true;
-      tried += at + "R " + std::to_string(R).substr(0, 3) + " blocked; ";
-      continue;
-    }
-    return f;
+    if (free(f.poses, at + "R " + std::to_string(R).substr(0, 3) + " ahead ")) return f;
   }
   return std::nullopt;
 }
@@ -3275,13 +3271,14 @@ bool FreespacePlannerNode::neroPassAlong(
     poses.back() = goal;
     return poses;
   };
-  const auto free = [&](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & at) {
+  // off its own line, ahead or back: only over ground a lidar has seen on the way here
+  const auto free = [&](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what) {
     geometry_msgs::msg::PoseArray pa;
     pa.poses = poses;
     const bool obstacle = algo_->hasObstacleOnTrajectory(pa);
     if (!obstacle && ground_seen_.under(poses, vehicle_shape_)) return true;
     blocked = true;
-    tried += at + (obstacle ? "reverse blocked; " : "reverse over ground no lidar has seen; ");
+    tried += what + (obstacle ? "blocked; " : "over ground no lidar has seen; ");
     return false;
   };
   const auto label = [](const double R, const double end) {
@@ -3299,7 +3296,7 @@ bool FreespacePlannerNode::neroPassAlong(
   for (const double end : ends) {
     for (const double R : radii) {
       const auto back = reverse(start, 0.0, end, R);
-      if (back.empty() || !free(back, label(R, end))) continue;
+      if (back.empty() || !free(back, label(R, end) + "reverse ")) continue;
       begin();
       nero_add_waypoints(out, back, true);
       blocked = false;
@@ -3350,7 +3347,7 @@ bool FreespacePlannerNode::neroPassAlong(
         P.position.z = goal.position.z;
         P.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
         const auto back = reverse(P, lead, end, R);
-        if (back.empty() || !free(back, at)) continue;
+        if (back.empty() || !free(back, at + "reverse ")) continue;
         // how far to the street the way ahead gets, measured from the piece of the lane beside it: from all 60 m of the line,
         // for each point of each way, it is most of the time a look at all places takes
         const auto beside_it = nero_line_between(line, s0 - 1.0, past + lead + 1.0);
@@ -3359,7 +3356,7 @@ bool FreespacePlannerNode::neroPassAlong(
           nero_line_project(beside_it, x, y, s, left);
           return street * left;
         };
-        const auto fwd = neroForwardTo(start, P, straight_end, across, street * own + swings_out, at, tried, blocked);
+        const auto fwd = neroForwardTo(start, P, straight_end, across, street * own + swings_out, at, tried, free);
         if (!fwd) continue;
         begin();
         nero_add_waypoints(out, fwd->poses, false);
@@ -3517,7 +3514,15 @@ bool FreespacePlannerNode::neroPass(
         nero_polyline_at(cl, s_p, cx, cy, ca);
         return sgn * (-(x - cx) * std::sin(ca) + (y - cy) * std::cos(ca));
       };
-      const auto fwd = neroForwardTo(start, P, straight_end, across, std::max(rt, o) + 0.35, at, tried, blocked);
+      const auto free = [&](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what) {
+        geometry_msgs::msg::PoseArray pa;
+        pa.poses = poses;
+        if (!algo_->hasObstacleOnTrajectory(pa)) return true;
+        blocked = true;
+        tried += what + "blocked; ";
+        return false;
+      };
+      const auto fwd = neroForwardTo(start, P, straight_end, across, std::max(rt, o) + 0.35, at, tried, free);
       if (!fwd) continue;
       out.waypoints.clear();
       out.header.frame_id = occupancy_grid_->header.frame_id;

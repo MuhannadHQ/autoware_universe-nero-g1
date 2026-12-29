@@ -19,24 +19,29 @@
 
 #include <geometry_msgs/msg/pose.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace autoware::freespace_planner
 {
-/// The ground a lidar has seen since the vehicle came to a place, and the ground it has stood on.
-/// The costmap generator says what is seen now. From where the vehicle turns back, its own rear
-/// hides part of the ground it is going to reverse over; it saw that ground from where it stood
-/// before, and the ground does not move. What comes onto it is on the parking map.
+/// The ground a lidar has seen on the way to a place, and the ground the vehicle has stood on.
+/// The costmap generator says what is seen now. The vehicle hides part of the ground it is going to
+/// drive over: straight before its bumper, and behind it from where it turns back. It saw that
+/// ground from where it was before, and the ground does not move. What comes onto it is on the
+/// parking map.
 class GroundSeen
 {
 public:
   void clear() { seen_.clear(); }
-  /// \param[in] ground: on the cells of the parking map, 0 = seen, 100 = not seen at the moment: what was seen before stays, -1 = between
-  /// two grounds of different height, with an edge no beam has met: that takes back what was seen there
+  /// \param[in] ground: on the cells of the parking map, 0 = seen, 100 = not seen at the moment: what was seen before stays, -1 = an
+  /// edge lies there: that takes back what was seen. What the parking map leaves behind is forgotten.
   void add(const nav_msgs::msg::OccupancyGrid & ground);
-  /// the vehicle stands there
+  /// the vehicle is there now. When its position has jumped nothing is known any more
+  void vehicle_at(const nav_msgs::msg::Odometry & odom);
+  /// the vehicle stands there: that ground is known
   void add_body(
     const geometry_msgs::msg::Pose & pose,
     const freespace_planning_algorithms::VehicleShape & vehicle);
@@ -51,9 +56,12 @@ private:
   bool for_cells(
     const geometry_msgs::msg::Pose & pose,
     const freespace_planning_algorithms::VehicleShape & vehicle, F && f) const;
+  bool jumps_to(const nav_msgs::msg::Odometry & odom) const;
 
-  nav_msgs::msg::MapMetaData grid_;  // of the first map since clear()
+  nav_msgs::msg::MapMetaData grid_;  // of the last map
   std::vector<uint8_t> seen_;        // empty = none yet
+  std::optional<nav_msgs::msg::Odometry> last_;  // where the vehicle was
+  double jumped_at_{-1e9};                       // [s]
 };
 }  // namespace autoware::freespace_planner
 

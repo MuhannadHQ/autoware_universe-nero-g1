@@ -14,37 +14,80 @@
 
 #include "autoware/freespace_planner/ground_seen.hpp"
 
+#include <autoware_utils/geometry/geometry.hpp>
+#include <autoware_utils/math/normalization.hpp>
+#include <rclcpp/time.hpp>
+
 #include <tf2/utils.h>
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace autoware::freespace_planner
 {
 void GroundSeen::add(const nav_msgs::msg::OccupancyGrid & ground)
 {
-  if (seen_.empty()) {
-    grid_ = ground.info;
-    seen_.assign(ground.data.size(), 0);
-  }
+  // The map says what most of the last scans saw: so long after a jump some of it is from before,
+  // and lies in the wrong place.
+  constexpr double memory_of_the_map = 0.6;  // [s] MeasuredGround::moments * period
+  if (rclcpp::Time(ground.header.stamp).seconds() < jumped_at_ + memory_of_the_map) return;
+
   // the map moves with the vehicle, by whole cells
-  const auto cells = [this](const double d) {
-    return static_cast<int>(std::lround(d / grid_.resolution));
+  const auto cells = [&](const double d) {
+    return static_cast<int>(std::lround(d / ground.info.resolution));
   };
   const int dx = cells(ground.info.origin.position.x - grid_.origin.position.x);
   const int dy = cells(ground.info.origin.position.y - grid_.origin.position.y);
-  const int width = static_cast<int>(grid_.width);
-  const int height = static_cast<int>(grid_.height);
-  const int from_width = static_cast<int>(ground.info.width);
-  const int from_height = static_cast<int>(ground.info.height);
-  for (int j = std::max(0, -dy); j < std::min(from_height, height - dy); ++j) {
-    for (int i = std::max(0, -dx); i < std::min(from_width, width - dx); ++i) {
-      const auto value = ground.data[j * from_width + i];
-      auto & seen = seen_[(j + dy) * width + i + dx];
-      if (value == 0) seen = 1;
-      if (value < 0) seen = 0;
+  const int width = static_cast<int>(ground.info.width);
+  const int height = static_cast<int>(ground.info.height);
+  const int old_width = static_cast<int>(grid_.width);
+  const int old_height = static_cast<int>(grid_.height);
+  if (seen_.empty() || dx != 0 || dy != 0 || width != old_width || height != old_height) {
+    std::vector<uint8_t> moved(ground.data.size(), 0);
+    const int from = std::max(0, -dx);
+    const int to = std::min(width, old_width - dx);
+    for (int j = std::max(0, -dy); !seen_.empty() && from < to && j < std::min(height, old_height - dy); ++j) {
+      const auto row = seen_.begin() + (j + dy) * old_width + dx;
+      std::copy(row + from, row + to, moved.begin() + j * width + from);
     }
+    seen_.swap(moved);
+    grid_ = ground.info;
   }
+  for (size_t k = 0; k < seen_.size(); ++k) {
+    if (ground.data[k] == 0) seen_[k] = 1;
+    if (ground.data[k] < 0) seen_[k] = 0;
+  }
+}
+
+bool GroundSeen::jumps_to(const nav_msgs::msg::Odometry & odom) const
+{
+  // Farther than its own speed can have brought it. Less than that, and what is remembered is as true as the map, which
+  // calls ground seen so far beside what was measured (GroundScan::seen_reach). Measured at 20 stops of the vehicle: 0.08 m
+  // and 0.033 rad at most.
+  constexpr double beside = 0.2;             // [m]
+  constexpr double turned = beside / 5.0;    // [rad] so far aside 5 m away, as far as a way ahead goes
+  if (!last_) return false;
+  const double dt =
+    (rclcpp::Time(odom.header.stamp) - rclcpp::Time(last_->header.stamp)).seconds();
+  if (dt < 0.0) return true;  // the clock was set back
+  const auto & a = last_->twist.twist;
+  const auto & b = odom.twist.twist;
+  const double speed = std::max(std::abs(a.linear.x), std::abs(b.linear.x));
+  const double turning = std::max(std::abs(a.angular.z), std::abs(b.angular.z));
+  const double turn = autoware_utils::normalize_radian(
+    tf2::getYaw(odom.pose.pose.orientation) - tf2::getYaw(last_->pose.pose.orientation));
+  return autoware_utils::calc_distance2d(last_->pose.pose, odom.pose.pose) > speed * dt + beside ||
+         std::abs(turn) > turning * dt + turned;
+}
+
+void GroundSeen::vehicle_at(const nav_msgs::msg::Odometry & odom)
+{
+  if (jumps_to(odom)) {
+    clear();
+    jumped_at_ = rclcpp::Time(odom.header.stamp).seconds();
+  }
+  last_ = odom;
 }
 
 template <class F>
