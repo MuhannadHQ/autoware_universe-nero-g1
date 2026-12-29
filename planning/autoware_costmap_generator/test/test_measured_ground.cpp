@@ -195,16 +195,16 @@ TEST_F(MeasuredGroundTest, withoutScansNothingIsSeen)
 {
   moments(6, {kerb_});
   const int edge = closed();
-  ground_.pass(now_ + 0.55);
-  EXPECT_GE(seen(), 5);
-  ground_.pass(now_ + 0.65);
+  ASSERT_GE(seen(), 5);
+  ground_.silence();
   EXPECT_EQ(seen(), 0);
   EXPECT_EQ(closed(), edge);
-  // the clock was set back
-  moments(6, {kerb_});
-  EXPECT_GE(seen(), 5);
-  ground_.pass(now_ - 100.0);
+  // as if it began anew, also when the clock was set back meanwhile
+  now_ -= 100.0;
+  moments(2, {level_});
   EXPECT_EQ(seen(), 0);
+  moments(1, {level_});
+  EXPECT_EQ(seen(), 10);
 }
 
 TEST_F(MeasuredGroundTest, aMomentThatDidNotComeCountsAsNothingMeasured)

@@ -486,6 +486,7 @@ void CostmapGenerator::updateMeasuredGround()
   measured_ground_->move_to(window);
 
   const double now = this->now().seconds();
+  constexpr double memory = MeasuredGround::moments * MeasuredGround::period;
   while (!moments_.empty()) {
     auto & moment = moments_.front();
     const auto missing = std::count(moment.clouds.begin(), moment.clouds.end(), nullptr);
@@ -497,7 +498,8 @@ void CostmapGenerator::updateMeasuredGround()
     if (placeScans(moment, scans)) {
       autoware_utils::ScopedTimeTrack st("MeasuredGround::add()", *time_keeper_);
       measured_ground_->add(scans, moment.stamp);
-    } else if (std::abs(now - moment.stamp) < MeasuredGround::moments * MeasuredGround::period) {
+      taken_in_ = now;
+    } else if (std::abs(now - moment.stamp) < memory) {
       break;
     }
     ++moments_taken_;
@@ -511,7 +513,7 @@ void CostmapGenerator::updateMeasuredGround()
     last_moment_ = moment.stamp;
     moments_.pop_front();
   }
-  measured_ground_->pass(now);
+  if (std::abs(now - taken_in_) > memory) measured_ground_->silence();
 }
 
 bool CostmapGenerator::placeScans(const Moment & moment, std::vector<LidarScan> & scans)

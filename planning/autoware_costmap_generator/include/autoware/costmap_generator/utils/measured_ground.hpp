@@ -55,9 +55,9 @@ public:
   /// \param[in] stamp: [s] a moment that did not come counts as one in which nothing was measured
   void add(const std::vector<LidarScan> & scans, const double stamp);
 
-  /// \brief with no scans for the time of the memory nothing is seen any more; what is closed or
-  /// unknown stays \param[in] now: [s]
-  void pass(const double now);
+  /// \brief no scans have come for the time of the memory: nothing is seen any more, what is closed
+  /// or unknown stays
+  void silence() { let_moments_go_by(moments); }
 
   void forget();
 

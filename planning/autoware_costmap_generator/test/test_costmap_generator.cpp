@@ -787,3 +787,13 @@ TEST_F(TestGroundAhead, outsideTheParkingLotEverythingIsForgotten)
   back.lidars.clear();
   EXPECT_EQ(count(ahead_after(street(0.12F, 0.0), back), not_seen), 26);
 }
+
+TEST_F(TestGroundAhead, cloudsThatComeLateAreTakenInToo)
+{
+  const auto in_time = ahead_after(street(0.12F, 0.0));
+  ASSERT_GE(count(in_time, closed), 1);
+  set_up_node();
+  Drive drive;
+  drive.late = 0.7;
+  EXPECT_EQ(ahead_after(street(0.12F, 0.0), drive), in_time);
+}

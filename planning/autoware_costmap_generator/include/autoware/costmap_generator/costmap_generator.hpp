@@ -108,7 +108,8 @@ private:
     bool waited{false};  // a cycle long for those still missing
   };
   std::deque<Moment> moments_;  // still to be taken in, the oldest first
-  double last_moment_{0.0};     // [s] the one taken in last
+  double last_moment_{0.0};     // [s] stamp of the one taken in last
+  double taken_in_{0.0};        // [s] when that was: a cloud can come long after it was measured
   size_t moments_taken_{0};
   size_t moments_incomplete_{0};  // without a cloud of one or more lidars
 

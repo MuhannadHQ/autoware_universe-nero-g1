@@ -105,14 +105,6 @@ void MeasuredGround::let_moments_go_by(const int n)
   }
 }
 
-void MeasuredGround::pass(const double now)
-{
-  // (a last one ahead of now is from before the clock was set back)
-  if (std::abs(now - last_) <= moments * period) return;
-  let_moments_go_by(moments);
-  last_ = now;
-}
-
 void MeasuredGround::add(const std::vector<LidarScan> & scans, const double stamp)
 {
   const double since = std::min(std::abs(stamp - last_) / period, 1.0 + moments);
