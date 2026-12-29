@@ -81,6 +81,7 @@ struct State
   size_t next{0};         // the place a look goes on with in the next cycle; 0 = no look is going on
   Refused so_far;         // ... why those before it could not be taken
   std::optional<Offset> closer;  // ... a way leads into this one, but nearer to somebody than the aim
+  std::optional<size_t> again;   // ... it had come this far when it found one, and asks the nearer ones once more
   std::string reason;     // why there is none
   bool looked{false};     // at all places, and none could be taken
   Refused refused;        // ... why, at the last look

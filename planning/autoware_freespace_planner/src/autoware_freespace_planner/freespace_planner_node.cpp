@@ -3789,6 +3789,7 @@ bool FreespacePlannerNode::neroKeepPlan()
         now - nero_blocked_since_);
       nero_blocked_since_ = -1.0;
       nero_pull_in_.next = 0;
+      nero_pull_in_.again.reset();
     }
     return false;
   }
@@ -3940,6 +3941,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     neroTakePass(way);
     p.next = 0;
     p.closer.reset();
+    p.again.reset();
     p.since = -1.0;
     p.reason.clear();
   };
@@ -3963,11 +3965,24 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     const auto begun = std::chrono::steady_clock::now();
     const std::chrono::duration<double> share(0.5 / node_param_.update_rate);
     const auto places = pull_in::offsets();
-    if (p.next == 0) {
+    const auto from_the_first = [&]() {
+      p.next = 0;
       p.so_far = pull_in::Refused();
       p.closer.reset();
-    }
+    };
+    bool in_this_cycle = p.next == 0;  // all of the look so far
+    if (in_this_cycle) from_the_first();
     auto & refused = p.so_far;
+    // What stood in a nearer place when it was asked, cycles ago, can have gone since (T-2069: the car ahead drove off), and ground can have
+    // been seen. So a place is taken only when the nearer ones have been refused in this cycle, or once more since it was found. A look that
+    // begins again ends no further along the list than the one before, or takes what it finds: it cannot go on for ever.
+    const auto nearer_ones_still_refused = [&]() {
+      if (in_this_cycle || (p.again && p.next >= *p.again)) return true;
+      p.again = p.next;
+      from_the_first();
+      in_this_cycle = true;
+      return false;
+    };
     const auto persons = nero_objects_ ? people::find(*nero_objects_) : std::vector<people::Person>();
     const auto place_at = [&](const pull_in::Offset & o) {
       const auto m = nero_line_at(line, s_goal + o.along);
@@ -3995,18 +4010,12 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
       go_into(o);
       return true;
     };
-    for (size_t asked = 0; p.next < places.size(); ++p.next, ++asked) {
-      if (asked > 0 && std::chrono::steady_clock::now() - begun > share) {
-        reset();
-        return;
-      }
-      const auto & o = places[p.next];
-      if (p.closer && std::abs(o.along) > std::abs(p.closer->along) + 1e-6 && go_closer()) return;
-      if (s_goal + o.along < 0.0) continue;  // before the lane this route came on
+    const auto can_be_taken = [&](const pull_in::Offset & o) {
+      if (s_goal + o.along < 0.0) return false;  // before the lane this route came on
       const auto place = place_at(o);
       if (!neroRoomToChoose({place}, false)) {
         ++refused.taken;
-        continue;
+        return false;
       }
       const bool before_a_person = std::any_of(persons.begin(), persons.end(), [&](const auto & person) {
         return people::stands_before(person, place, o.right, vehicle_shape_);
@@ -4018,22 +4027,39 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
         });
       if (before_a_person || before_a_car) {
         ++refused.waits;
-        continue;
+        return false;
       }
       if (!neroPass(start, place, way, why, blocked)) {
         ++(nero_way_over_unseen_ ? refused.not_seen : blocked ? refused.blocked : refused.no_way);
-        continue;
+        return false;
       }
       if (std::any_of(way.waypoints.begin(), way.waypoints.end(), [&](const auto & w) {
             return people::gap(w.pose.pose, persons, vehicle_shape_) < people::aim;
           })) {
         if (!p.closer) p.closer = o;
-        continue;
+        return false;
       }
-      go_into(o);
-      return;
+      return true;
+    };
+    while (true) {
+      const bool all_asked = p.next == places.size();
+      if (p.closer && (all_asked || std::abs(places[p.next].along) > std::abs(p.closer->along) + 1e-6)) {
+        if (!nearer_ones_still_refused()) continue;
+        if (go_closer()) return;
+      }
+      if (all_asked) break;
+      if (can_be_taken(places[p.next])) {
+        if (!nearer_ones_still_refused()) continue;
+        go_into(places[p.next]);
+        return;
+      }
+      ++p.next;
+      if (std::chrono::steady_clock::now() - begun > share) {
+        reset();
+        return;
+      }
     }
-    if (p.closer && go_closer()) return;
+    p.again.reset();
     p.next = 0;
     if (first) {
       p.reason = refused.blocked + refused.not_seen + refused.no_way > 0 ? "no free way into a place beside the lane"

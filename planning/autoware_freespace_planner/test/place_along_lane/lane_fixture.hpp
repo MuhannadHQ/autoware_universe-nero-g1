@@ -295,6 +295,8 @@ protected:
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count();
   }
   bool looking() const { return node_->nero_pull_in_.next > 0; }  // it goes on in the next cycle
+  size_t asked() const { return node_->nero_pull_in_.next; }      // so many places so far
+  Pose place() const { return node_->trajectory_.points.back().pose; }
   // one look for a way at the time t; blocked_since: the robot has a plan and something is on it
   bool look(const double t, const double blocked_since = -1.0)
   {

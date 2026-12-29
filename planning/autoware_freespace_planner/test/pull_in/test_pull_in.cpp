@@ -374,6 +374,49 @@ TEST_F(TestPullIn, ALookLeavesEveryCycleItsTime)
   EXPECT_EQ(to_text(refused()), to_text(whole));
 }
 
+// (T-2069, 2026-12-29: the car ahead drove off while the vehicle looked. The places at the stop had been asked before that, and it took one
+// 4 m behind it)
+TEST_F(TestPullIn, TheNearestOneWhenItIsTakenNotWhenItWasAsked)
+{
+  const auto row = [this](const int8_t what) {  // beside the stop and ahead of it: only places behind the stop are left
+    for (double x = stop_x - 1.0; x < 39.9; x += resolution) at(grid_, x, lane_y - 0.8) = what;
+  };
+  row(100);
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  EXPECT_LT(along(), -1.0);
+
+  arrive();
+  cycle(100.0);
+  ASSERT_TRUE(looking());
+  row(0);
+  ASSERT_TRUE(look(100.1));
+  EXPECT_NEAR(along(), 0.0, 0.05);
+  EXPECT_NEAR(right(), furthest, 0.05);
+}
+
+// while it asks the nearer ones once more, something comes into the one it had found
+TEST_F(TestPullIn, AnotherOneWhenTheOneItFoundIsTakenMeanwhile)
+{
+  for (double x = 0.0; x < stop_x + 8.0; x += resolution) occupy(x, lane_y - 0.8);  // the ways into the places at the stop lead over it
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  const auto found = place();
+  EXPECT_GT(along(), 0.4);
+
+  arrive();
+  size_t before = 0;
+  int cycles = 0;
+  do {
+    before = asked();
+    cycle(100.0 + 0.1 * cycles);
+  } while (asked() > before && ++cycles < 100);
+  ASSERT_TRUE(looking());  // it has begun again
+  occupy(found.position.x, found.position.y);
+  ASSERT_TRUE(look(100.0 + 0.1 * cycles));
+  EXPECT_GT(autoware_utils::calc_distance2d(place(), found), 0.3);
+}
+
 // it does not give up before it has asked all of them: the last one may be free
 TEST_F(TestPullIn, ALookGoesToItsEndBeforeItGivesUp)
 {
