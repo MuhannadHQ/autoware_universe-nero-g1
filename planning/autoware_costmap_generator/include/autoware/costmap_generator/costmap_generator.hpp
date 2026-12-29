@@ -236,7 +236,8 @@ private:
   grid_map::Matrix generateStepsCostmap() const;
 
   /// \brief publish which cells of the costmap are ground the lidars have seen lately: 0 = seen,
-  /// 100 = not seen, -1 = not known: between two grounds of different height, no beam has met the edge
+  /// 100 = not seen, -1 = an edge: closed, or between two grounds of different height where no beam has met it.
+  /// The planner remembers seen ground longer than the costmap a closed cell: -1 takes it back
   /// \param[in] header: header of the costmap made in the same cycle
   /// \param[in] vehicle_to_map_z: z value of the ego vehicle in the costmap frame
   void publishSeenGround(const std_msgs::msg::Header & header, const double vehicle_to_map_z);

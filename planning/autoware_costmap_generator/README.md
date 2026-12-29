@@ -20,7 +20,7 @@ This node reads `PointCloud` and/or `DynamicObjectArray` and creates an `Occupan
 | ------------------------ | ----------------------- | -------------------------------------------------- |
 | `~output/grid_map`       | grid_map_msgs::GridMap  | costmap as GridMap, values are from 0.0 to 1.0     |
 | `~output/occupancy_grid` | nav_msgs::OccupancyGrid | costmap as OccupancyGrid, values are from 0 to 100 |
-| `~output/seen_ground`    | nav_msgs::OccupancyGrid | the same cells: 0 = seen ground, 100 = not seen, -1 = between two grounds of different height |
+| `~output/seen_ground`    | nav_msgs::OccupancyGrid | the same cells: 0 = seen ground, 100 = not seen, -1 = an edge: closed, or between two grounds of different height |
 
 ### Output TFs
 

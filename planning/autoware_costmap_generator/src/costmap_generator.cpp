@@ -627,7 +627,7 @@ void CostmapGenerator::publishSeenGround(
   autoware_utils::ScopedTimeTrack st("publishSeenGround()", *time_keeper_);
   constexpr int8_t seen = 0;
   constexpr int8_t not_seen = 100;
-  constexpr int8_t unknown = -1;
+  constexpr int8_t edge = -1;
   const auto & window = measured_ground_->window();
 
   nav_msgs::msg::OccupancyGrid message;
@@ -648,9 +648,9 @@ void CostmapGenerator::publishSeenGround(
       for (int i = from_x; i < to_x; ++i) {
         for (int j = from_y; j < to_y; ++j) {
           const int k = window.index(i - window.i0, j - window.j0);
-          if (measured_ground_->unknown(k)) {
-            ground = unknown;
-          } else if (ground != unknown && !measured_ground_->seen(k)) {
+          if (measured_ground_->closed(k) || measured_ground_->unknown(k)) {
+            ground = edge;
+          } else if (ground != edge && !measured_ground_->seen(k)) {
             ground = not_seen;
           }
         }

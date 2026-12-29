@@ -71,6 +71,7 @@ if(BUILD_TESTING)
 
   ament_add_ros_isolated_gtest(test_${PROJECT_NAME}
     test/test_costmap_generator.cpp
+    TIMEOUT 180  # over the topics, by the clock: 1.5 s a drive
   )
   target_link_libraries(test_${PROJECT_NAME}
     costmap_generator_node

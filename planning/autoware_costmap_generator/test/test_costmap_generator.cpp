@@ -464,7 +464,14 @@ class TestGroundAhead : public TestCostmapGenerator
 {
 public:
   static constexpr double x0 = 3697.07, y0 = 73735.49, edge = 3.2;
-  enum { free_ground = 0, closed = 1, not_seen = 2, between_two_grounds = 3 };
+  // closed: the planner is told so on both topics, it remembers the ground longer than the map does
+  enum {
+    free_ground = 0,
+    closed = 1,
+    not_seen = 2,
+    between_two_grounds = 3,
+    closed_and_called_ground = 4
+  };
 
   void set_up_node() override { set_up_node(0.1); }
 
@@ -627,7 +634,7 @@ public:
                      cell(x0 + x, info.origin.position.x);
       const auto seen = seen_ground_.data.at(k);
       cells.push_back(
-        parking_map_.data.at(k) != 0 ? closed
+        parking_map_.data.at(k) != 0 ? (seen == -1 ? closed : closed_and_called_ground)
         : seen == 0                  ? free_ground
         : seen == 100                ? not_seen
         : seen == -1                 ? between_two_grounds
@@ -666,6 +673,19 @@ TEST_F(TestGroundAhead, aKerbWhoseEdgeNoBeamHasMetIsNotKnown)
   EXPECT_GE(count(line, between_two_grounds), 1);  // the planner takes it out of what it has seen before
   EXPECT_EQ(std::count(line.begin(), line.begin() + 10, free_ground), 10);
   EXPECT_EQ(std::count(line.end() - 6, line.end(), free_ground), 6);  // the pavement itself is ground
+}
+
+// a kerb stone with the same ground before and behind it: ground lies within 0.2 m of it on both sides
+TEST_F(TestGroundAhead, whatIsClosedIsNeverCalledGround)
+{
+  auto stone = street(0.0F, 0.0);
+  for (sensor_msgs::PointCloud2Iterator<float> p(stone, "x"); p != p.end(); ++p) {
+    if (std::abs(p[0] - edge) < 0.05) p[2] += 0.15F;
+  }
+  const auto line = ahead_after(stone);
+  ASSERT_EQ(line.size(), 26ul);
+  EXPECT_GE(count(line, closed), 1);
+  EXPECT_EQ(count(line, closed_and_called_ground), 0);
 }
 
 TEST_F(TestGroundAhead, aMapWithLargerCellsTakesTheWorstOfWhatLiesInThem)
