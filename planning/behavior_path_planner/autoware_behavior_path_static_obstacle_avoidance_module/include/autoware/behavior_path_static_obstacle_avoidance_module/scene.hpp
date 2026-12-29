@@ -248,6 +248,14 @@ private:
   void insertWaitPoint(const bool use_constraints_for_decel, ShiftedPath & shifted_path) const;
 
   /**
+   * @brief NERO_SOA_HOLD_IN_LANE: whether a stop before the vehicle leaves its lane on the candidate path is still gentle.
+   * Keeps the distance it has looked at for the log lines (nero_hold_cand_m_).
+   * @param avoidance data.
+   * @return if it stands with 1.0 m/s2 one meter before the last point at which its body is in the lane, return true.
+   */
+  bool neroHoldReachable(const AvoidancePlanningData & data) const;
+
+  /**
    * @brief insert stop point to yield. (stop in the lane if possible, even if the shift has
    * initiated.)
    * @param flag. if it is true, the ego decelerates within accel/jerk constraints.

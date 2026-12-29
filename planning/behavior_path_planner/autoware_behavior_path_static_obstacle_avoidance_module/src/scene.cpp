@@ -3081,23 +3081,8 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
     // NERO_BPP_ABORT_KEEP_SOA bit 8 (see nero_lockv): the unlocked rule's ending for an unsafe verdict, the path untouched (also
     // when the shift has not started: a locked module can neither yield nor drop its lines, and its stop has no reach test)
     if (nero_lockv::on() && !data.safe) {
-      const auto & pts = data.candidate_path.path.points;
       const double v = getEgoSpeed();
-      double d_line = -1.0;  // to the last in-lane point of the registered path
-      if (!pts.empty()) {
-        const auto ego_idx = planner_data_->findEgoIndex(pts);
-        size_t stop_idx = pts.size() - 1;
-        for (size_t idx = ego_idx; idx < pts.size(); ++idx) {
-          if (!utils::isEgoWithinOriginalLane(
-                data.current_lanelets, pts.at(idx).point.pose, planner_data_->parameters)) {
-            stop_idx = idx > ego_idx ? idx - 1 : ego_idx;
-            break;
-          }
-        }
-        d_line = nero_mu::calcSignedArcLength(pts, getEgoPosition(), stop_idx);
-      }
-      nero_hold_cand_m_ = d_line;  // NERO_SOA_HOLD_REACH debug
-      const bool reachable = d_line - 1.0 > 0.0 && v * v <= 2.0 * 1.0 * (d_line - 1.0);
+      const bool reachable = neroHoldReachable(data);
       const bool slow = v < 0.6;
       const bool in_lane =
         utils::isEgoWithinOriginalLane(data.current_lanelets, getEgoPose(), planner_data_->parameters);
@@ -3117,15 +3102,15 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
         nero_hold_moving_ = !slow;  // NERO_SOA_HOLD_REACH: insertStopPoint places this hold's stop
         RCLCPP_INFO_THROTTLE(
           getLogger(), *clock_, 1000,
-          "[NERO_BPP_ABORT_KEEP_SOA] locked + unsafe (v %.2f, body in lane %d, the registered path leaves the lane in %.1f m): %s",
-          v, in_lane ? 1 : 0, d_line, slow ? "stays where it is until the car has gone" : "hold before the line (reachable at 1 m/s2)");
+          "[NERO_BPP_ABORT_KEEP_SOA] locked + unsafe (v %.2f, body in lane %d, on the registered path for at least %.1f m): %s",
+          v, in_lane ? 1 : 0, nero_hold_cand_m_, slow ? "stays where it is until the car has gone" : "hold before the line (reachable at 1 m/s2)");
       } else {
         data.safe = true;  // as the unlocked module: "unsafe. but could not transit yield status"
         RCLCPP_INFO_THROTTLE(
           getLogger(), *clock_, 1000,
-          "[NERO_BPP_ABORT_KEEP_SOA] locked + unsafe (v %.2f, body in lane %d, the registered path leaves the lane in %.1f m): no "
+          "[NERO_BPP_ABORT_KEEP_SOA] locked + unsafe (v %.2f, body in lane %d, on the registered path for at least %.1f m): no "
           "hold is reachable at 1 m/s2, the registered shift goes on (no stop at the robot)",
-          v, in_lane ? 1 : 0, d_line);
+          v, in_lane ? 1 : 0, nero_hold_cand_m_);
       }
     }
     return;
@@ -3306,26 +3291,6 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
     // leaves the lane until the car beside / behind has gone (stock: overwritten to safe, ego swings out in front of it)
     // ... and only if the stop before the line is reachable at <= 1 m/s² (with policy "reliable" insertStopPoint puts
     // it in regardless: at 18 km/h a few metres before the line that was a 3.4 m/s² stop and an MRM)
-    const auto nero_hold_reachable = [&]() {
-      const auto & pts = data.candidate_path.path.points;
-      if (pts.empty()) {
-        return false;
-      }
-      const auto ego_idx = planner_data_->findEgoIndex(pts);
-      size_t stop_idx = pts.size() - 1;
-      for (size_t idx = ego_idx; idx < pts.size(); ++idx) {
-        if (!utils::isEgoWithinOriginalLane(
-              data.current_lanelets, pts.at(idx).point.pose, planner_data_->parameters)) {
-          stop_idx = idx > ego_idx ? idx - 1 : ego_idx;
-          break;
-        }
-      }
-      const double dist =
-        nero_mu::calcSignedArcLength(pts, getEgoPosition(), stop_idx) - 1.0;
-      nero_hold_cand_m_ = dist + 1.0;  // NERO_SOA_HOLD_REACH debug: the candidate path's last in-lane point
-      const double v = getEgoSpeed();
-      return dist > 0.0 && v * v <= 2.0 * 1.0 * dist;
-    };
     // (nearly) standing: holding means stopping where ego is — allowed while its body is inside the lane or at most
     // 0.3 m over the line (it crept to the line and the old test let go there: into a 46 km/h car)
     const bool nero_slow = getEgoSpeed() < 0.6;
@@ -3346,7 +3311,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
     nero_hold_cand_m_ = -1.0;
     const bool nero_hold_cond =
       nero_soa::env().hold_in_lane &&
-      ((nero_in_lane && nero_hold_reachable()) || (nero_slow && (nero_in_lane || nero_overhang_ok())));
+      ((nero_in_lane && neroHoldReachable(data)) || (nero_slow && (nero_in_lane || nero_overhang_ok())));
     // NERO_SOA_HOLD_CROSSING: the unsafe verdict is only for cars crossing ahead with their conflict inside the lane: no hold
     bool nero_hc_skip = false;
     if (nero_hold_cond && nero_hcross::any()) {
@@ -3380,7 +3345,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
         getLogger(), *clock_, 1000, "[NERO_SOA] unsafe while still in the lane: hold before the line");
       if (nero_hreach::cfg().debug >= 1 || nero_hcross::cfg().debug >= 1) {
         RCLCPP_INFO(
-          getLogger(), "[NERO_SOA_HOLD_DBG] hold: v %.2f in_lane %d slow %d guard (candidate path) last in-lane point %.1f m | %s",
+          getLogger(), "[NERO_SOA_HOLD_DBG] hold: v %.2f in_lane %d slow %d guard (candidate path) in the lane for at least %.1f m | %s",
           getEgoSpeed(), nero_in_lane ? 1 : 0, nero_slow ? 1 : 0, nero_hold_cand_m_,
           nero_streak_who_.empty() ? (nero_forced_unsafe_ ? "forced unsafe" : "no object") : nero_streak_who_.c_str());
       }
@@ -11001,6 +10966,24 @@ void StaticObstacleAvoidanceModule::insertWaitPoint(
     getEgoPosition(), stop_distance, 0.0, shifted_path.path, stop_pose_);
 }
 
+bool StaticObstacleAvoidanceModule::neroHoldReachable(const AvoidancePlanningData & data) const
+{
+  const auto & points = data.candidate_path.path.points;
+  if (points.empty()) {
+    nero_hold_cand_m_ = -1.0;
+    return false;
+  }
+
+  constexpr double margin = 1.0;        // [m] before the last point inside
+  constexpr double deceleration = 1.0;  // [m/s2]
+  const double v = getEgoSpeed();
+  nero_hold_cand_m_ = utils::static_obstacle_avoidance::calcDistanceInsideLanes(
+    points, getEgoPosition(), planner_data_->findEgoIndex(points), margin + v * v / (2.0 * deceleration),
+    data.current_lanelets, planner_data_->parameters);
+  const double distance = nero_hold_cand_m_ - margin;
+  return distance > 0.0 && v * v <= 2.0 * deceleration * distance;
+}
+
 void StaticObstacleAvoidanceModule::insertStopPoint(
   const bool use_constraints_for_decel, ShiftedPath & shifted_path) const
 {
@@ -11017,18 +11000,13 @@ void StaticObstacleAvoidanceModule::insertStopPoint(
 
   const auto stop_idx = [&]() {
     const auto ego_idx = planner_data_->findEgoIndex(shifted_path.path.points);
-    for (size_t idx = ego_idx; idx < shifted_path.path.points.size(); ++idx) {
-      const auto & estimated_pose = shifted_path.path.points.at(idx).point.pose;
-      if (!utils::isEgoWithinOriginalLane(
-            data.current_lanelets, estimated_pose, planner_data_->parameters)) {
-        // NERO (2026-12-09 13:47 car abort): when the path starts at ego (a route set from where the car stands) and its
-        // first point is already outside the lane, idx - 1 wrapped round to SIZE_MAX and calcSignedArcLength threw
-        // std::out_of_range, killing behavior_planning_container. Stop at the path's first point instead (= ego).
-        return idx > 0 ? idx - 1 : size_t{0};
-      }
-    }
-
-    return shifted_path.path.points.size() - 1;
+    const auto num_points = shifted_path.path.points.size();
+    const auto out_idx = utils::static_obstacle_avoidance::findFirstPointOutOfLanes(
+      shifted_path.path.points, ego_idx, num_points, data.current_lanelets, planner_data_->parameters);
+    // NERO (2026-12-09 13:47 car abort): when the path starts at ego (a route set from where the car stands) and its
+    // first point is already outside the lane, idx - 1 wrapped round to SIZE_MAX and calcSignedArcLength threw
+    // std::out_of_range, killing behavior_planning_container. Stop at the path's first point instead (= ego).
+    return std::max(out_idx.value_or(num_points), size_t{1}) - 1;
   }();
 
   const auto stop_distance = nero_mu::calcSignedArcLength(
@@ -11045,7 +11023,7 @@ void StaticObstacleAvoidanceModule::insertStopPoint(
     if (!ok || nero_hreach::cfg().debug >= 1) {
       RCLCPP_WARN(
         getLogger(),
-        "[NERO_SOA_HOLD_REACH] the hold's stop %.1f m ahead on the output path (the guard read %.1f m on the candidate), v %.2f a %.2f: "
+        "[NERO_SOA_HOLD_REACH] the hold's stop %.1f m ahead on the output path (the guard read at least %.1f m on the candidate), v %.2f a %.2f: "
         "needs %.1f m (%.1f m once placed)%s -> %s",
         stop_distance, nero_hold_cand_m_, v, planner_data_->self_acceleration->accel.accel.linear.x, need, need_kept,
         nero_hold_latched_ ? " (placed before)" : "",

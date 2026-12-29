@@ -812,6 +812,112 @@ TEST(TestUtils, calcShiftLength)
   }
 }
 
+namespace
+{
+constexpr double point_interval = 0.3;  // [m]
+
+/// a straight lane, 4 m wide
+lanelet::ConstLanelets create_straight_lane(const double length)
+{
+  const auto bound = [&](const double y) {
+    return lanelet::LineString3d(
+      lanelet::utils::getId(), {lanelet::Point3d(lanelet::utils::getId(), -10.0, y, 0.0),
+                                lanelet::Point3d(lanelet::utils::getId(), length + 10.0, y, 0.0)});
+  };
+  return {lanelet::Lanelet(lanelet::utils::getId(), bound(2.0), bound(-2.0))};
+}
+
+/// along the middle of that lane, from out_from on so far aside that the body is not entirely in it
+std::vector<PathPointWithLaneId> create_path(const double length, const double out_from)
+{
+  std::vector<PathPointWithLaneId> points;
+  for (double x = 0.0; x < length; x += point_interval) {
+    PathPointWithLaneId p;
+    p.point.pose.position = create_point(x, x < out_from ? 0.0 : 1.7, 0.0);
+    p.point.pose.orientation = create_quaternion_from_rpy(0.0, 0.0, 0.0);
+    points.push_back(p);
+  }
+  return points;
+}
+
+/// The question as it was asked until 29 Dec 2026: every point up to the end of the path. 1 m before the last one inside the
+/// vehicle stands with 1.0 m/s2
+bool is_hold_reachable_by_all_points(
+  const std::vector<PathPointWithLaneId> & points, const Point & ego, const size_t ego_idx,
+  const double v, const lanelet::ConstLanelets & lanes, const BehaviorPathPlannerParameters & p)
+{
+  size_t stop_idx = points.size() - 1;
+  for (size_t idx = ego_idx; idx < points.size(); ++idx) {
+    if (!utils::isEgoWithinOriginalLane(lanes, points.at(idx).point.pose, p)) {
+      stop_idx = idx > ego_idx ? idx - 1 : ego_idx;
+      break;
+    }
+  }
+  const double dist = autoware::motion_utils::calcSignedArcLength(points, ego, stop_idx) - 1.0;
+  return dist > 0.0 && v * v <= 2.0 * 1.0 * dist;
+}
+}  // namespace
+
+TEST(TestUtils, findFirstPointOutOfLanes)
+{
+  BehaviorPathPlannerParameters p;
+  p.base_link2front = 1.5;
+  p.base_link2rear = 0.5;
+  p.vehicle_width = 1.0;
+  p.vehicle_length = 2.0;
+  const auto lanes = create_straight_lane(60.0);
+  const auto points = create_path(60.0, 20.0);
+  const auto out_idx = static_cast<size_t>(std::ceil(20.0 / point_interval));
+
+  EXPECT_EQ(findFirstPointOutOfLanes(points, 0, points.size(), lanes, p), out_idx);
+  EXPECT_EQ(findFirstPointOutOfLanes(points, 0, out_idx, lanes, p), std::nullopt);
+  EXPECT_EQ(findFirstPointOutOfLanes(points, 0, out_idx + 1, lanes, p), out_idx);
+  EXPECT_EQ(findFirstPointOutOfLanes(points, out_idx + 3, points.size(), lanes, p), out_idx + 3);
+}
+
+TEST(TestUtils, calcDistanceInsideLanes)
+{
+  BehaviorPathPlannerParameters p;
+  p.base_link2front = 1.5;
+  p.base_link2rear = 0.5;
+  p.vehicle_width = 1.0;
+  p.vehicle_length = 2.0;
+
+  // whether the vehicle can still stand in its lane: as when every point up to the end of the path was asked, wherever the path
+  // leaves the lane: at the vehicle, before, at and behind the place that decides, and never
+  size_t num_reachable = 0;
+  size_t num_not_reachable = 0;
+  for (const double length : {3.0, 12.0, 60.0}) {
+    const auto lanes = create_straight_lane(length);
+    for (double out_from = 0.0; out_from < length + 1.0; out_from += point_interval) {
+      const auto points = create_path(length, out_from);
+      for (const double x : {0.0, 0.1, 1.4}) {
+        const auto ego = create_point(x, 0.0, 0.0);
+        const auto ego_idx = autoware::motion_utils::findNearestIndex(points, ego);
+        for (const double v : {0.0, 0.5, 1.4, 2.6, 4.2, 5.6}) {
+          const double distance = calcDistanceInsideLanes(points, ego, ego_idx, 1.0 + v * v / 2.0, lanes, p);
+          const bool is_reachable = distance - 1.0 > 0.0 && v * v <= 2.0 * (distance - 1.0);
+          EXPECT_EQ(is_reachable, is_hold_reachable_by_all_points(points, ego, ego_idx, v, lanes, p))
+            << "path of " << length << " m, out from " << out_from << " m, ego at " << x << " m, " << v << " m/s";
+          ++(is_reachable ? num_reachable : num_not_reachable);
+        }
+      }
+    }
+  }
+  EXPECT_GT(num_reachable, size_t{500});
+  EXPECT_GT(num_not_reachable, size_t{500});
+
+  // what lies beyond the distance that matters is not looked at: the same for a goal at 150 m and at 300 m
+  const auto ego = create_point(0.0, 0.0, 0.0);
+  const double needed = 4.38;
+  for (const double length : {150.0, 300.0}) {
+    const double distance = calcDistanceInsideLanes(
+      create_path(length, length + 1.0), ego, 0, needed, create_straight_lane(length), p);
+    EXPECT_GT(distance, needed);
+    EXPECT_LE(distance, needed + point_interval + epsilon);
+  }
+}
+
 TEST(TestUtils, insertDecelPoint)
 {
   // invalid target decel point

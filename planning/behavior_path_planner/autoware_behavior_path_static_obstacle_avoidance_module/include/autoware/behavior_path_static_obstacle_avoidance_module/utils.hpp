@@ -164,6 +164,34 @@ lanelet::ConstLanelets getExtendLanes(
   const std::shared_ptr<const PlannerData> & planner_data);
 
 /**
+ * @brief find where the vehicle leaves the lanes.
+ * @param path points.
+ * @param index of the first point that is asked.
+ * @param index behind the last point that is asked.
+ * @param lanes. (not empty)
+ * @param vehicle size.
+ * @return first of these points at which the vehicle's body is not entirely inside the lanes.
+ */
+std::optional<size_t> findFirstPointOutOfLanes(
+  const std::vector<PathPointWithLaneId> & points, const size_t begin, const size_t end,
+  const lanelet::ConstLanelets & lanes, const BehaviorPathPlannerParameters & parameters);
+
+/**
+ * @brief calculate how far the vehicle can go along the path before it leaves the lanes.
+ * @param path points. (not empty)
+ * @param ego current position.
+ * @param index of the path point nearest to ego.
+ * @param distance beyond which it does not matter: the path is followed no further than that.
+ * @param lanes. (not empty)
+ * @param vehicle size.
+ * @return distance to the last point before the first one out of the lanes. More than needed_distance: inside at least that far.
+ */
+double calcDistanceInsideLanes(
+  const std::vector<PathPointWithLaneId> & points, const Point & ego_position, const size_t ego_idx,
+  const double needed_distance, const lanelet::ConstLanelets & lanes,
+  const BehaviorPathPlannerParameters & parameters);
+
+/**
  * @brief insert target stop/decel point.
  * @param ego current position.
  * @param distance between ego and stop/decel position.

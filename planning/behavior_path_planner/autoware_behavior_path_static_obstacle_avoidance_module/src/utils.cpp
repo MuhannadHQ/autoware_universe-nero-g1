@@ -23,6 +23,7 @@
 #include "autoware/behavior_path_planner_common/utils/traffic_light_utils.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/data_structs.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/utils.hpp"
+#include "nero_side_fast.hpp"  // whether the body is in the lanes, by the edges beside it
 #include "nero_squeeze.hpp"  // NERO_SOA_SQUEEZE (mainlane-12)
 #include "nero_room.hpp"  // NERO_SOA_TURN_ENTRY_HARD (turnenv)
 
@@ -2771,6 +2772,45 @@ lanelet::ConstLanelets getExtendLanes(
   }
 
   return extend_lanelets;
+}
+
+std::optional<size_t> findFirstPointOutOfLanes(
+  const std::vector<PathPointWithLaneId> & points, const size_t begin, const size_t end,
+  const lanelet::ConstLanelets & lanes, const BehaviorPathPlannerParameters & parameters)
+{
+  // each corner of the body is held against the edges beside it, not against the whole outline of the lanes
+  const auto lane_polygon = nero_geom_fast::combined_lane_polygon(lanes);
+  std::vector<lanelet::Id> lane_ids;
+  for (const auto & lane : lanes) lane_ids.push_back(lane.id());
+  const auto lane_edges = nero_side_fast::index(*lane_polygon, lane_ids);
+
+  for (size_t idx = begin; idx < end; ++idx) {
+    const auto & pose = points.at(idx).point.pose;
+    if (!nero_side_fast::within_lane(*lane_edges, *lane_polygon, pose, parameters)) {
+      return idx;
+    }
+  }
+  return std::nullopt;
+}
+
+double calcDistanceInsideLanes(
+  const std::vector<PathPointWithLaneId> & points, const Point & ego_position, const size_t ego_idx,
+  const double needed_distance, const lanelet::ConstLanelets & lanes,
+  const BehaviorPathPlannerParameters & parameters)
+{
+  double distance = nero_mu::calcSignedArcLength(points, ego_position, ego_idx);
+  size_t last_idx = ego_idx;
+  while (distance <= needed_distance && last_idx + 1 < points.size()) {
+    distance += autoware_utils::calc_distance2d(points.at(last_idx), points.at(last_idx + 1));
+    ++last_idx;
+  }
+
+  const auto out_idx = findFirstPointOutOfLanes(points, ego_idx, last_idx + 1, lanes, parameters);
+  if (!out_idx) {
+    return distance;
+  }
+  return nero_mu::calcSignedArcLength(
+    points, ego_position, out_idx.value() > ego_idx ? out_idx.value() - 1 : ego_idx);
 }
 
 void insertDecelPoint(
