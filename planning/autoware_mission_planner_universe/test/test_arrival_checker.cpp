@@ -106,9 +106,26 @@ TEST_F(TestArrivalChecker, PullingInItHasArrivedWhenParkingIsDoneAndNotBefore)
   EXPECT_TRUE(checker_->is_arrived(at(0.1, 0.0)));   // or nothing was free: in the lane
 }
 
+// A trip begins with a parking move as well: out of the spot at home. When it is done the vehicle can stand for a moment before lane
+// driving takes over (leave, 2026-12-30: 0.1 s, and the trip had ARRIVED 36 m before its goal)
+TEST_F(TestArrivalChecker, TheWayOutOfTheSpotAtHomeIsNoArrival)
+{
+  set_goal(true);
+  stand(Scenario::PARKING, true);
+  EXPECT_FALSE(checker_->is_arrived(at(-36.0, 0.0)));
+  EXPECT_FALSE(checker_->is_arrived(at(-10.0, 0.0)));  // nor when the customer lives next door
+  stand(Scenario::LANEDRIVING, false);
+  EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));
+  stand(Scenario::PARKING, false);
+  EXPECT_FALSE(checker_->is_arrived(at(0.1, 0.0)));
+  stand(Scenario::PARKING, true);
+  EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
+}
+
 TEST_F(TestArrivalChecker, TheParkingOfTheRouteBeforeDoesNotCount)
 {
   set_goal(true);
+  stand(Scenario::LANEDRIVING, false);
   stand(Scenario::PARKING, true);
   EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
   set_goal(true);

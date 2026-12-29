@@ -37,7 +37,7 @@ public:
   explicit ArrivalChecker(rclcpp::Node * node);
   void set_goal();
   /// \param[in] ends_with_pull_in: the vehicle pulls in beside the lane at this goal: it has arrived when the
-  /// parking planner is done, wherever that is, and never before
+  /// parking planner is done with that, wherever its place is, and never before
   void set_goal(const PoseWithUuidStamped & goal, const bool ends_with_pull_in);
   bool is_arrived(const PoseStamped & pose) const;
 
@@ -56,6 +56,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr nero_sub_parking_state_;
   std::string nero_scenario_;
   bool nero_parking_completed_ = false;
+  bool parking_from_lane_ = false;  // lane driving handed over to the Parking scenario of now
 };
 
 }  // namespace autoware::mission_planner_universe
