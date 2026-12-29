@@ -75,6 +75,17 @@ if(BUILD_TESTING)
   target_compile_options(test_${PROJECT_NAME} PUBLIC
     -Wno-error=deprecated-declarations
   )
+
+  ament_add_ros_isolated_gtest(test_own_vehicle
+    test/test_own_vehicle.cpp
+  )
+  target_link_libraries(test_own_vehicle
+    costmap_generator_node
+    costmap_generator_node_parameters
+  )
+  target_compile_options(test_own_vehicle PUBLIC
+    -Wno-error=deprecated-declarations
+  )
 endif()
 
 ament_auto_package(

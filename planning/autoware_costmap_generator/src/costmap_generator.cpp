@@ -45,6 +45,7 @@
 #include "autoware/costmap_generator/costmap_generator.hpp"
 
 #include "autoware/costmap_generator/utils/object_map_utils.hpp"
+#include "autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp"
 
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
@@ -55,11 +56,14 @@
 #include <rclcpp/logging.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+
 #include <lanelet2_core/Forward.h>
 #include <lanelet2_core/geometry/Polygon.h>
 #include <tf2/time.h>
 #include <tf2/utils.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -125,6 +129,26 @@ bool isInParkingLot(
   return lanelet::geometry::within(search_point, nearest_parking_lot->basicPolygon());
 }
 
+// The lidar steps mark the points that are the vehicle's own parts. This map is for the parking moves: the vehicle stands among them
+// when they start and end, and it is no obstacle to itself. A cloud without return types is used as it is.
+void eraseOwnVehicle(
+  const sensor_msgs::msg::PointCloud2 & pointcloud_msg, pcl::PointCloud<pcl::PointXYZ> & points)
+{
+  const auto & fields = pointcloud_msg.fields;
+  const bool has_return_type = std::any_of(fields.begin(), fields.end(), [](const auto & field) {
+    return field.name == "return_type" && field.datatype == sensor_msgs::msg::PointField::UINT8;
+  });
+  if (!has_return_type) return;
+
+  sensor_msgs::PointCloud2ConstIterator<uint8_t> return_type(pointcloud_msg, "return_type");
+  size_t kept = 0;
+  for (size_t i = 0; i < points.size(); ++i, ++return_type) {
+    if (*return_type == autoware::pointcloud_preprocessor::own_vehicle_return_type) continue;
+    points[kept++] = points[i];
+  }
+  points.resize(kept);
+}
+
 pcl::PointCloud<pcl::PointXYZ> getTransformedPointCloud(
   const sensor_msgs::msg::PointCloud2 & pointcloud_msg,
   const geometry_msgs::msg::Transform & transform)
@@ -136,6 +160,7 @@ pcl::PointCloud<pcl::PointXYZ> getTransformedPointCloud(
 
   pcl::PointCloud<pcl::PointXYZ> transformed_pointcloud;
   pcl::fromROSMsg(transformed_msg, transformed_pointcloud);
+  eraseOwnVehicle(pointcloud_msg, transformed_pointcloud);
 
   return transformed_pointcloud;
 }

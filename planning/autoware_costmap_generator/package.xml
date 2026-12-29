@@ -21,6 +21,7 @@
   <depend>autoware_perception_msgs</depend>
   <depend>autoware_test_utils</depend>
   <depend>autoware_utils</depend>
+  <depend>autoware_pointcloud_preprocessor</depend>
   <depend>generate_parameter_library</depend>
   <depend>grid_map_ros</depend>
   <depend>libpcl-all-dev</depend>

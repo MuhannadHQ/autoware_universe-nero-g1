@@ -24,6 +24,10 @@ This node reads `PointCloud` and/or `DynamicObjectArray` and creates an `Occupan
 
 None
 
+### The vehicle's own parts
+
+This map is for the parking moves. The vehicle stands among its own parts when they start and end, and it is no obstacle to itself: a point with the return type 255 (own vehicle, written by `crop_box_filter`, see its `own_part`) does not occupy a cell. Every other point does, also one without a return type.
+
 ### How to launch
 
 1. Execute the command `source install/setup.bash` to setup the environment
