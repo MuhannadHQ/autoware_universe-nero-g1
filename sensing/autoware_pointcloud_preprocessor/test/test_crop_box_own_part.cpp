@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The antenna on the roof in the top lidar's view and the robot's own rear right edge in the right lidar's. The points are recorded
-// ones: 28 Dec 2026 15:08 to 16:13, the robot at home; a person right behind that edge: 23 Dec 21:09:18.
+// The antenna on the roof in the top lidar's view and the robot's own rear right edge in the right
+// lidar's. The points are recorded ones: 28 Dec 2026 15:08 to 16:13, the robot at home; a person
+// right behind that edge: 23 Dec 21:09:18.
 
 #include "autoware/pointcloud_preprocessor/crop_box_filter/crop_box_filter_node.hpp"
 #include "autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp"
@@ -38,7 +39,8 @@ using Points = std::vector<PointXYZIRCAEDT>;
 namespace
 {
 PointXYZIRCAEDT at(
-  float x, float y, float z, uint8_t intensity, uint16_t channel, float azimuth, float elevation, float distance)
+  float x, float y, float z, uint8_t intensity, uint16_t channel, float azimuth, float elevation,
+  float distance)
 {
   PointXYZIRCAEDT p;
   p.x = x;
@@ -57,12 +59,12 @@ PointXYZIRCAEDT at(
 const Points & falseDots()
 {
   static const Points dots{
-    at(-0.758f, 0.010f, 1.043f, 102, 11, 3.111f, -0.108f, 1.180f),  // 16:12:28.4
-    at(-0.571f, 0.013f, 1.075f, 100, 11, 3.115f, -0.101f, 0.990f),  // 16:12:28.4
-    at(-0.556f, 0.012f, 1.077f, 101, 11, 3.115f, -0.100f, 0.975f),  // 16:12:29.2
-    at(-0.566f, 0.012f, 1.075f, 101, 11, 3.115f, -0.100f, 0.985f),  // 16:12:29.3
-    at(-0.536f, 0.012f, 1.080f, 101, 11, 3.115f, -0.099f, 0.955f),  // 16:12:30.6
-    at(-0.591f, 0.013f, 1.071f, 100, 11, 3.115f, -0.102f, 1.010f),  // 16:12:33.9
+    at(-0.758f, 0.010f, 1.043f, 102, 11, 3.111f, -0.108f, 1.180f),   // 16:12:28.4
+    at(-0.571f, 0.013f, 1.075f, 100, 11, 3.115f, -0.101f, 0.990f),   // 16:12:28.4
+    at(-0.556f, 0.012f, 1.077f, 101, 11, 3.115f, -0.100f, 0.975f),   // 16:12:29.2
+    at(-0.566f, 0.012f, 1.075f, 101, 11, 3.115f, -0.100f, 0.985f),   // 16:12:29.3
+    at(-0.536f, 0.012f, 1.080f, 101, 11, 3.115f, -0.099f, 0.955f),   // 16:12:30.6
+    at(-0.591f, 0.013f, 1.071f, 100, 11, 3.115f, -0.102f, 1.010f),   // 16:12:33.9
     at(-0.546f, 0.012f, 1.079f, 102, 11, 3.115f, -0.099f, 0.965f)};  // 16:12:35.3, :35.8, :36.2
   return dots;
 }
@@ -78,7 +80,8 @@ const Points & wall()
   return dots;
 }
 
-// the rear right edge as the right lidar returned it, standing and driving off (the same distances are listed once)
+// the rear right edge as the right lidar returned it, standing and driving off (the same distances
+// are listed once)
 const Points & edgeDots()
 {
   static const Points dots{
@@ -98,7 +101,8 @@ const Points & edgeDots()
   return dots;
 }
 
-// what the beams round it returned: the road on the same beam and on its next firing, the channel beside it
+// what the beams round it returned: the road on the same beam and on its next firing, the channel
+// beside it
 const Points & roundTheEdge()
 {
   static const Points dots{
@@ -110,7 +114,8 @@ const Points & roundTheEdge()
   return dots;
 }
 
-// a person who stands at that edge, 23 Dec 21:09:18: returns at the edge's own distance, on its channel and on the two beside it
+// a person who stands at that edge, 23 Dec 21:09:18: returns at the edge's own distance, on its
+// channel and on the two beside it
 const Points & person()
 {
   static const Points dots{
@@ -255,7 +260,8 @@ protected:
 TEST_F(OwnPart, TheAntennasDotsStayAndAreMarkedTheWallInTheSameSweepIsNot)
 {
   Step step(boxAndAntenna());
-  expectSameBytes(step(cloudOf(together({falseDots(), wall()}))), together({marked(falseDots()), wall()}));
+  expectSameBytes(
+    step(cloudOf(together({falseDots(), wall()}))), together({marked(falseDots()), wall()}));
 }
 
 TEST_F(OwnPart, TheRearEdgeStaysAndIsMarkedWhatIsRoundItIsNot)
@@ -274,8 +280,10 @@ TEST_F(OwnPart, WhatIsBesideNearerFartherOrOnAnotherBeamIsNotMarked)
     set(p);
     return isMarked(step, p);
   };
-  EXPECT_FALSE(change([](auto & p) { p.azimuth = 3.102f; }));   // the next firing beside the antenna, right
-  EXPECT_FALSE(change([](auto & p) { p.azimuth = 3.157f; }));   // and left: the first one that gets past it
+  EXPECT_FALSE(
+    change([](auto & p) { p.azimuth = 3.102f; }));  // the next firing beside the antenna, right
+  EXPECT_FALSE(
+    change([](auto & p) { p.azimuth = 3.157f; }));  // and left: the first one that gets past it
   EXPECT_FALSE(change([](auto & p) { p.azimuth = -3.110f; }));  // 3.173 written the other way round
   EXPECT_FALSE(change([](auto & p) { p.distance = 0.89f; }));
   EXPECT_FALSE(change([](auto & p) { p.distance = 1.26f; }));
@@ -296,12 +304,19 @@ TEST_F(OwnPart, OnlyTheEdgesOneFiringUpToWhereTheGroundFilterTakesOver)
   EXPECT_FALSE(change([](auto & p) { p.channel = 7; }));
   EXPECT_FALSE(change([](auto & p) { p.channel = 9; }));
   EXPECT_FALSE(change([](auto & p) { p.azimuth = -2.093f; }));
-  EXPECT_FALSE(change([](auto & p) { p.azimuth = -2.065f; }));  // the firing that always reaches the road
-  EXPECT_FALSE(change([](auto & p) { p.azimuth = -2.072f; }));  // the next firing never returned the edge at this distance
+  EXPECT_FALSE(
+    change([](auto & p) { p.azimuth = -2.065f; }));  // the firing that always reaches the road
+  EXPECT_FALSE(change([](auto & p) {
+    p.azimuth = -2.072f;
+  }));  // the next firing never returned the edge at this distance
   EXPECT_FALSE(change([](auto & p) { p.distance = 1.035f; }));
-  EXPECT_FALSE(change([](auto & p) { p.distance = 1.1600001f; }));  // as the lidar writes it: the ground filter takes it
-  EXPECT_TRUE(change([](auto & p) { p.distance = 1.155f; }));       // the last step of 5 mm that is 0.2 m high
-  EXPECT_TRUE(change([](auto & p) { p.azimuth = -2.080f; }));       // the edge's own firing, a little off its usual place
+  EXPECT_FALSE(change([](auto & p) {
+    p.distance = 1.1600001f;
+  }));  // as the lidar writes it: the ground filter takes it
+  EXPECT_TRUE(
+    change([](auto & p) { p.distance = 1.155f; }));  // the last step of 5 mm that is 0.2 m high
+  EXPECT_TRUE(change(
+    [](auto & p) { p.azimuth = -2.080f; }));  // the edge's own firing, a little off its usual place
 }
 
 TEST_F(OwnPart, TheLimitsThemselvesBelongToThePart)
@@ -362,14 +377,17 @@ TEST_F(OwnPart, TheBoxDecidesAloneWhatLeavesTheCloud)
   Step step(options);
   const Points inside{wall()[1]};
   const Points outside{at(5.0f, 0.0f, 1.0f, 10, 11, 0.0f, 0.0f, 4.6f)};
-  expectSameBytes(step(cloudOf(together({falseDots(), inside, outside}))), together({marked(falseDots()), inside}));
+  expectSameBytes(
+    step(cloudOf(together({falseDots(), inside, outside}))),
+    together({marked(falseDots()), inside}));
 }
 
 TEST_F(OwnPart, ThePartCannotBeChangedWhileItRuns)
 {
   Step step(boxAndAntenna());
   EXPECT_FALSE(
-    step.set_parameter(rclcpp::Parameter("own_part.distance", std::vector<double>{0.0, 100.0})).successful);
+    step.set_parameter(rclcpp::Parameter("own_part.distance", std::vector<double>{0.0, 100.0}))
+      .successful);
   expectSameBytes(step(cloudOf(wall())), wall());
 }
 
@@ -378,9 +396,10 @@ TEST_F(OwnPart, WithoutAPartTheStepIsTheBoxAlone)
   Step step(box());
   const Points on_the_robot{at(0.5f, 0.0f, 1.0f, 10, 11, 0.0f, 0.0f, 0.1f)};
   const auto sweep = together({falseDots(), edgeDots(), wall()});
-  Points should;   // the box takes what stands in it,
+  Points should;  // the box takes what stands in it,
   for (const auto & p : sweep) {
-    if (!(p.x > -0.3f && p.x < 1.6f && p.y > -0.55f && p.y < 0.55f && p.z > -0.1f && p.z < 1.5f)) should.push_back(p);
+    if (!(p.x > -0.3f && p.x < 1.6f && p.y > -0.55f && p.y < 0.55f && p.z > -0.1f && p.z < 1.5f))
+      should.push_back(p);
   }
   expectSameBytes(step(cloudOf(together({sweep, on_the_robot}))), should);
 }
@@ -407,9 +426,12 @@ TEST_F(OwnPart, HalfADescriptionIsRefused)
   two.append_parameter_override("own_part.channel", channel);
   two.append_parameter_override("own_part.azimuth", azimuth);
   EXPECT_THROW(Step{two}, std::invalid_argument);
-  EXPECT_THROW(Step{options(std::vector<int64_t>{15, 0}, azimuth, distance)}, std::invalid_argument);
+  EXPECT_THROW(
+    Step{options(std::vector<int64_t>{15, 0}, azimuth, distance)}, std::invalid_argument);
   EXPECT_THROW(Step{options(channel, std::vector<double>{3.1}, distance)}, std::invalid_argument);
-  EXPECT_THROW(Step{options(channel, azimuth, std::vector<double>{-0.1, 1.25})}, std::invalid_argument);
-  EXPECT_THROW(Step{options(channel, azimuth, std::vector<double>{0.9, std::nan("")})}, std::invalid_argument);
+  EXPECT_THROW(
+    Step{options(channel, azimuth, std::vector<double>{-0.1, 1.25})}, std::invalid_argument);
+  EXPECT_THROW(
+    Step{options(channel, azimuth, std::vector<double>{0.9, std::nan("")})}, std::invalid_argument);
   EXPECT_NO_THROW(Step{options(channel, azimuth, distance)});
 }

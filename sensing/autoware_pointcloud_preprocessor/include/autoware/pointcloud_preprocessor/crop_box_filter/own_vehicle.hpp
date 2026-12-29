@@ -19,10 +19,11 @@
 
 namespace autoware::pointcloud_preprocessor
 {
-// The return type of a point that is a part of the vehicle itself. CropBoxFilterComponent (own_part) writes it, because only there the
-// beam is still known; the point stays in the cloud for everyone. The map of the parking moves (autoware_costmap_generator) leaves
-// such points out. Not one of the numbers the lidar drivers write (0 to 10), and not 0, which a point gets when its cloud has no such
-// field.
+// The return type of a point that is a part of the vehicle itself. CropBoxFilterComponent
+// (own_part) writes it, because only there the beam is still known; the point stays in the cloud
+// for everyone. The map of the parking moves (autoware_costmap_generator) leaves such points out.
+// Not one of the numbers the lidar drivers write (0 to 10), and not 0, which a point gets when its
+// cloud has no such field.
 constexpr uint8_t own_vehicle_return_type = 255;
 }  // namespace autoware::pointcloud_preprocessor
 

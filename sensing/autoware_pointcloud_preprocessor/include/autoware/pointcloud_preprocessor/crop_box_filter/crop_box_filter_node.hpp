@@ -92,9 +92,10 @@ private:
     bool negative{false};
   } param_;
 
-  // A part of the vehicle that the box cannot hold: it stands in this lidar's view, and a beam that grazes it returns a point
-  // behind it, outside the vehicle. It is known by the lidar's own fields: the beam (channel), the azimuth and the distance.
-  // Its points stay in the cloud and are marked (own_vehicle.hpp): what they mean depends on the manoeuvre, which is not known here.
+  // A part of the vehicle that the box cannot hold: it stands in this lidar's view, and a beam that
+  // grazes it returns a point behind it, outside the vehicle. It is known by the lidar's own
+  // fields: the beam (channel), the azimuth and the distance. Its points stay in the cloud and are
+  // marked (own_vehicle.hpp): what they mean depends on the manoeuvre, which is not known here.
   struct OwnPart
   {
     uint16_t min_channel;

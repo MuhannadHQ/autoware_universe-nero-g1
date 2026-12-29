@@ -129,8 +129,9 @@ bool isInParkingLot(
   return lanelet::geometry::within(search_point, nearest_parking_lot->basicPolygon());
 }
 
-// The lidar steps mark the points that are the vehicle's own parts. This map is for the parking moves: the vehicle stands among them
-// when they start and end, and it is no obstacle to itself. A cloud without return types is used as it is.
+// The lidar steps mark the points that are the vehicle's own parts. This map is for the parking
+// moves: the vehicle stands among them when they start and end, and it is no obstacle to itself. A
+// cloud without return types is used as it is.
 void eraseOwnVehicle(
   const sensor_msgs::msg::PointCloud2 & pointcloud_msg, pcl::PointCloud<pcl::PointXYZ> & points)
 {

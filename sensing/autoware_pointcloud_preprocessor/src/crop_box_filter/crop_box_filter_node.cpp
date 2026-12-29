@@ -55,6 +55,7 @@
 #include "autoware/pointcloud_preprocessor/utility/memory.hpp"
 
 #include <autoware/point_types/types.hpp>
+
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include <cmath>
@@ -130,7 +131,8 @@ std::optional<CropBoxFilterComponent::OwnPart> CropBoxFilterComponent::declareOw
     !is_range(channel, std::numeric_limits<uint16_t>::max()) || !is_range(azimuth, 2.0 * M_PI) ||
     !is_range(distance, std::numeric_limits<float>::max())) {
     throw std::invalid_argument(
-      "own_part needs channel, azimuth [rad] and distance [m], each as [smallest, largest], none below 0");
+      "own_part needs channel, azimuth [rad] and distance [m], each as [smallest, largest], none "
+      "below 0");
   }
   return OwnPart{
     static_cast<uint16_t>(channel[0]),
@@ -182,7 +184,8 @@ void CropBoxFilterComponent::faster_filter(
     std::memcpy(&p, &input->data[offset], sizeof(p));
     return p.channel >= own_part_->min_channel && p.channel <= own_part_->max_channel &&
            p.distance >= own_part_->min_distance && p.distance <= own_part_->max_distance &&
-           std::abs(std::remainder(p.azimuth - own_part_->middle_azimuth, 2.0f * static_cast<float>(M_PI))) <=
+           std::abs(std::remainder(
+             p.azimuth - own_part_->middle_azimuth, 2.0f * static_cast<float>(M_PI))) <=
              own_part_->half_width_azimuth;
   };
 

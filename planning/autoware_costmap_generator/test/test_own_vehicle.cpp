@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// From outside, over the topics: a cloud goes in, the map comes out. The dots are recorded ones: the vehicle's rear right edge (28 Dec
-// 2026 16:12:30.3), its antenna (16:12:28.4), and a person right at that edge (23 Dec 21:09:18).
+// From outside, over the topics: a cloud goes in, the map comes out. The dots are recorded ones:
+// the vehicle's rear right edge (28 Dec 2026 16:12:30.3), its antenna (16:12:28.4), and a person
+// right at that edge (23 Dec 21:09:18).
 
 #include "autoware/costmap_generator/costmap_generator.hpp"
 
@@ -73,7 +74,8 @@ protected:
     rclcpp::NodeOptions options;
     options.arguments(
       {"--ros-args", "--params-file",
-       ament_index_cpp::get_package_share_directory("autoware_costmap_generator") + "/config/costmap_generator.param.yaml"});
+       ament_index_cpp::get_package_share_directory("autoware_costmap_generator") +
+         "/config/costmap_generator.param.yaml"});
     options.append_parameter_override("grid_resolution", 0.1);  // [m] the car's
     generator_ = std::make_shared<autoware::costmap_generator::CostmapGenerator>(options);
     outside_ = std::make_shared<rclcpp::Node>("outside");
@@ -83,10 +85,14 @@ protected:
     pub_map_ = outside_->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
       "/costmap_generator/input/vector_map", rclcpp::QoS{1}.transient_local());
     pub_map_->publish(autoware::test_utils::make_map_bin_msg(
-      autoware::test_utils::get_absolute_path_to_lanelet_map("autoware_test_utils", "overlap_map.osm"), 5.0));
-    pub_cloud_ = outside_->create_publisher<sensor_msgs::msg::PointCloud2>("/costmap_generator/input/points_no_ground", 1);
+      autoware::test_utils::get_absolute_path_to_lanelet_map(
+        "autoware_test_utils", "overlap_map.osm"),
+      5.0));
+    pub_cloud_ = outside_->create_publisher<sensor_msgs::msg::PointCloud2>(
+      "/costmap_generator/input/points_no_ground", 1);
     sub_grid_ = outside_->create_subscription<nav_msgs::msg::OccupancyGrid>(
-      "/costmap_generator/output/occupancy_grid", 1, [this](nav_msgs::msg::OccupancyGrid::ConstSharedPtr grid) {
+      "/costmap_generator/output/occupancy_grid", 1,
+      [this](nav_msgs::msg::OccupancyGrid::ConstSharedPtr grid) {
         grid_ = grid;
         ++grids_;
       });
@@ -118,8 +124,8 @@ protected:
     using sensor_msgs::msg::PointField;
     if (with_return_type) {
       modifier.setPointCloud2Fields(
-        4, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32, "z", 1, PointField::FLOAT32, "return_type", 1,
-        PointField::UINT8);
+        4, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32, "z", 1, PointField::FLOAT32,
+        "return_type", 1, PointField::UINT8);
     } else {
       modifier.setPointCloud2Fields(
         3, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32, "z", 1, PointField::FLOAT32);
@@ -139,7 +145,8 @@ protected:
         ++return_type;
       }
     }
-    // the node looks for a new cloud ten times a second: the third map from now on has this one in it
+    // the node looks for a new cloud ten times a second: the third map from now on has this one in
+    // it
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     grids_ = 0;
     for (int sent = -1; grids_ < 3 && std::chrono::steady_clock::now() < until;) {
@@ -153,16 +160,20 @@ protected:
     ASSERT_GE(grids_, 3) << "no map";
   }
 
-  // is the place of this dot taken in the map (its cell or one beside it: a dot may lie on a border)
+  // is the place of this dot taken in the map (its cell or one beside it: a dot may lie on a
+  // border)
   bool taken(const Dot & dot) const
   {
     const auto & info = grid_->info;
-    const int column = static_cast<int>(std::floor((vehicle_x + dot.x - info.origin.position.x) / info.resolution));
-    const int row = static_cast<int>(std::floor((vehicle_y + dot.y - info.origin.position.y) / info.resolution));
+    const int column =
+      static_cast<int>(std::floor((vehicle_x + dot.x - info.origin.position.x) / info.resolution));
+    const int row =
+      static_cast<int>(std::floor((vehicle_y + dot.y - info.origin.position.y) / info.resolution));
     int8_t most = 0;
     for (int r = row - 1; r <= row + 1; ++r) {
       for (int c = column - 1; c <= column + 1; ++c) {
-        most = std::max(most, grid_->data.at(static_cast<size_t>(r) * info.width + static_cast<size_t>(c)));
+        most = std::max(
+          most, grid_->data.at(static_cast<size_t>(r) * info.width + static_cast<size_t>(c)));
       }
     }
     return most >= 100;
