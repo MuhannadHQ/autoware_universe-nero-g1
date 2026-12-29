@@ -851,3 +851,38 @@ TEST_F(TestGroundAhead, aCloudWithoutCoordinatesIsNoCloud)
   EXPECT_NO_THROW(line = ahead_after(street(0.12F, 0.0), drive));
   EXPECT_EQ(line, alone);
 }
+
+TEST_F(TestGroundAhead, cloudsDoNotPileUpWhileNobodyKnowsWhereTheVehicleIs)
+{
+  const auto helper = std::make_shared<rclcpp::Node>("test_no_position");
+  const auto name = std::string("/costmap_generator/");
+  activate_by_scenario();
+  const auto pub_scenario = helper->create_publisher<Scenario>(name + "input/scenario", 1);
+  const auto pub_map = helper->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
+    name + "input/vector_map", rclcpp::QoS{1}.transient_local());
+  pub_map->publish(
+    autoware::test_utils::make_map_bin_msg(
+      autoware::test_utils::get_absolute_path_to_lanelet_map(
+        "autoware_test_utils", "overlap_map.osm"),
+      5.0));
+  const auto pub = helper->create_publisher<sensor_msgs::msg::PointCloud2>(
+    "/sensing/lidar/top/pointcloud", rclcpp::SensorDataQoS().keep_last(1));
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(helper);
+  executor.add_node(costmap_generator_);
+  auto cloud = cloud_of({{2.0F, 0.0F, 0.0F}});
+  Scenario scenario;
+  scenario.current_scenario = Scenario::PARKING;
+  scenario.activating_scenarios.push_back(Scenario::PARKING);
+  for (int n = 0; n < 20; ++n) {
+    pub_scenario->publish(scenario);
+    cloud.header.stamp = helper->now();
+    pub->publish(cloud);
+    const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (std::chrono::steady_clock::now() < next) {
+      executor.spin_some();
+      rclcpp::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  EXPECT_LE(moments_waiting(), 6ul);
+}

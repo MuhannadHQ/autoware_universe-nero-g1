@@ -333,16 +333,16 @@ void CostmapGenerator::onTimer()
   }
 
   // Get current pose
-  time_keeper_->start_track("lookupTransform");
   geometry_msgs::msg::TransformStamped tf;
   try {
+    autoware_utils::ScopedTimeTrack st("lookupTransform", *time_keeper_);
     tf =
       tf_buffer_.lookupTransform(param_->costmap_frame, param_->vehicle_frame, tf2::TimePointZero);
   } catch (tf2::TransformException & ex) {
     RCLCPP_ERROR(this->get_logger(), "%s", ex.what());
+    moments_.clear();  // nor is it known where the vehicle was when these were measured
     return;
   }
-  time_keeper_->end_track("lookupTransform");
 
   set_grid_center(tf);
 
