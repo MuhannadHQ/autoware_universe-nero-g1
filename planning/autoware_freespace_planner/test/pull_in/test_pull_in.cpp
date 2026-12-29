@@ -580,6 +580,17 @@ TEST_F(TestPullIn, TheWayOutCompletedIsNotThePullInCompleted)
   EXPECT_FALSE(stays());
 }
 
+// It stands in its place at one customer, and the trip to the next one comes. What the selector said last was about the route before
+TEST_F(TestPullIn, WhatWasSaidOnTheRouteBeforeDoesNotCount)
+{
+  arrive();
+  EXPECT_TRUE(pulls_in());
+  new_route();
+  EXPECT_FALSE(pulls_in());
+  selector_says(true);
+  EXPECT_TRUE(pulls_in());
+}
+
 // the customer lives 4 m along the street at home: in the spot the vehicle stands where it would pull in, and drives out all the same
 TEST_F(TestPullIn, NextDoorItLeavesTheSpotFirst)
 {

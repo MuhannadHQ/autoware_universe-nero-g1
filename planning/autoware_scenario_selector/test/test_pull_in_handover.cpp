@@ -80,7 +80,9 @@ protected:
     scenario_sub_ = helper_->create_subscription<Scenario>(
       "output/scenario", 1, [this](const Scenario & s) {
         scenario_ = s.current_scenario;
-        pulling_in_ = autoware::freespace_planner::is_pulling_in(s);
+        unique_identifier_msgs::msg::UUID route;
+        route.uuid[0] = routes_;
+        pulling_in_ = autoware::freespace_planner::is_pulling_in(s, route);
       });
     executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
     executor_->add_node(node_);
@@ -312,6 +314,17 @@ TEST_F(TestPullInHandover, ATripFromTheSpotAtHome)
   EXPECT_LT(hold(2.5, goal_x - 0.3, lane_y, 0.0, goal_x, Scenario::LANEDRIVING), 0.0);  // 0.3 m before the end the lane plan still moves
   EXPECT_LT(hold(1.5, goal_x + 6.0, lane_y, 0.0, goal_x, Scenario::LANEDRIVING), 0.0);
   EXPECT_LT(hold(2.5, goal_x, lane_y - 2.0, 0.0, goal_x, Scenario::LANEDRIVING, true), 0.0);
+  EXPECT_TRUE(pulling_in_);
+}
+
+// On its way into the place it can get far ahead and out to the left of the goal, in a bend all the more: it stays the pull-in
+TEST_F(TestPullInHandover, ThePullInToItsEndWhereverTheVehicleIs)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_GE(hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  hold(1.0, goal_x + 14.5, lane_y + 2.6, 0.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
   EXPECT_TRUE(pulling_in_);
 }
 

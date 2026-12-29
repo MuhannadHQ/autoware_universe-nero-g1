@@ -378,12 +378,10 @@ bool ScenarioSelectorNode::isAtPullIn()
 }
 
 // A route has two parking moves at most: out of the spot it begins in, and at its end. They can lie in the same place (the customer next
-// door), so the place alone does not tell them apart.
+// door), so the place does not tell them apart. On a route that ends with a pull-in, lane driving hands over at its goal only (isAtPullIn).
 bool ScenarioSelectorNode::isPullingIn()
 {
-  return isCurrentParking() && parking_from_lane_ && endsWithPullIn() &&
-         autoware::freespace_planner::in_pull_in_area(
-           route_->goal_pose, current_pose_->pose.pose.position);
+  return isCurrentParking() && parking_from_lane_ && endsWithPullIn();
 }
 
 bool ScenarioSelectorNode::isSwitchToLaneDriving()
@@ -704,7 +702,7 @@ void ScenarioSelectorNode::onTimer()
   if (current_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING) {
     scenario.activating_scenarios.push_back(current_scenario_);
     if (isPullingIn()) {
-      scenario.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario);
+      scenario.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario(route_->uuid));
     }
   }
 

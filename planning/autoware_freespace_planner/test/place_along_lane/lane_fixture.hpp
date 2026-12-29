@@ -207,6 +207,7 @@ protected:
   void new_route()
   {
     LaneletRoute route;
+    route.uuid.uuid[0] = ++routes_;
     route.header.frame_id = "map";
     route.start_pose = pose_at(2.0, lane_y, 0.0);
     route.goal_pose = pose_at(stop_x, lane_y, 0.0);
@@ -240,6 +241,7 @@ protected:
     node_->nero_map_->add(spot);
 
     LaneletRoute route;
+    route.uuid.uuid[0] = ++routes_;
     route.header.frame_id = "map";
     route.start_pose = pose_at(spot_x, spot_y, M_PI_2);
     route.goal_pose = next_door ? pose_at(spot_x + *next_door, street_y, 0.0) : pose_at(stop_x, lane_y, 0.0);
@@ -254,13 +256,13 @@ protected:
   static constexpr double street_y = lane_y - 14.0, spot_x = 4.0, spot_y = street_y - 2.75;
   bool on_the_way_out() const { return node_->nero_exit_active_; }
   // the scenario selector's word: Parking, and whether it is the pull-in
-  static autoware_internal_planning_msgs::msg::Scenario parking(const bool pulling_in)
+  autoware_internal_planning_msgs::msg::Scenario parking(const bool pulling_in) const
   {
     using autoware_internal_planning_msgs::msg::Scenario;
     Scenario s;
     s.current_scenario = Scenario::PARKING;
     s.activating_scenarios = {Scenario::PARKING};
-    if (pulling_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario);
+    if (pulling_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario(node_->route_->uuid));
     return s;
   }
   void selector_says(const bool pulling_in)
@@ -477,6 +479,7 @@ protected:
   autoware::freespace_planning_algorithms::PlannerWaypoints way_;
   std::string why_;
   bool blocked_ = false;
+  uint8_t routes_ = 0;
 };
 
 #endif  // PLACE_ALONG_LANE__LANE_FIXTURE_HPP_

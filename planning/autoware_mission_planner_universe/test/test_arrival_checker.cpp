@@ -60,11 +60,14 @@ protected:
     p.pose.orientation.w = 1.0;
     return p;
   }
-  void set_goal(const bool ends_with_pull_in)
+  // selector_knows: the scenario selector has the route as well, what it says from now on is about this one
+  void set_goal(const bool ends_with_pull_in, const bool selector_knows = true)
   {
     ArrivalChecker::PoseWithUuidStamped goal;
     goal.header.frame_id = "map";
     goal.pose = at(0.0, 0.0).pose;
+    goal.uuid.uuid[0] = ++routes_;
+    if (selector_knows) said_on_ = goal.uuid;
     checker_->set_goal(goal, ends_with_pull_in);
   }
   // standing for a little longer than the check asks for; pull_in: the scenario selector says that this parking is the pull-in
@@ -80,7 +83,7 @@ protected:
       Scenario s;
       s.current_scenario = scenario;
       if (scenario == Scenario::PARKING) s.activating_scenarios.push_back(scenario);
-      if (pull_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario);
+      if (pull_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario(said_on_));
       scenario_pub_->publish(s);
       std_msgs::msg::Bool b;
       b.data = done;
@@ -90,6 +93,8 @@ protected:
     }
   }
   void pull_in(const bool done, const double speed = 0.0) { stand(Scenario::PARKING, done, speed, true); }
+  unique_identifier_msgs::msg::UUID said_on_;
+  uint8_t routes_ = 0;
   std::shared_ptr<rclcpp::Node> node_;
   std::unique_ptr<ArrivalChecker> checker_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
@@ -141,6 +146,17 @@ TEST_F(TestArrivalChecker, TheRouteSentAgainAtTheStop)
   EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
   pull_in(true);
   EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
+}
+
+// The vehicle stands in its place at one customer when the trip to the next one comes. The selector has not got that route yet
+TEST_F(TestArrivalChecker, WhatWasSaidOnTheRouteBeforeDoesNotCount)
+{
+  set_goal(true);
+  pull_in(true);
+  EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
+  set_goal(true, false);
+  pull_in(true);
+  EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
 }
 
 TEST_F(TestArrivalChecker, AGoalInTheLaneAsBefore)

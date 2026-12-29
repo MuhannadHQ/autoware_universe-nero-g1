@@ -18,9 +18,12 @@
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 
+#include <autoware_utils/ros/uuid_helper.hpp>
+
 #include <autoware_internal_planning_msgs/msg/scenario.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose.hpp>
+#include <unique_identifier_msgs/msg/uuid.hpp>
 
 #include <boost/geometry/algorithms/within.hpp>
 
@@ -65,12 +68,19 @@ inline bool ends_with_pull_in(
 /// its end. Which one the Parking scenario is about, the scenario selector knows from its own states.
 /// It says so in the same message: this word stands beside Parking in activating_scenarios. The
 /// parking planner and the arrival check ask here and do not work it out themselves.
-constexpr char pull_in_scenario[] = "PullIn";
+/// The word names its route: a node that has a new route already can still hold, or still receive,
+/// what the selector said on the one before.
+inline std::string pull_in_scenario(const unique_identifier_msgs::msg::UUID & route)
+{
+  return "PullIn " + autoware_utils::to_hex_string(route);
+}
 
-inline bool is_pulling_in(const autoware_internal_planning_msgs::msg::Scenario & scenario)
+inline bool is_pulling_in(
+  const autoware_internal_planning_msgs::msg::Scenario & scenario,
+  const unique_identifier_msgs::msg::UUID & route)
 {
   const auto & s = scenario.activating_scenarios;
-  return std::find(s.begin(), s.end(), pull_in_scenario) != s.end();
+  return std::find(s.begin(), s.end(), pull_in_scenario(route)) != s.end();
 }
 
 /// Where the vehicle may drive beside the lanes when it pulls in at this goal, and where the ground

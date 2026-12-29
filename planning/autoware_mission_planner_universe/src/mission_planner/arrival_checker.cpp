@@ -44,7 +44,8 @@ ArrivalChecker::ArrivalChecker(rclcpp::Node * node) : vehicle_stop_checker_(node
     "/planning/scenario_planning/scenario", rclcpp::QoS{1},
     [this](const autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr msg) {
       nero_scenario_ = msg->current_scenario;
-      pulling_in_ = autoware::freespace_planner::is_pulling_in(*msg);
+      pulling_in_ = goal_with_uuid_ &&
+                    autoware::freespace_planner::is_pulling_in(*msg, goal_with_uuid_->uuid);
     });
   nero_sub_parking_state_ = node->create_subscription<std_msgs::msg::Bool>(
     "/planning/scenario_planning/parking/is_completed", rclcpp::QoS{1},

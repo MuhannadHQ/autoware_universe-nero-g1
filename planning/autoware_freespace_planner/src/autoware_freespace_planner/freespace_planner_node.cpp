@@ -1130,7 +1130,7 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
         nero_pull_in_.wanted.reset();
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_EXIT] lanelet map received (%zu registered spots)", nero_spots_.size());
-        if (nero_exit().on && route_ && !nero_exit_active_ && !(scenario_ && is_pulling_in(*scenario_))) {
+        if (nero_exit().on && route_ && !nero_exit_active_ && !(scenario_ && is_pulling_in(*scenario_, route_->uuid))) {
           neroApplyExit();
           if (nero_exit_active_) reset();
         }
@@ -2459,7 +2459,7 @@ void FreespacePlannerNode::onTimer()
     nero_roll_in_hold_ = false;
     return;
   }
-  if (nero_exit_active_ && is_pulling_in(*scenario_)) {
+  if (nero_exit_active_ && is_pulling_in(*scenario_, route_->uuid)) {
     neroEndExit();
     reset();  // and nothing of it is completed here
   }
@@ -3874,7 +3874,7 @@ bool FreespacePlannerNode::neroPullsIn()
     p.wanted = ends_with_pull_in(nero_map_, route_->goal_pose.position) && neroGoalLane().size() > 1;
   }
   // whether this parking move is the pull-in or the way out of the spot at home, the scenario selector says
-  return *p.wanted && scenario_ && is_pulling_in(*scenario_);
+  return *p.wanted && scenario_ && is_pulling_in(*scenario_, route_->uuid);
 }
 
 bool FreespacePlannerNode::neroStillInItsLine(const geometry_msgs::msg::Pose & pose)
