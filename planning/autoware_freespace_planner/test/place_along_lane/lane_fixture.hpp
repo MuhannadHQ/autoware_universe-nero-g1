@@ -295,6 +295,36 @@ protected:
     node_->neroPullIn(node_->current_pose_.pose, t);
     return node_->trajectory_.points.size() > 1 && !node_->is_completed_;
   }
+  // is there room for this way on the map as it is now: to choose it, and by the margin it is watched with
+  bool room_to_choose(const std::vector<Pose> & way, const bool from_here)
+  {
+    node_->occupancy_grid_ = std::make_shared<OccupancyGrid>(grid_);
+    node_->algo_->setMap(grid_);
+    return node_->neroRoomToChoose(way, from_here);
+  }
+  bool free_for_the_watch(const std::vector<Pose> & way)
+  {
+    geometry_msgs::msg::PoseArray all;
+    all.poses = way;
+    node_->algo_->setMap(grid_);
+    return !node_->algo_->hasObstacleOnTrajectory(all);
+  }
+  const Pose & where_it_stands() const { return node_->current_pose_.pose; }
+  // one thing, a single cell, so far before the bumper of the robot there
+  void put_before_the_bumper(const Pose & robot, const double gap)
+  {
+    const double front = node_->vehicle_shape_.length - node_->vehicle_shape_.base2back;
+    const auto thing = autoware_utils::calc_offset_pose(robot, front + gap, 0.0, 0.0);
+    occupy(thing.position.x, thing.position.y);
+  }
+  // what the watch over the plan says with the map as it is now, from the plan's beginning to its end
+  bool something_on_the_way()
+  {
+    node_->occupancy_grid_ = std::make_shared<OccupancyGrid>(grid_);
+    node_->partial_trajectory_ = node_->trajectory_;
+    node_->node_param_.th_obstacle_time_sec = -1.0;  // it is asked once
+    return node_->checkCurrentTrajectoryCollision();
+  }
   void put(const autoware_perception_msgs::msg::PredictedObject & o, const bool drove)
   {
     auto all = std::make_shared<autoware_perception_msgs::msg::PredictedObjects>();

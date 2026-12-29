@@ -299,6 +299,7 @@ private:
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked);
   // ... into a place along the lane: past it on the robot's own line, then one reverse, an S. Both only over ground a lidar has seen.
+  bool neroRoomToChoose(const std::vector<geometry_msgs::msg::Pose> & way, const bool from_here) const;
   bool neroPassAlong(
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked);

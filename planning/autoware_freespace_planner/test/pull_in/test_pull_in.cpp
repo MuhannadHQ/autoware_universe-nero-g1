@@ -110,10 +110,95 @@ TEST_F(TestPullIn, TwoMetresToTheRightAtTheStop)
 TEST_F(TestPullIn, CloserToTheLaneOnlyWhereThereIsNoMoreRoom)
 {
   for (double x = 0.0; x < 39.9; x += resolution)
-    occupy(x, lane_y - 2.1);  // a wall: 1.4 m of room for the robot's middle
+    occupy(x, lane_y - 2.25);  // a wall from 2.2 m on: 1.4 m of room for the robot's middle, a cell to spare
   arrive();
   ASSERT_TRUE(look(100.0));
   EXPECT_NEAR(right(), 1.4, 0.02);
+}
+
+// The map knows an edge no better than a cell: a wall that begins in one cell now begins in the next one a moment later
+// (T-2073: one cell beside the place, there and gone, stopped the robot 23 times half-way)
+TEST_F(TestPullIn, FreeToTheEndWhenTheNextMapHasTheWallOneCellNearer)
+{
+  const auto wall = [this](const int cells) {
+    std::fill(grid_.data.begin(), grid_.data.end(), 0);
+    for (double x = resolution / 2.0; x < 40.0; x += resolution) {
+      occupy(x, lane_y - (cells + 0.5) * resolution);
+    }
+  };
+  int chosen = 0, watched = 0;
+  for (int cells = 15; cells <= 40; ++cells) {
+    wall(cells);
+    arrive();
+    if (!look(100.0)) continue;  // no room for a place
+    ++chosen;
+    EXPECT_FALSE(something_on_the_way()) << cells;
+    wall(cells - 1);
+    EXPECT_FALSE(something_on_the_way()) << "a wall " << cells << " cells beside the lane's middle, a place "
+                                         << right() << " m beside it";
+    wall(cells - 2);
+    watched += something_on_the_way();
+  }
+  EXPECT_GE(chosen, 15);
+  EXPECT_GE(watched, 2);  // more than a cell is not the map's edge moving: the watch must see it
+}
+
+// Where it stands it has not chosen: a way that leads away from a thing it stands beside keeps the margin of the watch, and has a cell
+// more as soon as it has moved off
+TEST_F(TestPullIn, ACellMoreFromWhereItHasMovedOff)
+{
+  arrive();
+  std::vector<Pose> back;  // 5 m straight back
+  for (int i = 0; i <= 50; ++i) back.push_back(pose_at(stop_x - 0.1 * i, lane_y, 0.0));
+  const auto clear = [this] { std::fill(grid_.data.begin(), grid_.data.end(), 0); };
+  EXPECT_TRUE(room_to_choose(back, true));
+  EXPECT_TRUE(room_to_choose(back, false));
+
+  // a thing before its bumper, from touching to far away, a cell at a time: nearer than the margin | just the margin | a cell more
+  int just = 0;
+  double just_free = 0.0;
+  for (double gap = 0.05; gap < 0.6; gap += resolution) {
+    clear();
+    put_before_the_bumper(back.front(), gap);
+    const bool watch = free_for_the_watch(back);
+    const bool chosen = room_to_choose(back, false);
+    EXPECT_EQ(room_to_choose(back, true), watch) << gap;  // it leads away from it
+    EXPECT_FALSE(chosen && !watch) << gap;
+    if (watch && !chosen) {
+      ++just;
+      just_free = gap;
+    }
+  }
+  EXPECT_EQ(just, 1);  // one cell, no more
+
+  // beside a thing where it stands, and 3 m on a second one beside the way
+  int beside_too_near = 0, beside_free = 0;
+  for (double side = 0.45; side < 1.2; side += resolution) {
+    clear();
+    occupy(stop_x - 3.0, lane_y + side);
+    const bool room = room_to_choose(back, false);
+    put_before_the_bumper(back.front(), just_free);
+    EXPECT_EQ(room_to_choose(back, true), room) << side;  // the second thing gets its cell more
+    ++(room ? beside_free : beside_too_near);
+  }
+  EXPECT_GE(beside_too_near, 2);
+  EXPECT_GE(beside_free, 2);
+}
+
+TEST_F(TestPullIn, FromBesideAThingItStillFindsItsWay)
+{
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  stand_at_turned(12.0);
+  int near = 0;
+  for (double gap = 0.15; gap < 0.45; gap += 0.02) {
+    std::fill(grid_.data.begin(), grid_.data.end(), 0);
+    put_before_the_bumper(where_it_stands(), gap);
+    if (!free_for_the_watch({where_it_stands()})) continue;  // no way begins there, as before
+    near += !room_to_choose({where_it_stands()}, false);     // the cases this is about
+    EXPECT_TRUE(look(111.0, 110.0)) << "a thing " << gap << " m before the bumper";
+  }
+  EXPECT_GE(near, 2);
 }
 
 TEST_F(TestPullIn, NotInFrontOfSomebodyWhoWaits)

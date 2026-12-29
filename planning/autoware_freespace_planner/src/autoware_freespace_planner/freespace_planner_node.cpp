@@ -3211,6 +3211,42 @@ bool FreespacePlannerNode::neroAlongGoalLane(const geometry_msgs::msg::Pose & pl
   return std::abs(left) < beside && std::abs(turn) < along;
 }
 
+// A place beside the lane and the way into it are chosen with a cell more room than the way is watched with
+// (checkCurrentTrajectoryCollision): free also with the robot one cell to any side. The map knows an edge no better than a cell, and what
+// just fits is blocked as soon as the next map has the edge one cell nearer. Autoware's goal planner too looks at the way it has chosen
+// with less than the margin it chose it with (decision_state.cpp).
+// Where the robot stands it has not chosen: a way that begins there (`from_here`) has the margin of the watch until it has moved off what
+// it stands beside, and a cell more from there on.
+bool FreespacePlannerNode::neroRoomToChoose(const std::vector<geometry_msgs::msg::Pose> & way, const bool from_here) const
+{
+  const double cell = occupancy_grid_->info.resolution;
+  const auto free = [this, cell](geometry_msgs::msg::Pose pose, const int i, const int j) {
+    pose.position.x += i * cell;
+    pose.position.y += j * cell;
+    geometry_msgs::msg::PoseArray there;
+    there.poses.push_back(pose);
+    return !algo_->hasObstacleOnTrajectory(there);
+  };
+  const auto a_cell_more = [&free](const geometry_msgs::msg::Pose & pose) {
+    for (const int i : {-1, 0, 1}) {
+      for (const int j : {-1, 0, 1}) {
+        if ((i != 0 || j != 0) && !free(pose, i, j)) return false;
+      }
+    }
+    return true;
+  };
+  bool leaving = from_here;
+  for (const auto & pose : way) {
+    if (!free(pose, 0, 0)) return false;
+    if (a_cell_more(pose)) {
+      leaving = false;
+    } else if (!leaving) {
+      return false;
+    }
+  }
+  return !leaving;
+}
+
 // Parallel parking: the shape is Autoware's geometric_parallel_parking (behavior_path_planner_common) and the circle arcs of Vorobieva
 // et al. 2015: two arcs, here with a straight between them, and the start they need computed from how far the place lies to the side.
 bool FreespacePlannerNode::neroPassAlong(
@@ -3229,9 +3265,7 @@ bool FreespacePlannerNode::neroPassAlong(
   const std::vector<double> betweens{1.0, 0.5, 0.0};  // [m] straight between the arcs
   const double yg = tf2::getYaw(goal.orientation);
 
-  geometry_msgs::msg::PoseArray place;
-  place.poses.push_back(goal);
-  if (algo_->hasObstacleOnTrajectory(place)) {
+  if (!neroRoomToChoose({goal}, false)) {
     blocked = true;
     why = "blocked: something in the place";
     return false;
@@ -3272,10 +3306,8 @@ bool FreespacePlannerNode::neroPassAlong(
     return poses;
   };
   // off its own line, ahead or back: only over ground a lidar has seen on the way here
-  const auto free = [&](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what) {
-    geometry_msgs::msg::PoseArray pa;
-    pa.poses = poses;
-    const bool obstacle = algo_->hasObstacleOnTrajectory(pa);
+  const auto free = [&](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what, const bool from_here) {
+    const bool obstacle = !neroRoomToChoose(poses, from_here);
     if (!obstacle && ground_seen_.under(poses, vehicle_shape_)) return true;
     blocked = true;
     tried += what + (obstacle ? "blocked; " : "over ground no lidar has seen; ");
@@ -3296,7 +3328,7 @@ bool FreespacePlannerNode::neroPassAlong(
   for (const double end : ends) {
     for (const double R : radii) {
       const auto back = reverse(start, 0.0, end, R);
-      if (back.empty() || !free(back, label(R, end) + "reverse ")) continue;
+      if (back.empty() || !free(back, label(R, end) + "reverse ", true)) continue;
       begin();
       nero_add_waypoints(out, back, true);
       blocked = false;
@@ -3347,7 +3379,7 @@ bool FreespacePlannerNode::neroPassAlong(
         P.position.z = goal.position.z;
         P.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
         const auto back = reverse(P, lead, end, R);
-        if (back.empty() || !free(back, at + "reverse ")) continue;
+        if (back.empty() || !free(back, at + "reverse ", false)) continue;
         // how far to the street the way ahead gets, measured from the piece of the lane beside it: from all 60 m of the line,
         // for each point of each way, it is most of the time a look at all places takes
         const auto beside_it = nero_line_between(line, s0 - 1.0, past + lead + 1.0);
@@ -3356,7 +3388,10 @@ bool FreespacePlannerNode::neroPassAlong(
           nero_line_project(beside_it, x, y, s, left);
           return street * left;
         };
-        const auto fwd = neroForwardTo(start, P, straight_end, across, street * own + swings_out, at, tried, free);
+        const auto free_from_here = [&free](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what) {
+          return free(poses, what, true);
+        };
+        const auto fwd = neroForwardTo(start, P, straight_end, across, street * own + swings_out, at, tried, free_from_here);
         if (!fwd) continue;
         begin();
         nero_add_waypoints(out, fwd->poses, false);
@@ -3913,9 +3948,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
       place.position.x = m[0] - (left_stop - o.right) * std::sin(yaw);
       place.position.y = m[1] + (left_stop - o.right) * std::cos(yaw);
       place.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
-      geometry_msgs::msg::PoseArray there;
-      there.poses.push_back(place);
-      if (algo_->hasObstacleOnTrajectory(there)) continue;
+      if (!neroRoomToChoose({place}, false)) continue;
       ++free;
       if (nero_objects_ && std::any_of(nero_objects_->objects.begin(), nero_objects_->objects.end(), [&](const auto & object) {
             return pull_in::somebody_waits(
