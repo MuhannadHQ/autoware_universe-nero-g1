@@ -34,10 +34,12 @@ struct Offset
   double right;  // [m] to the right of the vehicle's own line
 };
 
+/// [m] the place nearest to the lane: closer to it there is no way in with one reverse
+constexpr double least_right = 1.0;
+
 /// The places in the order they are looked at; the first one that can be entered is taken.
-/// 2.0 m to the right and more, nearest to the stop first: metres along + 2 x metres beyond 2.0 (a
-/// grid of places sorted by weighted distance, as in Autoware's goal planner, goal_searcher.cpp).
-/// Only after all of these the ones closer to the lane, down to 1.2 m, the furthest from it first.
+/// The stop is the customer's house, on the right: the nearest to it along the lane comes first,
+/// and there the furthest to the right (Ahmed, 2026-12-29).
 std::vector<Offset> offsets();
 
 /// Would a vehicle in this place stand in front of somebody who waits?

@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+using autoware::freespace_planner::pull_in::least_right;
 using autoware::freespace_planner::pull_in::offsets;
 using autoware::freespace_planner::pull_in::somebody_waits;
 using autoware_perception_msgs::msg::ObjectClassification;
@@ -57,21 +58,24 @@ protected:
   }
 };
 
-TEST(PullInOffsets, TwoMetresAndNearestToTheStopFirst)
+// Ahmed, 2026-12-29: "nearest to the goal in terms of vertically. laterally the right the better since its closer to the customer"
+TEST(PullInOffsets, NearestToTheStopFirstAndThereTheFurthestRight)
 {
   const auto all = offsets();
   EXPECT_NEAR(all.front().along, 0.0, 1e-9);
-  EXPECT_NEAR(all.front().right, 2.0, 1e-9);
-  bool closer = false;
-  for (const auto & o : all) {
-    if (o.right < 2.0 - 1e-6) closer = true;
-    if (closer) {
-      EXPECT_LT(o.right, 2.0 - 1e-6);  // none at 2 m after one that is closer to the lane
+  double least = 9.0, most = 0.0;
+  for (size_t i = 0; i < all.size(); ++i) {
+    least = std::min(least, all[i].right);
+    most = std::max(most, all[i].right);
+    EXPECT_LE(std::abs(all[i].along), 5.0 + 1e-6);
+    if (i == 0) continue;
+    EXPECT_GE(std::abs(all[i].along), std::abs(all[i - 1].along) - 1e-6) << i;
+    if (all[i].along == all[i - 1].along) {
+      EXPECT_LT(all[i].right, all[i - 1].right) << i;
     }
-    EXPECT_GT(o.right, 1.2 - 1e-6);
-    EXPECT_LE(std::abs(o.along), 5.0 + 1e-6);
   }
-  EXPECT_TRUE(closer);
+  EXPECT_NEAR(least, least_right, 1e-6);
+  EXPECT_NEAR(most, 5.0, 1e-6);
 }
 
 TEST(PullInSomebodyWaits, WhoCounts)
@@ -96,13 +100,16 @@ TEST(PullInSomebodyWaits, WhoCounts)
     waits(object_at(car, -2.0, 2.0, 0.0), true));  // stopped behind the robot in its lane
 }
 
-TEST_F(TestPullIn, TwoMetresToTheRightAtTheStop)
+// [m] to the right in an empty lot: 5 m from the lane's middle and further it lies beside another lane
+constexpr double furthest = 4.8;
+
+TEST_F(TestPullIn, AtTheStopWithOneReverse)
 {
   arrive();
   ASSERT_TRUE(pulls_in());
   plan_as_the_car_does();
   EXPECT_FALSE(stays());
-  EXPECT_NEAR(right(), 2.0, 0.02);
+  EXPECT_NEAR(right(), furthest, 0.02);
   EXPECT_NEAR(along(), 0.0, 0.02);
   EXPECT_EQ(gear_changes(), 1u);
 }
@@ -114,6 +121,45 @@ TEST_F(TestPullIn, CloserToTheLaneOnlyWhereThereIsNoMoreRoom)
   arrive();
   ASSERT_TRUE(look(100.0));
   EXPECT_NEAR(right(), 1.4, 0.02);
+}
+
+TEST_F(TestPullIn, AsFarRightAsIsFreeAtTheStop)
+{
+  for (double x = 0.0; x < 39.9; x += resolution)
+    occupy(x, lane_y - 4.25);  // 3.4 m of room for the robot's middle, a cell to spare
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  EXPECT_NEAR(along(), 0.0, 0.02);
+  EXPECT_NEAR(right(), 3.4, 0.02);
+}
+
+// (T-2073: it stood 2.5 m past the stop, though 1.2 m to the right was free at the stop itself)
+TEST_F(TestPullIn, AtTheStopCloserToTheLaneRatherThanFurtherAlong)
+{
+  for (double x = 0.0; x < stop_x + 1.5; x += resolution)
+    for (double y = 2.25; y < 6.5; y += resolution) occupy(x, lane_y - y);  // beside the stop 1.4 m of room, from 1.5 m ahead on all of it
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  EXPECT_NEAR(along(), 0.0, 0.02);
+  EXPECT_NEAR(right(), 1.4, 0.02);
+}
+
+// (T-1982: half a metre ahead of the stop, between two parked cars)
+TEST_F(TestPullIn, AMetreToTheRightWhereThereIsNoMoreRoom)
+{
+  for (double x = 0.0; x < 39.9; x += resolution) occupy(x, lane_y - 1.85);
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  EXPECT_NEAR(along(), 0.0, 0.02);
+  EXPECT_NEAR(right(), 1.0, 0.02);
+}
+
+// the same route sent again while it stands in the place nearest to the lane, a little short of it
+TEST_F(TestPullIn, StandsInTheNearestPlaceAlready)
+{
+  arrive(pose_at(stop_x, lane_y - (least_right - 0.1), 0.0));
+  look(100.0);
+  EXPECT_TRUE(stays());
 }
 
 // The map knows an edge no better than a cell: a wall that begins in one cell now begins in the next one a moment later
@@ -203,10 +249,10 @@ TEST_F(TestPullIn, FromBesideAThingItStillFindsItsWay)
 
 TEST_F(TestPullIn, NotInFrontOfSomebodyWhoWaits)
 {
-  put(object_at(ObjectClassification::PEDESTRIAN, stop_x + 0.4, lane_y - 4.0, 0.0), false);
+  put(object_at(ObjectClassification::PEDESTRIAN, stop_x + 0.4, lane_y - 6.2, 0.0), false);
   arrive();
   ASSERT_TRUE(look(100.0));
-  EXPECT_NEAR(right(), 2.0, 0.02);
+  EXPECT_NEAR(right(), furthest, 0.02);
   EXPECT_GE(std::abs(along()), 1.5);
 }
 
@@ -229,7 +275,7 @@ TEST_F(TestPullIn, HowManyPlacesFailedForWhichReason)
   const int all = static_cast<int>(offsets().size());
   const auto sum = [](const auto & r) { return r.taken + r.waits + r.blocked + r.not_seen + r.no_way; };
   for (double x = 0.0; x < 39.9; x += resolution) {
-    for (const double y : {1.0, 1.6, 2.2, 2.8, 3.4}) occupy(x, lane_y - y);
+    for (double y = 1.0; y < 6.5; y += 0.6) occupy(x, lane_y - y);
   }
   arrive();
   EXPECT_FALSE(look(100.0));
@@ -263,7 +309,7 @@ TEST_F(TestPullIn, WhatWasInTheWayHasGone)
   EXPECT_FALSE(look(100.0));
   std::fill(grid_.data.begin(), grid_.data.end(), 0);
   EXPECT_TRUE(look(102.0));
-  EXPECT_NEAR(right(), 2.0, 0.02);
+  EXPECT_NEAR(right(), furthest, 0.02);
 }
 
 // standing past the place, the reverse not begun: something stands in the place
@@ -271,14 +317,15 @@ TEST_F(TestPullIn, AnotherPlaceOnceAndNeverBack)
 {
   arrive();
   ASSERT_TRUE(look(100.0));
-  const double first = along();
-  stand_at(pose_at(stop_x + 6.4, lane_y, 0.0));
-  occupy(stop_x + 0.5, lane_y - 2.0);
+  const double first = along(), first_right = right();
+  const double past = furthest_ahead();
+  occupy(stop_x + first + 0.5, lane_y - first_right);
+  stand_at(pose_at(past, lane_y, 0.0));
   EXPECT_FALSE(look(111.0, 110.0));  // blocked for a second: the same place or none
   EXPECT_FALSE(look(113.0, 110.0));
   ASSERT_TRUE(look(114.1, 110.0));
   EXPECT_TRUE(changed());
-  EXPECT_GT(std::abs(along() - first), 0.4);
+  EXPECT_GT(std::hypot(along() - first, right() - first_right), 0.4);
 
   // that one is taken too, the first is free again: it does not go back, and stays in the lane in
   // the end
@@ -299,7 +346,7 @@ TEST_F(TestPullIn, ANewWayIntoTheSamePlace)
   stand_at_turned(12.0);
   ASSERT_TRUE(look(111.0, 110.0));
   EXPECT_FALSE(changed());
-  EXPECT_NEAR(right(), 2.0, 0.02);
+  EXPECT_NEAR(right(), furthest, 0.02);
   EXPECT_NEAR(along(), 0.0, 0.02);
   EXPECT_EQ(gear_changes(), 0u);
 }
@@ -323,7 +370,7 @@ TEST_F(TestPullIn, InItsPlaceItIsDone)
 {
   arrive();
   ASSERT_TRUE(look(100.0));
-  stand_at(pose_at(stop_x + 0.4, lane_y - 1.95, 0.05));  // stopped a little short
+  stand_at(pose_at(stop_x + 0.4, lane_y - (right() - 0.05), 0.05));  // stopped a little short
   look(130.0);
   EXPECT_TRUE(stays());
 }

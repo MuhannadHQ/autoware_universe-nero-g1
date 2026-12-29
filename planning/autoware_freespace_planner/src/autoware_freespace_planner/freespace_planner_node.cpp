@@ -3890,7 +3890,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
 
   if (!p.stop) {
     // the same route once more, and it stands beside the lane already: at least as far as the nearest place, less what it stops beside it
-    constexpr double beside = 1.0;                       // [m]
+    constexpr double beside = pull_in::least_right - 0.2;  // [m]
     const double along = autoware_utils::deg2rad(15.0);  // [rad] as a place counts as reached (NERO_FREESPACE_PARKED_BOX)
     const auto & line = neroGoalLane();
     double s = 0.0, left = 0.0, s_goal = 0.0, left_goal = 0.0;

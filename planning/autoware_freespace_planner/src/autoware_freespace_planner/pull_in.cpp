@@ -36,28 +36,21 @@ using geometry_msgs::msg::Pose;
 std::vector<Offset> offsets()
 {
   constexpr double reach = 5.0;       // [m] along the lane, either side of the stop
-  constexpr double step = 0.5;        // [m] along the lane
+  constexpr double step = 0.5;        // [m] along the lane: two places within it are equally near
+  constexpr double most = 5.0;        // [m] to the right: further away it lies beside another lane
   constexpr double step_right = 0.2;  // [m]
-  constexpr double wanted = 2.0;      // [m] to the right (Ahmed, 2026-12-28)
-  constexpr double least = 1.2;       // [m] where there is not more room
-  constexpr double most = 3.2;        // [m]
-  const auto add = [&](std::vector<Offset> & out, const double right) {
-    const int n = static_cast<int>(std::lround(reach / step));
-    for (int i = -n; i <= n; ++i) out.push_back({i * step, right});
+  const int n = static_cast<int>(std::lround(reach / step));
+  const int m = static_cast<int>(std::lround((most - least_right) / step_right));
+  std::vector<Offset> out;
+  const auto add = [&](const double along) {
+    for (int k = m; k >= 0; --k) out.push_back({along, least_right + k * step_right});
   };
-  const auto sort = [](std::vector<Offset> & out, const auto & cost) {
-    std::stable_sort(out.begin(), out.end(), [&](const Offset & a, const Offset & b) {
-      return cost(a) < cost(b) - 1e-6;
-    });
-  };
-  std::vector<Offset> far, near;
-  for (int k = 0; wanted + k * step_right < most + 1e-6; ++k) add(far, wanted + k * step_right);
-  for (int k = 1; wanted - k * step_right > least - 1e-6; ++k) add(near, wanted - k * step_right);
-  sort(far, [&](const Offset & o) { return std::abs(o.along) + 2.0 * (o.right - wanted); });
-  // (10 m along the lane count like half a metre to the side)
-  sort(near, [&](const Offset & o) { return 0.1 * std::abs(o.along) - 2.0 * o.right; });
-  far.insert(far.end(), near.begin(), near.end());
-  return far;
+  add(0.0);
+  for (int i = 1; i <= n; ++i) {
+    add(-i * step);
+    add(i * step);
+  }
+  return out;
 }
 
 namespace

@@ -336,6 +336,12 @@ protected:
   // how far beside and ahead of the stop the plan's place lies
   double right() const { return lane_y - node_->trajectory_.points.back().pose.position.y; }
   double along() const { return node_->trajectory_.points.back().pose.position.x - stop_x; }
+  double furthest_ahead() const
+  {
+    double x = -1e9;
+    for (const auto & p : node_->trajectory_.points) x = std::max(x, p.pose.position.x);
+    return x;
+  }
   bool stays() const { return node_->is_completed_; }
   bool changed() const { return node_->nero_pull_in_.changed; }
   autoware::freespace_planner::pull_in::Refused refused() const { return node_->nero_pull_in_.refused; }
