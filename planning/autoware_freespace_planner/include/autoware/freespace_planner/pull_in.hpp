@@ -47,14 +47,13 @@ constexpr double least_right = 1.0;
 /// before it or behind it, and there the furthest to the right (Ahmed, 2026-12-29).
 std::vector<Offset> offsets();
 
-/// Would a vehicle in this place stand in front of somebody who waits?
-/// A person who stands beside it, on the side away from the lane; or a car that drove a moment ago
-/// and now stands beside the lane, within the place's length: it waits to come out. A parked car
-/// does not count.
+/// Would a vehicle in this place stand in front of a car that waits to come out: one that drove a
+/// moment ago and now stands beside the lane, within the place's length? A parked car does not
+/// count. (People: people.hpp)
 /// \param[in] drove_just_now: the object drove in the last seconds
 /// \param[in] own_line: [m] how far the vehicle's own line in the lane lies to the left of the
 /// place
-bool somebody_waits(
+bool a_car_waits(
   const autoware_perception_msgs::msg::PredictedObject & object, const bool drove_just_now,
   const geometry_msgs::msg::Pose & place, const double own_line,
   const freespace_planning_algorithms::VehicleShape & vehicle);
@@ -81,6 +80,7 @@ struct State
   double tried_at{-1e9};  // [s] last looked for a way
   size_t next{0};         // the place a look goes on with in the next cycle; 0 = no look is going on
   Refused so_far;         // ... why those before it could not be taken
+  std::optional<Offset> closer;  // ... a way leads into this one, but nearer to somebody than the aim
   std::string reason;     // why there is none
   bool looked{false};     // at all places, and none could be taken
   Refused refused;        // ... why, at the last look

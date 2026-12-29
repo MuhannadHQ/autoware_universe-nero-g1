@@ -7,6 +7,7 @@ autoware_package()
 ament_auto_add_library(freespace_planner_node SHARED
   src/autoware_freespace_planner/freespace_planner_node.cpp
   src/autoware_freespace_planner/ground_seen.cpp
+  src/autoware_freespace_planner/people.cpp
   src/autoware_freespace_planner/pull_in.cpp
   src/autoware_freespace_planner/utils.cpp
 )
@@ -23,6 +24,14 @@ if(BUILD_TESTING)
     test/test_freespace_planner.cpp
   )
   target_link_libraries(test_${PROJECT_NAME}
+    freespace_planner_node
+  )
+
+  # how much room the vehicle leaves to people
+  ament_add_ros_isolated_gtest(test_people
+    test/people/test_people.cpp
+  )
+  target_link_libraries(test_people
     freespace_planner_node
   )
 

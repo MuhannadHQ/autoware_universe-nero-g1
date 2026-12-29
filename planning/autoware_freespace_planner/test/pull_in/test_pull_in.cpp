@@ -22,11 +22,11 @@
 #include <string>
 #include <vector>
 
+using autoware::freespace_planner::pull_in::a_car_waits;
 using autoware::freespace_planner::pull_in::least_right;
 using autoware::freespace_planner::pull_in::most_right;
 using autoware::freespace_planner::pull_in::reach;
 using autoware::freespace_planner::pull_in::offsets;
-using autoware::freespace_planner::pull_in::somebody_waits;
 using autoware_perception_msgs::msg::ObjectClassification;
 using autoware_perception_msgs::msg::PredictedObject;
 
@@ -84,20 +84,14 @@ TEST(PullInOffsets, NearestToTheGoalFirstAndThereTheFurthestRight)
   EXPECT_NEAR(most, most_right, 1e-6);
 }
 
-TEST(PullInSomebodyWaits, WhoCounts)
+TEST(PullInACarWaits, WhichOneCounts)
 {
   autoware::freespace_planning_algorithms::VehicleShape robot(1.6, 0.82, 0.85, 0.35, 0.35);
   const auto place = pose_at(0.0, 0.0, 0.0);  // the robot's line 2 m to its left
   const auto waits = [&](const PredictedObject & o, const bool drove) {
-    return somebody_waits(o, drove, place, 2.0, robot);
+    return a_car_waits(o, drove, place, 2.0, robot);
   };
-  constexpr auto person = ObjectClassification::PEDESTRIAN;
   constexpr auto car = ObjectClassification::CAR;
-  EXPECT_TRUE(waits(object_at(person, 0.5, -1.5, 0.0), false));  // beside it, away from the lane
-  EXPECT_FALSE(waits(object_at(person, 0.5, -1.5, 0.0, 1.2), false));  // walks past
-  EXPECT_FALSE(waits(object_at(person, 0.5, 1.5, 0.0), false));        // on the lane's side
-  EXPECT_FALSE(
-    waits(object_at(person, 2.6, -1.5, 0.0), false));  // more than half a metre ahead of it
   EXPECT_TRUE(
     waits(object_at(car, 0.5, 7.0, -M_PI_2), true));  // across the street, drove a moment ago
   EXPECT_FALSE(waits(object_at(car, 0.5, 7.0, -M_PI_2), false));      // parked there
@@ -273,13 +267,45 @@ TEST_F(TestPullIn, FromBesideAThingItStillFindsItsWay)
   EXPECT_GE(near, 2);
 }
 
-TEST_F(TestPullIn, NotInFrontOfSomebodyWhoWaits)
+// [m] the robot in its place to a person of 0.6 m at y m beside the lane, straight beside it
+double beside(const double y, const double right) { return std::abs(y - right) - 0.3 - 0.41; }
+
+// (T-2079: somebody 22.9 m to the right moved the place by a metre)
+TEST_F(TestPullIn, SomebodyFarBesideItMovesNothing)
 {
-  put(object_at(ObjectClassification::PEDESTRIAN, stop_x + 0.4, lane_y - 6.2, 0.0), false);
+  put(object_at(ObjectClassification::PEDESTRIAN, stop_x + 0.4, lane_y - 12.0, 0.0), false);
   arrive();
   ASSERT_TRUE(look(100.0));
+  EXPECT_NEAR(along(), 0.0, 0.02);
   EXPECT_NEAR(right(), furthest, 0.02);
-  EXPECT_GE(std::abs(along()), 1.5);
+}
+
+// (T-2119: the customer stands 3 m to the right, before their door. Between them and the door it would be 4.2 m)
+TEST_F(TestPullIn, OnTheLanesSideOfACustomerWhoWaits)
+{
+  put(object_at(ObjectClassification::PEDESTRIAN, stop_x + 0.5, lane_y - 3.0, 0.0), false);
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  EXPECT_NEAR(along(), 0.0, 0.02);
+  EXPECT_LT(right(), 3.0);
+  EXPECT_GE(beside(3.0, right()), 1.0 - 1e-3);  // the aim
+  EXPECT_LT(beside(3.0, right()), 1.0 + 0.2);   // and no further from the house than that takes
+}
+
+// nearer than the aim where there is nothing else as near to the goal: as far right as the map leaves, and slowly.
+// (2.6 m: at 1.0 m to the right, the least there is, 0.89 m from them; with 2.4 m the map leaves no place there at all)
+TEST_F(TestPullIn, NearerThanTheAimWhereNothingElseIsFree)
+{
+  put(object_at(ObjectClassification::PEDESTRIAN, stop_x + 0.5, lane_y - 2.6, 0.0), false);
+  for (double x = -0.7; x < 0.75; x += resolution) {  // as the car's map has a person: 0.4 m more on every side
+    for (double y = -0.7; y < 0.75; y += resolution) occupy(stop_x + 0.5 + x, lane_y - 2.6 + y);
+  }
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  EXPECT_NEAR(along(), 0.0, 0.02);
+  EXPECT_LT(right(), 2.6);
+  EXPECT_LT(beside(2.6, right()), 1.0);
+  EXPECT_GE(beside(2.6, right()), 0.5);  // the hard distance, the map keeps it
 }
 
 TEST_F(TestPullIn, NothingFitsItStaysInTheLane)

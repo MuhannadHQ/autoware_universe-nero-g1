@@ -91,7 +91,7 @@ Extent extent(const PredictedObject & object, const Pose & place)
 }
 }  // namespace
 
-bool somebody_waits(
+bool a_car_waits(
   const PredictedObject & object, const bool drove_just_now, const Pose & place,
   const double own_line, const freespace_planning_algorithms::VehicleShape & vehicle)
 {
@@ -110,8 +110,6 @@ bool somebody_waits(
   if (e.u_max < rear || e.u_min > front) return false;
   const double half = vehicle.width / 2.0;
   switch (label->label) {
-    case ObjectClassification::PEDESTRIAN:
-      return e.v_min < half;
     case ObjectClassification::CAR:
     case ObjectClassification::TRUCK:
     case ObjectClassification::BUS:

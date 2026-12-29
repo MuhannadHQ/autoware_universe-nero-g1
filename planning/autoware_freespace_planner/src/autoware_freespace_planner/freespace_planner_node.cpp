@@ -31,6 +31,7 @@
 #include "autoware/freespace_planner/freespace_planner_node.hpp"
 
 #include "autoware/freespace_planner/ends_with_pull_in.hpp"
+#include "autoware/freespace_planner/people.hpp"
 #include "autoware/freespace_planner/utils.hpp"
 #include "autoware/freespace_planning_algorithms/abstract_algorithm.hpp"
 
@@ -2552,6 +2553,9 @@ void FreespacePlannerNode::onTimer()
   partial_trajectory_ =
     utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
   neroCreepOut(get_clock()->now().seconds());
+  if (nero_pull_in_.place && nero_objects_) {  // pulling in: slowly where it is nearer to somebody than the aim
+    people::slow_down(partial_trajectory_.points, people::find(*nero_objects_), vehicle_shape_);
+  }
   if (no_way_on_) {
     const auto stop = utils::create_stop_trajectory(partial_trajectory_);
     trajectory_pub_->publish(stop);
@@ -3935,6 +3939,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     RCLCPP_INFO(get_logger(), "[pull_in] %s: %s", what.c_str(), why.c_str());
     neroTakePass(way);
     p.next = 0;
+    p.closer.reset();
     p.since = -1.0;
     p.reason.clear();
   };
@@ -3958,29 +3963,60 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     const auto begun = std::chrono::steady_clock::now();
     const std::chrono::duration<double> share(0.5 / node_param_.update_rate);
     const auto places = pull_in::offsets();
-    if (p.next == 0) p.so_far = pull_in::Refused();
+    if (p.next == 0) {
+      p.so_far = pull_in::Refused();
+      p.closer.reset();
+    }
     auto & refused = p.so_far;
-    for (size_t asked = 0; p.next < places.size(); ++p.next, ++asked) {
-      if (asked > 0 && std::chrono::steady_clock::now() - begun > share) {
-        reset();
-        return;
-      }
-      const auto & o = places[p.next];
-      if (s_goal + o.along < 0.0) continue;  // before the lane this route came on
+    const auto persons = nero_objects_ ? people::find(*nero_objects_) : std::vector<people::Person>();
+    const auto place_at = [&](const pull_in::Offset & o) {
       const auto m = nero_line_at(line, s_goal + o.along);
       const double yaw = nero_line_yaw(line, s_goal + o.along);
       geometry_msgs::msg::Pose place = start;
       place.position.x = m[0] - (left_stop - o.right) * std::sin(yaw);
       place.position.y = m[1] + (left_stop - o.right) * std::cos(yaw);
       place.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
+      return place;
+    };
+    const auto go_into = [&](const pull_in::Offset & o) {
+      p.changed = !first;
+      p.place = place_at(o);
+      char b[120];
+      std::snprintf(
+        b, sizeof(b), "%s %.1f m to the right, %.1f m along the lane", first ? "a place" : "another place", o.right, o.along);
+      take(b);
+    };
+    // As near to the goal one place with the aim to everybody is better than one further right without it. None: the furthest right that the
+    // map leaves (it keeps the hard distance), slowly past them.
+    const auto go_closer = [&]() {
+      const auto o = *p.closer;
+      p.closer.reset();
+      if (!neroPass(start, place_at(o), way, why, blocked)) return false;
+      go_into(o);
+      return true;
+    };
+    for (size_t asked = 0; p.next < places.size(); ++p.next, ++asked) {
+      if (asked > 0 && std::chrono::steady_clock::now() - begun > share) {
+        reset();
+        return;
+      }
+      const auto & o = places[p.next];
+      if (p.closer && std::abs(o.along) > std::abs(p.closer->along) + 1e-6 && go_closer()) return;
+      if (s_goal + o.along < 0.0) continue;  // before the lane this route came on
+      const auto place = place_at(o);
       if (!neroRoomToChoose({place}, false)) {
         ++refused.taken;
         continue;
       }
-      if (nero_objects_ && std::any_of(nero_objects_->objects.begin(), nero_objects_->objects.end(), [&](const auto & object) {
-            return pull_in::somebody_waits(
-              object, nero_car_moved_at_.count(object.object_id.uuid) > 0, place, o.right, vehicle_shape_);
-          })) {
+      const bool before_a_person = std::any_of(persons.begin(), persons.end(), [&](const auto & person) {
+        return people::stands_before(person, place, o.right, vehicle_shape_);
+      });
+      const bool before_a_car =
+        nero_objects_ && std::any_of(nero_objects_->objects.begin(), nero_objects_->objects.end(), [&](const auto & object) {
+          return pull_in::a_car_waits(
+            object, nero_car_moved_at_.count(object.object_id.uuid) > 0, place, o.right, vehicle_shape_);
+        });
+      if (before_a_person || before_a_car) {
         ++refused.waits;
         continue;
       }
@@ -3988,14 +4024,16 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
         ++(nero_way_over_unseen_ ? refused.not_seen : blocked ? refused.blocked : refused.no_way);
         continue;
       }
-      p.changed = !first;
-      p.place = place;
-      char b[120];
-      std::snprintf(
-        b, sizeof(b), "%s %.1f m to the right, %.1f m along the lane", first ? "a place" : "another place", o.right, o.along);
-      take(b);
+      if (std::any_of(way.waypoints.begin(), way.waypoints.end(), [&](const auto & w) {
+            return people::gap(w.pose.pose, persons, vehicle_shape_) < people::aim;
+          })) {
+        if (!p.closer) p.closer = o;
+        continue;
+      }
+      go_into(o);
       return;
     }
+    if (p.closer && go_closer()) return;
     p.next = 0;
     if (first) {
       p.reason = refused.blocked + refused.not_seen + refused.no_way > 0 ? "no free way into a place beside the lane"
