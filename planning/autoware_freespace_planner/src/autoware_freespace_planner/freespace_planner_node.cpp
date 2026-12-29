@@ -3310,6 +3310,7 @@ bool FreespacePlannerNode::neroPassAlong(
     const bool obstacle = !neroRoomToChoose(poses, from_here);
     if (!obstacle && ground_seen_.under(poses, vehicle_shape_)) return true;
     blocked = true;
+    if (!obstacle) nero_way_over_unseen_ = true;
     tried += what + (obstacle ? "blocked; " : "over ground no lidar has seen; ");
     return false;
   };
@@ -3421,6 +3422,7 @@ bool FreespacePlannerNode::neroPass(
 {
   why.clear();
   blocked = false;
+  nero_way_over_unseen_ = false;
   const auto & pp = nero_park_past_f();
   if (!nero_pass().on || !pp.on || !nero_map_ || !occupancy_grid_) return false;
   if (occupancy_grid_->header.frame_id != "map") {
@@ -3940,6 +3942,7 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
     nero_line_project(line, p.stop->position.x, p.stop->position.y, s_stop, left_stop);
     nero_line_project(line, start.position.x, start.position.y, s, left);
     int free = 0, waits = 0;
+    pull_in::Refused refused;
     for (const auto & o : pull_in::offsets()) {
       if (s_stop + o.along < 0.0) continue;  // before the lane this route came on
       const auto m = nero_line_at(line, s_stop + o.along);
@@ -3948,16 +3951,23 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
       place.position.x = m[0] - (left_stop - o.right) * std::sin(yaw);
       place.position.y = m[1] + (left_stop - o.right) * std::cos(yaw);
       place.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
-      if (!neroRoomToChoose({place}, false)) continue;
+      if (!neroRoomToChoose({place}, false)) {
+        ++refused.taken;
+        continue;
+      }
       ++free;
       if (nero_objects_ && std::any_of(nero_objects_->objects.begin(), nero_objects_->objects.end(), [&](const auto & object) {
             return pull_in::somebody_waits(
               object, nero_car_moved_at_.count(object.object_id.uuid) > 0, place, o.right, vehicle_shape_);
           })) {
         ++waits;
+        ++refused.waits;
         continue;
       }
-      if (!neroPass(start, place, way, why, blocked)) continue;
+      if (!neroPass(start, place, way, why, blocked)) {
+        ++(nero_way_over_unseen_ ? refused.not_seen : blocked ? refused.blocked : refused.no_way);
+        continue;
+      }
       p.changed = !first;
       p.place = place;
       char b[120];
@@ -3971,6 +3981,11 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
                  : waits == free ? "somebody waits at every free place beside the lane"
                                  : "no free way into a place beside the lane";
     }
+    if (const auto text = pull_in::to_text(refused); !p.looked || text != pull_in::to_text(p.refused)) {
+      RCLCPP_INFO(get_logger(), "[pull_in] no way into %s: %s", first ? "a place" : "another place", text.c_str());
+    }
+    p.looked = true;
+    p.refused = refused;
   }
 
   if (waited >= (first ? wait : give_up) && neroStillInItsLine(start)) {

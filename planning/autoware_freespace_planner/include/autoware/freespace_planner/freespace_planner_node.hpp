@@ -330,6 +330,7 @@ private:
   void neroPublishPullIn(const double now_s);                                       // why it stands, readable from outside
   void neroStay();                                                                  // done where it stands
   pull_in::State nero_pull_in_;
+  bool nero_way_over_unseen_{false};  // the last neroPass() had a way free of things, but over ground no lidar has seen
   std::unique_ptr<autoware::planning_factor_interface::PlanningFactorInterface> nero_pull_in_factor_;
   bool nero_pass_plan_ = false;       // the current trajectory is that plan (nero_swing_plan_ is on too)
   double nero_pass_wait_since_ = -1.0;  // [s] something stands on it since

@@ -223,6 +223,39 @@ TEST_F(TestPullIn, NothingFitsItStaysInTheLane)
   EXPECT_TRUE(stays());
 }
 
+// why none of them, for the log: each place once
+TEST_F(TestPullIn, HowManyPlacesFailedForWhichReason)
+{
+  const int all = static_cast<int>(offsets().size());
+  const auto sum = [](const auto & r) { return r.taken + r.waits + r.blocked + r.not_seen + r.no_way; };
+  for (double x = 0.0; x < 39.9; x += resolution) {
+    for (const double y : {1.0, 1.6, 2.2, 2.8, 3.4}) occupy(x, lane_y - y);
+  }
+  arrive();
+  EXPECT_FALSE(look(100.0));
+  EXPECT_EQ(refused().taken, all);
+  EXPECT_EQ(sum(refused()), all);
+
+  // the places are free, a row of things stands between them and the lane
+  std::fill(grid_.data.begin(), grid_.data.end(), 0);
+  for (double x = 0.0; x < 39.9; x += resolution) occupy(x, lane_y - 0.8);
+  arrive();
+  EXPECT_FALSE(look(100.0));
+  EXPECT_GT(refused().blocked, 0);
+  EXPECT_EQ(refused().not_seen, 0);
+  EXPECT_EQ(sum(refused()), all);
+
+  // nothing stands there, and no lidar has seen the ground beside the lane
+  std::fill(grid_.data.begin(), grid_.data.end(), 0);
+  hide(0.0, 39.9, lane_y - 6.0, lane_y - 0.8);
+  arrive();
+  EXPECT_FALSE(look(100.0));
+  EXPECT_GT(refused().not_seen, 0);
+  EXPECT_EQ(refused().blocked, 0);
+  EXPECT_EQ(sum(refused()), all);
+  EXPECT_NE(to_text(refused()).find("over ground no lidar has seen"), std::string::npos);
+}
+
 TEST_F(TestPullIn, WhatWasInTheWayHasGone)
 {
   fill_beside(0.0, 39.9);

@@ -23,6 +23,8 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <string>
+#include <vector>
 
 namespace autoware::freespace_planner::pull_in
 {
@@ -129,5 +131,14 @@ bool somebody_waits(
     default:
       return false;
   }
+}
+
+std::string to_text(const Refused & refused)
+{
+  const auto & r = refused;
+  return "of " + std::to_string(r.taken + r.waits + r.blocked + r.not_seen + r.no_way) + " places " +
+         std::to_string(r.taken) + " taken, " + std::to_string(r.waits) + " where somebody waits, " +
+         std::to_string(r.blocked) + " with something on every way, " + std::to_string(r.not_seen) +
+         " only over ground no lidar has seen, " + std::to_string(r.no_way) + " no way fits";
 }
 }  // namespace autoware::freespace_planner::pull_in

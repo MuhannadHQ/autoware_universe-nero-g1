@@ -52,6 +52,17 @@ bool somebody_waits(
   const geometry_msgs::msg::Pose & place, const double own_line,
   const freespace_planning_algorithms::VehicleShape & vehicle);
 
+/// Why the places looked at could not be taken: how many for which reason, each place once
+struct Refused
+{
+  int taken{0};     // something stands in the place
+  int waits{0};     // somebody waits there
+  int blocked{0};   // something stands on every way into it
+  int not_seen{0};  // a way into it is free, but leads over ground no lidar has seen
+  int no_way{0};    // no way fits
+};
+std::string to_text(const Refused & refused);
+
 /// What has been decided on this route
 struct State
 {
@@ -62,6 +73,8 @@ struct State
   double since{-1.0};     // [s] there is neither a plan nor a way since then
   double tried_at{-1e9};  // [s] last looked for a way
   std::string reason;     // why there is none
+  bool looked{false};     // at all places, and none could be taken
+  Refused refused;        // ... why, at the last look
 };
 }  // namespace autoware::freespace_planner::pull_in
 

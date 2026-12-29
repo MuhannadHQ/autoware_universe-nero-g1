@@ -338,6 +338,7 @@ protected:
   double along() const { return node_->trajectory_.points.back().pose.position.x - stop_x; }
   bool stays() const { return node_->is_completed_; }
   bool changed() const { return node_->nero_pull_in_.changed; }
+  autoware::freespace_planner::pull_in::Refused refused() const { return node_->nero_pull_in_.refused; }
   size_t gear_changes() const { return node_->reversing_indices_.size(); }
   void stand_at_turned(const double at_least_deg)
   {
