@@ -30,6 +30,7 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -151,6 +152,13 @@ public:
     costmap_generator_->scenario_ = std::make_shared<Scenario>(scenario);
     return costmap_generator_->isActive();
   }
+
+  // as if the clock had been so far ahead when the last clouds were taken in
+  void clock_was_ahead(const double seconds) { costmap_generator_->last_moment_ += seconds; }
+
+  void activate_by_scenario() { costmap_generator_->param_->activate_by_scenario = true; }
+
+  [[nodiscard]] size_t moments_waiting() const { return costmap_generator_->moments_.size(); }
 
   void TearDown() override
   {
@@ -438,38 +446,63 @@ TEST_F(TestPointsOfAMovingVehicle, pointsNewerThanThePositionWaitForIt)
   EXPECT_EQ(at(3.9), 100);
 }
 
+// how the vehicle stands or drives, and what its lidars send
+struct Drive
+{
+  std::vector<std::string> lidars{"top"};  // those that send, all of them the same cloud; the others are dead
+  Eigen::Isometry3d mounted{Eigen::Isometry3d::Identity()};  // where they sit on the vehicle, their clouds are in that frame
+  double heading{0.0};  // [rad] of the vehicle in the map; the street does not turn with it
+  double speed{0.0};    // [m/s] of the vehicle, along x of the map
+  double late{0.0};     // [s] a cloud arrives so long after it was measured; 0 = before the vehicle's position is known
+  double away{0.0};     // [m] the vehicle and all it measures, along x of the map
+  std::function<void(const std::string &, sensor_msgs::msg::PointCloud2 &)> change;  // what one lidar sends otherwise
+};
+
 // Only over the topics, with the vehicle's own settings of the map: a street and what lies 3.2 m ahead of the vehicle
 // across it, as one lidar measures it.
 class TestGroundAhead : public TestCostmapGenerator
 {
 public:
   static constexpr double x0 = 3697.07, y0 = 73735.49, edge = 3.2;
+  enum { free_ground = 0, closed = 1, not_seen = 2, between_two_grounds = 3 };
 
-  void set_up_node() override
+  void set_up_node() override { set_up_node(0.1); }
+
+  void set_up_node(const double resolution)
   {
     auto node_options = rclcpp::NodeOptions{};
     node_options.arguments(
       {"--ros-args", "--params-file",
        ament_index_cpp::get_package_share_directory("autoware_costmap_generator") +
          "/config/costmap_generator.param.yaml",
-       "-p", "grid_resolution:=0.1", "-p", "grid_length_x:=40.0", "-p", "grid_length_y:=40.0"});
+       "-p", "grid_resolution:=" + std::to_string(resolution), "-p", "grid_length_x:=40.0", "-p",
+       "grid_length_y:=40.0"});
     costmap_generator_ = std::make_shared<CostmapGenerator>(node_options);
   }
 
   // Returns every 4 cm, level within 1 cm, from 1.7 to 4.6 m ahead and 1.5 m to both sides. Behind the edge the ground
-  // is higher by a step; no beam meets it so far before and behind the edge (between two rings of a lidar).
-  static sensor_msgs::msg::PointCloud2 street(const float step, const double hole)
+  // is higher by a step, from so far left on; no beam meets it so far before and behind the edge (between two rings of
+  // a lidar).
+  static sensor_msgs::msg::PointCloud2 street(
+    const float step, const double hole, const double from_left = -10.0)
   {
     std::vector<std::array<float, 3>> points;
     for (int i = 0; i < 73; ++i) {
       for (int j = -37; j <= 37; ++j) {
         const double x = 1.7 + 0.04 * i;
+        const double y = 0.04 * j;
         if (std::abs(x - edge) < hole) continue;
         const float uneven = 0.005F * static_cast<float>((i * 7 + j * 3 + 111) % 3 - 1);
         points.push_back(
-          {static_cast<float>(x), 0.04F * static_cast<float>(j), uneven + (x < edge ? 0.0F : step)});
+          {static_cast<float>(x), static_cast<float>(y),
+           uneven + (x < edge || y < from_left ? 0.0F : step)});
       }
     }
+    return cloud_of(points);
+  }
+
+  static sensor_msgs::msg::PointCloud2 cloud_of(const std::vector<std::array<float, 3>> & points)
+  {
     sensor_msgs::msg::PointCloud2 cloud;
     cloud.header.frame_id = "base_link";
     sensor_msgs::PointCloud2Modifier(cloud).setPointCloud2FieldsByString(1, "xyz");
@@ -482,30 +515,35 @@ public:
     return cloud;
   }
 
-  // what the planner reads after 1.5 s of it: for every cell on a line straight ahead of where the vehicle was first,
-  // 0 = free ground, 1 = closed, 2 = not seen
-  // lidars: those that send, all of them the same cloud; the others are dead
-  // mounted: where they sit on the vehicle, their clouds are in that frame
-  // speed: [m/s] of the vehicle, ahead
-  // late: [s] a cloud arrives so long after it was measured; 0 = before the vehicle's position is known
-  std::vector<int> ahead_after(
-    const sensor_msgs::msg::PointCloud2 & cloud, const std::vector<std::string> & lidars = {"top"},
-    const Eigen::Isometry3d & mounted = Eigen::Isometry3d::Identity(), const double speed = 0.0,
-    const double late = 0.0)
+  // the part of a cloud on one side of the vehicle, 1 = left, -1 = right, and 0.1 m of the other
+  static void only_side(const int side, sensor_msgs::msg::PointCloud2 & cloud)
+  {
+    std::vector<std::array<float, 3>> points;
+    for (sensor_msgs::PointCloud2ConstIterator<float> p(cloud, "x"); p != p.end(); ++p) {
+      if (static_cast<float>(side) * p[1] > -0.1F) points.push_back({p[0], p[1], p[2]});
+    }
+    const auto header = cloud.header;
+    cloud = cloud_of(points);
+    cloud.header = header;
+  }
+
+  static void shift_stamp(const double seconds, sensor_msgs::msg::PointCloud2 & cloud)
+  {
+    cloud.header.stamp =
+      rclcpp::Time(cloud.header.stamp) + rclcpp::Duration::from_seconds(seconds);
+  }
+
+  // what the planner reads after 1.5 s of it straight ahead of where the vehicle was first, see line()
+  std::vector<int> ahead_after(const sensor_msgs::msg::PointCloud2 & cloud, const Drive & drive = {})
   {
     const auto helper = std::make_shared<rclcpp::Node>("test_ground_ahead");
     const auto name = std::string("/costmap_generator/");
     tf2_ros::StaticTransformBroadcaster static_tf(helper);
     tf2_ros::TransformBroadcaster tf(helper);
-    auto mount = tf2::eigenToTransform(mounted);
+    auto mount = tf2::eigenToTransform(drive.mounted);
     mount.header.frame_id = "base_link";
     mount.child_frame_id = "lidar";
     static_tf.sendTransform(mount);
-    geometry_msgs::msg::TransformStamped pose;
-    pose.header.frame_id = "map";
-    pose.child_frame_id = "base_link";
-    pose.transform.translation.y = y0;
-    pose.transform.rotation.w = 1.0;
     const auto pub_map = helper->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
       name + "input/vector_map", rclcpp::QoS{1}.transient_local());
     pub_map->publish(
@@ -514,125 +552,238 @@ public:
           "autoware_test_utils", "overlap_map.osm"),
         5.0));
     const auto qos = rclcpp::SensorDataQoS().keep_last(1);
-    std::vector<rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr> pubs;
-    for (const auto & lidar : lidars) {
-      pubs.push_back(
-        helper->create_publisher<sensor_msgs::msg::PointCloud2>(
-          "/sensing/lidar/" + lidar + "/pointcloud", qos));
+    std::map<std::string, rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr> pubs;
+    for (const auto & lidar : drive.lidars) {
+      pubs[lidar] = helper->create_publisher<sensor_msgs::msg::PointCloud2>(
+        "/sensing/lidar/" + lidar + "/pointcloud", qos);
     }
-    nav_msgs::msg::OccupancyGrid parking_map, seen_ground;
+    parking_map_ = nav_msgs::msg::OccupancyGrid{};
+    seen_ground_ = nav_msgs::msg::OccupancyGrid{};
     const auto sub_map = helper->create_subscription<nav_msgs::msg::OccupancyGrid>(
       name + "output/occupancy_grid", 1,
-      [&](const nav_msgs::msg::OccupancyGrid & g) { parking_map = g; });
+      [this](const nav_msgs::msg::OccupancyGrid & g) { parking_map_ = g; });
     const auto sub_seen = helper->create_subscription<nav_msgs::msg::OccupancyGrid>(
       name + "output/seen_ground", 1,
-      [&](const nav_msgs::msg::OccupancyGrid & g) { seen_ground = g; });
+      [this](const nav_msgs::msg::OccupancyGrid & g) { seen_ground_ = g; });
 
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(helper);
     executor.add_node(costmap_generator_);
     std::deque<sensor_msgs::msg::PointCloud2> on_the_way;
-    const Eigen::Isometry3f into_lidar = mounted.inverse().cast<float>();
     const auto start = helper->now();
     // by the clock, as a lidar does it, however long a cycle of the node takes here
     for (int measured = 0; (helper->now() - start).seconds() < 1.5;) {
-      pose.header.stamp = helper->now();
-      const double now = (rclcpp::Time(pose.header.stamp) - start).seconds();
-      pose.transform.translation.x = x0 + speed * now;
+      const auto time = helper->now();
+      const double now = (time - start).seconds();
+      const Eigen::Isometry3d driven =
+        Eigen::Translation3d(drive.speed * now, 0.0, 0.0) *
+        Eigen::AngleAxisd(drive.heading, Eigen::Vector3d::UnitZ()) * Eigen::Isometry3d::Identity();
       if (now >= 0.1 * measured) {
         ++measured;
         auto & c = on_the_way.emplace_back(cloud);
-        c.header.stamp = pose.header.stamp;
+        c.header.stamp = time;
         c.header.frame_id = "lidar";
+        const Eigen::Isometry3f into_lidar = (driven * drive.mounted).inverse().cast<float>();
         for (sensor_msgs::PointCloud2Iterator<float> p(c, "x"); p != p.end(); ++p) {
-          const Eigen::Vector3f r =
-            into_lidar * Eigen::Vector3f(p[0] - static_cast<float>(speed * now), p[1], p[2]);
+          const Eigen::Vector3f r = into_lidar * Eigen::Vector3f(p[0], p[1], p[2]);
           for (int k = 0; k < 3; ++k) p[k] = r[k];
         }
       }
       if (
         !on_the_way.empty() &&
-        (rclcpp::Time(pose.header.stamp) - on_the_way.front().header.stamp).seconds() >= late) {
-        for (const auto & pub : pubs) pub->publish(on_the_way.front());
+        (time - on_the_way.front().header.stamp).seconds() >= drive.late) {
+        for (const auto & [lidar, pub] : pubs) {
+          auto c = on_the_way.front();
+          if (drive.change) drive.change(lidar, c);
+          pub->publish(c);
+        }
         on_the_way.pop_front();
         executor.spin_some();
       }
+      auto pose = tf2::eigenToTransform(
+        Eigen::Isometry3d(Eigen::Translation3d(x0 + drive.away, y0, 0.0) * driven));
+      pose.header.frame_id = "map";
+      pose.header.stamp = time;
+      pose.child_frame_id = "base_link";
       tf.sendTransform(pose);
       executor.spin_some();
       rclcpp::sleep_for(std::chrono::milliseconds(5));
     }
+    return line(0.0);
+  }
 
-    std::vector<int> line;
-    if (parking_map.data.empty() || seen_ground.data.size() != parking_map.data.size()) return line;
-    const auto & info = parking_map.info;
+  // every cell of the last map on a line along x of the map, from 1.85 to 4.4 m ahead of where the vehicle was first
+  // and so far left of it
+  [[nodiscard]] std::vector<int> line(const double left) const
+  {
+    std::vector<int> cells;
+    if (parking_map_.data.empty() || seen_ground_.data.size() != parking_map_.data.size()) return cells;
+    const auto & info = parking_map_.info;
     const auto cell = [&](const double v, const double o) {
       return static_cast<int>(std::floor((v - o) / info.resolution));
     };
     for (double x = 1.85; x < 4.45; x += info.resolution) {
-      const auto k = cell(y0, info.origin.position.y) * static_cast<int>(info.width) +
+      const auto k = cell(y0 + left, info.origin.position.y) * static_cast<int>(info.width) +
                      cell(x0 + x, info.origin.position.x);
-      line.push_back(parking_map.data.at(k) != 0 ? 1 : seen_ground.data.at(k) != 0 ? 2 : 0);
+      const auto seen = seen_ground_.data.at(k);
+      cells.push_back(
+        parking_map_.data.at(k) != 0 ? closed
+        : seen == 0                  ? free_ground
+        : seen == 100                ? not_seen
+        : seen == -1                 ? between_two_grounds
+                                     : -1);
     }
-    return line;
+    return cells;
   }
+
+  static int count(const std::vector<int> & line, const int what)
+  {
+    return static_cast<int>(std::count(line.begin(), line.end(), what));
+  }
+
+  nav_msgs::msg::OccupancyGrid parking_map_, seen_ground_;  // the last ones that came
 };
 
 TEST_F(TestGroundAhead, levelStreetIsFree)
 {
   const auto line = ahead_after(street(0.0F, 0.0));
   ASSERT_EQ(line.size(), 26ul);
-  EXPECT_EQ(std::count(line.begin(), line.end(), 0), 26);
+  EXPECT_EQ(count(line, free_ground), 26);
 }
 
 TEST_F(TestGroundAhead, aKerbOf12CmIsClosed)
 {
   const auto line = ahead_after(street(0.12F, 0.0));
   ASSERT_EQ(line.size(), 26ul);
-  EXPECT_GE(std::count(line.begin(), line.end(), 1), 1);  // at the edge
-  EXPECT_EQ(std::count(line.begin(), line.begin() + 10, 0), 10);  // the street before it stays free
+  EXPECT_GE(count(line, closed), 1);  // at the edge
+  EXPECT_EQ(std::count(line.begin(), line.begin() + 10, free_ground), 10);  // the street before it stays free
 }
 
-TEST_F(TestGroundAhead, aKerbWhoseEdgeNoBeamHasMetIsNotSeenGround)
+TEST_F(TestGroundAhead, aKerbWhoseEdgeNoBeamHasMetIsNotKnown)
 {
   const auto line = ahead_after(street(0.12F, 0.15));
   ASSERT_EQ(line.size(), 26ul);
-  EXPECT_LT(std::count(line.begin(), line.end(), 0), 26);  // somewhere between street and pavement it is not free
-  EXPECT_EQ(std::count(line.begin(), line.begin() + 10, 0), 10);
-  EXPECT_EQ(std::count(line.end() - 6, line.end(), 0), 6);  // the pavement itself is ground
+  EXPECT_GE(count(line, between_two_grounds), 1);  // the planner takes it out of what it has seen before
+  EXPECT_EQ(std::count(line.begin(), line.begin() + 10, free_ground), 10);
+  EXPECT_EQ(std::count(line.end() - 6, line.end(), free_ground), 6);  // the pavement itself is ground
+}
+
+TEST_F(TestGroundAhead, aMapWithLargerCellsTakesTheWorstOfWhatLiesInThem)
+{
+  set_up_node(0.3);
+  auto line = ahead_after(street(0.12F, 0.0));
+  ASSERT_EQ(line.size(), 9ul);
+  EXPECT_GE(count(line, closed), 1);
+  EXPECT_LE(count(line, closed), 2);
+  EXPECT_EQ(std::count(line.begin(), line.begin() + 3, free_ground), 3);
+  set_up_node(0.3);
+  line = ahead_after(street(0.12F, 0.15));
+  ASSERT_EQ(line.size(), 9ul);
+  EXPECT_GE(count(line, between_two_grounds), 1);
+  EXPECT_EQ(std::count(line.begin(), line.begin() + 3, free_ground), 3);
+  EXPECT_EQ(line.back(), free_ground);
+}
+
+TEST_F(TestGroundAhead, aKerbOnTheLeftIsClosedOnTheLeft)
+{
+  const auto kerb_on_the_left = street(0.12F, 0.0, 0.0);
+  ahead_after(kerb_on_the_left);
+  const auto left = line(0.8);
+  const auto right = line(-0.8);
+  ASSERT_EQ(left.size(), 26ul);
+  EXPECT_GE(count(left, closed), 1);
+  EXPECT_EQ(count(right, free_ground), 26);
+  // the vehicle stands askew, the street does not
+  for (const double heading : {0.5, -0.5}) {
+    set_up_node();
+    Drive askew;
+    askew.heading = heading;
+    ahead_after(kerb_on_the_left, askew);
+    EXPECT_EQ(line(0.8), left) << heading;
+    EXPECT_EQ(line(-0.8), right) << heading;
+  }
 }
 
 TEST_F(TestGroundAhead, everyCloudIsTakenInTheFrameOfItsLidar)
 {
-  const auto mounted = Eigen::Translation3d(0.7, 0.1, 0.8) *
-                       Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitZ()) *
-                       Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitY()) *
-                       Eigen::AngleAxisd(-0.2, Eigen::Vector3d::UnitX());
-  const auto line = ahead_after(street(0.12F, 0.0), {"top"}, mounted);
+  Drive drive;
+  drive.mounted = Eigen::Translation3d(0.7, 0.1, 0.8) *
+                  Eigen::AngleAxisd(0.4, Eigen::Vector3d::UnitZ()) *
+                  Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitY()) *
+                  Eigen::AngleAxisd(-0.2, Eigen::Vector3d::UnitX());
+  const auto line = ahead_after(street(0.12F, 0.0), drive);
   ASSERT_EQ(line.size(), 26ul);
-  EXPECT_GE(std::count(line.begin(), line.end(), 1), 1);
-  EXPECT_LE(std::count(line.begin(), line.end(), 1), 2);
-  EXPECT_EQ(std::count(line.begin(), line.begin() + 10, 0), 10);
-  EXPECT_EQ(std::count(line.end() - 6, line.end(), 0), 6);
+  EXPECT_GE(count(line, closed), 1);
+  EXPECT_LE(count(line, closed), 2);
+  EXPECT_EQ(std::count(line.begin(), line.begin() + 10, free_ground), 10);
+  EXPECT_EQ(std::count(line.end() - 6, line.end(), free_ground), 6);
 }
 
 TEST_F(TestGroundAhead, allLidarsOrOneMissing)
 {
-  const auto all = ahead_after(street(0.12F, 0.0), {"top", "front", "left", "right"});
+  Drive drive;
+  drive.lidars = {"top", "front", "left", "right"};
+  const auto all = ahead_after(street(0.12F, 0.0), drive);
   ASSERT_EQ(all.size(), 26ul);
-  EXPECT_GE(std::count(all.begin(), all.end(), 1), 1);
+  EXPECT_GE(count(all, closed), 1);
   set_up_node();
-  EXPECT_EQ(ahead_after(street(0.12F, 0.0), {"top", "front", "left"}), all);
+  drive.lidars.pop_back();
+  EXPECT_EQ(ahead_after(street(0.12F, 0.0), drive), all);
+}
+
+TEST_F(TestGroundAhead, everyLidarSeesItsOwnSide)
+{
+  Drive drive;
+  drive.change = [](const std::string & lidar, sensor_msgs::msg::PointCloud2 & cloud) {
+    only_side(lidar == "left" ? 1 : -1, cloud);
+  };
+  drive.lidars = {"left", "right"};
+  ahead_after(street(0.12F, 0.0), drive);
+  ASSERT_EQ(line(0.8).size(), 26ul);
+  EXPECT_GE(count(line(0.8), closed), 1);
+  EXPECT_GE(count(line(-0.8), closed), 1);
+  EXPECT_EQ(count(line(0.8), not_seen) + count(line(-0.8), not_seen), 0);
+  set_up_node();
+  drive.lidars = {"left"};
+  ahead_after(street(0.12F, 0.0), drive);
+  ASSERT_EQ(line(0.8).size(), 26ul);
+  EXPECT_GE(count(line(0.8), closed), 1);
+  EXPECT_EQ(count(line(-0.8), not_seen), 26);  // what only the dead one would see
 }
 
 TEST_F(TestGroundAhead, theKerbStaysWhereItIsWhileTheVehicleDrives)
 {
   const auto standing = ahead_after(street(0.12F, 0.0));
   ASSERT_EQ(standing.size(), 26ul);
-  ASSERT_GE(std::count(standing.begin(), standing.end(), 1), 1);
-  // away from it, 0.9 m in all
-  const auto mounted = Eigen::Isometry3d::Identity();
+  ASSERT_GE(count(standing, closed), 1);
   for (const double late : {0.0, 0.25}) {
     set_up_node();
-    EXPECT_EQ(ahead_after(street(0.12F, 0.0), {"top"}, mounted, -0.6, late), standing) << late;
+    Drive drive;
+    drive.speed = -0.6;  // away from it, 0.9 m in all
+    drive.late = late;
+    EXPECT_EQ(ahead_after(street(0.12F, 0.0), drive), standing) << late;
   }
+}
+
+TEST_F(TestGroundAhead, withoutCloudsNothingIsSeenAndTheKerbStays)
+{
+  const auto before = ahead_after(street(0.12F, 0.0));
+  ASSERT_GE(count(before, closed), 1);
+  Drive silent;
+  silent.lidars.clear();
+  const auto after = ahead_after(street(0.12F, 0.0), silent);
+  EXPECT_EQ(count(after, closed), count(before, closed));
+  EXPECT_EQ(count(after, free_ground), 0);
+}
+
+TEST_F(TestGroundAhead, outsideTheParkingLotEverythingIsForgotten)
+{
+  ASSERT_GE(count(ahead_after(street(0.12F, 0.0)), closed), 1);
+  Drive outside;
+  outside.lidars.clear();
+  outside.away = 10.0;
+  EXPECT_TRUE(ahead_after(street(0.12F, 0.0), outside).empty());  // no map there
+  Drive back;
+  back.lidars.clear();
+  EXPECT_EQ(count(ahead_after(street(0.12F, 0.0), back), not_seen), 26);
 }
