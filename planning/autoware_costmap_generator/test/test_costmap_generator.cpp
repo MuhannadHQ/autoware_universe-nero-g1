@@ -797,3 +797,26 @@ TEST_F(TestGroundAhead, cloudsThatComeLateAreTakenInToo)
   drive.late = 0.7;
   EXPECT_EQ(ahead_after(street(0.12F, 0.0), drive), in_time);
 }
+
+TEST_F(TestGroundAhead, aLidarWhoseClockIsWrongTakesNothingFromTheOthers)
+{
+  const auto alone = ahead_after(street(0.12F, 0.0));
+  ASSERT_GE(count(alone, closed), 1);
+  for (const double wrong : {-100.0, -1.2, -0.3, 0.3, 100.0}) {
+    set_up_node();
+    Drive drive;
+    drive.lidars = {"top", "front"};
+    drive.change = [&](const std::string & lidar, sensor_msgs::msg::PointCloud2 & cloud) {
+      if (lidar == "front") shift_stamp(wrong, cloud);
+    };
+    EXPECT_EQ(ahead_after(street(0.12F, 0.0), drive), alone) << wrong;
+  }
+}
+
+TEST_F(TestGroundAhead, theClockIsSetBack)
+{
+  const auto level = ahead_after(street(0.0F, 0.0));
+  ASSERT_EQ(count(level, free_ground), 26);
+  clock_was_ahead(100.0);
+  EXPECT_GE(count(ahead_after(street(0.12F, 0.0)), closed), 1);
+}

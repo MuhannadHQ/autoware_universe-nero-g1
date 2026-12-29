@@ -455,18 +455,20 @@ grid_map::Matrix CostmapGenerator::generatePointsCostmap(const double vehicle_to
 void CostmapGenerator::take_lidar_clouds()
 {
   constexpr double same_time = MeasuredGround::period / 2.0;
+  const double now = this->now().seconds();
+  // nothing was measured later than now: the clock has been set back since
+  last_moment_ = std::min(last_moment_, now);
   for (size_t lidar = 0; lidar < sub_lidars_.size(); ++lidar) {
     for (const auto & cloud : sub_lidars_[lidar]->take_data()) {
       const double stamp = rclcpp::Time(cloud->header.stamp).seconds();
-      // its moment is over (or the clock was set back: then it begins anew)
-      if (stamp < last_moment_ + same_time && stamp > last_moment_ - 1.0) continue;
+      if (stamp < last_moment_ + same_time) continue;  // its moment is over
       auto moment = std::find_if(moments_.begin(), moments_.end(), [&](const auto & m) {
         return std::abs(m.stamp - stamp) < same_time && !m.clouds[lidar];
       });
       if (moment == moments_.end()) {
         const auto later = std::find_if(
           moments_.begin(), moments_.end(), [&](const auto & m) { return m.stamp > stamp; });
-        moment = moments_.insert(later, Moment{stamp, {}});
+        moment = moments_.insert(later, Moment{stamp, now, {}});
         moment->clouds.resize(sub_lidars_.size());
       }
       moment->clouds[lidar] = cloud;
@@ -487,21 +489,23 @@ void CostmapGenerator::updateMeasuredGround()
 
   const double now = this->now().seconds();
   constexpr double memory = MeasuredGround::moments * MeasuredGround::period;
-  while (!moments_.empty()) {
-    auto & moment = moments_.front();
+  for (size_t n = 0; n < moments_.size();) {
+    auto & moment = moments_[n];
     const auto missing = std::count(moment.clouds.begin(), moment.clouds.end(), nullptr);
-    if (missing > 0 && !moment.waited && moments_.size() == 1) {
+    if (missing > 0 && !moment.waited && n + 1 == moments_.size()) {
       moment.waited = true;
       break;
     }
     std::vector<LidarScan> scans;
-    if (placeScans(moment, scans)) {
+    if (!placeScans(moment, scans)) {
+      ++n;
+      continue;
+    }
+    {
       autoware_utils::ScopedTimeTrack st("MeasuredGround::add()", *time_keeper_);
       measured_ground_->add(scans, moment.stamp);
-      taken_in_ = now;
-    } else if (std::abs(now - moment.stamp) < memory) {
-      break;
     }
+    taken_in_ = now;
     ++moments_taken_;
     if (missing > 0) {
       ++moments_incomplete_;
@@ -511,8 +515,12 @@ void CostmapGenerator::updateMeasuredGround()
         missing, moment.clouds.size(), moments_incomplete_, moments_taken_);
     }
     last_moment_ = moment.stamp;
-    moments_.pop_front();
+    // those before it will never have a position: the positions come in the order of their time
+    moments_.erase(moments_.begin(), moments_.begin() + n + 1);
+    n = 0;
   }
+  const auto too_long = [&](const auto & m) { return std::abs(now - m.came) > memory; };
+  moments_.erase(std::remove_if(moments_.begin(), moments_.end(), too_long), moments_.end());
   if (std::abs(now - taken_in_) > memory) measured_ground_->silence();
 }
 

@@ -103,6 +103,7 @@ private:
   struct Moment
   {
     double stamp;  // [s]
+    double came;   // [s] when the first of its clouds came, by the clock of the node
     // one place for each of lidar_topics
     std::vector<sensor_msgs::msg::PointCloud2::ConstSharedPtr> clouds;
     bool waited{false};  // a cycle long for those still missing
@@ -218,7 +219,7 @@ private:
   /// \brief take the moments that are complete into the measured ground
   /// \details One a lidar is missing in waits for it a cycle, then it is taken as it is: the ground
   /// only that lidar sees is not seen. One newer than the last known position of the vehicle waits
-  /// for its position.
+  /// for its position; it holds up none that has its own.
   void updateMeasuredGround();
 
   /// \brief the clouds of a moment where the vehicle was when they were measured, not where it is
