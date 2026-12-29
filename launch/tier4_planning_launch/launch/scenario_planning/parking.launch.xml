@@ -9,6 +9,7 @@
         <remap from="~/input/objects" to="/perception/object_recognition/objects"/>
         <remap from="~/input/points_no_ground" to="/perception/obstacle_segmentation/pointcloud"/>
         <remap from="~/input/vector_map" to="/map/vector_map"/>
+        <remap from="~/input/route" to="/planning/mission_planning/route"/>
         <remap from="~/input/scenario" to="/planning/scenario_planning/scenario"/>
         <remap from="~/output/grid_map" to="costmap_generator/grid_map"/>
         <remap from="~/output/occupancy_grid" to="costmap_generator/occupancy_grid"/>

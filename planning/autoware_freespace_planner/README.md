@@ -31,11 +31,15 @@ In other words, the output trajectory doesn't include both forward and backward 
 
 ### Pulling in
 
-A route that ends on a lane inside a parking lot, not in a registered spot: at the end of the route the vehicle looks for a place to the
-right of the lane itself, parallel to it, 2 m away and nearest to the stop first, drives past it and backs into it once. It never uses the
-search for this. Nobody who waits is stood in front of, and it leaves its line, ahead or back, only over ground a lidar has seen on the way
-there (`GroundSeen`): it keeps the ground seen since the route began, as far as the costmap reaches, and forgets all when the position
-jumps. Without a place it stays in the lane and has arrived. The place changes once at most; half-way into it the vehicle never says it has arrived.
+A route that ends on a lane, not in a registered spot: at the end of the route the vehicle looks for a place to the right of the lane,
+parallel to it: the nearest to the goal along the lane, and there the furthest to the right. It drives past it and backs into it once, or
+backs into it from where it stands. It never uses the search for this. It leaves its line, ahead or back, only over ground a lidar has seen on
+the way there (`GroundSeen`): it keeps the ground seen since the route began, as far as the costmap reaches, and forgets all when the
+position jumps. It never stands between a waiting person and the house, nor in front of a car that waits to come out, and keeps 1 m to people
+where there is room. Without a place it stays in the lane and has arrived. The place changes once at most; half-way into it the vehicle never
+says it has arrived.
+
+No parking lot has to be drawn in the map: `pull_in_area()` (`ends_with_pull_in.hpp`) is the ground round the goal the costmap opens for it.
 
 ### Output TFs
 

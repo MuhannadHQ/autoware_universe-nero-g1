@@ -12,6 +12,7 @@ This node reads `PointCloud` and/or `DynamicObjectArray` and creates an `Occupan
 | `~input/points_no_ground` | sensor_msgs::PointCloud2                   | ground-removed points, for obstacle areas which can't be detected as objects |
 | `lidar_topics`            | sensor_msgs::PointCloud2                   | every lidar's own points, the ground's too, for the ground (a parameter)      |
 | `~input/vector_map`       | autoware_map_msgs::msg::LaneletMapBin      | vector map, for drivable areas                                               |
+| `~input/route`            | autoware_planning_msgs::msg::LaneletRoute  | where it ends the vehicle may pull in beside the lane: an area no map has    |
 | `~input/scenario`         | tier4_planning_msgs::Scenario              | scenarios to be activated, for node activation                               |
 
 ### Output topics
@@ -41,7 +42,7 @@ This map is for the parking moves. The vehicle stands among its own parts when t
 | Name                         | Type   | Description                                                                                    |
 | ---------------------------- | ------ | ---------------------------------------------------------------------------------------------- |
 | `update_rate`                | double | timer's update rate                                                                            |
-| `activate_by_scenario`       | bool   | if true, activate by scenario = parking. Otherwise, activate if vehicle is inside parking lot. |
+| `activate_by_scenario`       | bool   | if true, activate by scenario = parking. Otherwise, activate if vehicle is inside parking lot, or at the end of a route that ends with pulling in. |
 | `use_objects`                | bool   | whether using `~input/objects` or not                                                          |
 | `use_points`                 | bool   | whether using `~input/points_no_ground` or not                                                 |
 | `use_wayarea`                | bool   | whether using `wayarea` from `~input/vector_map` or not                                        |

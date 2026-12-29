@@ -236,10 +236,43 @@ TEST_F(TestPullInHandover, AStopOnTheWayIsNotTheCustomer)
   EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
 }
 
-TEST_F(TestPullInHandover, WithoutAParkingLotAsBefore)
+// at a customer the map has no parking lot
+TEST_F(TestPullInHandover, WithoutAParkingLotInTheMap)
 {
   route_to_customer(false);
   hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
-  EXPECT_LT(hold(7.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+  // within 3 s of standing: after that the bridge counts a robot in lane driving as arrived
+  const double after = hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING);
+  EXPECT_GE(after, 0.0);
+  EXPECT_LT(after, 2.5);
+  hold(1.5, goal_x + 6.0, lane_y, 0.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
+  hold(2.5, goal_x, lane_y - 2.0, 0.0, goal_x, "", true);
+  EXPECT_EQ(scenario_, Scenario::PARKING);
+}
+
+TEST_F(TestPullInHandover, WithoutAParkingLotWhileItRollsToTheStop)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  const double after = hold(1.0, goal_x - 0.2, lane_y, 0.3, goal_x, Scenario::PARKING);
+  EXPECT_GE(after, 0.0);
+  EXPECT_LT(after, 0.5);
+}
+
+TEST_F(TestPullInHandover, WithoutAParkingLotAStopOnTheWayIsNotTheCustomer)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_LT(hold(7.0, goal_x - 8.0, lane_y, 0.0, goal_x - 7.9, Scenario::PARKING), 0.0);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+}
+
+// it stands in its place beside the lane at one customer, the next one is a few metres on: the lane planner drives it out
+TEST_F(TestPullInHandover, FromBesideTheLaneToACustomerCloseBy)
+{
+  route_to_customer(false);
+  hold(2.5, goal_x - 12.0, lane_y - 5.0, 0.0, goal_x);
   EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
 }

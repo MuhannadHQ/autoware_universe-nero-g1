@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Pulling in at a customer: a route that ends on a lane inside a parking lot. In a program of its
+// Pulling in at a customer: a route that ends on a lane. In a program of its
 // own: the switches are read once per process (see CMakeLists.txt).
 
 #include "../place_along_lane/lane_fixture.hpp"
+#include "autoware/freespace_planner/ends_with_pull_in.hpp"
 #include "autoware/freespace_planner/pull_in.hpp"
 
 #include <memory>
@@ -82,6 +83,24 @@ TEST(PullInOffsets, NearestToTheGoalFirstAndThereTheFurthestRight)
   }
   EXPECT_NEAR(least, least_right, 1e-6);
   EXPECT_NEAR(most, most_right, 1e-6);
+}
+
+// north is up: a street to the north-west, the house on its right is to the north-east
+TEST(PullInArea, LiesAtTheGoalAlongItsHeading)
+{
+  using autoware::freespace_planner::in_pull_in_area;
+  const auto goal = pose_at(100.0, 50.0, 0.75 * M_PI);
+  const auto in = [&](const double ahead, const double right) {
+    return in_pull_in_area(goal, autoware_utils::calc_offset_pose(goal, ahead, -right, 0.0).position);
+  };
+  EXPECT_TRUE(in(0.0, 0.0));
+  EXPECT_TRUE(in(13.9, 7.9));
+  EXPECT_TRUE(in(-15.9, 7.9));
+  EXPECT_TRUE(in(13.9, -2.4));
+  EXPECT_FALSE(in(14.1, 0.0));
+  EXPECT_FALSE(in(-16.1, 0.0));
+  EXPECT_FALSE(in(0.0, 8.1));
+  EXPECT_FALSE(in(0.0, -2.6));
 }
 
 TEST(PullInACarWaits, WhichOneCounts)
@@ -523,18 +542,17 @@ TEST_F(TestPullIn, BesideTheLaneAlreadyItStays)
   EXPECT_TRUE(stays());
 }
 
-TEST_F(TestPullIn, OnlyAtTheEndOfARouteOnALaneInsideAParkingLot)
+TEST_F(TestPullIn, OnlyAtTheEndOfARouteOnALane)
 {
   arrive(pose_at(stop_x - 7.0, lane_y, 0.0));
   EXPECT_FALSE(pulls_in());  // not there yet
   arrive();
   EXPECT_TRUE(pulls_in());
 
-  set_map(false, false, false);  // no parking lot
+  set_map(false, false, false);  // at a customer the map has no parking lot
   arrive();
-  EXPECT_FALSE(pulls_in());
+  EXPECT_TRUE(pulls_in());
 
-  set_map(false, false, true);
   register_spot_at_the_stop();
   arrive();
   EXPECT_FALSE(pulls_in());  // home: a registered spot

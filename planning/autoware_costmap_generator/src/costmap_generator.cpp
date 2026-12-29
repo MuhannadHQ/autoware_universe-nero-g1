@@ -47,6 +47,7 @@
 #include "autoware/costmap_generator/utils/object_map_utils.hpp"
 #include "autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp"
 
+#include <autoware/freespace_planner/ends_with_pull_in.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
@@ -206,6 +207,13 @@ CostmapGenerator::CostmapGenerator(const rclcpp::NodeOptions & node_options)
     "~/input/vector_map", rclcpp::QoS{1}.transient_local(),
     std::bind(&CostmapGenerator::onLaneletMapBin, this, std::placeholders::_1));
 
+  sub_route_ = this->create_subscription<autoware_planning_msgs::msg::LaneletRoute>(
+    "~/input/route", rclcpp::QoS{1}.transient_local(),
+    [this](const autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr msg) {
+      route_ = msg;
+      update_pull_in_area();
+    });
+
   // Publishers
   pub_costmap_ = this->create_publisher<grid_map_msgs::msg::GridMap>("~/output/grid_map", 1);
   pub_occupancy_grid_ =
@@ -297,6 +305,23 @@ void CostmapGenerator::onLaneletMapBin(
     loadParkingAreasFromLaneletMap(lanelet_map_, polygons);
   }
   primitives_areas_ = object_map::to_bounded_areas(polygons);
+  update_pull_in_area();
+}
+
+void CostmapGenerator::update_pull_in_area()
+{
+  pull_in_area_.reset();
+  if (!route_ || !freespace_planner::ends_with_pull_in(lanelet_map_, route_->goal_pose.position)) {
+    return;
+  }
+  auto & polygon = pull_in_area_.emplace();
+  for (const auto & corner : freespace_planner::pull_in_area(route_->goal_pose)) {
+    geometry_msgs::msg::Point32 point;
+    point.x = static_cast<float>(corner.x());
+    point.y = static_cast<float>(corner.y());
+    point.z = static_cast<float>(route_->goal_pose.position.z);
+    polygon.points.push_back(point);
+  }
 }
 
 void CostmapGenerator::update_data()
@@ -406,6 +431,11 @@ bool CostmapGenerator::isActive()
   }
 
   if (!current_pose_) return false;
+  if (
+    pull_in_area_ &&
+    freespace_planner::in_pull_in_area(route_->goal_pose, current_pose_->pose.position)) {
+    return true;
+  }
   return isInParkingLot(lanelet_map_, current_pose_->pose);
 }
 
@@ -704,7 +734,7 @@ grid_map::Matrix CostmapGenerator::generateObjectsCostmap(
 grid_map::Matrix CostmapGenerator::generatePrimitivesCostmap()
 {
   grid_map::GridMap lanelet2_costmap = costmap_;
-  if (primitives_areas_.empty()) {
+  if (primitives_areas_.empty() && !pull_in_area_) {
     return lanelet2_costmap[LayerName::primitives];
   }
 
@@ -724,9 +754,10 @@ grid_map::Matrix CostmapGenerator::generatePrimitivesCostmap()
     tf2::Vector3(costmap_.getPosition().x(), costmap_.getPosition().y(), 0.0);
   const double grid_radius =
     0.5 * std::hypot(costmap_.getLength().x(), costmap_.getLength().y()) + costmap_.getResolution();
-  const auto transformed_primitives = getTransformedPrimitives(
-    object_map::select_areas_near(primitives_areas_, grid_center.x(), grid_center.y(), grid_radius),
-    primitives2costmap);
+  auto areas =
+    object_map::select_areas_near(primitives_areas_, grid_center.x(), grid_center.y(), grid_radius);
+  if (pull_in_area_) areas.push_back(*pull_in_area_);
+  const auto transformed_primitives = getTransformedPrimitives(areas, primitives2costmap);
 
   object_map::fill_polygon_areas(
     lanelet2_costmap, transformed_primitives, LayerName::primitives, param_->grid_max_value,

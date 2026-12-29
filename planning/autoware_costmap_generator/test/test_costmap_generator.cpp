@@ -16,13 +16,17 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <Eigen/Geometry>
+#include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_test_utils/autoware_test_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include <autoware_planning_msgs/msg/lanelet_route.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 
 #include <gtest/gtest.h>
+#include <lanelet2_core/LaneletMap.h>
+#include <lanelet2_core/utility/Utilities.h>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2_ros/transform_broadcaster.h>
 
@@ -293,6 +297,181 @@ TEST_F(TestCostmapGenerator, testPublishesTheSeenGroundBesideTheParkingMap)
   EXPECT_EQ(at(-3.0, 0.0), 100);
   EXPECT_EQ(at(3.0, 2.0), 100);
   EXPECT_EQ(at(3.0, -0.6), 0);
+}
+
+// Only over the topics: a street along x without any parking lot, as it is at a customer, 1.5 m of lane to either side of y = 20
+class TestAreaAtACustomer : public TestCostmapGenerator
+{
+public:
+  static constexpr double lane_y = 20.0, goal_x = 60.0;
+
+  void set_up_node() override
+  {
+    auto node_options = rclcpp::NodeOptions{};
+    node_options.arguments(
+      {"--ros-args", "--params-file",
+       ament_index_cpp::get_package_share_directory("autoware_costmap_generator") +
+         "/config/costmap_generator.param.yaml",
+       "-p", "grid_resolution:=0.1", "-p", "grid_length_x:=40.0", "-p", "grid_length_y:=40.0"});
+    costmap_generator_ = std::make_shared<CostmapGenerator>(node_options);
+  }
+
+  void SetUp() override
+  {
+    TestCostmapGenerator::SetUp();
+    helper_ = std::make_shared<rclcpp::Node>("test_area_at_a_customer");
+    tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(helper_);
+    const auto latched = rclcpp::QoS{1}.transient_local();
+    pub_street_ = helper_->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
+      "/costmap_generator/input/vector_map", latched);
+    pub_route_ = helper_->create_publisher<autoware_planning_msgs::msg::LaneletRoute>(
+      "/costmap_generator/input/route", latched);
+    sub_ = helper_->create_subscription<nav_msgs::msg::OccupancyGrid>(
+      "/costmap_generator/output/occupancy_grid", 1,
+      [this](const nav_msgs::msg::OccupancyGrid & g) { last_ = g; });
+    executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+    executor_->add_node(helper_);
+    executor_->add_node(costmap_generator_);
+    publish_street(false);
+  }
+
+  void TearDown() override
+  {
+    executor_ = nullptr;
+    sub_ = nullptr;
+    tf_ = nullptr;
+    helper_ = nullptr;
+    TestCostmapGenerator::TearDown();
+  }
+
+  // spot: a registered one lies on the lane at the goal
+  void publish_street(const bool spot)
+  {
+    const auto id = [] { return lanelet::utils::getId(); };
+    const auto line = [&](const double y) {
+      return lanelet::LineString3d(
+        id(), {lanelet::Point3d(id(), 0.0, y, 0.0), lanelet::Point3d(id(), 100.0, y, 0.0)});
+    };
+    lanelet::Lanelet lane(100, line(lane_y + 1.5), line(lane_y - 1.5));
+    lane.attributes()["type"] = "lanelet";
+    lane.attributes()["subtype"] = "road";
+    auto map = std::make_shared<lanelet::LaneletMap>();
+    map->add(lane);
+    if (spot) {
+      lanelet::LineString3d space(
+        id(), {lanelet::Point3d(id(), goal_x - 1.0, lane_y, 0.0),
+               lanelet::Point3d(id(), goal_x + 1.0, lane_y, 0.0)});
+      space.attributes()["type"] = "parking_space";
+      space.attributes()["width"] = "1.2";
+      space.attributes()["nero_spot"] = "test";
+      map->add(space);
+    }
+    autoware_map_msgs::msg::LaneletMapBin bin;
+    lanelet::utils::conversion::toBinMsg(map, &bin);
+    bin.header.frame_id = "map";
+    pub_street_->publish(bin);
+  }
+
+  void publish_route(const double to_x)
+  {
+    autoware_planning_msgs::msg::LaneletRoute route;
+    route.header.frame_id = "map";
+    route.goal_pose.position.x = to_x;
+    route.goal_pose.position.y = lane_y;
+    route.goal_pose.orientation.w = 1.0;
+    pub_route_->publish(route);
+  }
+
+  // the vehicle stands there for a second: is there a parking map in the end?
+  bool map_at(const double x)
+  {
+    geometry_msgs::msg::TransformStamped pose;
+    pose.header.frame_id = "map";
+    pose.child_frame_id = "base_link";
+    pose.transform.translation.x = x;
+    pose.transform.translation.y = lane_y;
+    pose.transform.rotation.w = 1.0;
+    tf_->sendTransform(pose);
+    const auto spin = [this](const int cycles) {
+      for (int i = 0; i < cycles; ++i) {
+        executor_->spin_some();
+        rclcpp::sleep_for(std::chrono::milliseconds(20));
+      }
+    };
+    spin(25);
+    last_ = nav_msgs::msg::OccupancyGrid{};
+    spin(25);
+    return !last_.data.empty();
+  }
+
+  // may the vehicle drive there: so far ahead of the goal and to the right of it
+  [[nodiscard]] bool open(const double ahead, const double right) const
+  {
+    const auto cell = [&](const double v, const double o) {
+      return static_cast<size_t>(std::floor((v - o) / last_.info.resolution));
+    };
+    return last_.data.at(
+             cell(lane_y - right, last_.info.origin.position.y) * last_.info.width +
+             cell(goal_x + ahead, last_.info.origin.position.x)) == 0;
+  }
+
+  std::shared_ptr<rclcpp::Node> helper_;
+  std::unique_ptr<tf2_ros::StaticTransformBroadcaster> tf_;
+  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;  // (needs rclcpp::init)
+  rclcpp::Publisher<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr pub_street_;
+  rclcpp::Publisher<autoware_planning_msgs::msg::LaneletRoute>::SharedPtr pub_route_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr sub_;
+  nav_msgs::msg::OccupancyGrid last_;
+};
+
+TEST_F(TestAreaAtACustomer, openWhereTheRouteEnds)
+{
+  publish_route(goal_x);
+  ASSERT_TRUE(map_at(goal_x - 1.0));
+  EXPECT_TRUE(open(0.0, 0.0));
+  EXPECT_TRUE(open(0.0, 5.0));
+  EXPECT_TRUE(open(-15.8, 5.0));
+  EXPECT_TRUE(open(13.8, 5.0));
+  EXPECT_TRUE(open(0.0, 7.8));
+  EXPECT_TRUE(open(0.0, -2.3));
+  EXPECT_FALSE(open(-16.3, 5.0));
+  EXPECT_FALSE(open(14.3, 5.0));
+  EXPECT_FALSE(open(0.0, 8.3));
+  EXPECT_FALSE(open(0.0, -2.8));
+}
+
+// the ground of the place is seen on the way to it
+TEST_F(TestAreaAtACustomer, theMapBeginsOnTheWayIn)
+{
+  publish_route(goal_x);
+  EXPECT_FALSE(map_at(goal_x - 20.0));
+  EXPECT_TRUE(map_at(goal_x - 15.0));
+}
+
+TEST_F(TestAreaAtACustomer, noneWithoutARouteThatEndsThere)
+{
+  EXPECT_FALSE(map_at(goal_x));
+  publish_route(goal_x);
+  EXPECT_TRUE(map_at(goal_x));
+  publish_route(goal_x + 35.0);  // the next customer
+  EXPECT_FALSE(map_at(goal_x));
+}
+
+// home
+TEST_F(TestAreaAtACustomer, noneWhereTheRouteEndsInARegisteredSpot)
+{
+  publish_street(true);
+  publish_route(goal_x);
+  EXPECT_FALSE(map_at(goal_x - 5.0));
+}
+
+TEST_F(TestAreaAtACustomer, theMapCanComeAfterTheRoute)
+{
+  publish_street(true);
+  publish_route(goal_x);
+  EXPECT_FALSE(map_at(goal_x - 5.0));
+  publish_street(false);
+  EXPECT_TRUE(map_at(goal_x - 5.0));
 }
 
 // Only over the topics: a vehicle that drives in a parking lot, one return 1 m high, 3 m ahead of where it was then.

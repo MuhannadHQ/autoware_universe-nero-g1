@@ -265,14 +265,16 @@ std::string ScenarioSelectorNode::selectScenarioByPosition()
   }
 
   if (current_scenario_ == autoware_internal_planning_msgs::msg::Scenario::LANEDRIVING) {
-    if (is_in_parking_lot && (!is_goal_in_lane || isAtPullIn())) {
+    if ((is_in_parking_lot && !is_goal_in_lane) || isAtPullIn()) {
       return autoware_internal_planning_msgs::msg::Scenario::PARKING;
     }
   }
 
   if (current_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING) {
     // (pulled in, or stayed in the lane because nothing was free: there is nothing left to drive)
-    const bool pulled_in = endsWithPullIn() && isInGoalsParkingLot();
+    const bool pulled_in =
+      endsWithPullIn() && autoware::freespace_planner::in_pull_in_area(
+                            route_->goal_pose, current_pose_->pose.pose.position);
     if (is_parking_completed_ && is_in_lane && !pulled_in) {
       if (neroExitWait()) return current_scenario_;  // NERO_SCSEL_EXIT_WAIT
       is_parking_completed_ = false;
@@ -347,7 +349,7 @@ bool ScenarioSelectorNode::isSwitchToParking(const bool is_stopped)
     isInLane(route_handler_->getLaneletMapPtr(), route_->goal_pose.position);
 
   if (
-    !is_stopped || !isAutonomous() || !is_in_parking_lot || (is_goal_in_lane && !isAtPullIn())) {
+    !is_stopped || !isAutonomous() || ((!is_in_parking_lot || is_goal_in_lane) && !isAtPullIn())) {
     lane_driving_stop_time_ = {};
     return false;
   }
@@ -375,17 +377,6 @@ bool ScenarioSelectorNode::isAtPullIn()
 {
   return endsWithPullIn() && autoware_utils::calc_distance2d(
                                route_->goal_pose, current_pose_->pose.pose) < th_arrived_distance_m_;
-}
-
-bool ScenarioSelectorNode::isInGoalsParkingLot() const
-{
-  const auto map = route_handler_->getLaneletMapPtr();
-  const auto & goal = route_->goal_pose.position;
-  const auto lot = findNearestParkinglot(map, lanelet::BasicPoint2d(goal.x, goal.y));
-  if (!lot) return false;
-  const auto & ego = current_pose_->pose.pose.position;
-  return lanelet::geometry::within(
-    lanelet::Point3d(lanelet::InvalId, ego.x, ego.y, ego.z), lot->basicPolygon());
 }
 
 bool ScenarioSelectorNode::isSwitchToLaneDriving()
@@ -541,8 +532,11 @@ bool ScenarioSelectorNode::neroParkRollIn(std::string & why)
   if (twist_buffer_.empty()) return false;
   const auto map = route_handler_->getLaneletMapPtr();
   const auto & ego = current_pose_->pose.pose;
-  if (isInLane(map, route_->goal_pose.position) && !isAtPullIn()) return false;
-  if (!isInParkingLot(map, route_->goal_pose) || !isInParkingLot(map, ego)) return false;
+  if (
+    !isAtPullIn() && (isInLane(map, route_->goal_pose.position) || !isInParkingLot(map, route_->goal_pose) ||
+                      !isInParkingLot(map, ego))) {
+    return false;
+  }
   const double v = twist_buffer_.back()->twist.linear.x;
   if (v < -th_stopped_velocity_mps_ || v > nero_roll_.park_v_max) return false;
   const auto & lt = lane_driving_trajectory_;
@@ -554,7 +548,7 @@ bool ScenarioSelectorNode::neroParkRollIn(std::string & why)
   char buf[200];
   std::snprintf(
     buf, sizeof(buf), "%.2f m before the lane plan's stop at %.2f m/s, the goal %s", d_end, v,
-    endsWithPullIn() ? "on the lane in a parking lot: pulling in" : "a spot in the parking lot");
+    endsWithPullIn() ? "on the lane: pulling in" : "a spot in the parking lot");
   why = buf;
   return true;
 }

@@ -76,10 +76,9 @@ private:
   bool isEmptyParkingTrajectory() const;
   bool isSwitchToLaneDriving();
   bool isSwitchToParking(const bool is_stopped);
-  // a route that ends with the vehicle pulling in beside the lane (a goal on a lane inside a parking lot)
+  // a route that ends with the vehicle pulling in beside the lane (a goal on a lane)
   bool endsWithPullIn();
-  bool isAtPullIn();        // ... and the vehicle has come to that goal
-  bool isInGoalsParkingLot() const;
+  bool isAtPullIn();  // ... and the vehicle has come to that goal
 
   inline bool isCurrentLaneDriving() const
   {

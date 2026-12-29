@@ -64,6 +64,8 @@
 #include <autoware_internal_planning_msgs/msg/scenario.hpp>
 #include <autoware_map_msgs/msg/lanelet_map_bin.hpp>
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
+#include <autoware_planning_msgs/msg/lanelet_route.hpp>
+#include <geometry_msgs/msg/polygon.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 #include <grid_map_msgs/msg/grid_map.h>
@@ -74,6 +76,7 @@
 
 #include <deque>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -125,6 +128,7 @@ private:
     pub_processing_time_ms_;
 
   rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr sub_lanelet_bin_map_;
+  rclcpp::Subscription<autoware_planning_msgs::msg::LaneletRoute>::SharedPtr sub_route_;
   autoware_utils::InterProcessPollingSubscriber<sensor_msgs::msg::PointCloud2> sub_points_{
     this, "~/input/points_no_ground", autoware_utils::single_depth_sensor_qos()};
   using LidarSubscriber = autoware_utils::InterProcessPollingSubscriber<
@@ -141,6 +145,8 @@ private:
   tf2_ros::TransformListener tf_listener_;
 
   std::vector<object_map::BoundedArea> primitives_areas_;
+  autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr route_;
+  std::optional<geometry_msgs::msg::Polygon> pull_in_area_;  // of this route on this map; none = it does not end with a pull-in
 
   PointsToCostmap points2costmap_{};
   ObjectsToCostmap objects2costmap_;
@@ -163,6 +169,9 @@ private:
 
   /// \brief callback for loading lanelet2 map
   void onLaneletMapBin(const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg);
+
+  /// \brief where the route ends the vehicle may pull in beside the lane: no area of the map says so
+  void update_pull_in_area();
 
   void update_data();
 

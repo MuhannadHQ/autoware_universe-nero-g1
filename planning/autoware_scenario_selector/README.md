@@ -94,7 +94,7 @@ endif
 
 ' LaneDriving
 if (current scenario is LaneDriving?) then (yes)
-  if (is in parking lot & goal is not in lane?) then (yes)
+  if (is in parking lot & goal is not in lane, or is at a goal in a lane where it pulls in?) then (yes)
     :set Parking;
     stop
   endif

@@ -19,6 +19,7 @@
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
 
 #include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/pose.hpp>
 
 #include <boost/geometry/algorithms/within.hpp>
 
@@ -27,14 +28,18 @@
 #include <lanelet2_core/geometry/Polygon.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <string>
 
 namespace autoware::freespace_planner
 {
 /// Does a route to this goal end with the vehicle pulling in beside the lane? It does when the goal
-/// lies on a road lanelet inside a parking lot, and not in a registered parking spot (home).
-/// The planner that pulls in, the scenario selector that hands over to it and the arrival check
-/// that waits for it all ask this function. It goes through the whole map: ask once per route.
+/// lies on a road lanelet and not in a registered parking spot (home). The map says nothing about a
+/// customer: no parking lot is drawn there.
+/// The planner that pulls in, the scenario selector that hands over to it, the parking map and the
+/// arrival check that waits for it all ask this function. It goes through the whole map: ask once
+/// per route.
 inline bool ends_with_pull_in(
   const lanelet::LaneletMapPtr & map, const geometry_msgs::msg::Point & goal)
 {
@@ -46,12 +51,6 @@ inline bool ends_with_pull_in(
       })) {
     return false;
   }
-  const auto lots = lanelet::utils::query::getAllParkingLots(map);
-  if (std::none_of(lots.begin(), lots.end(), [&](const auto & lot) {
-        return boost::geometry::within(p, lanelet::utils::to2D(lot).basicPolygon());
-      })) {
-    return false;
-  }
   const auto spaces = lanelet::utils::query::getAllParkingSpaces(map);
   return std::none_of(spaces.begin(), spaces.end(), [&](const auto & space) {
     lanelet::ConstPolygon3d spot;
@@ -59,6 +58,37 @@ inline bool ends_with_pull_in(
            lanelet::utils::lineStringWithWidthToPolygon(space, &spot) &&
            boost::geometry::within(p, lanelet::utils::to2D(spot).basicPolygon());
   });
+}
+
+/// Where the vehicle may drive beside the lanes when it pulls in at this goal, and where the ground
+/// is looked at on the way there: a rectangle along the goal's heading. Its corners, against the
+/// clock.
+/// A place lies at most 5 m from the goal along the lane and 5 m to the right (pull_in.hpp); the
+/// vehicle drives up to 7 m past it, turns out to the left by 0.35 m at most, and needs its own
+/// length and margin round all of that. The lidar recordings of the customer stops, on which all of
+/// it was tried, cover this ground (December 2026).
+inline lanelet::BasicPolygon2d pull_in_area(const geometry_msgs::msg::Pose & goal)
+{
+  constexpr double ahead = 14.0;   // [m]
+  constexpr double behind = 16.0;  // [m]
+  constexpr double right = 8.0;    // [m]
+  constexpr double left = 2.5;     // [m]
+  const auto & q = goal.orientation;
+  const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  lanelet::BasicPolygon2d area;
+  for (const auto & [u, v] : std::array<std::array<double, 2>, 4>{
+         {{-behind, -right}, {ahead, -right}, {ahead, left}, {-behind, left}}}) {
+    area.emplace_back(
+      goal.position.x + u * std::cos(yaw) - v * std::sin(yaw),
+      goal.position.y + u * std::sin(yaw) + v * std::cos(yaw));
+  }
+  return area;
+}
+
+inline bool in_pull_in_area(
+  const geometry_msgs::msg::Pose & goal, const geometry_msgs::msg::Point & point)
+{
+  return boost::geometry::within(lanelet::BasicPoint2d(point.x, point.y), pull_in_area(goal));
 }
 }  // namespace autoware::freespace_planner
 
