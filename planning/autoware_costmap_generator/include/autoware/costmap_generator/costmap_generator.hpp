@@ -45,10 +45,10 @@
 #ifndef AUTOWARE__COSTMAP_GENERATOR__COSTMAP_GENERATOR_HPP_
 #define AUTOWARE__COSTMAP_GENERATOR__COSTMAP_GENERATOR_HPP_
 
+#include "autoware/costmap_generator/utils/measured_ground.hpp"
 #include "autoware/costmap_generator/utils/object_map_utils.hpp"
 #include "autoware/costmap_generator/utils/objects_to_costmap.hpp"
 #include "autoware/costmap_generator/utils/points_to_costmap.hpp"
-#include "autoware/costmap_generator/utils/seen_ground.hpp"
 #include "costmap_generator_node_parameters.hpp"
 
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
@@ -72,7 +72,9 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
+#include <deque>
 #include <memory>
+#include <utility>
 #include <vector>
 
 class TestCostmapGenerator;
@@ -97,6 +99,19 @@ private:
   sensor_msgs::msg::PointCloud2::ConstSharedPtr points_waiting_;  // measured later than the vehicle's last known position
   pcl::PointCloud<pcl::PointXYZ> placed_points_;                  // the last ones with a known position, in costmap_frame
 
+  /// \brief the clouds of all lidars, measured at the same time
+  struct Moment
+  {
+    double stamp;  // [s]
+    // one place for each of lidar_topics
+    std::vector<sensor_msgs::msg::PointCloud2::ConstSharedPtr> clouds;
+    bool waited{false};  // a cycle long for those still missing
+  };
+  std::deque<Moment> moments_;  // still to be taken in, the oldest first
+  double last_moment_{0.0};     // [s] the one taken in last
+  size_t moments_taken_{0};
+  size_t moments_incomplete_{0};  // without a cloud of one or more lidars
+
   grid_map::GridMap costmap_;
   std::shared_ptr<autoware_utils::TimeKeeper> time_keeper_;
 
@@ -110,9 +125,9 @@ private:
   rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr sub_lanelet_bin_map_;
   autoware_utils::InterProcessPollingSubscriber<sensor_msgs::msg::PointCloud2> sub_points_{
     this, "~/input/points_no_ground", autoware_utils::single_depth_sensor_qos()};
-  autoware_utils::InterProcessPollingSubscriber<
-    sensor_msgs::msg::PointCloud2, autoware_utils::polling_policy::Newest>
-    sub_all_points_{this, "~/input/points", autoware_utils::single_depth_sensor_qos()};
+  using LidarSubscriber = autoware_utils::InterProcessPollingSubscriber<
+    sensor_msgs::msg::PointCloud2, autoware_utils::polling_policy::All>;
+  std::vector<LidarSubscriber::SharedPtr> sub_lidars_;  // in the order of lidar_topics
   autoware_utils::InterProcessPollingSubscriber<PredictedObjects> sub_objects_{
     this, "~/input/objects"};
   autoware_utils::InterProcessPollingSubscriber<autoware_internal_planning_msgs::msg::Scenario>
@@ -127,7 +142,8 @@ private:
 
   PointsToCostmap points2costmap_{};
   ObjectsToCostmap objects2costmap_;
-  std::unique_ptr<SeenGround> seen_ground_;
+  std::unique_ptr<MeasuredGround> measured_ground_;
+  std::vector<std::pair<int, int>> ground_x_, ground_y_;  // see groundCells()
 
   autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr scenario_;
 
@@ -136,6 +152,7 @@ private:
     static constexpr const char * objects = "objects";
     static constexpr const char * points = "points";
     static constexpr const char * primitives = "primitives";
+    static constexpr const char * steps = "steps";
     static constexpr const char * combined = "combined";
   };
 
@@ -194,11 +211,31 @@ private:
   /// Points newer than the last known position wait for theirs; those before them stay until then.
   void placePoints(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points);
 
-  /// \brief take in the newest pointcloud with the ground in it, if there is one, and publish which
-  /// cells of the costmap a lidar has seen lately: 0 = seen, 100 = not seen
+  /// \brief sort the new clouds of the lidars into moments
+  void take_lidar_clouds();
+
+  /// \brief take the moments that are complete into the measured ground
+  /// \details One a lidar is missing in waits for it a cycle, then it is taken as it is: the ground
+  /// only that lidar sees is not seen. One newer than the last known position of the vehicle waits
+  /// for its position.
+  void updateMeasuredGround();
+
+  /// \brief the clouds of a moment where the vehicle was when they were measured, not where it is
+  /// \return false when its position is not known
+  bool placeScans(const Moment & moment, std::vector<LidarScan> & scans);
+
+  /// \brief for every cell of the costmap along an axis, the first cell of the measured ground in it
+  /// and the one after the last, by their numbers
+  [[nodiscard]] std::vector<std::pair<int, int>> groundCells(const int axis) const;
+
+  /// \brief cost of the steps the vehicle must not drive over
+  grid_map::Matrix generateStepsCostmap() const;
+
+  /// \brief publish which cells of the costmap are ground the lidars have seen lately: 0 = seen,
+  /// 100 = not seen, -1 = not known: between two grounds of different height, no beam has met the edge
   /// \param[in] header: header of the costmap made in the same cycle
   /// \param[in] vehicle_to_map_z: z value of the ego vehicle in the costmap frame
-  void updateSeenGround(const std_msgs::msg::Header & header, const double vehicle_to_map_z);
+  void publishSeenGround(const std_msgs::msg::Header & header, const double vehicle_to_map_z);
 
   /// \brief calculate cost from DynamicObjectArray
   /// \param[in] in_objects: subscribed DynamicObjectArray

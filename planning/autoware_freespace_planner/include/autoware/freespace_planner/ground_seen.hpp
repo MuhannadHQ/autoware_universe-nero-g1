@@ -33,7 +33,8 @@ class GroundSeen
 {
 public:
   void clear() { seen_.clear(); }
-  /// \param[in] ground: 0 = seen, on the cells of the parking map
+  /// \param[in] ground: on the cells of the parking map, 0 = seen, 100 = not seen at the moment: what was seen before stays, -1 = between
+  /// two grounds of different height, with an edge no beam has met: that takes back what was seen there
   void add(const nav_msgs::msg::OccupancyGrid & ground);
   /// the vehicle stands there
   void add_body(

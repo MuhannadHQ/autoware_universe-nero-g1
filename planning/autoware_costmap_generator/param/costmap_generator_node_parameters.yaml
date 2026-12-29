@@ -62,18 +62,18 @@ costmap_generator_node:
     description: Distance [m] kept free around a person, on all sides, on top of the planner's own margin
     validation:
       gt_eq<>: [0.0]
-  seen_ground_radius:
-    type: double
-    default_value: 0.2
-    description: Distance [m] around a lidar return within which the ground counts as seen, along either axis
+  lidar_topics:
+    type: string_array
+    default_value: ["/sensing/lidar/top/pointcloud", "/sensing/lidar/front/pointcloud", "/sensing/lidar/left/pointcloud", "/sensing/lidar/right/pointcloud"]
+    description: Pointclouds of the single lidars with the ground in them, those of one moment with the same stamp
+    read_only: true
+  self_crop_box:
+    type: double_array
+    default_value: [-0.3, 1.6, -0.55, 0.55]
+    description: Min x, max x, min y, max y [m] in the vehicle_frame of the box the driver of the lidars takes all returns out of; a cell it cuts is not measured
+    read_only: true
     validation:
-      gt_eq<>: [0.0]
-  seen_ground_memory:
-    type: double
-    default_value: 0.6
-    description: Time [s] after which a lidar return no longer counts for the seen ground
-    validation:
-      gt_eq<>: [0.0]
+      fixed_size<>: [4]
   size_of_expansion_kernel:
     type: int
     description: Kernel size for blurring effect on object's costmap

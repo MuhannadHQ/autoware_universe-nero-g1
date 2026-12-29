@@ -19,7 +19,8 @@ ament_auto_add_library(costmap_generator_lib SHARED
   src/utils/points_to_costmap.cpp
   src/utils/objects_to_costmap.cpp
   src/utils/object_map_utils.cpp
-  src/utils/seen_ground.cpp
+  src/utils/ground_scan.cpp
+  src/utils/measured_ground.cpp
 )
 target_link_libraries(costmap_generator_lib
   ${PCL_LIBRARIES}
@@ -61,7 +62,8 @@ if(BUILD_TESTING)
     test/test_points_to_costmap.cpp
     test/test_objects_to_costmap.cpp
     test/test_object_map_utils.cpp
-    test/test_seen_ground.cpp
+    test/test_ground_scan.cpp
+    test/test_measured_ground.cpp
   )
   target_link_libraries(test_costmap_generator_lib
     costmap_generator_lib

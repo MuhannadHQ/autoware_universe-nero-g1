@@ -39,7 +39,10 @@ void GroundSeen::add(const nav_msgs::msg::OccupancyGrid & ground)
   const int from_height = static_cast<int>(ground.info.height);
   for (int j = std::max(0, -dy); j < std::min(from_height, height - dy); ++j) {
     for (int i = std::max(0, -dx); i < std::min(from_width, width - dx); ++i) {
-      if (ground.data[j * from_width + i] == 0) seen_[(j + dy) * width + i + dx] = 1;
+      const auto value = ground.data[j * from_width + i];
+      auto & seen = seen_[(j + dy) * width + i + dx];
+      if (value == 0) seen = 1;
+      if (value < 0) seen = 0;
     }
   }
 }

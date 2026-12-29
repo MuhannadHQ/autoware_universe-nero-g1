@@ -17,7 +17,7 @@ In other words, the output trajectory doesn't include both forward and backward 
 | ----------------------- | ----------------------------- | --------------------------------------------------------- |
 | `~input/route`          | autoware_planning_msgs::Route | route and goal pose                                       |
 | `~input/occupancy_grid` | nav_msgs::OccupancyGrid       | costmap, for drivable areas                               |
-| `~input/seen_ground`    | nav_msgs::OccupancyGrid       | 0 = a lidar has seen the ground, for a reverse beside it  |
+| `~input/seen_ground`    | nav_msgs::OccupancyGrid       | 0 = a lidar has seen the ground, -1 = an edge may lie there, for a reverse beside it |
 | `~input/odometry`       | nav_msgs::Odometry            | vehicle velocity, for checking whether vehicle is stopped |
 | `~input/scenario`       | tier4_planning_msgs::Scenario | scenarios to be activated, for node activation            |
 

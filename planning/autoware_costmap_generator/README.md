@@ -10,7 +10,7 @@ This node reads `PointCloud` and/or `DynamicObjectArray` and creates an `Occupan
 | ------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------- |
 | `~input/objects`          | autoware_perception_msgs::PredictedObjects | predicted objects, for obstacles areas                                       |
 | `~input/points_no_ground` | sensor_msgs::PointCloud2                   | ground-removed points, for obstacle areas which can't be detected as objects |
-| `~input/points`           | sensor_msgs::PointCloud2                   | all lidar points, the ground's too, for the seen ground                      |
+| `lidar_topics`            | sensor_msgs::PointCloud2                   | every lidar's own points, the ground's too, for the ground (a parameter)      |
 | `~input/vector_map`       | autoware_map_msgs::msg::LaneletMapBin      | vector map, for drivable areas                                               |
 | `~input/scenario`         | tier4_planning_msgs::Scenario              | scenarios to be activated, for node activation                               |
 
@@ -20,7 +20,7 @@ This node reads `PointCloud` and/or `DynamicObjectArray` and creates an `Occupan
 | ------------------------ | ----------------------- | -------------------------------------------------- |
 | `~output/grid_map`       | grid_map_msgs::GridMap  | costmap as GridMap, values are from 0.0 to 1.0     |
 | `~output/occupancy_grid` | nav_msgs::OccupancyGrid | costmap as OccupancyGrid, values are from 0 to 100 |
-| `~output/seen_ground`    | nav_msgs::OccupancyGrid | the same cells: 0 = a lidar has seen the ground, 100 = none has |
+| `~output/seen_ground`    | nav_msgs::OccupancyGrid | the same cells: 0 = seen ground, 100 = not seen, -1 = between two grounds of different height |
 
 ### Output TFs
 
@@ -60,9 +60,19 @@ This map is for the parking moves. The vehicle stands among its own parts when t
 | `minimum_lidar_height_thres` | double | minimum height threshold for pointcloud data (relative to the vehicle_frame)                   |
 | `expand_polygon_size`        | double | [m] a box grows by this in length and in width, an outline by this outwards on all sides       |
 | `expand_person_size`         | double | [m] a person grows by this outwards on all sides, whatever the class probability               |
-| `seen_ground_radius`         | double | [m] the ground this far around a lidar return counts as seen, along either axis                |
-| `seen_ground_memory`         | double | [s] a lidar return older than this no longer counts for the seen ground                        |
+| `lidar_topics`               | string[] | pointclouds of the single lidars with the ground in them, those of one moment with the same stamp |
+| `self_crop_box`              | double[] | [m] min x, max x, min y, max y of the box the lidars' driver takes the vehicle's own returns out of |
 | `size_of_expansion_kernel`   | int    | kernel size for blurring effect on object's costmap                                            |
+
+### The ground
+
+An obstacle map says where something stands. A cell it leaves free can also be one no beam has reached, or have the edge of a kerb in it: the ground filter calls things obstacles from 0.2 m. So the ground itself is measured, on cells of 0.1 m, in every scan of every lidar on its own (`GroundScan`): between two lidars the heights of the same street differ by up to 0.1 m, inside one scan by 1 to 2 cm.
+
+- A **patch** is 0.3 x 0.3 m of level returns. Its plane is laid through the patches it hangs together with; one with too few of them shares the plane of the patch beside it when it lies on it.
+- A **step** is the first raised cell seen from a patch, within 0.6 m. Its height is that of the ground right behind the edge over the plane of the patch, drawn to it. From 0.105 m on (0.12 m less the error of the measure) the cell is closed in the costmap.
+- The ground is **seen** within 0.2 m of a patch. Between two patches of different surfaces (a step apart where their planes meet) lies an edge no beam has met: a **hole**, it is not known and never seen. So no way leads from the one to the other.
+
+What three of the last six scans say counts (`MeasuredGround`). A closed cell and a hole stay until both their sides are measured again and nothing lies between: the ring beside the vehicle goes blind just when the kerb is closest. With no scans for 0.6 s nothing is seen. When the costmap is not active everything is forgotten.
 
 ### Flowchart
 
@@ -91,6 +101,8 @@ endif
 if (use points?) then (yes)
  :generate points costmap;
 endif
+
+:measure the ground, generate steps costmap;
 
 :combine costmap;
 

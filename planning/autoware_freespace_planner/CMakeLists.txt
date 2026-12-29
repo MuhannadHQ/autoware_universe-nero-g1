@@ -74,6 +74,7 @@ if(BUILD_TESTING)
 
   # a place along the lane, with the vehicle's switches for one move (read from the environment once per process)
   ament_add_ros_isolated_gtest(test_place_along_lane
+    test/place_along_lane/test_ground_seen.cpp
     test/place_along_lane/test_place_along_lane.cpp
     ENV
       NERO_FREESPACE_ONE_MOVE=2.4,4.0,1.5,3.6,0,1,0.25

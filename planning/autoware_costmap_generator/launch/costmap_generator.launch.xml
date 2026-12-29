@@ -1,7 +1,6 @@
 <launch>
   <arg name="input_objects" default="~/input/objects"/>
   <arg name="input_points_no_ground" default="~/input/points_no_ground"/>
-  <arg name="input_points" default="~/input/points"/>
   <arg name="input_lanelet_map" default="~/input/vector_map"/>
   <arg name="input_scenario" default="~/input/scenario"/>
   <arg name="output_grid_map" default="~/output/grid_map"/>
@@ -13,7 +12,6 @@
   <node pkg="autoware_costmap_generator" exec="costmap_generator" name="costmap_generator" output="screen">
     <remap from="~/input/objects" to="$(var input_objects)"/>
     <remap from="~/input/points_no_ground" to="$(var input_points_no_ground)"/>
-    <remap from="~/input/points" to="$(var input_points)"/>
     <remap from="~/input/vector_map" to="$(var input_lanelet_map)"/>
     <remap from="~/input/scenario" to="$(var input_scenario)"/>
     <remap from="~/output/grid_map" to="$(var output_grid_map)"/>
