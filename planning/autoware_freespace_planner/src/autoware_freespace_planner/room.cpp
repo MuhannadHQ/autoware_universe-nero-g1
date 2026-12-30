@@ -14,6 +14,7 @@
 
 #include "autoware/freespace_planner/room.hpp"
 
+#include <autoware/motion_utils/trajectory/trajectory.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 
 #include <tf2/utils.h>
@@ -108,36 +109,46 @@ double speed_to_stand_within(const double distance)
 
 void SpeedByRoom::look(
   const std::vector<autoware_planning_msgs::msg::TrajectoryPoint> & way,
-  const std::vector<geometry_msgs::msg::Pose> & where, const Piece & piece,
+  const geometry_msgs::msg::Pose & vehicle_now, const Piece & piece,
   const nav_msgs::msg::OccupancyGrid & map, const int closed_from,
   const freespace_planning_algorithms::VehicleShape & vehicle, const double now_s)
 {
+  if (way.empty()) return;
   double fastest = slowest;
   for (const auto & p : way) {
     fastest = std::max(fastest, std::abs(static_cast<double>(p.longitudinal_velocity_mps)));
   }
 
-  // by the room at each point alone; more room than `fastest` changes nothing
-  std::vector<Body> bodies;
-  std::vector<geometry_msgs::msg::Point> middles;
-  for (const auto & pose : where) {
-    bodies.emplace_back(pose, vehicle);
-    middles.push_back(bodies.back().middle());
+  // the body at each point of the way, and as far beside it as now over the stretch it needs to
+  // stand
+  std::vector<std::pair<size_t, Body>> bodies;
+  for (size_t i = 0; i < way.size(); ++i) bodies.emplace_back(i, Body(way[i].pose, vehicle));
+  const size_t nearest = autoware::motion_utils::findNearestIndex(way, vehicle_now.position);
+  const auto beside = autoware_utils::inverse_transform_pose(vehicle_now, way[nearest].pose);
+  double along = 0.0;
+  for (size_t i = nearest; i < way.size(); ++i) {
+    if (i > nearest) along += autoware_utils::calc_distance2d(way[i - 1], way[i]);
+    if (along > stopping_distance(fastest)) break;
+    bodies.emplace_back(i, Body(autoware_utils::transform_pose(beside, way[i].pose), vehicle));
   }
+
+  // by the room at each point alone; more room than `fastest` changes nothing
+  std::vector<geometry_msgs::msg::Point> middles;
+  for (const auto & [i, body] : bodies) middles.push_back(body.middle());
   const double to_the_edge = 0.5 * map.info.resolution;  // [m] from the middle of a cell
   const double reach =
     fastest + to_the_edge + std::hypot(0.5 * vehicle.length, 0.5 * vehicle.width);
   const auto closed = closed_cells(map, closed_from, middles, reach);
-  std::vector<double> alone;
-  for (const auto & body : bodies) {
-    double room = fastest;
+  std::vector<double> alone(way.size(), fastest);
+  for (const auto & [i, body] : bodies) {
+    double room = alone[i];
     for (const auto & at : closed) {
       const double dx = at[0] - body.middle().x;
       const double dy = at[1] - body.middle().y;
       if (dx * dx + dy * dy > reach * reach) continue;
       room = std::min(room, body.look(at).first - to_the_edge);
     }
-    alone.push_back(std::max(room, slowest));
+    alone[i] = std::max(room, slowest);
   }
 
   // and so that it is as slow as each point further on asks for when it comes there, or could stand

@@ -186,14 +186,38 @@ TEST_F(TestPullInSpeed, TheRoomBesideWhereItReallyIs)
 {
   ASSERT_NO_FATAL_FAILURE(begins_the_move_ahead());
   occupy(thing_x, lane_y + 0.95);  // 0.49 m beside the plan's body
-  const auto speed_beside_it = [&](const double left) {
+  const auto speed_beside_it = [&](const double left) {  // from the vehicle on, not where it has been
+    const double x = thing_x - 0.45;
     rclcpp::sleep_for(std::chrono::milliseconds(1100));
-    one_cycle(pose_at(thing_x - 0.45, lane_y + left, 0.0));
+    one_cycle(pose_at(x, lane_y + left, 0.0));
     EXPECT_TRUE(said_to_move());
-    return slowest_said();
+    double v = 9.0;
+    for (const auto & p : moving(said())) {
+      if (p.pose.position.x > x - 0.05) v = std::min(v, speed(p));
+    }
+    return v;
   };
   EXPECT_NEAR(speed_beside_it(0.0), 0.49, 0.03);
   EXPECT_NEAR(speed_beside_it(0.15), 0.34, 0.03);
+  EXPECT_NEAR(speed_beside_it(-0.15), 0.49, 0.03);  // on the far side: the controller takes it back onto its plan
+}
+
+// ... nor when it takes another way: its place is taken, somebody stands close before its nose and is lost just when the new way begins
+TEST_F(TestPullInSpeed, WhoStandsThereWhenAnotherWayIsTakenIsNotForgotten)
+{
+  ASSERT_NO_FATAL_FAILURE(begins_the_reverse());
+  const auto first = place();
+  occupy(first.position.x + 0.45, first.position.y);
+  const double before_its_nose = turning_point_.position.x + nose + 0.3;
+  occupy(before_its_nose, turning_point_.position.y);
+  const double room = room_at(turning_point_);
+  ASSERT_LT(room, 0.4);
+  for (int i = 0; i < 150 && autoware_utils::calc_distance2d(place(), first) < 0.3; ++i) one_cycle(turning_point_);
+  ASSERT_GT(autoware_utils::calc_distance2d(place(), first), 0.3);
+  at(grid_, before_its_nose, turning_point_.position.y) = 0;
+  one_cycle(turning_point_);
+  ASSERT_TRUE(said_to_move());
+  EXPECT_NEAR(speed(said().points.front()), std::max(room, slowest), 0.05);
 }
 
 // a person the list knows has 0.45 m more round them on the map (expand_person_size). (Green on the version before, too)

@@ -1416,23 +1416,10 @@ bool FreespacePlannerNode::realBodyMeetsObstacle()
 // While it pulls in. (On the newest map: the one algo_ has is not renewed while the vehicle holds for a road user)
 void FreespacePlannerNode::neroLookAtRoom()
 {
-  const auto & points = partial_trajectory_.points;
-  if (!nero_pull_in_.place || points.empty()) return;
-
-  // its body: as far beside the plan as now over the way it needs to stand; after that the controller has it back on the plan
-  std::vector<geometry_msgs::msg::Pose> where;
-  for (const auto & p : points) where.push_back(p.pose);
-  const size_t nearest = autoware::motion_utils::findNearestIndex(points, current_pose_.pose.position);
-  auto beside_plan = autoware_utils::inverse_transform_pose(current_pose_.pose, points.at(nearest).pose);
-  beside_plan.position.x = 0.0;
-  const double stop = room::stopping_distance(std::abs(points.at(nearest).longitudinal_velocity_mps));
-  double along = 0.0;
-  for (size_t i = nearest; i < points.size() && along <= stop; ++i) {
-    where.at(i) = autoware_utils::transform_pose(beside_plan, points.at(i).pose);
-    if (i + 1 < points.size()) along += autoware_utils::calc_distance2d(points.at(i), points.at(i + 1));
-  }
+  if (!nero_pull_in_.place) return;
   speed_by_room_.look(
-    points, where, {rclcpp::Time(trajectory_.header.stamp).nanoseconds(), prev_target_index_}, *occupancy_grid_,
+    partial_trajectory_.points, current_pose_.pose,
+    {rclcpp::Time(trajectory_.header.stamp).nanoseconds(), prev_target_index_}, *occupancy_grid_,
     static_cast<int>(get_parameter("obstacle_threshold").as_int()), vehicle_shape_, get_clock()->now().seconds());
 }
 
@@ -3840,6 +3827,7 @@ bool FreespacePlannerNode::neroKeepPlan()
   if (trajectory_.points.size() > 1) {
     partial_trajectory_ =
       utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
+    neroLookAtRoom();  // who stands beside the new way now counts for it, also if he is lost in the next cycle
     RCLCPP_INFO(
       get_logger(), "[NERO_FREESPACE_KEEP_PLAN] blocked %.1f s: another way from here found (try %d): taking it",
       now - nero_blocked_since_, nero_keep_tries_);

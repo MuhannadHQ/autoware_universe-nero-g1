@@ -85,9 +85,7 @@ void slow_down(
   SpeedByRoom & speed, std::vector<TrajectoryPoint> & way, const SpeedByRoom::Piece & piece,
   const OccupancyGrid & map, const double now)
 {
-  std::vector<Pose> where;
-  for (const auto & p : way) where.push_back(p.pose);
-  speed.look(way, where, piece, map, closed, vehicle, now);
+  speed.look(way, way.front().pose, piece, map, closed, vehicle, now);
   speed.limit(way);
 }
 }  // namespace
@@ -174,20 +172,43 @@ TEST(SpeedByRoom, NothingIsForgivenBecauseItWasThereBefore)
   }
 }
 
-TEST(SpeedByRoom, ByWhereTheVehicleIsNotByThePlan)
+// a wall 0.49 m beside the way, the vehicle 0.1 m nearer to it or further away: the controller
+// takes it back onto its way
+TEST(SpeedByRoom, BesideItsWayTheLesserRoomCounts)
 {
   auto map = map_from();
-  for (double x = -9.95; x < 9.95; x += 0.1) put(map, x, -0.95);  // 0.49 m beside the plan's body
-  auto way = back();
-  std::vector<Pose> where;
-  for (size_t i = 0; i < way.size(); ++i) {
-    where.push_back(at(way[i].pose.position.x, i < 10 ? -0.1 : 0.0));
+  for (double x = -9.95; x < 9.95; x += 0.1) put(map, x, -0.95);
+  for (const double left : {-0.1, 0.1}) {
+    auto way = back();
+    SpeedByRoom speed;
+    speed.look(way, at(4.0, left), {1, 0}, map, closed, vehicle, 100.0);
+    speed.limit(way);
+    for (const size_t i : {10, 12, 20}) {  // from where it is to 1 m ahead
+      EXPECT_NEAR(way[i].longitudinal_velocity_mps, left < 0.0 ? -0.39 : -0.49, 0.02) << i;
+    }
+    EXPECT_NEAR(way[40].longitudinal_velocity_mps, -0.49, 0.02);  // back on its way by then
   }
+}
+
+// it stands 0.3 m before the first point of the way back, somebody close before its nose
+TEST(SpeedByRoom, WhereItStandsBeforeItsWayBegins)
+{
+  auto map = map_from();
+  put(map, 5.55, 0.65);  // 0.42 m from the body where it stands
+  auto way = back(3.6);  // 0.69 m from the body at the first point
   SpeedByRoom speed;
-  speed.look(way, where, {1, 0}, map, closed, vehicle, 100.0);
+  speed.look(way, at(3.9, 0.0), {1, 0}, map, closed, vehicle, 100.0);
   speed.limit(way);
-  EXPECT_NEAR(way[5].longitudinal_velocity_mps, -0.39, 0.02);
-  EXPECT_NEAR(way[20].longitudinal_velocity_mps, -0.49, 0.02);
+  EXPECT_LT(std::abs(way.front().longitudinal_velocity_mps), 0.45);
+}
+
+TEST(SpeedByRoom, NoWayNoSpeeds)
+{
+  std::vector<TrajectoryPoint> none;
+  SpeedByRoom speed;
+  speed.look(none, at(0.0, 0.0), {1, 0}, map_from(), closed, vehicle, 100.0);
+  speed.limit(none);
+  EXPECT_TRUE(none.empty());
 }
 
 // the clock of a recording that begins again

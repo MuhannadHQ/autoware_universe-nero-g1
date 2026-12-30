@@ -89,11 +89,13 @@ public:
   /// How fast is the way with the room there is now? Asked in every cycle, also while the vehicle
   /// waits: somebody the lidars lose for a moment is not forgotten
   /// \param[in] way: ahead or in reverse, at the speeds it was planned with
-  /// \param[in] where: the vehicle's pose at each of its points
+  /// \param[in] vehicle_now: its pose now. It is not exactly on its way (up to 0.3 m beside it
+  /// were measured): over the stretch it needs to stand the room counts beside the way and as far
+  /// beside it as the vehicle is now, whichever is less
   /// \param[in] now_s: [s] the time of this cycle
   void look(
     const std::vector<autoware_planning_msgs::msg::TrajectoryPoint> & way,
-    const std::vector<geometry_msgs::msg::Pose> & where, const Piece & piece,
+    const geometry_msgs::msg::Pose & vehicle_now, const Piece & piece,
     const nav_msgs::msg::OccupancyGrid & map, const int closed_from,
     const freespace_planning_algorithms::VehicleShape & vehicle, const double now_s);
   /// Lowers the speeds of the way last looked at where there is too little room for them
