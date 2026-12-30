@@ -41,33 +41,56 @@ LaneFrame::LaneFrame(const std::vector<Point> & centerline, const std::size_t or
     if (i == origin) origin_station = station;
   }
   for (auto & s : stations_) s -= origin_station;
+  for (std::size_t i = 0; i + 1 < points_.size(); ++i) {
+    const auto & a = points_.at(i);
+    const auto & b = points_.at(i + 1);
+    const double length = stations_.at(i + 1) - stations_.at(i);
+    pieces_.push_back({(b.x - a.x) / length, (b.y - a.y) / length, length});
+  }
 }
 
 LanePlace LaneFrame::locate(const Point & point) const
 {
+  struct Foot
+  {
+    double along;  // the piece, from its first point
+    double off_x;  // from there to the point
+    double off_y;
+    double squared;  // [m2] the distance
+  };
+  const std::size_t last = pieces_.size() - 1;
+  const auto foot_on = [&](const std::size_t i) -> Foot {
+    const auto & piece = pieces_[i];
+    const double dx = point.x - points_[i].x;
+    const double dy = point.y - points_[i].y;
+    double along = dx * piece.ux + dy * piece.uy;
+    if (i > 0) along = std::max(along, 0.0);
+    if (i < last) along = std::min(along, piece.length);
+    const double off_x = dx - along * piece.ux;
+    const double off_y = dy - along * piece.uy;
+    return {along, off_x, off_y, off_x * off_x + off_y * off_y};
+  };
+  double least = std::numeric_limits<double>::infinity();
+  for (std::size_t i = 0; i <= last; ++i) least = std::min(least, foot_on(i).squared);
+
+  // Between pieces that are equally near, as two that meet in a corner, the root decides, and then
+  // the first: only for those is it taken
+  constexpr double rounding = 1e-9;
   LanePlace best;
   double best_distance = std::numeric_limits<double>::max();
-  const std::size_t last = points_.size() - 2;
+  std::size_t nearest = pieces_.size();
   for (std::size_t i = 0; i <= last; ++i) {
-    const auto & a = points_.at(i);
-    const auto & b = points_.at(i + 1);
-    const double length = stations_.at(i + 1) - stations_.at(i);
-    const double ux = (b.x - a.x) / length;
-    const double uy = (b.y - a.y) / length;
-    const double dx = point.x - a.x;
-    const double dy = point.y - a.y;
-    double along = dx * ux + dy * uy;
-    if (i > 0) along = std::max(along, 0.0);
-    if (i < last) along = std::min(along, length);
-    const double off_x = dx - along * ux;
-    const double off_y = dy - along * uy;
-    const double distance = std::hypot(off_x, off_y);
-    if (distance < best_distance) {
-      best_distance = distance;
-      const double side = ux * off_y - uy * off_x;
-      best = {stations_.at(i) + along, std::copysign(distance, side), std::atan2(uy, ux)};
-    }
+    const auto foot = foot_on(i);
+    if (!(foot.squared <= least * (1.0 + rounding))) continue;
+    const double distance = std::hypot(foot.off_x, foot.off_y);
+    if (distance >= best_distance) continue;
+    best_distance = distance;
+    nearest = i;
+    const double side = pieces_[i].ux * foot.off_y - pieces_[i].uy * foot.off_x;
+    best.station = stations_[i] + foot.along;
+    best.lateral = std::copysign(distance, side);
   }
+  if (nearest < pieces_.size()) best.heading = std::atan2(pieces_[nearest].uy, pieces_[nearest].ux);
   return best;
 }
 

@@ -13,11 +13,14 @@
 // limitations under the License.
 #include "autoware/behavior_path_lane_change_module/decision/lane_frame.hpp"
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <random>
 #include <vector>
 
 using autoware::behavior_path_planner::lane_change::decision::LaneFrame;
@@ -25,6 +28,83 @@ using autoware::behavior_path_planner::lane_change::decision::locate_in_nearest;
 using autoware::behavior_path_planner::lane_change::decision::locate_steadily;
 using autoware::behavior_path_planner::lane_change::decision::ways_past;
 using autoware::behavior_path_planner::lane_change::decision::Point;
+
+/// Counts the roots. The module calls the function through its library's table, so this definition
+/// comes first and hands on to the real one.
+namespace asked
+{
+int roots = 0;  // NOLINT
+}
+extern "C" double hypot(double x, double y) noexcept
+{
+  ++asked::roots;
+  static const auto real = reinterpret_cast<double (*)(double, double)>(  // NOLINT
+    dlsym(RTLD_NEXT, "hypot"));
+  return real(x, y);
+}
+
+TEST(LaneFrame, thePlaceIsTheOneOfThePlainSearchAndNeedsFewRoots)
+{
+  // 30 December, 21:17, waiting for a gap: 3.7 ms of every cycle went into this search, a root for
+  // every piece of the line and an angle for every better one
+  std::mt19937 random(7);
+  std::uniform_real_distribution<double> turn(-0.12, 0.12);
+  std::uniform_real_distribution<double> beside(-12.0, 12.0);
+  for (int line = 0; line < 40; ++line) {
+    std::vector<Point> points{{73400.0, 41300.0}};
+    double heading = 0.3 * line;
+    for (int i = 0; i < 400; ++i) {
+      heading += line % 4 == 0 ? 0.0 : turn(random);
+      points.push_back(
+        {points.back().x + 0.5 * std::cos(heading), points.back().y + 0.5 * std::sin(heading)});
+    }
+    const LaneFrame frame(points, 100);
+    // the plain search
+    std::vector<double> stations{0.0};
+    for (std::size_t i = 1; i < points.size(); ++i) {
+      stations.push_back(
+        stations.back() +
+        std::hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y));
+    }
+    const double origin = stations[100];
+    for (auto & s : stations) s -= origin;
+    const std::size_t last = points.size() - 2;
+    for (int k = 0; k < 60; ++k) {
+      // some of them exactly on a point of the line: the two pieces there are equally near
+      auto point = points[static_cast<std::size_t>(k * 6 + 3)];
+      if (k % 3 != 0) {
+        point.x += beside(random);
+        point.y += beside(random);
+      }
+      double nearest = std::numeric_limits<double>::max();
+      double station = 0.0, lateral = 0.0, angle = 0.0;
+      for (std::size_t i = 0; i <= last; ++i) {
+        const double length = stations[i + 1] - stations[i];
+        const double ux = (points[i + 1].x - points[i].x) / length;
+        const double uy = (points[i + 1].y - points[i].y) / length;
+        const double dx = point.x - points[i].x;
+        const double dy = point.y - points[i].y;
+        double along = dx * ux + dy * uy;
+        if (i > 0) along = std::max(along, 0.0);
+        if (i < last) along = std::min(along, length);
+        const double off_x = dx - along * ux;
+        const double off_y = dy - along * uy;
+        const double distance = std::hypot(off_x, off_y);
+        if (distance >= nearest) continue;
+        nearest = distance;
+        station = stations[i] + along;
+        lateral = std::copysign(distance, ux * off_y - uy * off_x);
+        angle = std::atan2(uy, ux);
+      }
+      asked::roots = 0;
+      const auto place = frame.locate(point);
+      EXPECT_LE(asked::roots, 4) << "for one point and 400 pieces";
+      EXPECT_EQ(place.station, station);
+      EXPECT_EQ(place.lateral, lateral);
+      EXPECT_EQ(place.heading, angle);
+    }
+  }
+}
 
 TEST(LaneFrame, leftIsPositiveAndTheOriginIsChosen)
 {

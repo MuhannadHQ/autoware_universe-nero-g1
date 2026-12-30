@@ -56,8 +56,17 @@ private:
   /// Before the first and after the last point the line goes on straight.
   [[nodiscard]] Point on_line(double station) const;
 
+  /// From one point of the line to the next
+  struct Piece
+  {
+    double ux;  // its direction
+    double uy;
+    double length;  // [m]
+  };
+
   std::vector<Point> points_;
   std::vector<double> stations_;
+  std::vector<Piece> pieces_;
 };
 
 /// The place in the frame whose centre line is nearest: a car behind belongs to the way it is on.
