@@ -53,6 +53,8 @@ class PointcloudMapFilterPipeline:
                 remappings=[
                     ("input", LaunchConfiguration("input_topic")),
                     ("output", LaunchConfiguration("output_topic")),
+                    # while the vehicle parks, the outlines of things are drawn without its own parts
+                    ("~/input/is_parking_move", "/planning/scenario_planning/is_parking_move"),
                 ],
                 parameters=[
                     {
