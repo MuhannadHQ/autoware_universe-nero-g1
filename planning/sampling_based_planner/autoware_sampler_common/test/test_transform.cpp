@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <random>
 #include <ratio>
@@ -70,6 +71,28 @@ TEST(splineTransform, toCartesian)
   auto cart = spline.cartesian({1.0, 0.0});
   EXPECT_NEAR(cart.x(), 1.0, TOL);
   EXPECT_NEAR(cart.y(), 0.0, TOL);
+}
+
+TEST(splineTransform, atItsBeginningItPointsWhereItGoes)
+{
+  // the heading there came from the memory before the array: 45 degrees, wherever the spline goes
+  for (const double heading : {0.0, 1.0, 2.0, 3.0, -2.7, -1.0}) {
+    std::vector<double> xs;
+    std::vector<double> ys;
+    for (int i = 0; i < 10; ++i) {
+      xs.push_back(5.0 + i * std::cos(heading));
+      ys.push_back(-3.0 + i * std::sin(heading));
+    }
+    const autoware::sampler_common::transform::Spline2D spline(xs, ys);
+    EXPECT_NEAR(spline.yaw(0.0), heading, TOL);
+    EXPECT_NEAR(spline.curvature(0.0), 0.0, TOL);
+    const auto beside = spline.cartesian({0.0, 3.0});  // 3 m to the left of the first point
+    EXPECT_NEAR(beside.x(), xs.front() - 3.0 * std::sin(heading), TOL) << heading;
+    EXPECT_NEAR(beside.y(), ys.front() + 3.0 * std::cos(heading), TOL) << heading;
+    const auto before = spline.cartesian(-0.5);  // the first piece goes on straight
+    EXPECT_NEAR(before.x(), xs.front() - 0.5 * std::cos(heading), TOL) << heading;
+    EXPECT_NEAR(before.y(), ys.front() - 0.5 * std::sin(heading), TOL) << heading;
+  }
 }
 
 TEST(splineTransform, benchFrenet)

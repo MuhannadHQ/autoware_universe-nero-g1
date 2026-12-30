@@ -1851,6 +1851,54 @@ TEST_F(TestNormalLaneChange, theBodyIsHeldInsideTheTargetLaneOnBothSides)
   }
 }
 
+TEST_F(TestNormalLaneChange, aChangeThatLastsToTheEndOfTheLineEndsOnItsLastPoint)
+{
+  // An invented search with a changing speed of 0.6 m/s: the point after the last one was read, and
+  // the planner crashed.
+  using autoware::behavior_path_planner::lane_change::ChangeStart;
+  using autoware::behavior_path_planner::lane_change::TrajectoryGroup;
+  constexpr int lane_of_nobody = 999;
+  auto start = std::make_shared<ChangeStart>();
+  for (const double x : {0.0, 1.0, 2.0, 3.0, 4.0}) {
+    autoware_internal_planning_msgs::msg::PathPointWithLaneId point;
+    point.point.pose = autoware::test_utils::createPose(x, 0.0, 0.1 * x, 0.0, 0.0, 0.0);
+    point.lane_ids = {static_cast<int64_t>(x)};
+    start->line.points.push_back(point);
+    if (x < 4.0) start->line_lengths.push_back(x);
+  }
+  start->line.points.back().lane_ids = {lane_of_nobody};
+  start->line.points.back().point.pose.position.z = lane_of_nobody;
+  start->line.points.pop_back();  // what lies in the memory behind the line
+  for (const double x : {-2.0, -1.0, 0.0}) {
+    autoware_internal_planning_msgs::msg::PathPointWithLaneId point;
+    point.point.pose = autoware::test_utils::createPose(x, 0.0, 0.0, 0.0, 0.0, 0.0);
+    start->prepare.points.push_back(point);
+  }
+  TrajectoryGroup candidate;
+  candidate.start = start;
+  auto & change = candidate.lane_changing;
+  for (const double s : {0.0, 1.5, 3.0}) {
+    change.frenet_points.emplace_back(s, 0.0);
+    change.poses.push_back(autoware::test_utils::createPose(s, 0.0, 0.0, 0.0, 0.0, 0.0));
+    change.longitudinal_velocities.push_back(2.0);
+    change.longitudinal_accelerations.push_back(0.0);
+    change.lateral_velocities.push_back(0.0);
+    change.lateral_accelerations.push_back(0.0);
+    change.curvatures.push_back(0.0);
+    change.lengths.push_back(s);
+  }
+  normal_lane_change_->update_lanes(false);
+  const auto path = autoware::behavior_path_planner::utils::lane_change::get_candidate_path(
+    candidate, get_common_data_ptr(), {});
+  ASSERT_TRUE(path);
+  const auto & points = path->shifted_path.path.points;
+  ASSERT_EQ(points.size(), 3u);
+  EXPECT_DOUBLE_EQ(points.at(1).point.pose.position.z, 0.2);
+  EXPECT_DOUBLE_EQ(
+    points.back().point.pose.position.z, start->line.points.back().point.pose.position.z);
+  EXPECT_EQ(points.back().lane_ids, start->line.points.back().lane_ids);
+}
+
 TEST_F(TestNormalLaneChange, atWalkingPaceTheWayToTheStartMayBend)
 {
   // 12:19 on 22 December, Ahmed's label "Go now", in the simulator, builds k42 and k44: the gap was

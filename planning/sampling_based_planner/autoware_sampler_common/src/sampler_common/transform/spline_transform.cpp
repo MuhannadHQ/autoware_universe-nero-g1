@@ -22,6 +22,17 @@
 
 namespace autoware::sampler_common::transform
 {
+namespace
+{
+/// The piece of the spline before the point `next`. The first point has none before it: what lies
+/// there belongs to the first piece.
+size_t piece_before(
+  const std::vector<double> & base_index, const std::vector<double>::const_iterator next)
+{
+  return next == base_index.begin() ? 0 : std::distance(base_index.begin(), next) - 1;
+}
+}  // namespace
+
 Spline::Spline(const std::vector<double> & base_index, const std::vector<double> & base_value)
 {
   generateSpline(base_index, base_value);
@@ -71,7 +82,7 @@ void Spline::generateSpline(
 double Spline::value(const double query, const std::vector<double> & base_index) const
 {
   const auto ub = std::upper_bound(base_index.begin(), base_index.end(), query);
-  const size_t i = std::distance(base_index.begin(), ub) - 1;
+  const size_t i = piece_before(base_index, ub);
   const double ds = query - base_index[i];
   return a_[i] + (b_[i] + (c_[i] + d_[i] * ds) * ds) * ds;
 }
@@ -79,7 +90,7 @@ double Spline::value(const double query, const std::vector<double> & base_index)
 double Spline::velocity(const double query, const std::vector<double> & base_index) const
 {
   const auto lb = std::lower_bound(base_index.begin(), base_index.end(), query);
-  const size_t i = std::distance(base_index.begin(), lb) - 1;
+  const size_t i = piece_before(base_index, lb);
   const auto delta = query - base_index[i];
   return b_[i] + 2.0 * c_[i] * delta + 3.0 * d_[i] * delta * delta;
 }
@@ -87,7 +98,7 @@ double Spline::velocity(const double query, const std::vector<double> & base_ind
 double Spline::acceleration(const double query, const std::vector<double> & base_index) const
 {
   const auto lb = std::lower_bound(base_index.begin(), base_index.end(), query);
-  const size_t i = std::distance(base_index.begin(), lb) - 1;
+  const size_t i = piece_before(base_index, lb);
   return 2.0 * c_[i] + 6.0 * d_[i] * (query - base_index[i]);
 }
 

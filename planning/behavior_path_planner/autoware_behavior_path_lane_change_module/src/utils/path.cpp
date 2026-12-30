@@ -804,12 +804,14 @@ std::optional<LaneChangePath> get_candidate_path(
   shifted_path.shift_length.reserve(zipped_candidates.size());
   for (const auto & [pose, frenet_point, longitudinal_velocity, lateral_velocity, curvature] :
        zipped_candidates) {
-    // Find the reference index
+    // Find the reference index. A change may last to the end of the line: there it is the last
+    // point.
     const auto & s = frenet_point.s;
-    auto ref_i_itr = std::find_if(
+    const auto next = std::find_if(
       target_ref_sums.begin(), target_ref_sums.end(),
       [s](const double ref_s) { return ref_s > s; });
-    auto ref_i = std::distance(target_ref_sums.begin(), ref_i_itr);
+    const auto ref_i = std::min<size_t>(
+      std::distance(target_ref_sums.begin(), next), target_lane_ref_path.points.size() - 1);
 
     PathPointWithLaneId point;
     point.point.pose = pose;
