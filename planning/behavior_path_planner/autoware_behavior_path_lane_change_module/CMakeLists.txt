@@ -39,6 +39,7 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/utils/change_log.cpp
   src/utils/decision_trace.cpp
   src/utils/health_publisher.cpp
+  src/utils/lane_edge.cpp
   src/utils/markers.cpp
   src/utils/tunable.cpp
   src/utils/utils.cpp
@@ -52,6 +53,7 @@ if(BUILD_TESTING)
     test/test_change_log.cpp
     test/test_decision_trace.cpp
     test/test_gap_decision.cpp
+    test/test_lane_edge.cpp
     test/test_lane_frame.cpp
     test/test_lean.cpp
     test/test_stop_place.cpp

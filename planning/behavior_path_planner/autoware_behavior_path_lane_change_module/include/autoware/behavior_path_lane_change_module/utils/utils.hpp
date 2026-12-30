@@ -18,6 +18,7 @@
 #include "autoware/behavior_path_lane_change_module/decision/lane_frame.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/structs/path.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/lane_edge.hpp"
 #include "autoware/behavior_path_planner_common/parameters.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/path_safety_checker_parameters.hpp"
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
@@ -103,10 +104,10 @@ lanelet::ConstLanelets get_target_neighbor_lanes(
   const RouteHandler & route_handler, const lanelet::ConstLanelets & current_lanes,
   const LaneChangeModuleType & type);
 
-/// `combined_target_lane`: the target lanes as one, lanelet::utils::combineLaneletsShape.
+/// `edge`: of the target lanes as one, on the side that the change goes to.
 bool path_footprint_exceeds_target_lane_bound(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
-  const lanelet::ConstLanelet & combined_target_lane, const double margin = 0.1);
+  const LaneEdge & edge, const double margin = 0.1);
 
 std::vector<DrivableLanes> generateDrivableLanes(
   const RouteHandler & route_handler, const lanelet::ConstLanelets & current_lanes,

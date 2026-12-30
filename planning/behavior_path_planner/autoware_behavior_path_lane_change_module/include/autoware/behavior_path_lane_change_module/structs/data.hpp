@@ -16,6 +16,7 @@
 
 #include "autoware/behavior_path_lane_change_module/structs/parameters.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/decision_trace.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/lane_edge.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/path_safety_checker_parameters.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_shifter/path_shifter.hpp"
 
@@ -200,7 +201,7 @@ struct CandidateCheck
   TargetObjects objects;
   std::optional<bool> is_overtaken_at_turn;
   std::optional<ExtendedPredictedObjects> parked_before_last_start;  ///< in the target lane
-  std::optional<lanelet::ConstLanelet> target_lane;                  ///< the target lanes as one
+  std::optional<utils::lane_change::LaneEdge> target_lane_edge;  ///< that a change may not cross
   std::optional<std::vector<StandingObject>> standing_objects;
   std::optional<std::vector<const utils::path_safety_checker::ExtendedPredictedObject *>>
     standing_cars_in_own_lanes;

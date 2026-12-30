@@ -308,8 +308,10 @@ bool NormalLaneChange::check_candidate_path_safety(
     lc_start_velocity > min_lc_velocity + margin &&
     utils::lane_change::path_footprint_exceeds_target_lane_bound(
       common_data_ptr_, candidate_path.shifted_path.path, planner_data_->parameters.vehicle_info,
-      once(shared.target_lane, [&] {
-        return lanelet::utils::combineLaneletsShape(common_data_ptr_->lanes_ptr->target);
+      once(shared.target_lane_edge, [&] {
+        return utils::lane_change::LaneEdge(
+          lanelet::utils::combineLaneletsShape(common_data_ptr_->lanes_ptr->target),
+          common_data_ptr_->direction == Direction::LEFT);
       }))) {
     throw std::logic_error("Path footprint exceeds target lane boundary. Skip lane change.");
   }

@@ -84,6 +84,7 @@ struct Count
 Count line;        // NOLINT
 Count curve;       // NOLINT
 int lane_ids = 0;  // NOLINT, how often the lanes of a point are looked up
+int whole_edges = 0;  // NOLINT, how often a whole edge of a lane is searched for one point
 
 template <class F>
 F real(const char * name)
@@ -127,6 +128,21 @@ PathWithLaneId resamplePathWithSpline(
 }
 }  // namespace autoware::behavior_path_planner::utils
 
+namespace autoware::behavior_path_planner::utils
+{
+double getSignedDistanceFromLaneBoundary(
+  const lanelet::ConstLanelet & lanelet, const geometry_msgs::msg::Point & position, bool left_side)
+{
+  ++asked::whole_edges;
+  using Ask = double (*)(const lanelet::ConstLanelet &, const geometry_msgs::msg::Point &, bool);
+  static const auto ask = asked::real<Ask>(
+    "_ZN8autoware21behavior_path_"
+    "planner5utils33getSignedDistanceFromLaneBoundaryERKN7lanelet12Const"
+    "LaneletERKN13geometry_msgs3msg6Point_ISaIvEEEb");
+  return ask(lanelet, position, left_side);
+}
+}  // namespace autoware::behavior_path_planner::utils
+
 namespace autoware::behavior_path_planner::utils::lane_change
 {
 std::vector<int64_t> replace_with_sorted_ids(
@@ -156,6 +172,7 @@ public:
   using NormalLaneChange::angled_;
   using NormalLaneChange::ask_across;
   using NormalLaneChange::body_over_line;
+  using NormalLaneChange::direction_;
   using NormalLaneChange::distance_to_waiting_place;
   using NormalLaneChange::ego_lateral;
   using NormalLaneChange::end_of_change_on;
@@ -1501,6 +1518,94 @@ TEST_F(TestNormalLaneChange, farFromTheLastPlaceARefusedShapeCostsLittle)
   for (const auto & prepare : prepared) shapes += prepare.lc_metrics.size();
   EXPECT_GE(shapes, 2 * prepared.size());
   EXPECT_EQ(asked::lane_ids, 0) << shapes;
+}
+
+TEST_F(TestNormalLaneChange, theWholeEdgeOfTheLaneIsNotSearchedForEveryPointOfThePath)
+{
+  // 24 December, 17:20:25, a car close behind: every shape was drawn, asked point by point whether
+  // the body leaves the target lane, and then given up. That question alone took four fifths of 117
+  // ms.
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->safety.enable_target_lane_bound_check = true;
+  parameters->time_limit = 1.0e6;
+  lc_param_ptr_ = parameters;
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 5.0;
+  planner_data_->self_odometry = odometry;
+  init_module();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  ASSERT_FALSE(get_common_data_ptr()->transient_data.is_ego_near_current_terminal_start);
+  asked::whole_edges = 0;
+  autoware::behavior_path_planner::LaneChangePaths paths;
+  EXPECT_TRUE(normal_lane_change_->get_lane_change_paths(paths));
+  ASSERT_FALSE(paths.empty());
+  EXPECT_GT(paths.back().info.velocity.prepare, parameters->trajectory.min_lane_changing_velocity);
+  EXPECT_EQ(asked::whole_edges, 0) << paths.back().shifted_path.path.points.size() << " points";
+}
+
+TEST_F(TestNormalLaneChange, theEdgeLiesOnTheSideThatTheSearchGoesTo)
+{
+  // The module that goes around an obstacle by a lane change may choose the other side in the
+  // middle of a cycle. The lanes and the paths of this cycle still belong to the side before.
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 5.0;
+  planner_data_->self_odometry = odometry;
+  init_module();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  autoware::behavior_path_planner::LaneChangePaths paths;
+  ASSERT_TRUE(normal_lane_change_->get_lane_change_paths(paths));
+  using autoware::route_handler::Direction;
+  ASSERT_EQ(get_common_data_ptr()->direction, Direction::RIGHT);
+  normal_lane_change_->direction_ = Direction::LEFT;
+  paths.clear();
+  EXPECT_TRUE(normal_lane_change_->get_lane_change_paths(paths));
+}
+
+TEST_F(TestNormalLaneChange, theBodyIsHeldInsideTheTargetLaneOnBothSides)
+{
+  init_module();
+  using autoware::behavior_path_planner::utils::lane_change::LaneEdge;
+  using autoware::route_handler::Direction;
+  constexpr double half_lane = 1.75;
+  lanelet::LineString3d left(lanelet::utils::getId());
+  lanelet::LineString3d right(lanelet::utils::getId());
+  for (int x = 0; x <= 80; ++x) {
+    left.push_back(lanelet::Point3d(lanelet::utils::getId(), x, half_lane, 0.0));
+    right.push_back(lanelet::Point3d(lanelet::utils::getId(), x, -half_lane, 0.0));
+  }
+  const lanelet::Lanelet lane(lanelet::utils::getId(), left, right);
+  const auto & vehicle = planner_data_->parameters.vehicle_info;
+  for (const auto side : {Direction::LEFT, Direction::RIGHT}) {
+    const bool is_left = side == Direction::LEFT;
+    auto common = std::make_shared<autoware::behavior_path_planner::lane_change::CommonData>(
+      *get_common_data_ptr());
+    common->direction = side;
+    const LaneEdge edge(lane, is_left);
+    const auto exceeds = [&](const double to_the_side) {
+      PathWithLaneId path;
+      for (int x = 5; x < 60; ++x) {
+        autoware_internal_planning_msgs::msg::PathPointWithLaneId point;
+        const double y = is_left ? to_the_side : -to_the_side;
+        point.point.pose = autoware::test_utils::createPose(x, y, 0.0, 0.0, 0.0, 0.0);
+        path.points.push_back(point);
+      }
+      return autoware::behavior_path_planner::utils::lane_change::
+        path_footprint_exceeds_target_lane_bound(common, path, vehicle, edge);
+    };
+    const double room = half_lane - 0.5 * vehicle.vehicle_width_m;
+    EXPECT_FALSE(exceeds(room - 0.2)) << is_left;
+    EXPECT_TRUE(exceeds(room)) << is_left;
+    EXPECT_FALSE(exceeds(-1.0)) << is_left;  // that edge is not this side's business
+  }
 }
 
 TEST_F(TestNormalLaneChange, atWalkingPaceTheWayToTheStartMayBend)

@@ -137,7 +137,7 @@ lanelet::ConstLanelets get_target_neighbor_lanes(
 
 bool path_footprint_exceeds_target_lane_bound(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
-  const lanelet::ConstLanelet & combined_target_lane, const double margin)
+  const LaneEdge & edge, const double margin)
 {
   if (common_data_ptr->direction == Direction::NONE || path.points.empty()) {
     return false;
@@ -150,8 +150,7 @@ bool path_footprint_exceeds_target_lane_bound(
     const auto front_vertex = getEgoFrontVertex(pose, ego_info, is_left);
 
     const auto sign = is_left ? -1.0 : 1.0;
-    const auto dist_to_boundary =
-      sign * utils::getSignedDistanceFromLaneBoundary(combined_target_lane, front_vertex, is_left);
+    const auto dist_to_boundary = sign * edge.signed_distance(front_vertex);
 
     if (dist_to_boundary < margin) {
       RCLCPP_DEBUG(get_logger(), "Path footprint exceeds target lane boundary");
