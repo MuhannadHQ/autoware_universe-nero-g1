@@ -1515,6 +1515,26 @@ TEST(TestUtils, getFullLevelPlace)
   }
 }
 
+TEST(TestUtils, getLeastRoom)
+{
+  // the car's settings: 0.3 m to the envelope of an unrecognised thing, which is 0.1 m wider than its outline; 0.5 and 0.5 m of a person
+  auto parameters = get_wall_parameters();
+  parameters->object_parameters.at(ObjectClassification::UNKNOWN).envelope_buffer_margin = 0.1;
+  parameters->object_parameters.at(ObjectClassification::PEDESTRIAN).envelope_buffer_margin = 0.5;
+  auto wall = create_wall();
+  wall.distance_factor = 1.0;  // near
+  EXPECT_NEAR(getLeastRoom(wall, parameters), 0.4, epsilon);
+  auto person = create_thing({{0.0, 0.0}, {0.5, 0.0}, {0.5, 0.5}}, ObjectClassification::PEDESTRIAN);
+  person.distance_factor = 1.0;
+  EXPECT_NEAR(getLeastRoom(person, parameters), 1.0, epsilon);
+  // and the last question asks for that: 0.6 m beside a person is 0.4 m short, not 0.1 m more than enough
+  const auto vehicle = get_small_vehicle_data()->parameters;
+  const std::vector<double> arc{0.0, 0.3, 0.6}, way{2.0, 2.0, 2.0};
+  const double room = getLeastRoom(person, parameters);
+  const auto got = getShortfall(way, arc, 0, {{0.3, 2.0 - 0.41 - 0.6, true, room, room + 0.7}}, vehicle);
+  EXPECT_NEAR(got.hard.at(1), 0.4, 1.0e-3);
+}
+
 TEST(TestUtils, getShortfall)
 {
   const auto vehicle = get_small_vehicle_data()->parameters;  // half 0.41 m wide

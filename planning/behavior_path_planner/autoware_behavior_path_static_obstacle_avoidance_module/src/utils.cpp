@@ -2711,9 +2711,9 @@ double getFullLevelPlace(
 
   const auto & object_parameter =
     parameters->object_parameters.at(utils::getHighestProbLabel(object.object.classification));
-  const double hard = object.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
-                                       : object_parameter.lateral_hard_margin;
-  const double whole = std::max(hard, object.avoid_margin.value_or(0.0) - 0.5 * p.vehicle_width);
+  const double hard = getLeastRoom(object, parameters);
+  const double buffer = object_parameter.envelope_buffer_margin * object.distance_factor;  // avoid_margin counts from the envelope
+  const double whole = std::max(hard, object.avoid_margin.value_or(0.0) - 0.5 * p.vehicle_width + buffer);
   const double ego_l = calc_lateral_deviation(
     path.points.at(autoware::motion_utils::findNearestIndex(path.points, ego_pos)).point.pose, ego_pos);
   const bool on_right = isOnRight(object);
@@ -4309,6 +4309,13 @@ void filterTargetObjects(
   }
 }
 
+double getLeastRoom(const ObjectData & object, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  const auto & p = parameters->object_parameters.at(utils::getHighestProbLabel(object.object.classification));
+  return (object.is_parked ? p.lateral_hard_margin_for_parked_vehicle : p.lateral_hard_margin) +
+         p.envelope_buffer_margin * object.distance_factor;  // as fillObjectEnvelopePolygon widens it
+}
+
 std::optional<Direction> getSideBeside(
   const std::vector<AlongPath> & outline, const double ego_l,
   const BehaviorPathPlannerParameters & p)
@@ -4462,7 +4469,8 @@ ObjectDataArray passTogether(
   {
     ObjectData object;
     std::vector<AlongPath> outline;
-    double margin;
+    double margin;  // to its envelope
+    double room;    // to its outline
     bool is_target;
     bool keeps_its_side;
     bool side_by_way{false};  // the way the vehicle is on leaves it on this side
@@ -4479,7 +4487,7 @@ ObjectDataArray passTogether(
       o, ruler.outline(o.object),
       o.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
                   : object_parameter.lateral_hard_margin,
-      is_target,
+      getLeastRoom(o, parameters), is_target,
       // only what the planner lets be for where it stands is part of it: out of the way, or an unrecognised thing whose middle is near
       // the lane's (a piece of a wall has its middle anywhere). What it does not pass for what it is, or without a reason given (a
       // vehicle: traffic; a person in the middle of the lane, at a crosswalk or in an intersection; near the goal), is not
@@ -4501,7 +4509,7 @@ ObjectDataArray passTogether(
   for (const auto & o : data.other_objects) add(o, false);
 
   const auto is_room = [&](const Thing & a, const Thing & b, const Direction side_of_b) {
-    const double width = p.vehicle_width + a.margin + b.margin;
+    const double width = p.vehicle_width + a.room + b.room;
     return side_of_b == Direction::RIGHT
              ? isRoomBetween(a.outline, b.outline, width, vehicle_length, parameters)
              : isRoomBetween(b.outline, a.outline, width, vehicle_length, parameters);
@@ -4569,7 +4577,7 @@ ObjectDataArray passTogether(
     if (std::abs(way_l) < parameters->lateral_execution_threshold) continue;  // on no way round anything
     const auto by_l = [](const auto & a, const auto & b) { return a.l < b.l; };
     const auto [low, high] = std::minmax_element(thing.outline.begin(), thing.outline.end(), by_l);
-    const double clear = 0.5 * p.vehicle_width + thing.margin;
+    const double clear = 0.5 * p.vehicle_width + thing.room;
     if (!thing.is_target && (low->l >= way_l + clear || high->l <= way_l - clear)) continue;
     const auto side = 0.5 * (low->l + high->l) < way_l ? Direction::RIGHT : Direction::LEFT;
     if (side != thing.object.direction) {

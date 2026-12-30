@@ -149,6 +149,13 @@ private:
 };
 
 /**
+ * @brief the least room the planner leaves between the vehicle and a thing's outline [m]: the hard margin it keeps to the thing's envelope
+ * and what the envelope is wider than the outline (envelope_buffer_margin). On the car 0.4 m to an unrecognised thing, 1.0 m to a
+ * person, and not the 0.3 and 0.5 m of lateral_hard_margin alone.
+ */
+double getLeastRoom(const ObjectData & object, const std::shared_ptr<AvoidanceParameters> & parameters);
+
+/**
  * @brief on which side the thing is that the vehicle stands or drives beside. It can not be passed on any other, wherever its middle
  * lies.
  * @return nothing if no part of it is beside the vehicle.
@@ -198,8 +205,8 @@ struct Flank
   double s{0.0};
   double l{0.0};
   bool on_right{true};  // it is passed on its left
-  double hard{0.0};     // the hard margin
-  double whole{0.0};    // the whole one
+  double hard{0.0};     // the least room (getLeastRoom)
+  double whole{0.0};    // with the soft margin
 };
 
 /// what a finished way is short of, at every point of it [m]; 0 everywhere: it clears everything

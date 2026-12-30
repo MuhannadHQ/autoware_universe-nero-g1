@@ -515,8 +515,7 @@ void ShiftLineGenerator::addToSide(
   const auto & p = data_->parameters;
   const auto & object_parameter =
     parameters_->object_parameters.at(utils::getHighestProbLabel(thing.object.classification));
-  const double hard = 0.5 * p.vehicle_width + (thing.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
-                                                               : object_parameter.lateral_hard_margin);
+  const double hard = 0.5 * p.vehicle_width + utils::static_obstacle_avoidance::getLeastRoom(thing, parameters_);
   const double whole = hard + object_parameter.lateral_soft_margin;
   const double out = &side == &on_right_ ? 1.0 : -1.0;  // the way past it goes to its other side
   const auto & outline = ruler_->outline(thing.object);
@@ -2572,8 +2571,7 @@ void ShiftLineGenerator::updateSides(const AvoidancePlanningData & data)
   const auto add_flanks = [&](const ObjectData & thing, const bool on_right, const std::vector<utils::static_obstacle_avoidance::AlongPath> & outline) {
     const auto & object_parameter =
       parameters_->object_parameters.at(utils::getHighestProbLabel(thing.object.classification));
-    const double hard = thing.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
-                                        : object_parameter.lateral_hard_margin;
+    const double hard = utils::static_obstacle_avoidance::getLeastRoom(thing, parameters_);
     for (const auto & q : outline) flanks_.push_back({q.s, q.l, on_right, hard, hard + object_parameter.lateral_soft_margin});
   };
   for (const auto * things : {&data.target_objects, &data.other_objects}) {
@@ -2667,7 +2665,7 @@ void ShiftLineGenerator::renewReturns(
       for (const auto & q : ruler_->measure(l.object.object)) {  // as it was when the line was made
         const auto & object_parameter =
           parameters_->object_parameters.at(utils::getHighestProbLabel(l.object.object.classification));
-        const double whole = 0.5 * data_->parameters.vehicle_width + object_parameter.lateral_hard_margin +
+        const double whole = 0.5 * data_->parameters.vehicle_width + utils::static_obstacle_avoidance::getLeastRoom(l.object, parameters_) +
                              object_parameter.lateral_soft_margin;
         if (l.object_on_right != (out > 0.0) || q.s < -data_->parameters.base_link2rear) continue;
         inner.passed.push_back({q.s + data_->parameters.base_link2rear, q.l + out * whole});
