@@ -148,7 +148,7 @@ protected:
     }
     // the node looks for a new cloud ten times a second: the third map from now on has this one in
     // it
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     grids_ = 0;
     for (int sent = -1; grids_ < 3 && std::chrono::steady_clock::now() < until;) {
       if (sent != grids_) {

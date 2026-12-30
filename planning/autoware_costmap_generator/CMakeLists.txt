@@ -83,6 +83,7 @@ if(BUILD_TESTING)
 
   ament_add_ros_isolated_gtest(test_own_vehicle
     test/test_own_vehicle.cpp
+    TIMEOUT 180  # with a memory checker a map takes seconds
   )
   target_link_libraries(test_own_vehicle
     costmap_generator_node
