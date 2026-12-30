@@ -2095,6 +2095,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   data.ego_closest_path_index = planner_data_->findEgoIndex(data.reference_path.points);
 
   // arclength from ego pose (used in many functions)
+  ruler_ = std::make_shared<utils::static_obstacle_avoidance::LaneRuler>(data.reference_path, getEgoPosition());
   data.arclength_from_ego = utils::calcPathArcLengthArray(
     data.reference_path, 0, data.reference_path.points.size(),
     nero_mu::calcSignedArcLength(data.reference_path.points, getEgoPosition(), 0));
@@ -2468,6 +2469,8 @@ void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
 
   // Filter out the objects to determine the ones to be avoided.
   filterTargetObjects(objects, data, forward_detection_range, planner_data_, parameters_);
+  passed_along_ = utils::static_obstacle_avoidance::passTogether(
+    data, *ruler_, getEgoPosition(), [this](const auto & p) { return helper_->getShift(p); }, planner_data_, parameters_);
   updateRoadShoulderDistance(data, planner_data_, parameters_);
 
   // debug
@@ -2542,6 +2545,19 @@ ObjectData StaticObstacleAvoidanceModule::createObjectData(
   object_data.direction = calc_lateral_deviation(object_closest_pose, object_pose.position) > 0.0
                             ? Direction::LEFT
                             : Direction::RIGHT;
+  const autoware_utils::Point2d ego(getEgoPosition().x, getEgoPosition().y);
+  const auto & p = planner_data_->parameters;
+  if (
+    boost::geometry::distance(ego, object_data.envelope_poly) <
+    p.base_link2front + p.vehicle_width) {
+    const auto ego_l = calc_lateral_deviation(
+      path_points.at(autoware::motion_utils::findNearestIndex(path_points, getEgoPosition())).point.pose,
+      getEgoPosition());
+    const auto side = utils::static_obstacle_avoidance::getSideBeside(
+      ruler_->outline(object),
+      ego_l, p);
+    if (side.has_value()) object_data.direction = side.value();
+  }
 
   return object_data;
 }
@@ -7656,7 +7672,7 @@ bool StaticObstacleAvoidanceModule::isSafePath(
 
   const auto safety_check_target_objects =
     utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug);
+      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_);
 
   if (safety_check_target_objects.empty()) {
     return true;
@@ -8031,7 +8047,7 @@ bool StaticObstacleAvoidanceModule::neroIsSafeRaw(
   std::vector<utils::path_safety_checker::ExtendedPredictedObject> own_targets;
   if (!ctx) {
     own_targets = utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug);
+      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_);
   }
   const auto & targets = ctx ? ctx->targets : own_targets;
   if (targets.empty()) {
@@ -8192,7 +8208,7 @@ void StaticObstacleAvoidanceModule::neroGapTiming(
     }
     if (ctx->has_left_shift || ctx->has_right_shift) {
       ctx->targets = utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-        avoid_data_, planner_data_, parameters_, ctx->has_left_shift, ctx->has_right_shift, tmp);
+        avoid_data_, planner_data_, parameters_, ctx->has_left_shift, ctx->has_right_shift, tmp, passed_along_);
     }
     ctx->bumps = neroBumpsOnPath(sp);
     ctx->side_plan_out = nero_side::cfg().on && nero_side_plan_out_;  // NERO_SOA_SIDE_LANE (isSafePath's, same candidate)

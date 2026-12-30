@@ -797,6 +797,12 @@ private:
 
   std::shared_ptr<AvoidanceParameters> parameters_;
 
+  // where things lie along the reference path, for this cycle (not in AvoidancePlanningData: other modules are built with that)
+  std::shared_ptr<utils::static_obstacle_avoidance::LaneRuler> ruler_;
+
+  // this cycle's avoidance targets that are so only for what they stand beside, as the list had them: still watched by the safety check
+  mutable ObjectDataArray passed_along_;
+
   utils::static_obstacle_avoidance::ShiftLineGenerator generator_;
 
   AvoidancePlanningData avoid_data_;

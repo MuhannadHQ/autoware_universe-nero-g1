@@ -1358,6 +1358,52 @@ PathWithLaneId create_lane_middle()
 }
 }  // namespace
 
+TEST(TestUtils, laneRuler)
+{
+  // along a bend: 20 m straight on, then to the left
+  PathWithLaneId path;
+  for (double x = 0.0; x <= 20.0; x += 1.0) {
+    PathPointWithLaneId p;
+    p.point.pose.position = create_point(x, 0.0, 0.0);
+    path.points.push_back(p);
+  }
+  for (double y = 1.0; y <= 20.0; y += 1.0) {
+    PathPointWithLaneId p;
+    p.point.pose.position = create_point(20.0, y, 0.0);
+    path.points.push_back(p);
+  }
+  // 1 m left of the straight and, after the bend, 1 m right of the path
+  const auto left = create_thing({{4.0, 1.0}, {6.0, 1.0}, {6.0, 2.0}}, ObjectClassification::UNKNOWN);
+  const auto right =
+    create_thing({{21.0, 5.0}, {22.0, 5.0}, {21.0, 7.0}}, ObjectClassification::UNKNOWN);
+  const auto ego = create_point(2.0, 0.5, 0.0);
+
+  const auto a = LaneRuler(path, ego).measure(left.object);
+  ASSERT_FALSE(a.empty());
+  EXPECT_NEAR(a.front().s, 2.0, epsilon);
+  EXPECT_NEAR(a.front().l, 1.0, epsilon);
+  const auto b = LaneRuler(path, ego).measure(right.object);
+  ASSERT_FALSE(b.empty());
+  EXPECT_NEAR(b.front().s, 23.0, epsilon);
+  EXPECT_NEAR(b.front().l, -1.0, epsilon);
+  for (const auto & q : b) EXPECT_LT(q.l, 0.0);
+
+  // kept for the cycle by its number
+  LaneRuler ruler(path, ego);
+  auto one = left;
+  one.object.object_id = generate_uuid();
+  const auto & kept = ruler.outline(one.object);
+  ASSERT_EQ(kept.size(), a.size());
+  for (size_t i = 0; i < a.size(); ++i) {
+    EXPECT_EQ(kept.at(i).s, a.at(i).s);
+    EXPECT_EQ(kept.at(i).l, a.at(i).l);
+  }
+  EXPECT_EQ(&ruler.outline(one.object), &kept);
+
+  path.points.resize(1);
+  EXPECT_TRUE(LaneRuler(path, ego).measure(left.object).empty());
+}
+
 TEST(TestUtils, longThingIsBehindWhenItsFarEndIs)
 {
   const auto path = create_lane_middle();
@@ -1369,6 +1415,326 @@ TEST(TestUtils, longThingIsBehindWhenItsFarEndIs)
   EXPECT_TRUE(ask(create_wall(), -0.5));
   EXPECT_TRUE(ask(create_wall(), 1.0));  // its near end 11 m behind, its far end 8.6 m ahead
   EXPECT_FALSE(ask(create_wall(), 10.0));
+}
+
+TEST(TestUtils, isRoomBetween)
+{
+  const auto path = create_lane_middle();
+  const auto parameters = get_wall_parameters();
+  const auto ego = create_point(0.0, 0.85, 0.0);
+  const auto outline = [&](const std::vector<std::pair<double, double>> & corners) {
+    return LaneRuler(path, ego).measure(create_thing(corners, ObjectClassification::UNKNOWN).object);
+  };
+  // 28 Dec 2026, 16:45:10: the thing called a person at the end of the wall, and the end of the wall, 1.0 m behind it
+  const auto person = outline({{17.5, 1.6}, {18.1, 1.6}, {18.1, 2.45}, {17.5, 2.45}});
+  const auto wall_end = outline({{19.1, -1.2}, {20.5, 2.0}, {20.5, -1.2}});
+  const double width = 0.82 + 0.5 + 0.3;
+  EXPECT_FALSE(isRoomBetween(person, wall_end, width, 1.6, parameters));
+  // 30 m further on there is time to change over
+  const auto far = outline({{49.1, -1.2}, {50.5, 2.0}, {50.5, -1.2}});
+  EXPECT_TRUE(isRoomBetween(person, far, width, 1.6, parameters));
+  // beside each other: 1.62 m are needed
+  const auto right = outline({{17.0, -1.0}, {19.0, -1.0}, {19.0, -0.1}, {17.0, -0.1}});
+  EXPECT_TRUE(isRoomBetween(person, right, width, 1.6, parameters));
+  const auto nearer = outline({{17.0, -1.0}, {19.0, -1.0}, {19.0, 0.1}, {17.0, 0.1}});
+  EXPECT_FALSE(isRoomBetween(person, nearer, width, 1.6, parameters));
+}
+
+TEST(TestUtils, getSideBeside)
+{
+  const auto path = create_lane_middle();
+  const auto p = get_small_vehicle_data()->parameters;
+  const auto ego = create_point(0.0, 0.85, 0.0);
+  // its middle may lie left of the lane's middle further ahead, the vehicle has it on its right
+  const auto wall = LaneRuler(path, ego).measure(create_wall().object);
+  EXPECT_EQ(getSideBeside(wall, 0.85, p), Direction::RIGHT);
+  EXPECT_EQ(getSideBeside(wall, -1.5, p), Direction::LEFT);
+  const auto ahead = create_thing({{3.0, -1.0}, {4.0, 1.0}, {4.0, -1.0}}, ObjectClassification::UNKNOWN);
+  EXPECT_FALSE(getSideBeside(LaneRuler(path, ego).measure(ahead.object), 0.85, p).has_value());
+}
+
+namespace
+{
+/// a lane of the test map with free road beside it, things given by s [m] ahead of the vehicle and l [m] left of the lane's middle
+class PassTogetherTest : public ::testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    planner_data_ = get_small_vehicle_data();
+    auto route_handler = std::make_shared<RouteHandler>(autoware::test_utils::make_map_bin_msg(
+      autoware::test_utils::get_absolute_path_to_lanelet_map("autoware_test_utils", "2km_test.osm"),
+      1.0));
+    const auto route =
+      autoware::test_utils::parse<std::optional<autoware_planning_msgs::msg::LaneletRoute>>(
+        autoware::test_utils::get_absolute_path_to_route(
+          "autoware_route_handler", "lane_change_test_route.yaml"));
+    ASSERT_TRUE(route);
+    route_handler->setRoute(*route);
+    planner_data_->route_handler = route_handler;
+    data_.reference_path =
+      route_handler->getCenterLinePath(route_handler->getPreferredLanelets(), 0.0, 100.0);
+    ASSERT_GT(data_.reference_path.points.size(), 60U);
+    ego_ = data_.reference_path.points.at(20).point.pose;
+
+    parameters_ = get_wall_parameters();
+    parameters_->hard_drivable_bound_margin = 0.3;
+    parameters_->soft_drivable_bound_margin = 0.3;
+    auto car = parameters_->object_parameters.at(ObjectClassification::UNKNOWN);
+    parameters_->object_parameters.emplace(ObjectClassification::CAR, car);
+    set_road(-1.5, 6.5);
+  }
+
+  void set_road(const double right, const double left)
+  {
+    data_.left_bound = {at(-15.0, left), at(60.0, left)};
+    data_.right_bound = {at(-15.0, right), at(60.0, right)};
+  }
+
+  Point at(const double s, const double l) const
+  {
+    return autoware_utils::calc_offset_pose(ego_, s, l, 0.0).position;
+  }
+
+  ObjectData thing(
+    const std::vector<std::pair<double, double>> & corners, const uint8_t type,
+    const Direction direction) const
+  {
+    auto o = create_thing(corners, type);
+    o.object.kinematics.initial_pose_with_covariance.pose = ego_;
+    o.object.object_id = generate_uuid();
+    o.envelope_poly = createEnvelopePolygon(o, ego_, 0.0);
+    o.direction = direction;
+    o.overhang_points = calcEnvelopeOverhangDistance(o, data_.reference_path);
+    return o;
+  }
+
+  /// 28 Dec 2026, 16:45:10: the end of the concrete wall, passed on its left
+  ObjectData wall_end() const
+  {
+    auto o = thing(
+      {{19.1, -1.2}, {20.5, 2.0}, {20.5, -1.2}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+    o.to_road_shoulder_distance = filtering_utils::getRoadShoulderDistance(o, data_, planner_data_);
+    o.avoid_margin = filtering_utils::getAvoidMargin(o, planner_data_, parameters_);
+    return o;
+  }
+
+  /// and what the list called a person beside it, its middle left of the lane's
+  ObjectData person() const
+  {
+    auto o = thing(
+      {{17.5, 1.6}, {18.1, 1.6}, {18.1, 2.45}, {17.5, 2.45}}, ObjectClassification::PEDESTRIAN,
+      Direction::LEFT);
+    o.info = ObjectInfo::ENOUGH_LATERAL_DISTANCE;
+    return o;
+  }
+
+  ObjectDataArray pass(const double way = 0.0)
+  {
+    LaneRuler ruler(data_.reference_path, at(0.0, 0.85));
+    return passTogether(
+      data_, ruler, at(0.0, 0.85), [way](const Point &) { return way; }, planner_data_, parameters_);
+  }
+
+  std::shared_ptr<PlannerData> planner_data_;
+  std::shared_ptr<AvoidanceParameters> parameters_;
+  AvoidancePlanningData data_;
+  Pose ego_;
+};
+}  // namespace
+
+TEST_F(PassTogetherTest, whatStandsAtTheEndOfAWallIsPassedWithIt)
+{
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {person()};
+  pass();
+  ASSERT_EQ(data_.target_objects.size(), 2U);
+  EXPECT_TRUE(data_.other_objects.empty());
+  EXPECT_EQ(data_.target_objects.at(0).direction, Direction::RIGHT);
+  const auto & with_it = data_.target_objects.at(1);
+  EXPECT_EQ(with_it.direction, Direction::RIGHT);
+  ASSERT_TRUE(with_it.avoid_margin.has_value());
+  // its left edge and at least its hard margin: the vehicle's middle 2.45 + 0.5 + 0.41 m out
+  EXPECT_NEAR(with_it.overhang_points.front().first, 2.45, 0.05);
+  EXPECT_GE(with_it.avoid_margin.value(), 0.5 + 0.41);
+}
+
+TEST_F(PassTogetherTest, whatIsPassedAlongIsStillWatched)
+{
+  // the safety check gets the same things as if nothing were passed together: whoever stands by the wall, and whoever starts to walk
+  // there (for its first second a walking person is still "standing" for the list, isMovingObject)
+  parameters_->check_other_object = true;
+  parameters_->check_shift_side_lane = true;
+  parameters_->check_current_lane = true;
+  for (auto & [type, p] : parameters_->object_parameters) p.is_safety_check_target = true;
+  parameters_->ego_predicted_path_params.time_resolution = 0.5;
+  parameters_->ego_predicted_path_params.time_horizon_for_front_object = 8.0;
+  parameters_->ego_predicted_path_params.time_horizon_for_rear_object = 10.0;
+  data_.current_lanelets = planner_data_->route_handler->getPreferredLanelets();
+  auto odometry = std::make_shared<nav_msgs::msg::Odometry>();
+  odometry->pose.pose = ego_;
+  planner_data_->self_odometry = odometry;
+  const auto ask = [this](const ObjectDataArray & passed_along) {
+    DebugData debug;
+    return getSafetyCheckTargetObjects(data_, planner_data_, parameters_, true, false, debug, passed_along);
+  };
+  for (const double speed : {0.0, 1.2}) {
+    auto who = person();
+    who.object.kinematics.initial_twist_with_covariance.twist.linear.y = -speed;
+    who.object.kinematics.predicted_paths.resize(1);
+    who.object.kinematics.predicted_paths.front().path = {ego_, ego_};
+    who.object.kinematics.predicted_paths.front().time_step = rclcpp::Duration::from_seconds(0.5);
+    data_.target_objects = {wall_end()};
+    data_.other_objects = {who};
+    const auto before = ask({});
+    ASSERT_EQ(before.size(), 1U);
+    const auto passed_along = pass();
+    ASSERT_EQ(data_.target_objects.size(), 2U);  // it is passed with the wall
+    const auto after = ask(passed_along);
+    ASSERT_EQ(after.size(), 1U);  // and watched as before
+    EXPECT_EQ(after.front().uuid, who.object.object_id);
+    EXPECT_EQ(after.front().uuid, before.front().uuid);
+    EXPECT_NEAR(after.front().initial_twist.linear.y, -speed, epsilon);
+    EXPECT_EQ(after.front().predicted_paths.size(), before.front().predicted_paths.size());
+  }
+}
+
+TEST_F(PassTogetherTest, onlyWithAReasonThatAllowsIt)
+{
+  parameters_->object_parameters.emplace(
+    ObjectClassification::BICYCLE, parameters_->object_parameters.at(ObjectClassification::PEDESTRIAN));
+  const auto is_passed = [this](ObjectData o, const ObjectInfo info, const uint8_t type) {
+    o.info = info;
+    o.object.classification.front().label = type;
+    data_.target_objects = {wall_end()};
+    data_.other_objects = {o};
+    pass();
+    return data_.target_objects.size() == 2U;
+  };
+  EXPECT_TRUE(is_passed(person(), ObjectInfo::ENOUGH_LATERAL_DISTANCE, ObjectClassification::PEDESTRIAN));
+  EXPECT_TRUE(is_passed(person(), ObjectInfo::TOO_NEAR_TO_CENTERLINE, ObjectClassification::UNKNOWN));
+  // somebody in the middle of the lane; no reason given: somebody in an intersection, or not at the edge of the road
+  for (const auto type : {ObjectClassification::PEDESTRIAN, ObjectClassification::BICYCLE}) {
+    EXPECT_FALSE(is_passed(person(), ObjectInfo::TOO_NEAR_TO_CENTERLINE, type));
+    EXPECT_FALSE(is_passed(person(), ObjectInfo::NONE, type));
+    EXPECT_FALSE(is_passed(person(), ObjectInfo::CROSSWALK_USER, type));
+  }
+  EXPECT_FALSE(is_passed(person(), ObjectInfo::NONE, ObjectClassification::UNKNOWN));
+}
+
+TEST_F(PassTogetherTest, bothTargetsOneTooFarOnTheOtherSide)
+{
+  // the same with the wall's end counted as standing on the left: there is no room to the right of it
+  auto end = wall_end();
+  end.direction = Direction::LEFT;
+  auto wall = thing(
+    {{5.0, -1.4}, {18.0, -1.4}, {18.0, -0.1}, {5.0, -0.1}}, ObjectClassification::UNKNOWN,
+    Direction::RIGHT);
+  data_.target_objects = {wall, end};
+  pass();
+  ASSERT_EQ(data_.target_objects.size(), 2U);
+  EXPECT_EQ(data_.target_objects.at(0).direction, Direction::RIGHT);
+  EXPECT_EQ(data_.target_objects.at(1).direction, Direction::RIGHT);
+}
+
+TEST_F(PassTogetherTest, whatStandsInTheWayTheVehicleIsOn)
+{
+  // the wall has a new number and is not trusted yet, the way round it, 3.3 m out, is there: the person is passed as the way does
+  auto young = wall_end();
+  young.direction = Direction::LEFT;
+  young.info = ObjectInfo::UNSTABLE_OBJECT;
+  data_.other_objects = {young, person()};
+  pass(3.3);
+  ASSERT_EQ(data_.target_objects.size(), 1U);
+  EXPECT_EQ(
+    data_.target_objects.front().object.classification.front().label, ObjectClassification::PEDESTRIAN);
+  EXPECT_EQ(data_.target_objects.front().direction, Direction::RIGHT);
+  ASSERT_EQ(data_.other_objects.size(), 1U);
+  EXPECT_EQ(data_.other_objects.front().direction, Direction::RIGHT);
+  // on no way round anything, or on one that clears it, it is let alone
+  for (const double way : {0.0, 5.0}) {
+    data_.target_objects.clear();
+    data_.other_objects = {person()};
+    pass(way);
+    EXPECT_TRUE(data_.target_objects.empty());
+    EXPECT_EQ(data_.other_objects.front().direction, Direction::LEFT);
+  }
+}
+
+TEST_F(PassTogetherTest, theWayDoesNotChangeSidesForANewNumber)
+{
+  // drive 1230-221825: the way led 2.5 m to the left round the end of the wall, which came back on the list with its middle left of
+  // the lane's, and the way went 0.7 m to the right, into the wall. There is room on both sides of this piece alone
+  set_road(-6.0, 6.5);
+  auto end = wall_end();
+  end.direction = Direction::LEFT;
+  data_.target_objects = {end};
+  pass(2.5);
+  ASSERT_EQ(data_.target_objects.size(), 1U);
+  EXPECT_EQ(data_.target_objects.front().direction, Direction::RIGHT);
+  // on no way yet its own side counts, and where the way has no room any more too
+  data_.target_objects = {end};
+  pass(0.0);
+  EXPECT_EQ(data_.target_objects.front().direction, Direction::LEFT);
+  set_road(-6.0, 2.6);
+  data_.target_objects = {end};
+  pass(2.5);
+  EXPECT_EQ(data_.target_objects.front().direction, Direction::LEFT);
+}
+
+TEST_F(PassTogetherTest, notThroughWhereThereIsNoRoom)
+{
+  set_road(-1.5, 3.3);  // 0.85 m between the person and the edge
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {person()};
+  pass();
+  EXPECT_EQ(data_.target_objects.size(), 1U);
+  ASSERT_EQ(data_.other_objects.size(), 1U);
+  EXPECT_EQ(data_.other_objects.front().direction, Direction::LEFT);
+}
+
+TEST_F(PassTogetherTest, notRoundAStandingCarOnTheOtherSide)
+{
+  // a car that waits in the other lane beside the end of the wall is waited for, as before
+  data_.target_objects = {wall_end()};
+  auto car = thing(
+    {{15.0, 1.8}, {19.0, 1.8}, {19.0, 3.5}, {15.0, 3.5}}, ObjectClassification::CAR, Direction::LEFT);
+  data_.other_objects = {car, person()};
+  pass();
+  EXPECT_EQ(data_.target_objects.size(), 1U);
+  ASSERT_EQ(data_.other_objects.size(), 2U);
+  EXPECT_EQ(data_.other_objects.at(0).direction, Direction::LEFT);
+  EXPECT_EQ(data_.other_objects.at(1).direction, Direction::LEFT);
+}
+
+TEST_F(PassTogetherTest, twoThingsWithRoomBetweenKeepTheirSides)
+{
+  auto far = thing(
+    {{45.0, 1.2}, {46.0, 1.2}, {46.0, 2.0}, {45.0, 2.0}}, ObjectClassification::UNKNOWN,
+    Direction::LEFT);
+  far.info = ObjectInfo::ENOUGH_LATERAL_DISTANCE;
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {far};
+  pass();
+  EXPECT_EQ(data_.target_objects.size(), 1U);
+  ASSERT_EQ(data_.other_objects.size(), 1U);
+  EXPECT_EQ(data_.other_objects.front().direction, Direction::LEFT);
+}
+
+TEST_F(PassTogetherTest, aThingNotTrustedYetIsNoTargetButOnTheSideWhereItIsPassed)
+{
+  auto young = person();
+  young.info = ObjectInfo::UNSTABLE_OBJECT;
+  auto moving = person();
+  moving.move_time = 10.0;
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {young, moving};
+  pass();
+  EXPECT_EQ(data_.target_objects.size(), 1U);
+  ASSERT_EQ(data_.other_objects.size(), 2U);
+  EXPECT_EQ(data_.other_objects.at(0).direction, Direction::RIGHT);
+  EXPECT_EQ(data_.other_objects.at(0).info, ObjectInfo::UNSTABLE_OBJECT);
+  EXPECT_EQ(data_.other_objects.at(1).direction, Direction::LEFT);
 }
 
 TEST(TestUtils, fillObjectEnvelopePolygon)

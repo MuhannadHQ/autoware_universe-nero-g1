@@ -19,8 +19,10 @@
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/path_safety_checker_parameters.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/data_structs.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -101,6 +103,88 @@ double lerpShiftLengthOnArc(double arc, const AvoidLine & al);
  */
 void fillLongitudinalAndLengthByClosestEnvelopeFootprint(
   const PathWithLaneId & path, const Point & ego_pos, ObjectData & obj);
+
+/// where a point lies along the reference path
+struct AlongPath
+{
+  double s{0.0};  // [m] along the path from the vehicle, + ahead
+  double l{0.0};  // [m] beside the path, + left
+};
+
+/// the reference path as a ruler for one cycle: its pieces and the vehicle's place on it are worked out once, a thing's outline once
+class LaneRuler
+{
+public:
+  LaneRuler(const PathWithLaneId & path, const Point & ego_pos);
+
+  /**
+   * @brief the thing's own outline (not its envelope, which may cover ground that is free), a point at least every 0.5 m.
+   * @return empty if the path is too short to say where things are.
+   */
+  std::vector<AlongPath> measure(const PredictedObject & object) const;
+
+  /// the same, kept for this cycle: for the things as they are on this cycle's list
+  const std::vector<AlongPath> & outline(const PredictedObject & object);
+
+private:
+  struct Piece
+  {
+    double x, y;    // where it begins
+    double ux, uy;  // its direction
+    double length;
+    double s;  // [m] along the path to where it begins
+  };
+  struct Foot
+  {
+    AlongPath at;
+    double distance_sq;
+  };
+  Foot foot(const size_t i, const double x, const double y) const;
+  AlongPath nearest(const double x, const double y, size_t & piece) const;       // of all pieces
+  AlongPath nearest_from(const double x, const double y, size_t & piece) const;  // from this piece on, both ways
+
+  std::vector<Piece> pieces_;
+  double ego_s_{0.0};
+  std::unordered_map<std::string, std::vector<AlongPath>> outlines_;
+};
+
+/**
+ * @brief on which side the thing is that the vehicle stands or drives beside. It can not be passed on any other, wherever its middle
+ * lies.
+ * @return nothing if no part of it is beside the vehicle.
+ */
+std::optional<Direction> getSideBeside(
+  const std::vector<AlongPath> & outline, const double ego_l,
+  const BehaviorPathPlannerParameters & p);
+
+/**
+ * @brief can the vehicle leave the one thing on its left and the other on its right? It has to move across from the place where it
+ * clears the one to the place where it clears the other, in the length that is free between them.
+ * @param outline of the thing on its left.
+ * @param outline of the thing on its right.
+ * @param width it needs between two things beside each other [m] (its own and the margin to each of them).
+ * @param length of the vehicle [m].
+ */
+bool isRoomBetween(
+  const std::vector<AlongPath> & on_left, const std::vector<AlongPath> & on_right, const double width,
+  const double vehicle_length, const std::shared_ptr<AvoidanceParameters> & parameters);
+
+/**
+ * @brief things between which the vehicle has no room are one obstacle: they are passed on one side, the one that has room, and if
+ * both have it the one that takes the vehicle less far aside. Each thing's own side (createObjectData: which side of the lane's
+ * middle its middle is on) does not know the thing next to it. A vehicle keeps its side, it may be traffic, but it counts.
+ * Asked for every avoidance target; what stands together with one is a target too, unless it is not trusted yet. Asked as well for
+ * what the vehicle would touch on the way it is already on: that is passed on the side on which the way leaves it, if there is room.
+ * A target is passed so as well: its number and its middle change on the list, the way round it does not change sides for that.
+ * @param ruler of this cycle.
+ * @param how far aside the way the vehicle is on is beside a point [m], + left.
+ * @return the things that are avoidance targets by this only, as the list had them: whether the way is safe is still asked for them
+ * (getSafetyCheckTargetObjects). To be passed and to be watched are two questions.
+ */
+ObjectDataArray passTogether(
+  AvoidancePlanningData & data, LaneRuler & ruler, const Point & ego_pos, const std::function<double(const Point &)> & way_at,
+  const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters);
 
 /**
  * @brief calculate overhang distance for all of the envelope polygon outer points.
@@ -292,7 +376,7 @@ AvoidLineArray combineRawShiftLinesWithUniqueCheck(
 std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
   const AvoidancePlanningData & data, const std::shared_ptr<const PlannerData> & planner_data,
   const std::shared_ptr<AvoidanceParameters> & parameters, const bool has_left_shift,
-  const bool has_right_shift, DebugData & debug);
+  const bool has_right_shift, DebugData & debug, const ObjectDataArray & passed_along = {});
 
 std::pair<PredictedObjects, PredictedObjects> separateObjectsByPath(
   const PathWithLaneId & reference_path, const PathWithLaneId & spline_path,

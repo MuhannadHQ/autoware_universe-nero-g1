@@ -29,6 +29,7 @@
 
 #include <mutex>
 #include <Eigen/Dense>
+#include <autoware/motion_utils/trajectory/path_shift.hpp>
 #include <autoware_lanelet2_extension/regulatory_elements/road_marking.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
@@ -53,6 +54,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <map>
 #include <unordered_map>
@@ -2594,6 +2596,106 @@ void fillLongitudinalAndLengthByClosestEnvelopeFootprint(
   obj.length = max_distance - min_distance;
 }
 
+LaneRuler::LaneRuler(const PathWithLaneId & path, const Point & ego_pos)
+{
+  pieces_.reserve(path.points.size());
+  std::optional<Point2d> from;
+  double s = 0.0;
+  for (const auto & p : path.points) {
+    const auto & to = p.point.pose.position;
+    if (from) {
+      const double dx = to.x - from->x();
+      const double dy = to.y - from->y();
+      const double length = std::hypot(dx, dy);
+      if (length < 1.0e-3) continue;  // points on top of each other are left out
+      pieces_.push_back({from->x(), from->y(), dx / length, dy / length, length, s});
+      s += length;
+    }
+    from = Point2d(to.x, to.y);
+  }
+  size_t piece = 0;
+  if (!pieces_.empty()) ego_s_ = nearest(ego_pos.x, ego_pos.y, piece).s;
+}
+
+LaneRuler::Foot LaneRuler::foot(const size_t i, const double x, const double y) const
+{
+  const auto & p = pieces_[i];
+  const double dx = x - p.x;
+  const double dy = y - p.y;
+  const double t = dx * p.ux + dy * p.uy;
+  // before the first point and after the last one the path goes on straight
+  const double on =
+    std::clamp(t, i == 0 ? std::min(t, 0.0) : 0.0, i + 1 == pieces_.size() ? std::max(t, p.length) : p.length);
+  const double fx = dx - p.ux * on;
+  const double fy = dy - p.uy * on;
+  return Foot{{p.s + on, p.ux * fy - p.uy * fx}, fx * fx + fy * fy};
+}
+
+AlongPath LaneRuler::nearest(const double x, const double y, size_t & piece) const
+{
+  auto best = foot(0, x, y);
+  piece = 0;
+  for (size_t i = 1; i < pieces_.size(); ++i) {
+    const auto f = foot(i, x, y);
+    if (f.distance_sq < best.distance_sq) {
+      best = f;
+      piece = i;
+    }
+  }
+  return {best.at.s, std::copysign(std::sqrt(best.distance_sq), best.at.l)};
+}
+
+AlongPath LaneRuler::nearest_from(const double x, const double y, size_t & piece) const
+{
+  auto best = foot(piece, x, y);
+  while (piece + 1 < pieces_.size()) {
+    const auto f = foot(piece + 1, x, y);
+    if (f.distance_sq >= best.distance_sq) break;
+    best = f;
+    ++piece;
+  }
+  while (piece > 0) {
+    const auto f = foot(piece - 1, x, y);
+    if (f.distance_sq >= best.distance_sq) break;
+    best = f;
+    --piece;
+  }
+  return {best.at.s, std::copysign(std::sqrt(best.distance_sq), best.at.l)};
+}
+
+std::vector<AlongPath> LaneRuler::measure(const PredictedObject & object) const
+{
+  constexpr double INTERVAL = 0.5;  // [m] of a long edge there is a point so often: the vehicle, 1.6 m long, is beside three of them
+  if (pieces_.empty()) return {};
+  const auto polygon = autoware_utils::to_polygon2d(object);
+  const auto & outer = polygon.outer();
+  std::vector<AlongPath> outline;
+  size_t piece = 0;
+  for (size_t i = 0; i < outer.size(); ++i) {
+    const auto & a = outer.at(i);
+    const auto & b = outer.at((i + 1) % outer.size());
+    const double len = std::hypot(b.x() - a.x(), b.y() - a.y());
+    const int parts = std::max(1, static_cast<int>(std::ceil(len / INTERVAL)));
+    for (int k = 0; k < parts; ++k) {
+      const double r = static_cast<double>(k) / parts;
+      const double x = a.x() + r * (b.x() - a.x());
+      const double y = a.y() + r * (b.y() - a.y());
+      // the next point of an outline is near the one before
+      outline.push_back(outline.empty() ? nearest(x, y, piece) : nearest_from(x, y, piece));
+      outline.back().s -= ego_s_;
+    }
+  }
+  return outline;
+}
+
+const std::vector<AlongPath> & LaneRuler::outline(const PredictedObject & object)
+{
+  const auto & u = object.object_id.uuid;
+  const auto [it, is_new] = outlines_.try_emplace(std::string(u.begin(), u.end()));
+  if (is_new) it->second = measure(object);
+  return it->second;
+}
+
 std::vector<std::pair<double, Point>> calcEnvelopeOverhangDistance(
   const ObjectData & object_data, const PathWithLaneId & path)
 {
@@ -4152,6 +4254,220 @@ void filterTargetObjects(
   }
 }
 
+std::optional<Direction> getSideBeside(
+  const std::vector<AlongPath> & outline, const double ego_l,
+  const BehaviorPathPlannerParameters & p)
+{
+  bool left = false;
+  bool right = false;
+  for (const auto & q : outline) {
+    if (q.s < -p.base_link2rear || q.s > p.base_link2front) continue;
+    (q.l > ego_l ? left : right) = true;
+  }
+  if (left == right) return std::nullopt;
+  return left ? Direction::LEFT : Direction::RIGHT;
+}
+
+bool isRoomBetween(
+  const std::vector<AlongPath> & on_left, const std::vector<AlongPath> & on_right, const double width,
+  const double vehicle_length, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  if (on_left.empty() || on_right.empty()) return true;
+  const auto across = [](const auto & a, const auto & b) { return a.l < b.l; };
+  const double nearest_left = std::min_element(on_left.begin(), on_left.end(), across)->l;
+  const double nearest_right = std::max_element(on_right.begin(), on_right.end(), across)->l;
+  if (nearest_right + width <= nearest_left) return true;
+
+  for (const auto & p : on_left) {
+    if (nearest_right + width <= p.l) continue;
+    for (const auto & q : on_right) {
+      const double move = q.l + width - p.l;  // from beside the one to beside the other
+      if (move <= 0.0) continue;
+      const double free = std::abs(p.s - q.s) - vehicle_length;
+      if (free <= 0.0) return false;
+      if (
+        free < autoware::motion_utils::calc_longitudinal_dist_from_jerk(
+                 move, parameters->lateral_max_jerk_map.front(), parameters->velocity_map.front())) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+ObjectDataArray passTogether(
+  AvoidancePlanningData & data, LaneRuler & ruler, const Point & ego_pos, const std::function<double(const Point &)> & way_at,
+  const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  if (data.reference_path.points.empty()) return {};
+  const auto & p = planner_data->parameters;
+  const double vehicle_length = p.base_link2front + p.base_link2rear;
+
+  struct Thing
+  {
+    ObjectData object;
+    std::vector<AlongPath> outline;
+    double margin;
+    bool is_target;
+    bool keeps_its_side;
+    bool side_by_way{false};  // the way the vehicle is on leaves it on this side
+  };
+  std::vector<Thing> things;
+  const auto ego_idx = autoware::motion_utils::findNearestIndex(data.reference_path.points, ego_pos);
+  const double ego_l =
+    calc_lateral_deviation(data.reference_path.points.at(ego_idx).point.pose, ego_pos);
+  const auto add = [&](const ObjectData & o, const bool is_target) {
+    if (o.direction == Direction::NONE || filtering_utils::isMovingObject(o, parameters)) return;
+    const auto & object_parameter =
+      parameters->object_parameters.at(utils::getHighestProbLabel(o.object.classification));
+    Thing t{
+      o, ruler.outline(o.object),
+      o.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
+                  : object_parameter.lateral_hard_margin,
+      is_target,
+      // only what the planner lets be for where it stands is part of it: out of the way, or an unrecognised thing whose middle is near
+      // the lane's (a piece of a wall has its middle anywhere). What it does not pass for what it is, or without a reason given (a
+      // vehicle: traffic; a person in the middle of the lane, at a crosswalk or in an intersection; near the goal), is not
+      (filtering_utils::isVehicleTypeObject(o) && !filtering_utils::isUnknownTypeObject(o)) ||
+        !(is_target || o.info == ObjectInfo::UNSTABLE_OBJECT || o.info == ObjectInfo::ENOUGH_LATERAL_DISTANCE ||
+          o.info == ObjectInfo::LESS_THAN_EXECUTION_THRESHOLD ||
+          (o.info == ObjectInfo::TOO_NEAR_TO_CENTERLINE && filtering_utils::isUnknownTypeObject(o)))};
+    // only what is not passed yet
+    t.outline.erase(
+      std::remove_if(
+        t.outline.begin(), t.outline.end(),
+        [&](const auto & q) { return q.s < -p.base_link2rear; }),
+      t.outline.end());
+    if (t.outline.empty()) return;
+    t.keeps_its_side = t.keeps_its_side || getSideBeside(t.outline, ego_l, p).has_value();
+    things.push_back(std::move(t));
+  };
+  for (const auto & o : data.target_objects) add(o, true);
+  for (const auto & o : data.other_objects) add(o, false);
+
+  const auto is_room = [&](const Thing & a, const Thing & b, const Direction side_of_b) {
+    const double width = p.vehicle_width + a.margin + b.margin;
+    return side_of_b == Direction::RIGHT
+             ? isRoomBetween(a.outline, b.outline, width, vehicle_length, parameters)
+             : isRoomBetween(b.outline, a.outline, width, vehicle_length, parameters);
+  };
+
+  // all that has to be on `side` if things.at(first) is, with what the vehicle needs to pass it there; nothing if there is no room
+  struct Way
+  {
+    std::vector<size_t> members;
+    std::vector<ObjectData> passed;
+    double shift{0.0};
+  };
+  const auto pass_on = [&](const size_t first, const Direction side) -> std::optional<Way> {
+    Way way;
+    way.members.push_back(first);
+    for (size_t k = 0; k < way.members.size(); ++k) {
+      const auto & member = things.at(way.members.at(k));
+      if (member.object.direction != side && member.keeps_its_side) return std::nullopt;
+      auto o = member.object;
+      o.direction = side;
+      o.overhang_points = calcEnvelopeOverhangDistance(o, data.reference_path);
+      if (o.overhang_points.empty()) return std::nullopt;
+      o.to_road_shoulder_distance = filtering_utils::getRoadShoulderDistance(o, data, planner_data);
+      // its hard margin has to fit. Not getAvoidMargin: that one remembers per thing what it has answered, whatever the side
+      const double margin = member.margin + 0.5 * p.vehicle_width;
+      if (
+        o.to_road_shoulder_distance - parameters->hard_drivable_bound_margin - 0.5 * p.vehicle_width <
+        margin) {
+        return std::nullopt;
+      }
+      way.shift = std::max(
+        way.shift,
+        std::abs(calcShiftLength(side == Direction::RIGHT, o.overhang_points.front().first, margin)));
+      way.passed.push_back(o);
+      for (size_t i = 0; i < things.size(); ++i) {
+        if (things.at(i).object.direction == side) continue;
+        if (std::find(way.members.begin(), way.members.end(), i) != way.members.end()) continue;
+        if (!is_room(things.at(i), member, side)) way.members.push_back(i);
+      }
+    }
+    return way;
+  };
+
+  bool changed = false;
+  const auto apply = [&](const Way & way) {
+    for (size_t k = 0; k < way.members.size(); ++k) {
+      auto & thing = things.at(way.members.at(k));
+      const bool trusted = thing.is_target || thing.object.info != ObjectInfo::UNSTABLE_OBJECT;
+      if (thing.object.direction == way.passed.at(k).direction && thing.is_target) continue;
+      thing.object = way.passed.at(k);
+      thing.object.avoid_margin =
+        filtering_utils::getAvoidMargin(thing.object, planner_data, parameters);
+      thing.is_target =
+        thing.is_target ||
+        (trusted && !filtering_utils::isNoNeedAvoidanceBehavior(thing.object, parameters));
+      if (thing.is_target) thing.object.info = ObjectInfo::NONE;
+      changed = true;
+    }
+  };
+
+  for (size_t i = 0; i < things.size(); ++i) {
+    const auto & thing = things.at(i);
+    if (thing.keeps_its_side) continue;
+    const double way_l = way_at(thing.object.getPosition());
+    if (std::abs(way_l) < parameters->lateral_execution_threshold) continue;  // on no way round anything
+    const auto by_l = [](const auto & a, const auto & b) { return a.l < b.l; };
+    const auto [low, high] = std::minmax_element(thing.outline.begin(), thing.outline.end(), by_l);
+    const double clear = 0.5 * p.vehicle_width + thing.margin;
+    if (!thing.is_target && (low->l >= way_l + clear || high->l <= way_l - clear)) continue;
+    const auto side = 0.5 * (low->l + high->l) < way_l ? Direction::RIGHT : Direction::LEFT;
+    if (side != thing.object.direction) {
+      const auto way = pass_on(i, side);
+      if (!way) continue;  // no room there any more
+      apply(way.value());
+    }
+    things.at(i).side_by_way = true;
+  }
+
+  for (size_t i = 0; i < things.size(); ++i) {
+    if (!things.at(i).is_target) continue;
+    const auto side = things.at(i).object.direction;
+    const bool stands_alone = std::all_of(things.begin(), things.end(), [&](const auto & t) {
+      return t.object.direction == side || is_room(t, things.at(i), side);
+    });
+    if (stands_alone) continue;
+    const auto here = pass_on(i, side);
+    const auto there = pass_on(i, side == Direction::RIGHT ? Direction::LEFT : Direction::RIGHT);
+    if (!here && !there) continue;  // closed
+    const bool stay = here && (!there || things.at(i).side_by_way || here->shift <= there->shift);
+    apply(stay ? here.value() : there.value());
+  }
+  ObjectDataArray passed_along;
+  if (!changed) return passed_along;
+
+  const auto same = [](const auto & id) {
+    return [&id](const auto & o) { return o.object.object_id == id; };
+  };
+  const auto now = rclcpp::Clock(RCL_ROS_TIME).now();
+  for (const auto & thing : things) {
+    const auto & id = thing.object.object.object_id;
+    auto & targets = data.target_objects;
+    auto & others = data.other_objects;
+    if (const auto it = std::find_if(targets.begin(), targets.end(), same(id)); it != targets.end()) {
+      *it = thing.object;
+      continue;
+    }
+    const auto it = std::find_if(others.begin(), others.end(), same(id));
+    if (it == others.end()) continue;
+    if (thing.is_target) {
+      passed_along.push_back(*it);
+      others.erase(it);
+      targets.push_back(thing.object);
+      targets.back().last_seen = now;
+    } else {
+      *it = thing.object;
+    }
+  }
+  return passed_along;
+}
+
 AvoidLine fillAdditionalInfo(const AvoidancePlanningData & data, const AvoidLine & line)
 {
   AvoidLineArray ret{line};
@@ -4349,7 +4665,7 @@ lanelet::ConstLanelets getAdjacentLane(
 std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
   const AvoidancePlanningData & data, const std::shared_ptr<const PlannerData> & planner_data,
   const std::shared_ptr<AvoidanceParameters> & parameters, const bool has_left_shift,
-  const bool has_right_shift, DebugData & debug)
+  const bool has_right_shift, DebugData & debug, const ObjectDataArray & passed_along)
 {
   const auto & p = parameters;
   const auto check_right_lanes =
@@ -4382,6 +4698,15 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
     });
     return ret;
   };
+
+  auto watched = data.other_objects;
+  for (const auto & thing : passed_along) {
+    if (std::none_of(data.other_objects.begin(), data.other_objects.end(), [&](const auto & o) {
+          return o.object.object_id == thing.object.object_id;
+        })) {
+      watched.push_back(thing);
+    }
+  }
 
   const auto unavoidable_objects = [&data]() {
     ObjectDataArray ret;
@@ -4422,7 +4747,7 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     if (p->check_other_object) {
       const auto [targets, others] = utils::path_safety_checker::separateObjectsByLanelets(
-        to_predicted_objects(data.other_objects), check_lanes, filter);
+        to_predicted_objects(watched), check_lanes, filter);
       append(targets);
     }
 
@@ -4442,7 +4767,7 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     if (p->check_other_object) {
       const auto [targets, others] = utils::path_safety_checker::separateObjectsByLanelets(
-        to_predicted_objects(data.other_objects), check_lanes, filter);
+        to_predicted_objects(watched), check_lanes, filter);
       append(targets);
     }
 
@@ -4462,7 +4787,7 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     if (p->check_other_object) {
       const auto [targets, others] = utils::path_safety_checker::separateObjectsByLanelets(
-        to_predicted_objects(data.other_objects), check_lanes, filter);
+        to_predicted_objects(watched), check_lanes, filter);
       append(targets);
     }
 
