@@ -70,11 +70,19 @@ double speed_to_stand_within(const double distance);
 /// not know can meet; no distance to somebody who walks up to it follows from it.
 /// (T-2119_corner_points, 2026-12-30: somebody who was not in the list of objects was passed at
 /// 0.23 m with 0.61 m/s)
+/// In reverse it asks for no more than `fastest_backwards`, however much room there is: who steps
+/// behind the tail at the last moment is touched at about that speed, no brake is in time for that.
+/// (While the vehicle sets off the velocity smoother goes over it: 0.44 m/s at 0.35)
 class SpeedByRoom
 {
 public:
+  /// \param[in] fastest_backwards: [m/s] from `slowest` to `fastest_planned`, anything else throws
+  explicit SpeedByRoom(const double fastest_backwards);
+
   /// [m/s] with no room at all: the velocity smoother starts a standing vehicle from 0.25 on
   static constexpr double slowest = 0.28;
+  /// [m/s] a pull-in is planned with: a limit above it would limit nothing
+  static constexpr double fastest_planned = 1.0;
   /// [s] everywhere the lowest speed of that long counts: a thing that is on the map in every other
   /// cycle makes no jerks (as long as the hold for road users waits before it goes on)
   static constexpr double remembered = 1.0;
@@ -107,6 +115,7 @@ private:
     double time;               // [s]
     std::vector<double> most;  // [m/s] at each point of the way
   };
+  double fastest_backwards_;  // [m/s]
   Piece piece_{0, 0};
   std::deque<Speeds> last_;
 };

@@ -70,6 +70,7 @@ None
 | `vehicle_shape_margin_m`     | double | vehicle margin                                                                  |
 | `replan_when_obstacle_found` | bool   | whether replanning when obstacle has found on the trajectory                    |
 | `replan_when_course_out`     | bool   | whether replanning when vehicle is out of course                                |
+| `pull_in.fastest_backwards_mps` | double | [m/s] the fastest it asks for in reverse while it pulls in at a customer (setting off, the velocity smoother goes over it for a moment); no other parking move is limited by it |
 
 #### Planner common parameters
 

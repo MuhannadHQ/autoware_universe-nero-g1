@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -107,6 +109,15 @@ double speed_to_stand_within(const double distance)
   return std::sqrt(lost * lost + 2.0 * deceleration * std::max(0.0, distance)) - lost;
 }
 
+SpeedByRoom::SpeedByRoom(const double fastest_backwards) : fastest_backwards_(fastest_backwards)
+{
+  if (!(fastest_backwards >= slowest && fastest_backwards <= fastest_planned)) {  // (nor NaN)
+    throw std::invalid_argument(
+      "pulling in: the fastest speed in reverse has to be from " + std::to_string(slowest) +
+      " to " + std::to_string(fastest_planned) + " m/s, not " + std::to_string(fastest_backwards));
+  }
+}
+
 void SpeedByRoom::look(
   const std::vector<autoware_planning_msgs::msg::TrajectoryPoint> & way,
   const geometry_msgs::msg::Pose & vehicle_now, const Piece & piece,
@@ -117,6 +128,11 @@ void SpeedByRoom::look(
   double fastest = slowest;
   for (const auto & p : way) {
     fastest = std::max(fastest, std::abs(static_cast<double>(p.longitudinal_velocity_mps)));
+  }
+  const auto moving = std::find_if(
+    way.begin(), way.end(), [](const auto & p) { return p.longitudinal_velocity_mps != 0.0; });
+  if (moving != way.end() && moving->longitudinal_velocity_mps < 0.0) {
+    fastest = std::min(fastest, fastest_backwards_);
   }
 
   // the body at each point of the way, and as far beside it as now over the stretch it needs to

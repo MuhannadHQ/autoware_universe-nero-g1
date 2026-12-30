@@ -30,8 +30,9 @@ using autoware_planning_msgs::msg::TrajectoryPoint;
 class TestPullInSpeed : public TestFreespacePlanner
 {
 protected:
-  static constexpr double top = 1.0;       // [m/s] of the pull-in
-  static constexpr double slowest = 0.28;  // [m/s]
+  static constexpr double top = 1.0;         // [m/s] of the plan, and of the move ahead
+  static constexpr double backwards = 0.35;  // [m/s] pull_in.fastest_backwards_mps
+  static constexpr double slowest = 0.28;    // [m/s]
   static constexpr double half_width = 0.41, nose = 1.25, tail = 0.35;  // [m] of the body
   static constexpr double thing_x = stop_x + 4.05;                      // beside the move ahead, 2.8 m before the nose
   static constexpr double thing_y = lane_y + 0.75;                      // 0.29 m beside the body when it passes: the plan is free with it
@@ -75,8 +76,8 @@ protected:
     return v;
   }
   // At every point it is no faster than the room, in metres, wherever it can be until it stands: 0.5 s until the brake, then 0.6 m/s2.
-  // And not slower than that asks for. (The robot stands on its plan)
-  void expect_as_fast_as_there_is_room() const
+  // And not slower than that and `most` ask for. (The robot stands on its plan)
+  void expect_as_fast_as_there_is_room(const double most) const
   {
     const auto piece = moving(said());
     ASSERT_GT(piece.size(), 10u);
@@ -95,7 +96,7 @@ protected:
     for (size_t i = 0; i < piece.size(); ++i) {
       const double v = speed(piece[i]);
       EXPECT_TRUE(fits(i, v - 0.01)) << i << ": " << v << " m/s, " << room[i] << " m of room";
-      EXPECT_TRUE(v > top - 0.01 || !fits(i, v + 0.06)) << i << ": only " << v << " m/s, " << room[i] << " m of room";
+      EXPECT_TRUE(v > most - 0.01 || !fits(i, v + 0.06)) << i << ": only " << v << " m/s, " << room[i] << " m of room";
     }
   }
 
@@ -111,32 +112,37 @@ TEST_F(TestPullInSpeed, SlowlyPastAThingBesideItsWay)
   ASSERT_TRUE(said_to_move());
   EXPECT_NEAR(slowest_said(), 0.29, 0.02);
   EXPECT_NEAR(speed(said().points.front()), top, 0.01);  // it stands long before
-  expect_as_fast_as_there_is_room();
+  expect_as_fast_as_there_is_room(top);
 }
 
-// what stands behind its place: slow one stopping distance before it is near, not when it is near
-TEST_F(TestPullInSpeed, SlowBeforeItIsNearWhatStandsBehindItsTail)
+// Somebody who steps behind the tail without looking is touched at about the speed it backs up with: at a customer it asks for 0.35 m/s
+// at most (Ahmed, 2026-12-30). The move ahead before it and the plan itself keep theirs
+TEST_F(TestPullInSpeed, BacksUpSlowlyWithNothingRoundIt)
+{
+  ASSERT_NO_FATAL_FAILURE(begins_the_move_ahead());
+  for (const auto & p : moving(said())) EXPECT_NEAR(speed_out(p), top, 0.01);
+  ASSERT_NO_FATAL_FAILURE(begins_the_reverse());
+  const auto piece = moving(said());
+  ASSERT_GT(piece.size(), 10u);
+  for (const auto & p : piece) EXPECT_NEAR(speed_out(p), -backwards, 1e-3);
+  EXPECT_NEAR(fastest_planned_in_reverse(), top, 0.01);
+}
+
+// what stands behind its place: the lower of the two speeds counts. (How long before it is near: SpeedByRoom in test_room.cpp)
+TEST_F(TestPullInSpeed, SlowerStillNearWhatStandsBehindItsTail)
 {
   ASSERT_NO_FATAL_FAILURE(begins_the_reverse());
   const auto its_place = place();
   for (double y = -0.4; y < 0.45; y += resolution) {
-    occupy(its_place.position.x - tail - 0.5, its_place.position.y + y);
+    occupy(its_place.position.x - tail - 0.3, its_place.position.y + y);
   }
   one_cycle(turning_point_);
   ASSERT_TRUE(said_to_move());
   const double at_the_end = room_at(its_place);
-  ASSERT_NEAR(at_the_end, 0.45, 0.1);
-  const auto piece = moving(said());
-  double left = autoware_utils::calc_distance2d(piece.back(), said().points.at(piece.size()));
-  int looked_at = 0;
-  for (size_t i = piece.size(); i-- > 0 && left < 0.3;) {
-    EXPECT_LT(speed(piece[i]), at_the_end + 0.03) << left << " m before its end";  // with room_at(piece[i]) = at_the_end + left
-    ++looked_at;
-    if (i > 0) left += autoware_utils::calc_distance2d(piece[i - 1], piece[i]);
-  }
-  EXPECT_GE(looked_at, 2);
-  EXPECT_NEAR(speed(piece.front()), top, 0.01);
-  expect_as_fast_as_there_is_room();
+  ASSERT_LT(at_the_end, 0.31);
+  EXPECT_NEAR(slowest_said(), std::max(at_the_end, slowest), 0.02);
+  EXPECT_NEAR(speed(said().points.front()), backwards, 1e-3);
+  expect_as_fast_as_there_is_room(backwards);
 }
 
 // one cell there and gone from map to map
@@ -211,13 +217,13 @@ TEST_F(TestPullInSpeed, WhoStandsThereWhenAnotherWayIsTakenIsNotForgotten)
   const double before_its_nose = turning_point_.position.x + nose + 0.3;
   occupy(before_its_nose, turning_point_.position.y);
   const double room = room_at(turning_point_);
-  ASSERT_LT(room, 0.4);
+  ASSERT_LT(room, 0.31);  // or `backwards` alone would be slow enough
   for (int i = 0; i < 150 && autoware_utils::calc_distance2d(place(), first) < 0.3; ++i) one_cycle(turning_point_);
   ASSERT_GT(autoware_utils::calc_distance2d(place(), first), 0.3);
   at(grid_, before_its_nose, turning_point_.position.y) = 0;
   one_cycle(turning_point_);
   ASSERT_TRUE(said_to_move());
-  EXPECT_NEAR(speed(said().points.front()), std::max(room, slowest), 0.05);
+  EXPECT_NEAR(speed(said().points.front()), std::max(room, slowest), 0.02);
 }
 
 // a person the list knows has 0.45 m more round them on the map (expand_person_size). (Green on the version before, too)
@@ -263,4 +269,13 @@ TEST_F(TestPullInSpeed, NoOtherParkingMoveIsSlower)
     EXPECT_NEAR(speed(p), speed(piece.front()), 1e-6);
   }
   EXPECT_LT(least_room, 0.8);
+
+  // nor when it backs up
+  clear();
+  new_route();
+  order = parking(false);
+  order.activating_scenarios.resize(1);
+  for (int i = 0; i < 5 && !(i > 0 && said_to_move()); ++i) cycle_with(order, pose_at(stop_x + 4.0, lane_y, 0.0));
+  ASSERT_TRUE(said_to_move());
+  for (const auto & p : moving(said())) EXPECT_LT(speed_out(p), -(top - 0.01));
 }

@@ -1060,7 +1060,8 @@ void nero_line_project(
 }  // namespace
 
 FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_options)
-: Node("freespace_planner", node_options)
+: Node("freespace_planner", node_options),
+  speed_by_room_(declare_parameter<double>("pull_in.fastest_backwards_mps"))
 {
   using std::placeholders::_1;
 

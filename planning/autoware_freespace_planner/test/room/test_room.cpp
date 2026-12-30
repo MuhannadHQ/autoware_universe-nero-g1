@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 using autoware::freespace_planner::room::Body;
@@ -35,6 +36,8 @@ namespace
 {
 const autoware::freespace_planning_algorithms::VehicleShape vehicle(1.6, 0.82, 0.85, 0.7, 0.35);
 constexpr int closed = 100;
+constexpr double as_planned =
+  SpeedByRoom::fastest_planned;  // [m/s] in reverse: the room alone counts
 
 Pose at(const double x, const double y, const double yaw = 0.0)
 {
@@ -137,6 +140,70 @@ TEST(Room, TheWayToStand)
   EXPECT_NEAR(speed_to_stand_within(0.0), 0.0, 1e-9);
 }
 
+// in reverse at most so fast, with all the room there is; a way ahead keeps its speeds. An end has
+// no speed: neither the last point nor the first one says which way it goes
+TEST(SpeedByRoom, NoFasterInReverseThanAllowed)
+{
+  for (const double sign : {1.0, -1.0}) {
+    for (const bool stands_first : {false, true}) {
+      auto way = back();
+      for (auto & p : way) p.longitudinal_velocity_mps *= -sign;
+      if (stands_first) way.front().longitudinal_velocity_mps = 0.0;
+      SpeedByRoom speed(0.35);
+      slow_down(speed, way, {1, 0}, map_from(), 100.0);
+      for (size_t i = stands_first; i < 50; ++i) {
+        EXPECT_FLOAT_EQ(way[i].longitudinal_velocity_mps, sign > 0.0 ? 1.0 : -0.35) << i;
+      }
+      EXPECT_EQ(way.back().longitudinal_velocity_mps, 0.0f);
+    }
+  }
+}
+
+TEST(SpeedByRoom, TheLowerOfTheTwoCounts)
+{
+  for (const double room : {0.1, 0.25, 0.35, 0.55, 1.05}) {
+    auto map = map_from();
+    for (double x = -9.95; x < 9.95; x += 0.1) put(map, x, -0.41 - room - 0.05);
+    auto way = back();
+    SpeedByRoom speed(0.35);
+    slow_down(speed, way, {1, 0}, map, 100.0);
+    for (size_t i = 0; i < 50; ++i) {
+      EXPECT_NEAR(way[i].longitudinal_velocity_mps, -std::clamp(room, 0.28, 0.35), 0.051) << room;
+      EXPECT_GE(way[i].longitudinal_velocity_mps, -0.3501f) << room;
+    }
+  }
+}
+
+TEST(SpeedByRoom, ALimitThatIsNone)
+{
+  for (const double wrong : {-0.35, 0.0, 0.27, 1.01, 3.6, std::nan("")}) {
+    EXPECT_THROW(SpeedByRoom{wrong}, std::invalid_argument) << wrong;
+  }
+  EXPECT_NO_THROW(SpeedByRoom{SpeedByRoom::slowest});
+  EXPECT_NO_THROW(SpeedByRoom{SpeedByRoom::fastest_planned});
+}
+
+// something behind its place: slow one stopping distance before it is near, not when it is near
+TEST(SpeedByRoom, SlowBeforeItIsNear)
+{
+  auto map = map_from();
+  put(map, -0.85, 0.05);  // 0.45 m behind the body at the end of the way
+  for (const double fastest : {0.35, 0.7, 1.0}) {
+    auto way = back();
+    SpeedByRoom speed(fastest);
+    slow_down(speed, way, {1, 0}, map, 100.0);
+    EXPECT_NEAR(way.front().longitudinal_velocity_mps, -fastest, 1e-6);
+    for (size_t i = 0; i < 50; ++i) {
+      const double v = -way[i].longitudinal_velocity_mps;
+      const double left = 0.1 * (50 - i);  // [m] to the end
+      const double room =
+        0.45 + std::max(0.0, left - stopping_distance(v));      // where it would stand
+      EXPECT_LE(v, std::min(fastest, room + 0.1) + 1e-6) << i;  // (a point every 0.1 m)
+      EXPECT_GE(v, std::min(fastest, 0.45) - 1e-3) << i;
+    }
+  }
+}
+
 TEST(SpeedByRoom, AsManyMetresASecondAsMetresOfRoom)
 {
   for (const double room : {0.1, 0.25, 0.35, 0.55, 0.85, 1.05}) {
@@ -144,7 +211,7 @@ TEST(SpeedByRoom, AsManyMetresASecondAsMetresOfRoom)
     for (double x = -9.95; x < 9.95; x += 0.1)
       put(map, x, -0.41 - room - 0.05);  // a wall along the way
     auto way = back();
-    SpeedByRoom speed;
+    SpeedByRoom speed(as_planned);
     slow_down(speed, way, {1, 0}, map, 100.0);
     for (size_t i = 0; i < 50; ++i) {
       EXPECT_NEAR(way[i].longitudinal_velocity_mps, -std::clamp(room, 0.28, 1.0), 0.051) << room;
@@ -160,7 +227,7 @@ TEST(SpeedByRoom, NothingIsForgivenBecauseItWasThereBefore)
   auto map = map_from();
   put(map, 5.45, 0.55);   // 0.1 m beside it where it begins
   put(map, 5.45, -0.71);  // 0.25 m on the other side
-  SpeedByRoom speed;
+  SpeedByRoom speed(as_planned);
   double now = 100.0;
   for (const int64_t plan : {1, 2}) {
     for (const double from : {5.0, 4.8}) {
@@ -180,7 +247,7 @@ TEST(SpeedByRoom, BesideItsWayTheLesserRoomCounts)
   for (double x = -9.95; x < 9.95; x += 0.1) put(map, x, -0.95);
   for (const double left : {-0.1, 0.1}) {
     auto way = back();
-    SpeedByRoom speed;
+    SpeedByRoom speed(as_planned);
     speed.look(way, at(4.0, left), {1, 0}, map, closed, vehicle, 100.0);
     speed.limit(way);
     for (const size_t i : {10, 12, 20}) {  // from where it is to 1 m ahead
@@ -196,7 +263,7 @@ TEST(SpeedByRoom, WhereItStandsBeforeItsWayBegins)
   auto map = map_from();
   put(map, 5.55, 0.65);  // 0.42 m from the body where it stands
   auto way = back(3.6);  // 0.69 m from the body at the first point
-  SpeedByRoom speed;
+  SpeedByRoom speed(as_planned);
   speed.look(way, at(3.9, 0.0), {1, 0}, map, closed, vehicle, 100.0);
   speed.limit(way);
   EXPECT_LT(std::abs(way.front().longitudinal_velocity_mps), 0.45);
@@ -205,7 +272,7 @@ TEST(SpeedByRoom, WhereItStandsBeforeItsWayBegins)
 TEST(SpeedByRoom, NoWayNoSpeeds)
 {
   std::vector<TrajectoryPoint> none;
-  SpeedByRoom speed;
+  SpeedByRoom speed(as_planned);
   speed.look(none, at(0.0, 0.0), {1, 0}, map_from(), closed, vehicle, 100.0);
   speed.limit(none);
   EXPECT_TRUE(none.empty());
@@ -216,7 +283,7 @@ TEST(SpeedByRoom, ATimeThatJumpsBackKeepsNothing)
 {
   auto map = map_from();
   put(map, 2.0, 0.75);
-  SpeedByRoom speed;
+  SpeedByRoom speed(as_planned);
   auto way = back();
   slow_down(speed, way, {1, 0}, map, 100.0);
   way = back();
@@ -230,7 +297,7 @@ TEST(SpeedByRoom, NeverFasterThanItWas)
   for (auto & p : way) p.longitudinal_velocity_mps *= 0.2;
   auto map = map_from();
   put(map, 2.0, 0.6);
-  SpeedByRoom speed;
+  SpeedByRoom speed(as_planned);
   slow_down(speed, way, {1, 0}, map, 100.0);
   for (size_t i = 0; i < 50; ++i) EXPECT_FLOAT_EQ(way[i].longitudinal_velocity_mps, -0.2);
 }
@@ -240,7 +307,7 @@ TEST(SpeedByRoom, TheLowestOfTheLastSecondOnThisPiece)
   auto with = map_from();
   put(with, 2.0, 0.75);
   const auto without = map_from();
-  SpeedByRoom speed;
+  SpeedByRoom speed(as_planned);
   const auto slowest =
     [&speed](const OccupancyGrid & map, const SpeedByRoom::Piece & piece, const double now) {
       auto way = back();
@@ -263,7 +330,7 @@ TEST(SpeedByRoom, APieceThatHasGrown)
 {
   auto map = map_from();
   put(map, 2.0, 0.75);
-  SpeedByRoom speed;
+  SpeedByRoom speed(as_planned);
   auto way = back();
   way.resize(35);
   slow_down(speed, way, {1, 0}, map, 100.0);

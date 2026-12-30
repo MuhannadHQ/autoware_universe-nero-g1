@@ -308,6 +308,12 @@ protected:
   const Trajectory & said() const { return plan_; }  // what it published last
   // the end of the move ahead, where the reverse begins
   const Pose & turning_point() const { return node_->trajectory_.points.at(node_->reversing_indices_.front()).pose; }
+  double fastest_planned_in_reverse() const  // [m/s] in the plan it keeps, not in what it publishes
+  {
+    double v = 0.0;
+    for (const auto & p : node_->trajectory_.points) v = std::max(v, -static_cast<double>(p.longitudinal_velocity_mps));
+    return v;
+  }
   void clear() { std::fill(grid_.data.begin(), grid_.data.end(), 0); }
   // as the car's own settings have it (th_obstacle_time_sec; the package's file says 1 s)
   void stops_at_once() { node_->node_param_.th_obstacle_time_sec = 0.0; }
