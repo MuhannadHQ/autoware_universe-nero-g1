@@ -327,6 +327,21 @@ TEST_F(TestPullIn, NearerThanTheAimWhereNothingElseIsFree)
   EXPECT_GE(beside(2.6, right()), 0.5);  // the hard distance, the map keeps it
 }
 
+// Somebody walks along the street beside the way the vehicle is about to drive: from 0.5 m between the bodies on it does not wait for them
+// (Ahmed, 2026-12-28: 0.5 m is the least), nearer it does. 0.5 m = 0.2 m round the vehicle and 0.3 m round a road user
+TEST_F(TestPullIn, WaitsForSomebodyWhoWalksNearerThanHalfAMetreBesideItsWay)
+{
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  for (const double side : {1.0, -1.0}) {
+    for (const auto & [between, waits] : std::vector<std::pair<double, bool>>{{0.45, true}, {0.55, false}}) {
+      const double y = lane_y + side * (0.41 + between + 0.3);  // half the vehicle, half of them
+      put(object_at(ObjectClassification::PEDESTRIAN, stop_x + 3.0, y, 0.0, 0.8), false);
+      EXPECT_EQ(waits_for_somebody(), waits) << between << " m from its way, on the " << (side > 0.0 ? "left" : "right");
+    }
+  }
+}
+
 TEST_F(TestPullIn, NothingFitsItStaysInTheLane)
 {
   fill_beside(0.0, 39.9);

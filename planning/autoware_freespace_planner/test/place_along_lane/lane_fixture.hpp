@@ -19,6 +19,7 @@
 
 #include "autoware/freespace_planner/ends_with_pull_in.hpp"
 #include "autoware/freespace_planner/freespace_planner_node.hpp"
+#include "autoware/freespace_planner/utils.hpp"
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
@@ -452,6 +453,22 @@ protected:
     node_->partial_trajectory_ = node_->trajectory_;
     node_->node_param_.th_obstacle_time_sec = -1.0;  // it is asked once
     return node_->checkCurrentTrajectoryCollision();
+  }
+  // it stands at the begin of its plan, the first move of it (to the change of direction) is about to start: does it wait for somebody?
+  bool waits_for_somebody()
+  {
+    auto standing = std::make_shared<nav_msgs::msg::Odometry>();
+    standing->pose.pose = node_->trajectory_.points.front().pose;
+    node_->odom_buffer_ = {standing};
+    node_->current_pose_.pose = standing->pose.pose;
+    node_->target_index_ = node_->reversing_indices_.empty() ? node_->trajectory_.points.size() - 1 : node_->reversing_indices_.front();
+    node_->partial_trajectory_ = autoware::freespace_planner::utils::get_partial_trajectory(
+      node_->trajectory_, 0, node_->target_index_, node_->get_clock());
+    auto objects = std::make_shared<autoware_perception_msgs::msg::PredictedObjects>(*node_->nero_objects_);
+    objects->header.frame_id = node_->partial_trajectory_.header.frame_id;
+    node_->nero_objects_ = objects;
+    node_->nero_holding_ = false;
+    return node_->neroPredictedHold();
   }
   void put(const autoware_perception_msgs::msg::PredictedObject & o, const bool drove)
   {
