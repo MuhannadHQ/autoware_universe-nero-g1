@@ -228,6 +228,16 @@ std::pair<PredictedObjects, PredictedObjects> separateObjectsByLanelets(
   const double yaw_threshold = M_PI);
 
 /**
+ * @brief Separate the objects into those whose polygon lies on one of the lanelets and that point
+ * along it (isPolygonOverlapLanelet), and the others. The outline of a lanelet is made once for all
+ * objects, and the outline of an object once for all lanelets.
+ * @return Objects pair. first objects are on a lanelet, and second others are on none.
+ */
+std::pair<PredictedObjects, PredictedObjects> separateObjectsByOverlap(
+  const PredictedObjects & objects, const lanelet::ConstLanelets & target_lanelets,
+  const double yaw_threshold = M_PI);
+
+/**
  * @brief Get the predicted path from an object.
  *
  * @param obj The extended predicted object.

@@ -419,11 +419,8 @@ void AvoidanceByLaneChange::fillAvoidanceTargetObjects(
   const auto p = std::dynamic_pointer_cast<AvoidanceParameters>(avoidance_parameters_);
 
   const auto [object_within_target_lane, object_outside_target_lane] =
-    utils::path_safety_checker::separateObjectsByLanelets(
-      *planner_data_->dynamic_object, data.current_lanelets,
-      [](const auto & obj, const auto & lane, const auto yaw_threshold) {
-        return utils::path_safety_checker::isPolygonOverlapLanelet(obj, lane, yaw_threshold);
-      });
+    utils::path_safety_checker::separateObjectsByOverlap(
+      *planner_data_->dynamic_object, data.current_lanelets);
 
   // Assume that the maximum allocation for data.other object is the sum of
   // objects_within_target_lane and object_outside_target_lane. The maximum allocation for

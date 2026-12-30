@@ -22,6 +22,7 @@
 
 #include <geometry_msgs/msg/detail/pose__struct.hpp>
 
+#include <dlfcn.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <lanelet2_core/Forward.h>
@@ -30,6 +31,26 @@
 #include <cmath>
 #include <memory>
 #include <vector>
+
+/// Counts how often the outline of a lanelet is made. The library calls the function through its
+/// table, so this definition comes first and hands on to the real one.
+namespace asked
+{
+int lane_outlines = 0;  // NOLINT
+}
+namespace autoware::behavior_path_planner::utils
+{
+autoware_utils::Polygon2d toPolygon2d(const lanelet::ConstLanelet & lanelet)
+{
+  ++asked::lane_outlines;
+  using Make = autoware_utils::Polygon2d (*)(const lanelet::ConstLanelet &);
+  static const auto make = reinterpret_cast<Make>(  // NOLINT
+    dlsym(
+      RTLD_NEXT,
+      "_ZN8autoware21behavior_path_planner5utils11toPolygon2dERKN7lanelet12ConstLaneletE"));
+  return make(lanelet);
+}
+}  // namespace autoware::behavior_path_planner::utils
 
 using PredictedObject = autoware_perception_msgs::msg::PredictedObject;
 using PredictedObjects = autoware_perception_msgs::msg::PredictedObjects;
@@ -360,6 +381,43 @@ TEST(BehaviorPathPlanningObjectsFiltering, separateObjectsByLanelets)
     EXPECT_EQ(filtered_object.first.objects.front().object_id, target_object.object_id);
     EXPECT_EQ(filtered_object.second.objects.front().object_id, other_object.object_id);
   }
+}
+
+TEST(BehaviorPathPlanningObjectsFiltering, separateObjectsByOverlapGivesTheSameWithOneOutlineALane)
+{
+  using autoware::behavior_path_planner::utils::path_safety_checker::isPolygonOverlapLanelet;
+  using autoware::behavior_path_planner::utils::path_safety_checker::separateObjectsByLanelets;
+  using autoware::behavior_path_planner::utils::path_safety_checker::separateObjectsByOverlap;
+
+  lanelet::ConstLanelets lanelets;
+  for (int i = 0; i < 5; ++i) {
+    const double x = 5.0 * i;
+    lanelets.push_back(
+      make_lanelet({x, 1.0 + 0.2 * i}, {x + 5.0, 1.2 + 0.2 * i}, {x, -1.0}, {x + 5.0, -1.0}));
+  }
+  PredictedObjects objects;
+  for (int i = 0; i < 40; ++i) {
+    const double x = -3.0 + 0.8 * i;
+    const double y = -3.0 + 0.7 * (i * 7 % 10);
+    objects.objects.push_back(
+      create_bounding_box_object(createPose(x, y, 0.0, 0.0, 0.0, 0.4 * (i % 16))));
+  }
+  for (const double yaw_threshold : {M_PI, M_PI_2, 0.5}) {
+    const auto expected = separateObjectsByLanelets(
+      objects, lanelets,
+      [](const auto & obj, const auto & lane, const auto threshold) {
+        return isPolygonOverlapLanelet(obj, lane, threshold);
+      },
+      yaw_threshold);
+    ASSERT_FALSE(expected.first.objects.empty());
+    ASSERT_FALSE(expected.second.objects.empty());
+    asked::lane_outlines = 0;
+    EXPECT_EQ(separateObjectsByOverlap(objects, lanelets, yaw_threshold), expected);
+    EXPECT_EQ(asked::lane_outlines, 5) << "for 40 objects and 5 lanes";
+  }
+  const auto nowhere = separateObjectsByOverlap(objects, {});
+  EXPECT_TRUE(nowhere.first.objects.empty());
+  EXPECT_TRUE(nowhere.second.objects.empty());
 }
 
 TEST(BehaviorPathPlanningObjectsFiltering, getPredictedPathFromObj)

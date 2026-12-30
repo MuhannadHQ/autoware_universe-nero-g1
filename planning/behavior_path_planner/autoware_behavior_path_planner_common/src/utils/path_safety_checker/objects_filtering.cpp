@@ -120,6 +120,34 @@ bool isPolygonOverlapLanelet(
   return !boost::geometry::disjoint(lanelet_polygon, object_polygon);
 }
 
+std::pair<PredictedObjects, PredictedObjects> separateObjectsByOverlap(
+  const PredictedObjects & objects, const lanelet::ConstLanelets & target_lanelets,
+  const double yaw_threshold)
+{
+  std::pair<PredictedObjects, PredictedObjects> separated;
+  if (target_lanelets.empty()) return separated;
+
+  std::vector<autoware_utils::Polygon2d> outlines;
+  outlines.reserve(target_lanelets.size());
+  for (const auto & lanelet : target_lanelets) outlines.push_back(utils::toPolygon2d(lanelet));
+
+  auto & [target_objects, other_objects] = separated;
+  for (const auto & object : objects.objects) {
+    const auto object_polygon = autoware_utils::to_polygon2d(object);
+    const auto & pose = object.kinematics.initial_pose_with_covariance.pose;
+    const auto is_on = [&](const size_t i) {
+      if (boost::geometry::disjoint(outlines[i], object_polygon)) return false;
+      const auto closest_pose =
+        nero_geom_fast::getClosestCenterPose(target_lanelets[i], pose.position);
+      return std::abs(autoware_utils::calc_yaw_deviation(closest_pose, pose)) < yaw_threshold;
+    };
+    bool is_target = false;
+    for (size_t i = 0; i < outlines.size() && !is_target; ++i) is_target = is_on(i);
+    (is_target ? target_objects : other_objects).objects.push_back(object);
+  }
+  return separated;
+}
+
 PredictedObjects filterObjects(
   const std::shared_ptr<const PredictedObjects> & objects,
   const std::shared_ptr<RouteHandler> & route_handler, const lanelet::ConstLanelets & current_lanes,
