@@ -30,10 +30,21 @@ if(BUILD_TESTING)
   )
 
   file(GLOB_RECURSE TEST_SOURCES test/*.cpp)
+  list(FILTER TEST_SOURCES EXCLUDE REGEX "/test/car/")
   ament_add_ros_isolated_gtest(test_${PROJECT_NAME}
     ${TEST_SOURCES}
   )
   target_link_libraries(test_${PROJECT_NAME} ${PROJECT_NAME}
+    start_planner_test_helper
+  )
+
+  # the same planner with the car's settings of the join (nero_switches.sh): read once per program, so a program of its own
+  ament_add_ros_isolated_gtest(test_${PROJECT_NAME}_car
+    test/car/test_shift_pull_out_car.cpp
+    ENV NERO_SP_HEADING_JOIN=18,4,0.18,30,2 NERO_BPP_OFFROUTE_START=1 NERO_SP_SOFT_ZONE=0.5,2.0 NERO_SP_JOIN_FROM_ROBOT=1
+        NERO_SP_DEPARTURE_OVERRIDE=1 NERO_SP_OVERBOUND=1 NERO_SP_FIRST_COST=1 NERO_SP_STEEP_ARC=1 NERO_SP_HOLD_BESIDE=1.5,60,0.5
+  )
+  target_link_libraries(test_${PROJECT_NAME}_car ${PROJECT_NAME}
     start_planner_test_helper
   )
 endif()
