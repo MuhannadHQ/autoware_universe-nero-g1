@@ -337,7 +337,8 @@ protected:
     }
     mission_cycle_->spin_some();
     world_cycle_->spin_some();
-    told_ = ordered && rclcpp::Time(plan_.header.stamp) >= stamp;
+    made_now_ = rclcpp::Time(plan_.header.stamp) >= stamp;
+    ordered_ = ordered;
   }
   // so many cycles; true as soon as it has arrived. `drives`: it does what the parking planner says (at once at the end
   // of every move)
@@ -376,7 +377,7 @@ protected:
   // The vehicle of this test is at the end of a move at once, so it follows only a plan made in this cycle, after the order for this
   // trip. (The planner can send its plan for the trip before once more, when the new trip is there and it has not read it yet: a real
   // vehicle rolls some centimetres in that cycle, this one would be metres past the stop before the selector looks.)
-  bool told_to_move() const { return told_ && parking() && moves(); }
+  bool told_to_move() const { return ordered_ && made_now_ && parking() && moves(); }
   // where the move of now ends (a move can be published longer than it is, at 0 m/s)
   Pose end_of_the_move() const
   {
@@ -451,7 +452,8 @@ protected:
   Pose robot_ = at_customer;
   double speed_ = 0.0;
   bool lane_plans_ = true;  // lane driving has a plan
-  bool told_ = false;       // the plan of this cycle was made for this trip
+  bool made_now_ = false;   // the plan heard in this cycle was made in it, it is not a late one
+  bool ordered_ = false;    // the selector had named this trip before this cycle
   uint8_t routes_ = 0;
   std::chrono::steady_clock::time_point next_ = std::chrono::steady_clock::now();
 };
@@ -628,7 +630,7 @@ TEST_P(TestParkingTask, ANewTripWhileItRollsOutOfTheSpot)
   for (int i = 0; i < 4; ++i) {
     step();
     EXPECT_FALSE(plan_.points.empty());
-    EXPECT_FALSE(moves());
+    EXPECT_FALSE(made_now_ && moves());  // (the plan before comes once more, 0.04 s after the new trip)
   }
   speed_ = 0.0;
   EXPECT_TRUE(waits_for_a_move(2.0));
