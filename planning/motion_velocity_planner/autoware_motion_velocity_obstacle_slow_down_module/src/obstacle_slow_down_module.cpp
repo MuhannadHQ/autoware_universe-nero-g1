@@ -410,6 +410,26 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
     p.max_lat_margin + p.lat_hysteresis_margin, tp.enable_to_consider_current_pose,
     tp.time_to_convergence, tp.decimate_trajectory_step_length);
   debug_data_ptr_->decimated_traj_polys = decimated_traj_polys_with_lat_margin;
+  // The band also says where a slow-down begins and ends. So who has another reach gets a band of their own, and nobody else's moves.
+  std::map<double, std::vector<Polygon2d>> bands;
+  bands.emplace(p.max_lat_margin, decimated_traj_polys_with_lat_margin);
+  const auto band_of = [&](const double reach) -> const std::vector<Polygon2d> & {
+    const auto known = bands.find(reach);
+    if (known != bands.end()) return known->second;
+    return bands
+      .emplace(
+        reach, polygon_utils::create_one_step_polygons(
+                 decimated_traj_points, vehicle_info, odometry.pose.pose, reach + p.lat_hysteresis_margin,
+                 tp.enable_to_consider_current_pose, tp.time_to_convergence, tp.decimate_trajectory_step_length))
+      .first->second;
+  };
+  // how far beside our way a thing of this class still sets a limit
+  const auto reach_of = [&](const PredictedObject & object) {
+    if (object.classification.empty()) return p.max_lat_margin;
+    const auto & twist = object.kinematics.initial_twist_with_covariance.twist.linear;
+    const bool moving = is_moving(autoware_utils::to_hex_string(object.object_id), std::hypot(twist.x, twist.y));
+    return slow_down_planning_param_.get_object_param_by_label(object.classification.at(0), moving).reach;
+  };
 
   // slow down
   slow_down_condition_counter_.reset_current_uuids();
@@ -426,7 +446,8 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
     // 1.2. Check if the rough lateral distance is smaller than the threshold.
     const double min_lat_dist_to_traj_poly =
       utils::calc_possible_min_dist_from_obj_to_traj_poly(object, traj_points, vehicle_info);
-    if (obstacle_filtering_param_.max_lat_margin < min_lat_dist_to_traj_poly) {
+    const double reach = reach_of(object->predicted_object);
+    if (reach < min_lat_dist_to_traj_poly) {
       continue;
     }
 
@@ -437,8 +458,7 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
     const double dist_from_obj_poly_to_traj_poly =
       object->get_dist_to_traj_poly(decimated_traj_polys);
     const auto slow_down_obstacle = create_slow_down_obstacle_for_predicted_object(
-      traj_points, decimated_traj_polys_with_lat_margin, object, predicted_objects_stamp,
-      dist_from_obj_poly_to_traj_poly);
+      traj_points, band_of(reach), object, predicted_objects_stamp, dist_from_obj_poly_to_traj_poly, reach);
     if (slow_down_obstacle) {
       slow_down_obstacles.push_back(*slow_down_obstacle);
       continue;
@@ -505,7 +525,7 @@ ObstacleSlowDownModule::create_slow_down_obstacle_for_predicted_object(
   const std::vector<TrajectoryPoint> & traj_points,
   const std::vector<Polygon2d> & decimated_traj_polys_with_lat_margin,
   const std::shared_ptr<PlannerData::Object> object, const rclcpp::Time & predicted_objects_stamp,
-  const double dist_from_obj_poly_to_traj_poly)
+  const double dist_from_obj_poly_to_traj_poly, const double reach)
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
 
@@ -530,8 +550,7 @@ ObstacleSlowDownModule::create_slow_down_obstacle_for_predicted_object(
   // check lateral distance considering hysteresis
   const bool is_lat_dist_low = is_lower_considering_hysteresis(
     dist_from_obj_poly_to_traj_poly, is_prev_obstacle_slow_down,
-    p.max_lat_margin + p.lat_hysteresis_margin / 2.0,
-    p.max_lat_margin - p.lat_hysteresis_margin / 2.0);
+    reach + p.lat_hysteresis_margin / 2.0, reach - p.lat_hysteresis_margin / 2.0);
 
   // NERO_OSD_NOT_IN_WAY (nero_osd.hpp): a moving vehicle that is not in ego's way does not meet the condition (the
   // stock 5-cycle hysteresis still applies); NERO_OSD_DEBUG=1 alone only logs
@@ -896,17 +915,8 @@ std::vector<SlowdownInterval> ObstacleSlowDownModule::plan_slow_down(
     const auto & obstacle = obstacles.at(i);
     const auto prev_output = get_object_from_uuid(prev_slow_down_output_, obstacle.uuid);
 
-    const bool is_obstacle_moving = [&]() -> bool {
-      const auto & p = slow_down_planning_param_;
-      const auto object_vel_norm = std::hypot(obstacle.velocity, obstacle.lat_velocity);
-      if (!prev_output) {
-        return object_vel_norm > p.moving_object_speed_threshold;
-      }
-      if (prev_output->is_obstacle_moving) {
-        return object_vel_norm > p.moving_object_speed_threshold - p.moving_object_hysteresis_range;
-      }
-      return object_vel_norm > p.moving_object_speed_threshold + p.moving_object_hysteresis_range;
-    }();
+    const bool is_obstacle_moving =
+      is_moving(obstacle.uuid, std::hypot(obstacle.velocity, obstacle.lat_velocity));
 
     // calculate slow down start distance, and insert slow down velocity
     const auto dist_vec_to_slow_down = calculate_distance_to_slow_down_with_constraints(
@@ -1110,6 +1120,19 @@ bool ObstacleSlowDownModule::is_slow_down_obstacle(const uint8_t label) const
 {
   const auto & types = obstacle_filtering_param_.object_types;
   return std::find(types.begin(), types.end(), label) != types.end();
+}
+
+bool ObstacleSlowDownModule::is_moving(const std::string & uuid, const double speed) const
+{
+  const auto & p = slow_down_planning_param_;
+  const auto prev_output = get_object_from_uuid(prev_slow_down_output_, uuid);
+  if (!prev_output) {
+    return speed > p.moving_object_speed_threshold;
+  }
+  if (prev_output->is_obstacle_moving) {
+    return speed > p.moving_object_speed_threshold - p.moving_object_hysteresis_range;
+  }
+  return speed > p.moving_object_speed_threshold + p.moving_object_hysteresis_range;
 }
 
 std::optional<std::tuple<double, double, double>>

@@ -125,7 +125,7 @@ private:
     const std::vector<TrajectoryPoint> & traj_points,
     const std::vector<Polygon2d> & decimated_traj_polys_with_lat_margin,
     const std::shared_ptr<PlannerData::Object> object, const rclcpp::Time & predicted_objects_stamp,
-    const double dist_from_obj_poly_to_traj_poly);
+    const double dist_from_obj_poly_to_traj_poly, const double reach);
   SlowDownObstacle create_slow_down_obstacle_for_point_cloud(
     const rclcpp::Time & stamp, const geometry_msgs::msg::Point & front_collision_point,
     const geometry_msgs::msg::Point & back_collision_point, const double lat_dist_to_traj);
@@ -138,6 +138,7 @@ private:
   Float32MultiArrayStamped get_slow_down_planning_debug_message(const rclcpp::Time & current_time);
   void publish_debug_info();
   bool is_slow_down_obstacle(const uint8_t label) const;
+  bool is_moving(const std::string & uuid, const double speed) const;
   std::optional<std::tuple<double, double, double>>
   calculate_distance_to_slow_down_with_constraints(
     const std::shared_ptr<const PlannerData> planner_data,

@@ -15,7 +15,7 @@ This module is activated if the launch parameter `launch_obstacle_slow_down_modu
 Among obstacles which are not for cruising and stopping, the obstacles meeting the following condition are determined as obstacles for slowing down.
 
 - The object type is for slowing down according to `obstacle_filtering.object_type.*`.
-- The lateral distance from the object to the ego's trajectory is smaller than `obstacle_filtering.max_lat_margin`.
+- The lateral distance from the object to the ego's trajectory is smaller than its reach: `slow_down_planning.object_type_specified_params.<type>.<static|moving>.reach`, or `obstacle_filtering.max_lat_margin` for a row that has none.
 
 ### Slow Down Planning
 
@@ -35,9 +35,9 @@ Then, the slow down velocity is calculated by linear interpolation with the dist
 | `v_{max}`  | `max_lat_velocity`                  |
 | `l_{min}`  | `min_lat_margin`                    |
 | `l_{max}`  | `max_lat_margin`                    |
-| `l'_{max}` | `obstacle_filtering.max_lat_margin` |
+| `l'_{max}` | the row's `reach`, else `obstacle_filtering.max_lat_margin` |
 
-The calculated velocity is inserted in the trajectory where the obstacle is inside the area with `obstacle_filtering.max_lat_margin`.
+The calculated velocity is inserted in the trajectory where the obstacle is inside the area with its reach (each reach has an area of its own).
 
 ![slow_down_planning](./docs/slow_down_planning.drawio.svg)
 

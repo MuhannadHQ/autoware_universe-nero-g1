@@ -1,0 +1,259 @@
+// Copyright 2026 Nero
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// How far beside our way a thing still sets a limit belongs to its class (31 Dec 2026): a person who stands is passed slowly out to
+// 1.5 m, everybody else keeps the common reach. The table, the switches and the robot are the car's.
+
+#include "../src/obstacle_slow_down_module.hpp"
+
+#include <autoware_utils/geometry/geometry.hpp>
+#include <rclcpp/rclcpp.hpp>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace autoware::motion_velocity_planner
+{
+namespace
+{
+constexpr double half_robot = 0.5 * 0.645 + 0.088;  // [m]
+constexpr double robot_speed = 1.94;                // [m/s]
+
+struct Thing
+{
+  uint8_t label;
+  double length, width;
+  double speed = 0.0;  // [m/s] along its own heading
+  double yaw = 0.0;
+  bool on_left = true;
+};
+const Thing person{ObjectClassification::PEDESTRIAN, 0.6, 0.6};
+const Thing parked_car{ObjectClassification::CAR, 4.5, 1.8};
+
+class ReachTest : public ::testing::Test
+{
+protected:
+  static void SetUpTestSuite()
+  {
+    setenv("NERO_OSD_TYPE_PARAMS", "1", 1);
+    setenv("NERO_OSD_NOT_IN_WAY", "3.0,1.1,30,0.2,0.3,1.0,0.5", 1);
+    setenv("NERO_OSD_ONCOMING_STILL", "1.4,135,0", 1);
+    setenv("NERO_OSD_PERSON", "0.3,0.5,0.3,2,8", 1);
+    setenv("NERO_OSD_CLOSE_LEAD", "0.3", 1);
+    rclcpp::init(0, nullptr);
+  }
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
+  // the module with the car's table, and 0.8 m/s beside a person who stands; `reach` [m]: theirs, or none of their own
+  void start(const std::optional<double> reach)
+  {
+    std::vector<rclcpp::Parameter> p;
+    const std::vector<std::pair<std::string, double>> robot = {
+      {"wheel_radius", 0.21},  {"wheel_width", 0.12},     {"wheel_base", 0.85},     {"wheel_tread", 0.645},   {"front_overhang", 0.4},
+      {"rear_overhang", 0.35}, {"left_overhang", 0.088},  {"right_overhang", 0.088}, {"vehicle_height", 0.52}, {"max_steer_angle", 0.35},
+      {"normal.min_acc", -1.0}, {"normal.max_acc", 1.0},  {"normal.min_jerk", -1.0}, {"normal.max_jerk", 1.0}, {"limit.min_acc", -2.5},
+      {"limit.max_acc", 1.0},  {"limit.min_jerk", -1.5},  {"limit.max_jerk", 1.5}};
+    for (const auto & [name, value] : robot) p.emplace_back(name, value);
+    const std::string plan = "obstacle_slow_down.slow_down_planning.";
+    const std::string filter = "obstacle_slow_down.obstacle_filtering.";
+    const std::vector<std::pair<std::string, double>> planning = {
+      {"slow_down_min_acc", -1.0}, {"slow_down_min_jerk", -1.0}, {"lpf_gain_slow_down_vel", 0.9}, {"lpf_gain_lat_dist", 0.9},
+      {"lpf_gain_dist_to_slow_down", 0.7}, {"time_margin_on_target_velocity", 1.5}, {"moving_object_speed_threshold", 0.5},
+      {"moving_object_hysteresis_range", 0.1}};
+    for (const auto & [name, value] : planning) p.emplace_back(plan + name, value);
+    const std::string table = plan + "object_type_specified_params.";
+    p.emplace_back(table + "types", std::vector<std::string>{"default", "car", "truck", "pedestrian", "bicycle"});
+    const auto row = [&](const std::string & name, const double near, const double far, const double slow, const double fast) {
+      p.emplace_back(table + name + ".min_lat_margin", near);
+      p.emplace_back(table + name + ".max_lat_margin", far);
+      p.emplace_back(table + name + ".min_ego_velocity", slow);
+      p.emplace_back(table + name + ".max_ego_velocity", fast);
+    };
+    for (const std::string name : {"default", "car", "truck"}) row(name + ".moving", 0.2, 0.7, 0.7, 2.78);
+    row("default.static", 0.2, 0.6, 1.4, 4.17);
+    for (const std::string name : {"car", "truck"}) row(name + ".static", 0.4, 0.5, 1.0, 4.17);
+    for (const std::string name : {"pedestrian", "bicycle"}) row(name + ".moving", 0.5, 1.0, 0.6, 2.78);
+    row("bicycle.static", 0.5, 1.0, 0.6, 4.17);
+    row("pedestrian.static", 0.5, 1.0, 0.6, 0.8);
+    if (reach) p.emplace_back(table + "pedestrian.static.reach", *reach);
+    for (const std::string name : {"car", "truck", "bus", "trailer", "motorcycle", "bicycle", "pedestrian"}) {
+      p.emplace_back(filter + "object_type." + name, true);
+    }
+    for (const std::string name : {"unknown", "pointcloud"}) p.emplace_back(filter + "object_type." + name, false);
+    for (const std::string name : {"voxel_grid_x", "voxel_grid_y"}) p.emplace_back(filter + "pointcloud.pointcloud_" + name, 0.05);
+    p.emplace_back(filter + "pointcloud.pointcloud_voxel_grid_z", 100000.0);
+    p.emplace_back(filter + "pointcloud.pointcloud_cluster_tolerance", 1.0);
+    p.emplace_back(filter + "pointcloud.pointcloud_min_cluster_size", 1);
+    p.emplace_back(filter + "pointcloud.pointcloud_max_cluster_size", 100000);
+    p.emplace_back(filter + "min_lat_margin", 0.0);
+    p.emplace_back(filter + "max_lat_margin", 1.1);
+    p.emplace_back(filter + "lat_hysteresis_margin", 0.2);
+    p.emplace_back(filter + "successive_num_to_entry_slow_down_condition", 5);
+    p.emplace_back(filter + "successive_num_to_exit_slow_down_condition", 5);
+    rclcpp::NodeOptions options;
+    options.parameter_overrides(p);
+    module_.reset();
+    node_ = std::make_shared<rclcpp::Node>("test_reach", options);
+    module_ = std::make_unique<ObstacleSlowDownModule>();
+    module_->init(*node_, "obstacle_slow_down");
+    data_ = std::make_shared<PlannerData>(*node_);
+    data_->ego_nearest_dist_threshold = 3.0;
+    data_->ego_nearest_yaw_threshold = 1.046;
+    data_->trajectory_polygon_collision_check.decimate_trajectory_step_length = 2.0;
+    data_->trajectory_polygon_collision_check.goal_extended_trajectory_length = 6.0;
+    data_->trajectory_polygon_collision_check.enable_to_consider_current_pose = true;
+    data_->trajectory_polygon_collision_check.time_to_convergence = 1.5;
+    data_->current_odometry.pose.pose = pose(10.0, 0.0, 0.0);
+    data_->current_odometry.twist.twist.linear.x = robot_speed;
+    way_.clear();
+    for (double x = 0.0; x < 60.0; x += 0.5) {
+      TrajectoryPoint q;
+      q.pose = pose(x, 0.0, 0.0);
+      q.longitudinal_velocity_mps = static_cast<float>(robot_speed);
+      way_.push_back(q);
+    }
+  }
+
+  static geometry_msgs::msg::Pose pose(const double x, const double y, const double yaw)
+  {
+    geometry_msgs::msg::Pose q;
+    q.position.x = x;
+    q.position.y = y;
+    q.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
+    return q;
+  }
+
+  // one planning cycle with the thing 10 m ahead, `gap` [m] beside the robot's side
+  std::vector<SlowdownInterval> cycle(const Thing & thing, const double gap)
+  {
+    PredictedObject o;
+    o.object_id.uuid.fill(7);
+    o.classification.resize(1);
+    o.classification.front().label = thing.label;
+    o.classification.front().probability = 1.0;
+    const double y = half_robot + gap + 0.5 * thing.width;
+    o.kinematics.initial_pose_with_covariance.pose = pose(20.0, thing.on_left ? y : -y, thing.yaw);
+    o.kinematics.initial_twist_with_covariance.twist.linear.x = thing.speed;
+    o.shape.type = autoware_perception_msgs::msg::Shape::BOUNDING_BOX;
+    o.shape.dimensions.x = thing.length;
+    o.shape.dimensions.y = thing.width;
+    o.shape.dimensions.z = 1.6;
+    autoware_perception_msgs::msg::PredictedPath path;
+    path.confidence = 1.0;
+    path.time_step = rclcpp::Duration::from_seconds(0.5);
+    for (int i = 0; i < 20; ++i) {
+      path.path.push_back(autoware_utils::calc_offset_pose(o.kinematics.initial_pose_with_covariance.pose, 0.5 * i * thing.speed, 0.0, 0.0));
+    }
+    o.kinematics.predicted_paths = {path};
+    autoware_perception_msgs::msg::PredictedObjects list;
+    list.header.stamp = node_->now();
+    list.objects = {o};
+    data_->process_predicted_objects(list);
+    return module_->plan(way_, way_, data_).slowdown_intervals;
+  }
+
+  // [m/s] the limit after the thing has been on the list for a second; none: it is passed as if it were not there
+  std::optional<double> limit(const Thing & thing, const double gap)
+  {
+    std::vector<SlowdownInterval> last;
+    for (int i = 0; i < 10; ++i) last = cycle(thing, gap);
+    if (last.empty()) return std::nullopt;
+    return std::min_element(last.begin(), last.end(), [](const auto & a, const auto & b) { return a.velocity < b.velocity; })->velocity;
+  }
+
+  std::shared_ptr<rclcpp::Node> node_;
+  std::unique_ptr<ObstacleSlowDownModule> module_;
+  std::shared_ptr<PlannerData> data_;
+  std::vector<TrajectoryPoint> way_;
+};
+
+TEST_F(ReachTest, whoStandsIsPassedSlowlyOutToTheirReach)
+{
+  start(1.5);
+  const auto near = limit(person, 0.8);
+  ASSERT_TRUE(near.has_value());
+  EXPECT_LT(*near, 0.85);
+  start(1.5);
+  const auto beside = limit(person, 1.3);
+  ASSERT_TRUE(beside.has_value());  // the open street of 31 Dec: 1.1 to 1.2 m beside us, they step out 2.5 m before us
+  EXPECT_NEAR(*beside, 0.8, 0.05);
+  start(1.5);
+  EXPECT_FALSE(limit(person, 1.7).has_value());
+}
+
+TEST_F(ReachTest, everybodyElseKeepsTheCommonReach)
+{
+  const std::vector<std::pair<std::string, Thing>> others = {
+    {"parked car", parked_car},
+    {"parked car on the right", {ObjectClassification::CAR, 4.5, 1.8, 0.0, 0.0, false}},
+    {"oncoming car that has stopped", {ObjectClassification::CAR, 4.5, 1.8, 0.0, M_PI}},
+    {"oncoming car", {ObjectClassification::CAR, 4.5, 1.8, 3.0, M_PI}},
+    {"truck", {ObjectClassification::TRUCK, 7.0, 2.4}},
+    {"bus", {ObjectClassification::BUS, 11.0, 2.5}},
+    {"motorcycle", {ObjectClassification::MOTORCYCLE, 2.0, 0.8}},
+    {"bicycle", {ObjectClassification::BICYCLE, 1.8, 0.6}},
+    {"cyclist", {ObjectClassification::BICYCLE, 1.8, 0.6, 2.0, M_PI}},
+    {"walker", {ObjectClassification::PEDESTRIAN, 0.6, 0.6, 1.2, M_PI}}};
+  for (const auto & [name, thing] : others) {
+    for (const double gap : {0.3, 0.6, 0.9, 1.05, 1.15, 1.3, 1.45, 1.6}) {
+      start(std::nullopt);
+      std::vector<std::vector<SlowdownInterval>> today;
+      for (int i = 0; i < 10; ++i) today.push_back(cycle(thing, gap));
+      start(1.5);
+      for (int i = 0; i < 10; ++i) {
+        const auto now = cycle(thing, gap);
+        ASSERT_EQ(now.size(), today.at(i).size()) << name << ", " << gap << " m, cycle " << i;
+        for (size_t k = 0; k < now.size(); ++k) {
+          EXPECT_EQ(now.at(k).velocity, today.at(i).at(k).velocity) << name << ", " << gap << " m";
+          EXPECT_EQ(now.at(k).from, today.at(i).at(k).from) << name << ", " << gap << " m";
+          EXPECT_EQ(now.at(k).to, today.at(i).at(k).to) << name << ", " << gap << " m";
+        }
+      }
+      if (gap > 1.25) {
+        EXPECT_FALSE(limit(thing, gap).has_value()) << name << ", " << gap << " m";
+      }
+    }
+  }
+}
+
+TEST_F(ReachTest, atTheEdgeItIsOneSlowDownAndNotOnAndOff)
+{
+  start(1.5);
+  for (int i = 0; i < 3; ++i) cycle(person, 1.35);
+  for (int i = 0; i < 30; ++i) {
+    EXPECT_FALSE(cycle(person, i % 2 == 0 ? 1.55 : 1.45).empty()) << "cycle " << i;
+  }
+  start(1.5);
+  for (int i = 0; i < 30; ++i) {
+    EXPECT_TRUE(cycle(person, i % 2 == 0 ? 1.55 : 1.45).empty()) << "cycle " << i;
+  }
+}
+
+TEST_F(ReachTest, withoutAReachOfItsOwnARowHasTheCommonOne)
+{
+  start(std::nullopt);
+  EXPECT_FALSE(limit(person, 1.3).has_value());
+  start(std::nullopt);
+  EXPECT_TRUE(limit(person, 0.9).has_value());
+}
+}  // namespace
+}  // namespace autoware::motion_velocity_planner

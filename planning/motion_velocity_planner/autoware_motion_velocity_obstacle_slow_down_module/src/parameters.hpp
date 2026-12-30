@@ -136,6 +136,7 @@ struct SlowDownPlanningParam
     double max_lat_margin;
     double min_ego_velocity;
     double max_ego_velocity;
+    double reach;  // [m] beside our way: who is farther aside sets no limit. Without a value of its own: obstacle_filtering.max_lat_margin
   };
   std::unordered_map<uint8_t, std::string> object_types_maps = {
     {ObjectClassification::UNKNOWN, "unknown"}, {ObjectClassification::CAR, "car"},
@@ -170,6 +171,13 @@ struct SlowDownPlanningParam
       "obstacle_slow_down.slow_down_planning.object_type_specified_params.";
     const auto object_types =
       get_or_declare_parameter<std::vector<std::string>>(node, param_prefix + "types");
+    const auto common_reach = get_or_declare_parameter<double>(
+      node, "obstacle_slow_down.obstacle_filtering.max_lat_margin");
+    const auto reach_of = [&](const std::string & row) {
+      const auto name = param_prefix + row + ".reach";
+      return node.has_parameter(name) ? node.get_parameter(name).as_double()
+                                      : node.declare_parameter<double>(name, common_reach);
+    };
 
     for (const auto & type_str : object_types) {
       for (const auto & movement_type : std::vector<std::string>{"moving", "static"}) {
@@ -181,7 +189,8 @@ struct SlowDownPlanningParam
           get_or_declare_parameter<double>(
             node, param_prefix + type_str + "." + movement_type + ".min_ego_velocity"),
           get_or_declare_parameter<double>(
-            node, param_prefix + type_str + "." + movement_type + ".max_ego_velocity")};
+            node, param_prefix + type_str + "." + movement_type + ".max_ego_velocity"),
+          reach_of(type_str + "." + movement_type)};
 
         object_type_specific_param_map.emplace(type_str + "." + movement_type, param);
       }
