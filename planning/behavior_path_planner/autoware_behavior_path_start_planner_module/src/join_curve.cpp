@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,11 +28,53 @@ namespace autoware::behavior_path_planner
 {
 namespace
 {
+// how far the outermost corner of the body stands out from base_link [m]; slope_out = its heading, + = outward [m/m]
+double reachOutward(const double slope_out, const BodyOutline & body)
+{
+  const double cos_h = 1.0 / std::sqrt(1.0 + slope_out * slope_out);
+  const double sin_h = slope_out * cos_h;
+  return body.half_width_m * cos_h + std::max(body.front_m * sin_h, body.rear_m * sin_h);
+}
+
+// Does the path, at one of its points, go farther out than the room? Asked of base_link or of the body's outermost corner (see
+// chooseJoin). Both searches below ask it here
+class OutwardRoom
+{
+public:
+  OutwardRoom(
+    const double d0, const double th0, const double room, const std::optional<BodyOutline> & body)
+  : d0_(d0), side_(d0 < 0.0 ? -1.0 : 1.0), limit_(room + 1e-3), body_(body)
+  {
+    if (body_) at_start_ = outermost(d0, std::tan(th0));
+  }
+
+  // n = the offset as a share of d0, slope = the heading to the lane there [m/m, + left]
+  bool exceeded(const double n, const double slope) const
+  {
+    if (!body_) return (n - 1.0) * std::abs(d0_) > limit_;
+    return outermost(d0_ * n, slope) - at_start_ > limit_;
+  }
+
+private:
+  // the outermost corner, from the lane's centre line outward [m]
+  double outermost(const double lat, const double slope) const
+  {
+    return side_ * lat + reachOutward(side_ * slope, *body_);
+  }
+
+  double d0_;
+  double side_;
+  double limit_;
+  std::optional<BodyOutline> body_;
+  double at_start_{0.0};
+};
+
 // best start curvature for one join length D (real units: offset d0 [m, + left], heading to the lane th0 [rad, + left])
 // room = how far the path may swing further out than the robot stands (to its lane bound on that side, >= 0.05 m): a start that
 // points away from the lane has to turn back, and that excursion must stay in the lane (the departure check may be overridden)
 JoinChoice chooseJoinStock(
-  const double d0, const double th0, const double D, const double kappa_lim, const double room)
+  const double d0, const double th0, const double D, const double kappa_lim, const double room,
+  const std::optional<BodyOutline> & body)
 {
   JoinChoice best;
   const double L = std::abs(d0);
@@ -39,23 +82,25 @@ JoinChoice chooseJoinStock(
   // real slope at s = 0: d0 * (-p) / D = tan(th0)
   const double p = -std::tan(th0) * D / d0;
   constexpr int NX = 60;
+  const OutwardRoom outward(d0, th0, room, body);
   for (int iq = -160; iq <= 160; ++iq) {
     const double q = 0.25 * iq;
     const JoinQuintic f(p, q);
-    double n_min = 1.0, n_max = 1.0, kmax = 0.0, smax = 0.0;
+    double n_min = 1.0, kmax = 0.0, smax = 0.0;
     bool mono = true;
+    bool too_far_out = false;
     for (int i = 0; i <= NX; ++i) {
       const double x = static_cast<double>(i) / NX;
       const double n = f.n(x);
       const double slope = d0 * f.n1(x) / D;          // dd/ds
       const double curv = d0 * f.n2(x) / (D * D);     // d2d/ds2
       n_min = std::min(n_min, n);
-      n_max = std::max(n_max, n);
+      too_far_out = too_far_out || outward.exceeded(n, slope);
       smax = std::max(smax, std::abs(slope));
       kmax = std::max(kmax, std::abs(curv) / std::pow(1.0 + slope * slope, 1.5));
       if (f.n1(x) > 1e-9) mono = false;  // the offset grows again = an S
     }
-    if (-n_min * L > 0.02 || kmax > kappa_lim || (n_max - 1.0) * L > room + 1e-3) continue;
+    if (-n_min * L > 0.02 || kmax > kappa_lim || too_far_out) continue;
     const double hmax = std::atan(smax) * 180.0 / M_PI;
     const bool better = !best.ok || (mono && !best.monotone) ||
                         (mono == best.monotone &&
@@ -102,18 +147,21 @@ int neroFirstCostMode()
 }
 
 JoinChoice chooseJoinFast(
-  const double d0, const double th0, const double D, const double kappa_lim, const double room)
+  const double d0, const double th0, const double D, const double kappa_lim, const double room,
+  const std::optional<BodyOutline> & body)
 {
   JoinChoice best;
   const double L = std::abs(d0);
   if (L < 1e-3 || D < 1e-3) return best;
   const double p = -std::tan(th0) * D / d0;
   constexpr int NX = 60;
+  const OutwardRoom outward(d0, th0, room, body);
   for (int iq = -160; iq <= 160; ++iq) {
     const double q = 0.25 * iq;
     const JoinQuintic f(p, q);
-    double n_min = 1.0, n_max = 1.0, kmax = 0.0, smax = 0.0;
+    double n_min = 1.0, kmax = 0.0, smax = 0.0;
     bool mono = true;
+    bool too_far_out = false;
     bool rejected = false;
     for (int i = 0; i <= NX; ++i) {
       const double x = static_cast<double>(i) / NX;
@@ -122,12 +170,12 @@ JoinChoice chooseJoinFast(
       const double slope = d0 * n1 / D;
       const double curv = d0 * f.n2(x) / (D * D);
       n_min = std::min(n_min, n);
-      n_max = std::max(n_max, n);
+      too_far_out = too_far_out || outward.exceeded(n, slope);
       smax = std::max(smax, std::abs(slope));
       kmax = std::max(kmax, std::abs(curv) / std::pow(1.0 + slope * slope, 1.5));
       if (n1 > 1e-9) mono = false;
       // (running minimum / maximum: a broken limit stays broken -> the stock rejection, found early)
-      if (-n_min * L > 0.02 || kmax > kappa_lim || (n_max - 1.0) * L > room + 1e-3) {
+      if (-n_min * L > 0.02 || kmax > kappa_lim || too_far_out) {
         rejected = true;
         break;
       }
@@ -152,14 +200,15 @@ JoinChoice chooseJoinFast(
 }  // namespace
 
 JoinChoice chooseJoin(
-  const double d0, const double th0, const double D, const double kappa_lim, const double room)
+  const double d0, const double th0, const double D, const double kappa_lim, const double room,
+  const std::optional<BodyOutline> & body)
 {
   const int mode = neroFirstCostMode();
-  if (mode == 0) return chooseJoinStock(d0, th0, D, kappa_lim, room);
+  if (mode == 0) return chooseJoinStock(d0, th0, D, kappa_lim, room, body);
   if (mode == 2) {
     static thread_local long n_calls = 0, n_bad = 0;
-    const auto a = chooseJoinStock(d0, th0, D, kappa_lim, room);
-    const auto b = chooseJoinFast(d0, th0, D, kappa_lim, room);
+    const auto a = chooseJoinStock(d0, th0, D, kappa_lim, room, body);
+    const auto b = chooseJoinFast(d0, th0, D, kappa_lim, room, body);
     ++n_calls;
     const bool same = a.ok == b.ok && a.D == b.D && a.q == b.q && a.heading_max_deg == b.heading_max_deg &&
                       a.kappa_max == b.kappa_max && a.monotone == b.monotone;
@@ -173,18 +222,27 @@ JoinChoice chooseJoin(
   }
   struct Key
   {
-    double v[5];
+    double v[8];
     bool operator==(const Key & o) const { return std::memcmp(v, o.v, sizeof(v)) == 0; }
   };
   static thread_local std::vector<std::pair<Key, JoinChoice>> memo;
-  const Key k{{d0, th0, D, kappa_lim, room}};
+  const BodyOutline b = body.value_or(BodyOutline{});
+  const Key k{{d0, th0, D, kappa_lim, room, b.front_m, b.rear_m, b.half_width_m}};
   for (const auto & e : memo) {
     if (e.first == k) return e.second;
   }
-  const auto r = chooseJoinFast(d0, th0, D, kappa_lim, room);
+  const auto r = chooseJoinFast(d0, th0, D, kappa_lim, room, body);
   if (memo.size() >= 64) memo.erase(memo.begin());
   memo.emplace_back(k, r);
   return r;
+}
+
+RoomOutward roomToTheRight(const double th0, const double to_edge, const BodyOutline & body)
+{
+  // over the edge already, with its outermost corner: no farther out than it stands
+  if (reachOutward(-std::tan(th0), body) > to_edge) return {NO_ROOM, body};
+  // inside: the space beside the body when it stands straight, which it does where the path is farthest out
+  return {std::max(NO_ROOM, to_edge - body.half_width_m), std::nullopt};
 }
 
 }  // namespace autoware::behavior_path_planner

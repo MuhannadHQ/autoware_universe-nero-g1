@@ -2018,7 +2018,9 @@ std::vector<PullOutPath> ShiftPullOut::calcPullOutPaths(
       if (std::abs(d0) < MINIMUM_SHIFT_LENGTH) return candidate_paths;
       const double L = std::abs(d0);
       // room to the lane bound on the robot's side (its outer edge), for a start that points away from the lane
-      double room = 0.05;
+      double room = NO_ROOM;
+      // no room left: "no farther out than it stands" is asked of the body, not of its axle (see chooseJoin)
+      std::optional<BodyOutline> room_of_body;
       // joinoff S13 (NERO_BPP_OFFROUTE_START): |offset| below which the whole body is inside the lane (the crawl ends there)
       double nero_inside_lat = 0.0;
       {
@@ -2030,7 +2032,18 @@ std::vector<PullOutPath> ShiftPullOut::calcPullOutPaths(
           // beyond the bound (a start out of the lane): no room outward
           const bool inside =
             lanelet::geometry::inside(ll, lanelet::BasicPoint2d(jp.position.x, jp.position.y));
-          room = inside ? std::max(0.05, to_bound - 0.5 * vehicle_info_.vehicle_width_m) : 0.05;
+          room = inside ? std::max(NO_ROOM, to_bound - 0.5 * vehicle_info_.vehicle_width_m) : NO_ROOM;
+          // the right side only: a body over the LEFT bound stands in the oncoming lane, and the safety check does not look at that
+          // lane on the car (include_opposite_lane, check_other_lane: false). There a start that points away stays refused until it
+          // is settled who watches the oncoming cars
+          if (d0 < 0.0) {
+            const auto outward = roomToTheRight(
+              th0, inside ? to_bound : -to_bound,
+              {vehicle_info_.max_longitudinal_offset_m, vehicle_info_.min_longitudinal_offset_m,
+               0.5 * vehicle_info_.vehicle_width_m});
+            room = outward.room;
+            room_of_body = outward.body;
+          }
           if (!inside) {
             nero_inside_lat = std::max(0.0, L - to_bound - 0.5 * vehicle_info_.vehicle_width_m);
           }
@@ -2044,11 +2057,12 @@ std::vector<PullOutPath> ShiftPullOut::calcPullOutPaths(
       std::ostringstream log;
       log << std::fixed << std::setprecision(2);
       log << "[NERO_SP_HEADING_JOIN] offset " << d0 << " m, heading to the lane " << th0 * 180.0 / M_PI
-          << " deg, room outward " << room << " m" << (nero_ego_pose_ ? "" : " (start candidate, not the robot)") << ":";
+          << " deg, room outward " << room << " m" << (room_of_body ? " (of the body)" : "")
+          << (nero_ego_pose_ ? "" : " (start candidate, not the robot)") << ":";
       std::vector<double> cand_kappa;
       std::vector<double> cand_D;  // joinrest: NERO_SP_HOLD_BESIDE
       for (const double D : lengths) {
-        const auto jc = chooseJoin(d0, th0, D, cfg.kappa_max, room);
+        const auto jc = chooseJoin(d0, th0, D, cfg.kappa_max, room, room_of_body);
         if (!jc.ok) {
           log << " [D " << D << " none]";
           continue;
