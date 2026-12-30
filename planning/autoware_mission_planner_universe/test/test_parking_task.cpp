@@ -358,15 +358,19 @@ protected:
     for (int i = 0; i < static_cast<int>(seconds * 10.0) && !(parking() && moves()); ++i) step();
     return parking() && moves();
   }
-  // the map comes again: the way goes on as it was, in every cycle
+  // the map comes again when it has done a third of its move: the way goes on as it was, in every cycle (a new one would begin where it is)
   void goes_on_when_the_map_comes_again()
   {
     ASSERT_TRUE(waits_for_a_move(10.0));
+    const auto begin = plan_.points.front().pose;
     const auto end = end_of_the_move();
+    robot_ = plan_.points.at(plan_.points.size() / 3).pose;
+    ASSERT_GT(autoware_utils::calc_distance2d(robot_, begin), 0.3);
     send_map();
     for (int i = 0; i < 5; ++i) {
       step();
       ASSERT_TRUE(moves());
+      EXPECT_LT(autoware_utils::calc_distance2d(plan_.points.front().pose, begin), 0.01);
       EXPECT_LT(autoware_utils::calc_distance2d(end_of_the_move(), end), 0.01);
     }
   }
@@ -452,18 +456,21 @@ TEST_P(TestParkingTask, TheTripToTheNextCustomerHasNotArrivedAtThisOne)
   EXPECT_FALSE(parking());
 }
 
-// a new trip while it is half-way, at the change of direction: this plan is over at once
+// a new trip while it is half-way, at the change of direction, on to the next customer or to this one again: this plan is over at once
 TEST_P(TestParkingTask, ANewTripHalfWayIntoThePlace)
 {
-  stand_at_the_customer();
-  ASSERT_TRUE(waits_for_a_move(10.0));
-  robot_ = end_of_the_move();
-  step();
-  send(new_route(robot_, pose_at(customer_x + 30.0, lane_y)));
-  for (int i = 0; i < 3; ++i) step();
-  EXPECT_FALSE(parking());
-  EXPECT_FALSE(moves());
-  EXPECT_FALSE(arrives(2.0, false));
+  for (const double customer : {customer_x + 30.0, customer_x}) {
+    stand_at_the_customer();
+    ASSERT_TRUE(waits_for_a_move(10.0));
+    robot_ = end_of_the_move();
+    step();
+    ASSERT_GT(from_goal(), 1.0);
+    send(new_route(robot_, pose_at(customer, lane_y)));
+    for (int i = 0; i < 3; ++i) step();
+    EXPECT_EQ(scenario_.current_scenario, Scenario::LANEDRIVING) << customer;
+    EXPECT_FALSE(moves()) << customer;
+    EXPECT_FALSE(arrives(2.0, false)) << customer;
+  }
 }
 
 // the very same message again while it stands in its place (the lane-change button): it has arrived and stays
@@ -503,6 +510,7 @@ TEST_P(TestParkingTask, TheSelectorStartsAnew)
   robot_ = end_of_the_move();  // it does not know any more that it pulls in here: lane driving, and not arrived
   start_selector();
   EXPECT_FALSE(arrives(3.0, false)) << "arrived " << from_goal() << " m from the goal";
+  EXPECT_EQ(scenario_.current_scenario, Scenario::LANEDRIVING);
 }
 
 // the second leg of a route keeps its uuid and has another goal, up to 150 m on

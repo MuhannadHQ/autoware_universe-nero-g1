@@ -140,4 +140,19 @@ TEST_F(GroundSeenTest, nothingIsKnownAfterThePositionHasJumped)
   drive_to(3.0, 0.5, 0.1, 0.0);  // it turns on the spot
   EXPECT_FALSE(known());
 }
+
+// the parking map comes near a stop only: on the street there is none that would move the window
+TEST_F(GroundSeenTest, nothingIsKnownAfterItHasLeftThePlace)
+{
+  const auto there_and_back = [this](const double x) {
+    for (double at = 0.0; at < x; at += 0.02) drive_to(at, 0.0, 0.0, 1.0);
+    for (double at = x; at > 0.0; at -= 0.02) drive_to(at, 0.0, 0.0, -1.0);
+  };
+  drive_to(0.0, 0.0, 0.0, 0.0);
+  add();
+  there_and_back(4.9);
+  EXPECT_TRUE(seen_.under({pose_}, vehicle_));
+  there_and_back(5.2);
+  EXPECT_FALSE(seen_.under({pose_}, vehicle_));
+}
 }  // namespace autoware::freespace_planner

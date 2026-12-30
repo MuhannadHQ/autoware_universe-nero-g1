@@ -39,7 +39,7 @@ public:
   /// \param[in] ground: on the cells of the parking map, 0 = seen, 100 = not seen at the moment: what was seen before stays, -1 = an
   /// edge lies there: that takes back what was seen. What the parking map leaves behind is forgotten.
   void add(const nav_msgs::msg::OccupancyGrid & ground);
-  /// the vehicle is there now. When its position has jumped nothing is known any more
+  /// the vehicle is there now. When it has left the last parking map, or its position has jumped, nothing is known any more
   void vehicle_at(const nav_msgs::msg::Odometry & odom);
   /// the vehicle stands there: that ground is known
   void add_body(

@@ -119,12 +119,12 @@ TEST_F(TestFreespacePlanner, WhatWasSeenOnTheWayInIsKnown)
   stands(robot);
   EXPECT_TRUE(way_from_there(place, robot)) << why_;
 
-  // a trip that does not pull in (home, into a spot across the lane) keeps none
+  // and one that does not pull in (home, into a spot across the lane) comes in between: it still has not moved
   new_route(pose_at(stop_x, lane_y - 4.0, M_PI_2));
   cycle_on_the_way_in(robot, 0.0);
   new_route();
   stands(robot);
-  EXPECT_FALSE(way_from_there(place, robot));
+  EXPECT_TRUE(way_from_there(place, robot)) << why_;
 }
 
 // it stood there: no lidar sees the ground under the robot's own body

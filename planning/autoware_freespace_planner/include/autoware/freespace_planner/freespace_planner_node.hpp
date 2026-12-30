@@ -324,7 +324,7 @@ private:
   const std::vector<std::array<double, 2>> & neroGoalLane();
   std::optional<std::vector<std::array<double, 2>>> nero_goal_lane_;
   bool neroAlongGoalLane(const geometry_msgs::msg::Pose & place);
-  GroundSeen ground_seen_;  // on this route, also before the parking scenario begins
+  GroundSeen ground_seen_;  // round this place, over every route, also before the parking scenario begins
   // A route that ends on a lane inside a parking lot (a customer): at its end the robot picks a place to the right of the lane itself and
   // backs into it once. Never the search: it would back up first. No place, no way: it stays in the lane and has arrived.
   bool neroPullsIn() const;                                                               // ... on this route, and the robot is there

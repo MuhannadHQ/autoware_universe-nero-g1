@@ -87,6 +87,10 @@ void GroundSeen::vehicle_at(const nav_msgs::msg::Odometry & odom)
     clear();
     jumped_at_ = rclcpp::Time(odom.header.stamp).seconds();
   }
+  // near a stop the window goes with the vehicle, on the street there is no map that would move it
+  const double x = odom.pose.pose.position.x - grid_.origin.position.x;
+  const double y = odom.pose.pose.position.y - grid_.origin.position.y;
+  if (x < 0.0 || y < 0.0 || x > grid_.width * grid_.resolution || y > grid_.height * grid_.resolution) clear();
   last_ = odom;
 }
 
