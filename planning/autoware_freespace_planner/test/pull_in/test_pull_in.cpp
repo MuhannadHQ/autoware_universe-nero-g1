@@ -569,6 +569,60 @@ TEST_F(TestPullIn, InItsPlaceItIsDone)
   EXPECT_TRUE(stays());
 }
 
+// The lidar step takes returns from right behind the antenna for the robot's own: a pole up to 6 cm thick, its top 0.87 to 1.14 m high,
+// is seen until it is 0.48 m behind the tail and then no more. The way was planned round it. But whoever blocks the robot then would
+// have it ask for a new way, on a map without the pole. It never comes to that: with so little of its way left it is in its place.
+TEST_F(TestPullIn, WhereItNoLongerSeesAPoleBehindItItIsInItsPlace)
+{
+  constexpr double tail = 0.35;                           // [m] behind the rear axle
+  constexpr double unseen_from = 0.12, unseen_to = 0.48;  // [m] behind the tail
+  constexpr double beside = 0.05, cell = 0.1;             // [m]
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  const auto free_place = place();
+  size_t asked = 0;
+  double most_left = 0.0;  // [m] of its way, when it sees the pole no more
+  for (double behind = 0.25; behind < 0.9; behind += 0.1) {
+    for (const double left : {-0.05, 0.05}) {
+      const auto pole_there = autoware_utils::calc_offset_pose(free_place, -tail - behind, left, 0.0);
+      const auto & pole = pole_there.position;
+      const auto with_the_pole = [&]() {
+        clear();
+        occupy(pole.x, pole.y);
+      };
+      with_the_pole();
+      arrive();
+      ASSERT_TRUE(look(100.0)) << behind;
+      const auto first = place();
+      ASSERT_GT(room_on_its_way(), 0.14) << behind;
+      for (const auto & robot : reverse()) {
+        const auto seen_from_it = autoware_utils::inverse_transform_pose(pole_there, robot).position;
+        const double gap = -seen_from_it.x - tail;
+        if (gap < unseen_from - cell || gap > unseen_to + cell || std::abs(seen_from_it.y) > beside + cell) continue;
+        ++asked;
+        const double to_go = autoware_utils::calc_distance2d(robot, first);
+        most_left = std::max(most_left, to_go);
+        with_the_pole();
+        arrive();
+        ASSERT_TRUE(look(100.0));
+        clear();  // the pole is forgotten, and somebody steps behind the tail, beside it
+        const auto somebody = autoware_utils::calc_offset_pose(robot, -tail - 0.1, 0.35, 0.0).position;
+        occupy(somebody.x, somebody.y);
+        stand_at(robot);
+        const bool new_way = look(114.1, 110.0);
+        if (stays()) continue;
+        with_the_pole();
+        ADD_FAILURE() << "pole " << behind << " m behind its place, " << left << " m to the left; it stands " << gap << " m before it, "
+                      << to_go << " m before its place, turned " << degrees(robot) << " deg, and is not done: "
+                      << (new_way ? "a new way, past the pole at " + std::to_string(room_on_its_way()) + " m" : std::string("no new way"));
+      }
+    }
+  }
+  RecordProperty("asked", static_cast<int>(asked));
+  RecordProperty("most_left_mm", static_cast<int>(1000.0 * most_left));
+  EXPECT_GT(most_left, 0.15) << asked << " asked";  // not only at the end of its way
+}
+
 // the same route sent again while it stands in its place
 TEST_F(TestPullIn, BesideTheLaneAlreadyItStays)
 {

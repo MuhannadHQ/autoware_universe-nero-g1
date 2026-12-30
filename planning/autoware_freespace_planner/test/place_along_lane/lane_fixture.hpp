@@ -526,6 +526,25 @@ protected:
     for (const auto & p : node_->trajectory_.points) x = std::max(x, p.pose.position.x);
     return x;
   }
+  // where it stands on its way while it backs in, every 5 cm (the plan has a point every 10)
+  std::vector<Pose> reverse() const
+  {
+    std::vector<Pose> poses;
+    const auto & points = node_->trajectory_.points;
+    for (size_t i = 0; i < points.size(); ++i) {
+      if (points[i].longitudinal_velocity_mps >= 0.0) continue;
+      if (!poses.empty()) poses.push_back(autoware_utils::calc_interpolated_pose(poses.back(), points[i].pose, 0.5, false));
+      poses.push_back(points[i].pose);
+    }
+    return poses;
+  }
+  // [m] from its body to the edge of the nearest thing on the map, anywhere on its plan
+  double room_on_its_way() const
+  {
+    double nearest = std::numeric_limits<double>::max();
+    for (const auto & p : node_->trajectory_.points) nearest = std::min(nearest, room_at(p.pose));
+    return nearest;
+  }
   bool stays() const { return node_->is_completed_; }
   bool changed() const { return node_->nero_pull_in_.changed; }
   autoware::freespace_planner::pull_in::Refused refused() const { return node_->nero_pull_in_.refused; }
