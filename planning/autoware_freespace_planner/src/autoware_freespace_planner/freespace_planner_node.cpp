@@ -3903,8 +3903,9 @@ bool FreespacePlannerNode::neroStillInItsLine(const geometry_msgs::msg::Pose & p
 }
 
 // The place, once taken, stays the place: Autoware's goal planner decides once too (decision_state.cpp). A short blockage is
-// neroKeepPlan's: the same way goes on. A longer one: a new way into the same place from where the robot stands, then, once on this route,
-// another place. So it cannot go back and forth between two.
+// neroKeepPlan's: the same way goes on. A longer one: a new way into the same place from where the robot stands, then another place. In its
+// line in the lane that happens once: from there it could go back and forth between two. Half-way in, all places are asked for as long as
+// it is blocked, as Autoware's goal planner does when it is stuck, or it stands across the lane for good (T-2119_slow, 2026-12-30).
 void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, const double now_s)
 {
   constexpr double again_after = 0.5;  // [s] between two looks while there is no plan
@@ -3973,7 +3974,8 @@ void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, co
   }
 
   const bool first = !p.place;
-  if (first || (!p.changed && waited >= wait)) {
+  // (out of its line, from 35 deg on, one reverse from where it stands is all neroPassAlong has: further in, never back and forth)
+  if (first || (waited >= wait && (!p.changed || !neroStillInItsLine(start)))) {
     if (!p.stop) p.stop = start;
     const auto & line = neroGoalLane();
     double s_goal = 0.0, left_goal = 0.0, s_stop = 0.0, left_stop = 0.0;

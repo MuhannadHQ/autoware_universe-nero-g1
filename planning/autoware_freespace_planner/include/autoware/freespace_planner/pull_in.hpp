@@ -74,7 +74,7 @@ struct State
 {
   std::optional<geometry_msgs::msg::Pose> stop;   // where it stood when it first looked for a place
   std::optional<geometry_msgs::msg::Pose> place;  // the place taken
-  bool changed{false};                            // for another one: that happens once
+  bool changed{false};                            // for another one: in its line that happens once
   double since{-1.0};     // [s] there is neither a plan nor a way since then
   double tried_at{-1e9};  // [s] last looked for a way
   size_t next{0};         // the place a look goes on with in the next cycle; 0 = no look is going on

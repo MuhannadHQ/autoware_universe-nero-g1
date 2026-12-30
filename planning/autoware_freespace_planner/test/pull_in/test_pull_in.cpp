@@ -540,6 +540,26 @@ TEST_F(TestPullIn, HalfWayItNeverSaysDone)
     << reason(200.0);
 }
 
+// T-2119_slow, 2026-12-30: somebody walked slowly through the first place and into the second one. It stood across the lane for good,
+// the first place free again behind him
+TEST_F(TestPullIn, HalfWayItAsksAllPlacesAgainAsLongAsItIsBlocked)
+{
+  arrive();
+  ASSERT_TRUE(look(100.0));
+  const auto first = place();
+  stand_at_turned(40.0);  // one reverse is the only way from here
+  occupy(first.position.x + 0.5, first.position.y);
+  ASSERT_TRUE(look(114.1, 110.0));
+  const auto second = place();
+  ASSERT_GT(autoware_utils::calc_distance2d(first, second), 0.4);
+
+  std::fill(grid_.data.begin(), grid_.data.end(), 0);
+  occupy(second.position.x - 0.45, second.position.y + 0.6);  // at its rear corner, beside the way into the first one
+  EXPECT_FALSE(look(123.0, 120.0));  // not blocked for long yet
+  ASSERT_TRUE(look(124.1, 120.0));
+  EXPECT_LT(autoware_utils::calc_distance2d(place(), first), 0.05);
+}
+
 TEST_F(TestPullIn, InItsPlaceItIsDone)
 {
   arrive();
