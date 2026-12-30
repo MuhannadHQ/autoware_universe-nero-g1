@@ -159,10 +159,10 @@ std::optional<GrazedPart> CropBoxFilterComponent::declareGrazedPart()
 {
   const auto window = declareBeamWindow("grazed_part");
   constexpr int64_t none = -1;
-  const auto whole = [this](const std::string & name) {
+  const auto whole = [&](const std::string & name) {
     return declare_parameter<int64_t>("grazed_part." + name, none, fixedAtStart());
   };
-  const auto real = [this](const std::string & name) {
+  const auto real = [&](const std::string & name) {
     return declare_parameter<double>("grazed_part." + name, none, fixedAtStart());
   };
   const auto max_intensity = whole("max_intensity");

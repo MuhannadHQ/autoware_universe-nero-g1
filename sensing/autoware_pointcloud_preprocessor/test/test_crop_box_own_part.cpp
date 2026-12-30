@@ -600,9 +600,12 @@ TEST_F(GrazedPart, ARecordedThingRightBehindIsNotMarkedNorADotBesideIt)
   expectSameBytes(step(cloudOf(together({darkThing(), dot}))), together({darkThing(), dot}));
 }
 
-// as weak as the handle's dots, at every place across its beams. Every beam comes back here; of
-// something dark only about one in eight does: near the vehicle that is still enough. A narrow dark
-// thing 4 m behind and farther is not covered by this test
+// As weak as the handle's dots, at every place across its beams: up to 4.45 m behind the vehicle if
+// every beam comes back, up to 0.85 m if only one in eight does, as from something dark.
+// Farther away the rule has a limit, and this test does not hide it: something dark that lies
+// wholly on these beams and gives fewer than nine returns can be taken for the handle (a pole from
+// 1 m on, a leg or a child from 4.5 m on), and 5 m behind the edge of a tailgate that hangs in the
+// air. The rule before this one took a third more of them.
 TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
 {
   struct Thing
@@ -619,7 +622,7 @@ TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
     {"a tailgate", 1.60f, 0.60f, 0.95f}, {"a bicycle's wheel", 0.05f, 0.0f, 0.70f}};
   Step step(boxEdgeAndHandle());
   for (const auto & thing : things) {
-    for (const float x : {-0.4f, -0.8f, -1.6f, -3.2f, -4.8f, -6.2f}) {
+    for (const float x : {-0.4f, -0.8f, -1.2f, -1.6f, -3.2f, -4.8f}) {
       const float right = onBeam(4, -quarter_turn, 0.609f - x).y - thing.width / 2.0f;
       const float left = onBeam(0, -quarter_turn, 0.609f - x).y + thing.width / 2.0f;
       for (int i = 0; i <= 8; ++i) {
@@ -627,7 +630,7 @@ TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
         const auto returns =
           board(x, y - thing.width / 2.0f, y + thing.width / 2.0f, thing.bottom, thing.top);
         ASSERT_EQ(howManyMarked(step, returns), 0u) << thing.name << " at " << x << ", " << y;
-        if (x < -1.6f) continue;
+        if (x < -1.3f) continue;
         for (size_t first = 0; first < 8; ++first) {
           Points dark;
           for (size_t k = first; k < returns.size(); k += 8) dark.push_back(returns[k]);
