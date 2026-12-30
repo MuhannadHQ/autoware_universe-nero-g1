@@ -24,6 +24,7 @@ set(SHAPE_ESTIMATION_DEPENDENCIES
 )
 
 set(${PROJECT_NAME}_SOURCES
+  lib/outline_without_own_vehicle.cpp
   lib/shape_estimator.cpp
   lib/model/bounding_box.cpp
   lib/model/convex_hull.cpp
@@ -117,6 +118,7 @@ if(BUILD_TESTING)
   ament_add_ros_isolated_gtest(test_${PROJECT_NAME} ${test_files})
 
   target_include_directories(test_${PROJECT_NAME} PRIVATE src)
+  target_compile_definitions(test_${PROJECT_NAME} PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
   target_link_libraries(test_${PROJECT_NAME} ${${PROJECT_NAME}_LIBRARIES})
   ament_target_dependencies(test_${PROJECT_NAME}
     ${${PROJECT_NAME}_FOUND_BUILD_DEPENDS}

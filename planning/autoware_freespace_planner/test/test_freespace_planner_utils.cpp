@@ -274,10 +274,13 @@ TEST(FreespacePlannerUtilsTest, testCreateStopTrajectory)
 
   auto stop_traj = autoware::freespace_planner::utils::create_stop_trajectory(
     current_pose, std::make_shared<rclcpp::Clock>(RCL_SYSTEM_TIME));
-  EXPECT_EQ(stop_traj.points.size(), 1ul);
-  if (!stop_traj.points.empty()) {
-    EXPECT_DOUBLE_EQ(stop_traj.points.front().pose.position.x, 1.0);
-    EXPECT_DOUBLE_EQ(stop_traj.points.front().longitudinal_velocity_mps, 0.0);
+  // more than one point: the velocity smoother drops a single one. 1 m straight ahead, all of it at speed 0
+  ASSERT_GT(stop_traj.points.size(), 1ul);
+  EXPECT_DOUBLE_EQ(stop_traj.points.front().pose.position.x, 1.0);
+  EXPECT_NEAR(stop_traj.points.back().pose.position.x, 2.0, 1e-6);
+  EXPECT_NEAR(stop_traj.points.back().pose.position.y, 0.0, 1e-6);
+  for (const auto & point : stop_traj.points) {
+    EXPECT_DOUBLE_EQ(point.longitudinal_velocity_mps, 0.0);
   }
 
   const auto trajectory = get_trajectory(0ul);

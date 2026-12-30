@@ -18,9 +18,7 @@
 #include <cmath>
 #include <climits>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
-#include <limits>
 #include <string>
 #include <array>
 #include <unordered_map>
@@ -793,106 +791,6 @@ std::optional<std::vector<bool>> find_bloom(const PointCloud2 & cloud, const Blo
   return bloom;
 }
 
-std::optional<std::vector<bool>> find_handle_dots(const PointCloud2 & cloud, const HandleParams & params, HandleStats & stats)
-{
-  stats = HandleStats{};
-  const auto fx = field(cloud, "x");
-  const auto fy = field(cloud, "y");
-  const auto fz = field(cloud, "z");
-  for (const auto & f : {fx, fy, fz}) {
-    if (!f || f->datatype != PointField::FLOAT32) return std::nullopt;
-  }
-  const bool cap = params.max_intensity >= 0.0;
-  const auto fi = field(cloud, "intensity");
-  if (cap && !fi) return std::nullopt;  // the intensity test needs the field: nothing dropped
-
-  struct Return
-  {
-    float x, y, z;
-    float hy, hz;  // where its beam crosses the handle's plane; NaN = low, or not behind the body
-    bool maybe;    // weak, high enough and on the handle's beams
-  };
-  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
-  const size_t n = static_cast<size_t>(cloud.width) * cloud.height;
-  if (cloud.point_step == 0 || cloud.data.size() < n * cloud.point_step) return std::nullopt;
-  std::vector<Return> all(n);
-  std::vector<uint32_t> maybe;
-  for (size_t k = 0; k < n; ++k) {
-    const uint8_t * p = cloud.data.data() + k * cloud.point_step;
-    Return & q = all[k];
-    q = {read_float(p, *fx), read_float(p, *fy), read_float(p, *fz), kNan, kNan, false};
-    if (!(q.x < params.max_x) || !(q.z >= params.min_height)) continue;  // NaN too
-    const double s = (params.lidar_x - params.plane_x) / (params.lidar_x - q.x);
-    const double hy = params.lidar_y + s * (q.y - params.lidar_y);
-    const double hz = params.lidar_z + s * (q.z - params.lidar_z);
-    q.hy = static_cast<float>(hy);
-    q.hz = static_cast<float>(hz);
-    if (!(hy > params.min_y && hy < params.max_y && hz > params.min_z && hz < params.max_z)) continue;
-    if (cap) {
-      const auto v = read_number(p, *fi);
-      if (!v || !(*v <= params.max_intensity)) continue;  // NaN / unreadable = not weak
-    }
-    q.maybe = true;
-    maybe.push_back(static_cast<uint32_t>(k));
-  }
-  stats.candidates = maybe.size();
-  if (maybe.empty()) return std::nullopt;
-
-  // the group of every candidate; a group that reaches a return that is none, or grows past max_returns, is an object
-  const size_t max_group = static_cast<size_t>(std::max(params.max_returns, 0));
-  const auto reach = [&params](const Return & a) {
-    const double range = std::hypot(a.x - params.lidar_x, a.y - params.lidar_y, a.z - params.lidar_z);
-    return static_cast<float>(std::max(params.neighbor_radius, params.neighbor_angle * range));
-  };
-  Return lo = all[maybe.front()], hi = lo;
-  float widest = 0.0f;
-  for (const auto k : maybe) {
-    const Return & q = all[k];
-    lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z), std::min(lo.hy, q.hy), std::min(lo.hz, q.hz), false};
-    hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z), std::max(hi.hy, q.hy), std::max(hi.hz, q.hz), false};
-    widest = std::max(widest, reach(q));
-  }
-  const float shadow_y = static_cast<float>(params.shadow_y), shadow_z = static_cast<float>(params.shadow_z);
-  std::vector<uint32_t> pool;  // only these can be within reach of a candidate
-  for (size_t k = 0; k < n; ++k) {
-    const Return & q = all[k];
-    if (!(q.x >= lo.x - widest && q.x <= hi.x + widest)) continue;
-    const bool near = q.y >= lo.y - widest && q.y <= hi.y + widest && q.z >= lo.z - widest && q.z <= hi.z + widest;
-    const bool across = q.hy >= lo.hy - shadow_y && q.hy <= hi.hy + shadow_y && q.hz >= lo.hz - shadow_z && q.hz <= hi.hz + shadow_z;
-    if (near || across) pool.push_back(static_cast<uint32_t>(k));
-  }
-  std::vector<bool> dots(n, false), judged(n, false);
-  std::vector<uint32_t> group;
-  for (const auto first : maybe) {
-    if (judged[first]) continue;
-    group.assign(1, first);
-    judged[first] = true;
-    bool object = max_group == 0;
-    for (size_t g = 0; g < group.size() && !object; ++g) {
-      const Return a = all[group[g]];
-      const float r = reach(a);
-      for (const auto k : pool) {
-        const Return & b = all[k];
-        const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
-        const bool near = dx * dx + dy * dy + dz * dz <= r * r;
-        const bool across = std::abs(dx) <= r && std::abs(b.hy - a.hy) <= shadow_y && std::abs(b.hz - a.hz) <= shadow_z;  // NaN: no
-        if (!(near || across) || std::find(group.begin(), group.end(), k) != group.end()) continue;
-        if (!b.maybe || group.size() >= max_group) {
-          object = true;
-          break;
-        }
-        judged[k] = true;
-        group.push_back(k);
-      }
-    }
-    if (object) continue;
-    for (const auto k : group) dots[k] = true;
-    stats.dots += group.size();
-  }
-  if (stats.dots == 0) return std::nullopt;
-  return dots;
-}
-
 PointCloud2 remove_points(const PointCloud2 & cloud, const std::vector<bool> & drop, bool keep_dropped)
 {
   PointCloud2 out;
@@ -915,69 +813,6 @@ PointCloud2 remove_points(const PointCloud2 & cloud, const std::vector<bool> & d
   out.width = static_cast<uint32_t>(kept);
   out.row_step = out.width * out.point_step;
   return out;
-}
-
-
-// [nero izpark-17 2026-12-21 HANDLEPARK] see HandleGateParams
-bool HandleGate::update(const HandleGateInputs & in, std::string & change)
-{
-  change.clear();
-  char buf[200];
-  std::string why;
-  const auto age = [&](const double t) { return t < 0.0 ? -1.0 : in.now - t; };
-  const auto stale = [&](const double t, const char * what) {
-    const double a = age(t);
-    if (a >= 0.0 && a <= params_.fresh_sec) return false;
-    if (a < 0.0) {
-      std::snprintf(buf, sizeof(buf), "no %s message", what);
-    } else {
-      std::snprintf(buf, sizeof(buf), "the last %s message is %.1f s old", what, a);
-    }
-    why = buf;
-    return true;
-  };
-  bool missing = stale(in.scenario_t, "scenario") || stale(in.hazard_t, "hazard light") || stale(in.odom_t, "odometry");
-  if (!missing && !in.has_route) {
-    why = "no route";
-    missing = true;
-  }
-  bool want = false;
-  if (!missing) {
-    const double d = std::hypot(in.goal_x - in.x, in.goal_y - in.y);
-    const bool parking = in.scenario == "Parking";
-    const bool lane = in.scenario == "LaneDriving";
-    if (!in.hazard_on) {
-      std::snprintf(buf, sizeof(buf), "%s, the parking hazard lights are off (not parking into a spot, or parked)", in.scenario.c_str());
-    } else if (!(d <= params_.goal_radius)) {
-      std::snprintf(buf, sizeof(buf), "%s, the goal is %.1f m away (> %.1f m)", in.scenario.c_str(), d, params_.goal_radius);
-    } else if (parking) {
-      want = true;
-      std::snprintf(buf, sizeof(buf), "Parking, parking hazard lights on, goal %.1f m away", d);
-    } else if (lane && std::abs(in.speed) <= params_.approach_max_speed) {
-      want = true;
-      std::snprintf(
-        buf, sizeof(buf), "LaneDriving at %.2f m/s into the stop past the spot (parking hazard lights on, goal %.1f m away)",
-        in.speed, d);
-    } else if (lane) {
-      std::snprintf(buf, sizeof(buf), "LaneDriving at %.2f m/s (> %.2f)", in.speed, params_.approach_max_speed);
-    } else {
-      std::snprintf(buf, sizeof(buf), "scenario '%s'", in.scenario.c_str());
-    }
-    why = buf;
-  }
-  if (want) {
-    last_want_t_ = in.now;
-    if (!open_) {
-      open_ = true;
-      change = "on: " + why;
-    }
-  } else if (open_) {
-    if (missing || last_want_t_ < 0.0 || in.now - last_want_t_ > params_.hold_sec) {
-      open_ = false;
-      change = "off: " + why;
-    }
-  }
-  return open_;
 }
 
 }  // namespace autoware::near_weak_return_filter

@@ -60,7 +60,7 @@ void publishMandatoryTopics(
   // publish necessary topics from test_manager
   test_manager->publishInput(
     test_target_node, "input/odometry", autoware::test_utils::makeOdometry());
-  test_manager->publishInput(test_target_node, "is_parking_completed", std_msgs::msg::Bool{});
+  test_manager->publishInput(test_target_node, "input/parking/completed", std_msgs::msg::String{});
   test_manager->publishInput(
     test_target_node, "input/parking/trajectory", autoware_planning_msgs::msg::Trajectory{});
   test_manager->publishInput(

@@ -62,6 +62,20 @@
           "default": true,
           "description": "Replan path when the vehicle deviates from its course."
         },
+        "pull_in": {
+          "type": "object",
+          "properties": {
+            "fastest_backwards_mps": {
+              "type": "number",
+              "default": 0.35,
+              "minimum": 0.28,
+              "maximum": 1.0,
+              "description": "The fastest the planner asks for in reverse while it pulls in at a customer [m/s]: somebody who steps behind the vehicle without looking is touched at about this speed. While it sets off the velocity smoother goes over it for a moment (0.44 at 0.35). No other parking move is limited by it."
+            }
+          },
+          "required": ["fastest_backwards_mps"],
+          "additionalProperties": false
+        },
         "time_limit": {
           "type": "number",
           "default": 30000.0,
@@ -230,6 +244,7 @@
         "vehicle_shape_margin_m",
         "replan_when_obstacle_found",
         "replan_when_course_out",
+        "pull_in",
         "time_limit",
         "max_turning_ratio",
         "turning_steps",

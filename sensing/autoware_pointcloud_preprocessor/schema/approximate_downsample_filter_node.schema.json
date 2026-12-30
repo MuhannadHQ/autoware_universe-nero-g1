@@ -23,9 +23,19 @@
           "description": "voxel size along the z-axis [m]",
           "default": "0.1",
           "minimum": 0.0
+        },
+        "own_vehicle_word_timeout": {
+          "type": "number",
+          "description": "the longest silence of the topic is_parking_move [s] that still counts as \"the vehicle parks\". Only then the mark of the vehicle's own parts (return_type 255) goes through the downsampling, for the outline of things. Without the topic the output is x, y, z.",
+          "default": 1.0,
+          "minimum": 0.0
         }
       },
-      "required": ["voxel_size_x", "voxel_size_y", "voxel_size_z"],
+      "required": [
+        "voxel_size_x",
+        "voxel_size_y",
+        "voxel_size_z"
+      ],
       "additionalProperties": false
     }
   },
@@ -37,10 +47,14 @@
           "$ref": "#/definitions/approximate_downsample_filter"
         }
       },
-      "required": ["ros__parameters"],
+      "required": [
+        "ros__parameters"
+      ],
       "additionalProperties": false
     }
   },
-  "required": ["/**"],
+  "required": [
+    "/**"
+  ],
   "additionalProperties": false
 }

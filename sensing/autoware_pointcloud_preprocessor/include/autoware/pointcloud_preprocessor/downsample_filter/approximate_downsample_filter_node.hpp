@@ -51,12 +51,15 @@
 #ifndef AUTOWARE__POINTCLOUD_PREPROCESSOR__DOWNSAMPLE_FILTER__APPROXIMATE_DOWNSAMPLE_FILTER_NODE_HPP_  // NOLINT
 #define AUTOWARE__POINTCLOUD_PREPROCESSOR__DOWNSAMPLE_FILTER__APPROXIMATE_DOWNSAMPLE_FILTER_NODE_HPP_  // NOLINT
 
+#include "autoware/pointcloud_preprocessor/downsample_filter/own_vehicle_mark.hpp"
 #include "autoware/pointcloud_preprocessor/filter.hpp"
 
 #include <autoware/pcl_extensions/voxel_grid_nearest_centroid.hpp>
 
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/search/pcl_search.h>
+
+#include <autoware_internal_debug_msgs/msg/bool_stamped.hpp>
 
 #include <vector>
 
@@ -75,6 +78,12 @@ private:
   float voxel_size_x_;
   float voxel_size_y_;
   float voxel_size_z_;
+
+  // While the vehicle parks, the mark of its own parts goes through to the outline of things (own_vehicle_mark.hpp).
+  // Without a fresh word on that the output is x, y, z, as ever.
+  ParkingWord parking_word_;
+  rclcpp::Subscription<autoware_internal_debug_msgs::msg::BoolStamped>::SharedPtr
+    parking_word_sub_;
 
 public:
   PCL_MAKE_ALIGNED_OPERATOR_NEW

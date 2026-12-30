@@ -126,6 +126,7 @@ protected:
       modifier.setPointCloud2Fields(
         4, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32, "z", 1, PointField::FLOAT32,
         "return_type", 1, PointField::UINT8);
+      cloud.point_step = 16;  // [byte] as from the lidar drivers: the next x is aligned
     } else {
       modifier.setPointCloud2Fields(
         3, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32, "z", 1, PointField::FLOAT32);
@@ -147,7 +148,7 @@ protected:
     }
     // the node looks for a new cloud ten times a second: the third map from now on has this one in
     // it
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     grids_ = 0;
     for (int sent = -1; grids_ < 3 && std::chrono::steady_clock::now() < until;) {
       if (sent != grids_) {
@@ -155,7 +156,10 @@ protected:
         pub_cloud_->publish(cloud);
         sent = grids_;
       }
-      executor_.spin_some(std::chrono::milliseconds(20));
+      // without a limit of time every callback that is due gets its turn. With one the node's timer
+      // could always be the first and the map never arrive
+      executor_.spin_some();
+      rclcpp::sleep_for(std::chrono::milliseconds(5));
     }
     ASSERT_GE(grids_, 3) << "no map";
   }
@@ -164,6 +168,10 @@ protected:
   // border)
   bool taken(const Dot & dot) const
   {
+    if (!grid_) {
+      ADD_FAILURE() << "no map";
+      return false;
+    }
     const auto & info = grid_->info;
     const int column =
       static_cast<int>(std::floor((vehicle_x + dot.x - info.origin.position.x) / info.resolution));

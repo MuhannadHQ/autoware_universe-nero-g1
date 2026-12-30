@@ -31,10 +31,14 @@
 #ifndef AUTOWARE__FREESPACE_PLANNER__FREESPACE_PLANNER_NODE_HPP_
 #define AUTOWARE__FREESPACE_PLANNER__FREESPACE_PLANNER_NODE_HPP_
 
+#include "autoware/freespace_planner/ground_seen.hpp"
+#include "autoware/freespace_planner/pull_in.hpp"
+#include "autoware/freespace_planner/room.hpp"
 #include "autoware_utils/ros/logger_level_configure.hpp"
 
 #include <autoware/freespace_planning_algorithms/astar_search.hpp>
 #include <autoware/freespace_planning_algorithms/rrtstar.hpp>
+#include <autoware/planning_factor_interface/planning_factor_interface.hpp>
 #include <autoware_utils/ros/polling_subscriber.hpp>
 #include <autoware_vehicle_info_utils/vehicle_info_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -50,7 +54,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
-#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #ifdef ROS_DISTRO_GALACTIC
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
@@ -68,6 +72,7 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <iostream>
 #include <memory>
@@ -123,7 +128,7 @@ private:
   rclcpp::Publisher<Trajectory>::SharedPtr trajectory_pub_;
   rclcpp::Publisher<PoseArray>::SharedPtr debug_pose_array_pub_;
   rclcpp::Publisher<PoseArray>::SharedPtr debug_partial_pose_array_pub_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr parking_state_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr completed_pub_;
   rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr
     processing_time_pub_;
 
@@ -131,6 +136,9 @@ private:
 
   autoware_utils::InterProcessPollingSubscriber<OccupancyGrid> occupancy_grid_sub_{
     this, "~/input/occupancy_grid"};
+  autoware_utils::InterProcessPollingSubscriber<
+    OccupancyGrid, autoware_utils::polling_policy::Newest>
+    seen_ground_sub_{this, "~/input/seen_ground"};
   autoware_utils::InterProcessPollingSubscriber<Scenario> scenario_sub_{this, "~/input/scenario"};
   autoware_utils::InterProcessPollingSubscriber<Odometry, autoware_utils::polling_policy::All>
     odom_sub_{this, "~/input/odometry", rclcpp::QoS{100}};
@@ -150,6 +158,7 @@ private:
   int nero_search_forced_ = 0;                   // research: NERO_FREESPACE_SEARCH_HOLD_TEST forced failures so far
   void neroHoldTick();
   void neroPlanWithHold();
+  void neroTakePass(const autoware::freespace_planning_algorithms::PlannerWaypoints & way);  // neroPass's way becomes the plan
   // NERO_FREESPACE_KEEP_PLAN (izpark-13): blocked = stop with the plan kept; standing <s> = search for another way
   bool neroKeepPlan();
   double nero_blocked_since_ = -1.0;  // when the kept plan's path got blocked (-1 = clear)
@@ -204,6 +213,7 @@ private:
   std::vector<size_t> reversing_indices_;
   size_t prev_target_index_ = 0;
   size_t target_index_ = 0;
+  std::string task_;  // what the plan and is_completed_ are about: the parking task the scenario selector ordered (parking_task)
   bool is_completed_ = false;
   bool reset_in_progress_ = false;
   bool is_new_parking_cycle_ = true;
@@ -225,6 +235,8 @@ private:
   void onOdometry(const Odometry::ConstSharedPtr msg);
 
   void onTimer();
+  void cycle();
+  void beginTask(const std::string & task);
   void updateData();
   void reset();
   void planTrajectory();
@@ -290,6 +302,40 @@ private:
   bool neroPass(  // NERO_PARK_PASS (izpark-15 2026-12-17): the spot's own lane: forward past the spot + the one reverse
     const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
     autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked);
+  // ... into a place along the lane: past it on the robot's own line, then one reverse, an S. Both only over ground a lidar has seen.
+  bool neroRoomToChoose(const std::vector<geometry_msgs::msg::Pose> & way, const bool from_here) const;
+  bool neroPassAlong(
+    const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
+    autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked);
+  // the forward move of both: the gentlest S that is free from start to the stop P, its last metres straight. across(x, y) [m]: how far
+  // a point lies across the lane; no point of the move further than `most`. at: begins what is said in `tried`. free(poses, what): may
+  // the vehicle drive there; it says itself why not
+  struct ForwardTo
+  {
+    std::vector<geometry_msgs::msg::Pose> poses;
+    double radius;  // [m]
+    double widest;  // [m] the most across the lane
+  };
+  std::optional<ForwardTo> neroForwardTo(
+    const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & P, const double straight_end,
+    const std::function<double(double, double)> & across, const double most, const std::string & at, std::string & tried,
+    const std::function<bool(const std::vector<geometry_msgs::msg::Pose> &, const std::string &)> & free) const;
+  // the middle of the lane the route ends on: its last lanelets, and straight on into those that follow until one belongs to a junction
+  // or the lane forks. Made once per route and map.
+  const std::vector<std::array<double, 2>> & neroGoalLane();
+  std::optional<std::vector<std::array<double, 2>>> nero_goal_lane_;
+  bool neroAlongGoalLane(const geometry_msgs::msg::Pose & place);
+  GroundSeen ground_seen_;  // round this place, over every route, also before the parking scenario begins
+  // A route that ends on a lane inside a parking lot (a customer): at its end the robot picks a place to the right of the lane itself and
+  // backs into it once. Never the search: it would back up first. No place, no way: it stays in the lane and has arrived.
+  bool neroPullsIn() const;                                                               // ... on this route, and the robot is there
+  void neroPullIn(const geometry_msgs::msg::Pose & start, const double now_s);      // one look for a way (now_s [s]: the node's time)
+  bool neroStillInItsLine(const geometry_msgs::msg::Pose & pose);                   // it has not turned out of the lane yet
+  void neroPublishPullIn(const double now_s);                                       // why it stands, readable from outside
+  void neroStay();                                                                  // done where it stands
+  pull_in::State nero_pull_in_;
+  bool nero_way_over_unseen_{false};  // the last neroPass() had a way free of things, but over ground no lidar has seen
+  std::unique_ptr<autoware::planning_factor_interface::PlanningFactorInterface> nero_pull_in_factor_;
   bool nero_pass_plan_ = false;       // the current trajectory is that plan (nero_swing_plan_ is on too)
   double nero_pass_wait_since_ = -1.0;  // [s] something stands on it since
   bool nero_swing_plan_ = false;      // the current trajectory is a swing + reverse
@@ -314,6 +360,7 @@ private:
   lanelet::LaneletMapPtr nero_map_;
   bool nero_exit_active_ = false;
   void neroApplyExit();
+  void neroEndExit();
   bool neroExitGoal(const LaneletRoute & route, geometry_msgs::msg::Pose & out, std::string & why);
   // ... and from where that move turns along the lane, beside its middle, back onto the middle (2026-12-24)
   bool neroExitReturn(autoware::freespace_planning_algorithms::PlannerWaypoints & om, std::string & why);
@@ -350,6 +397,10 @@ private:
   };
 
   std::optional<PieceRoom> piece_room_;
+
+  // while it pulls in, the less room it has the slower it rolls: only what is published, the planner's own piece and its checks stay
+  void neroLookAtRoom();
+  room::SpeedByRoom speed_by_room_;
 
   // a plan with all that belongs to it, to be put aside while another one is looked for
   struct Plan

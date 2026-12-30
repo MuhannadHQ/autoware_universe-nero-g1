@@ -21,6 +21,10 @@ This node calculates a refined object shape (bounding box, cylinder, convex hull
 
   `cv::convexHull`
 
+### Points of the vehicle itself
+
+If a cluster has the field `return_type` (only while the vehicle parks), the shape is fitted without the points that the vehicle itself returned (255). If the others make no outline (fewer than 3, or all on one line), or the fit fails with them, it is fitted to all points, as without the field. The cluster keeps every point. Whoever fits a shape to a cluster calls `fit_without_own_vehicle` (`outline_without_own_vehicle.hpp`).
+
 ## Inputs / Outputs
 
 ### Input

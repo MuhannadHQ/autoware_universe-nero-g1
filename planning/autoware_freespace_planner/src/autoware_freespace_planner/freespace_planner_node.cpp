@@ -30,6 +30,9 @@
 
 #include "autoware/freespace_planner/freespace_planner_node.hpp"
 
+#include "autoware/freespace_planner/ends_with_pull_in.hpp"
+#include "autoware/freespace_planner/people.hpp"
+#include "autoware/freespace_planner/room.hpp"
 #include "autoware/freespace_planner/utils.hpp"
 #include "autoware/freespace_planning_algorithms/abstract_algorithm.hpp"
 
@@ -821,29 +824,31 @@ bool nero_park_hazard_on()
   return on;
 }
 
-// NERO_PARK_SWING: Dubins CSC with the first turn to `first_left`'s side and the second the other way (an S), radius R,
-// from (x0, y0, h0) to (x1, y1, h1): poses every `step` m (travel headings); false when the circles overlap
-bool nero_dubins_s(
+// Dubins CSC: a turn to `first_left`'s side, a straight, a turn to `second_left`'s side, both with radius R, from
+// (x0, y0, h0) to (x1, y1, h1): poses every `step` m (travel headings); false when there is none (an S whose circles overlap)
+bool nero_dubins_csc(
   const double x0, const double y0, const double h0, const double x1, const double y1, const double h1,
-  const double R, const bool first_left, const double step, std::vector<std::array<double, 3>> & out,
-  double & arc1, double & mid, double & arc2)
+  const double R, const bool first_left, const bool second_left, const double step,
+  std::vector<std::array<double, 3>> & out, double & arc1, double & mid, double & arc2)
 {
-  const double s1 = first_left ? 1.0 : -1.0;  // +1: counter-clockwise first
+  const double s1 = first_left ? 1.0 : -1.0;  // +1: counter-clockwise
+  const double s2 = second_left ? 1.0 : -1.0;
+  const bool s_shape = first_left != second_left;
   const double c0x = x0 - s1 * R * std::sin(h0), c0y = y0 + s1 * R * std::cos(h0);
-  const double c1x = x1 + s1 * R * std::sin(h1), c1y = y1 - s1 * R * std::cos(h1);
+  const double c1x = x1 - s2 * R * std::sin(h1), c1y = y1 + s2 * R * std::cos(h1);
   const double vx = c1x - c0x, vy = c1y - c0y;
   const double D = std::hypot(vx, vy);
-  if (D < 2.0 * R) return false;
-  const double L = std::sqrt(D * D - 4.0 * R * R);
-  // inner tangent: V = L u(psi) + 2R s1 (sin psi, -cos psi)
-  const double psi = std::atan2(vy, vx) + s1 * std::atan2(2.0 * R, L);
+  if (s_shape && D < 2.0 * R) return false;
+  const double L = s_shape ? std::sqrt(D * D - 4.0 * R * R) : D;
+  // an S: the inner tangent, V = L u(psi) + 2R s1 (sin psi, -cos psi); the same way round twice: the outer one, V = L u(psi)
+  const double psi = std::atan2(vy, vx) + (s_shape ? s1 * std::atan2(2.0 * R, L) : 0.0);
   const auto wrap = [](double a) {
     while (a < 0.0) a += 2.0 * M_PI;
     while (a >= 2.0 * M_PI) a -= 2.0 * M_PI;
     return a;
   };
   arc1 = wrap(s1 * (psi - h0));
-  arc2 = wrap(-s1 * (h1 - psi));
+  arc2 = wrap(s2 * (h1 - psi));
   if (arc1 > 2.0 * M_PI - 1e-6) arc1 = 0.0;
   if (arc2 > 2.0 * M_PI - 1e-6) arc2 = 0.0;
   mid = L;
@@ -858,13 +863,22 @@ bool nero_dubins_s(
   for (int i = 1; i <= nm; ++i) {
     out.push_back({px + i * step * std::cos(psi), py + i * step * std::sin(psi), psi});
   }
-  // the second circle turns the other way (s2 = -s1): a point at heading a is c1 + s2 R (sin a, -cos a)
+  // on a circle that turns with s a point at heading a is c + s R (sin a, -cos a)
   const int n2 = std::max(1, static_cast<int>(std::ceil(R * arc2 / step)));
   for (int i = 1; i <= n2; ++i) {
-    const double a = psi - s1 * arc2 * i / n2;
-    out.push_back({c1x - s1 * R * std::sin(a), c1y + s1 * R * std::cos(a), a});
+    const double a = psi + s2 * arc2 * i / n2;
+    out.push_back({c1x + s2 * R * std::sin(a), c1y - s2 * R * std::cos(a), a});
   }
   return true;
+}
+
+// NERO_PARK_SWING: ... with the second turn the other way (an S)
+bool nero_dubins_s(
+  const double x0, const double y0, const double h0, const double x1, const double y1, const double h1,
+  const double R, const bool first_left, const double step, std::vector<std::array<double, 3>> & out,
+  double & arc1, double & mid, double & arc2)
+{
+  return nero_dubins_csc(x0, y0, h0, x1, y1, h1, R, first_left, !first_left, step, out, arc1, mid, arc2);
 }
 
 // a ray from (x, y) along the unit vector (ux, uy) and a polyline: the nearest crossing at 0 <= t <= max_t -> t and the
@@ -979,6 +993,50 @@ std::vector<std::array<double, 2>> nero_line_averaged(
   return out;
 }
 
+// the part of the line from arc length s0 to s1
+std::vector<std::array<double, 2>> nero_line_between(
+  const std::vector<std::array<double, 2>> & line, const double s0, const double s1)
+{
+  std::vector<std::array<double, 2>> out;
+  double s = 0.0;
+  for (size_t i = 0; i < line.size(); ++i) {
+    if (i > 0) s += std::hypot(line[i][0] - line[i - 1][0], line[i][1] - line[i - 1][1]);
+    if (out.empty() && s > s0 && i > 0) out.push_back(nero_line_at(line, std::max(0.0, s0)));
+    if (s >= s1) {
+      out.push_back(nero_line_at(line, s1));
+      break;
+    }
+    if (s > s0) out.push_back(line[i]);
+  }
+  return out;
+}
+
+// one more pose of a move; one that lies on the last is left out
+void nero_add_pose(
+  std::vector<geometry_msgs::msg::Pose> & poses, const double x, const double y, const double z, const double yaw)
+{
+  if (!poses.empty() && std::hypot(x - poses.back().position.x, y - poses.back().position.y) < 0.05) return;
+  geometry_msgs::msg::Pose p;
+  p.position.x = x;
+  p.position.y = y;
+  p.position.z = z;
+  p.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
+  poses.push_back(p);
+}
+
+void nero_add_waypoints(
+  autoware::freespace_planning_algorithms::PlannerWaypoints & out, const std::vector<geometry_msgs::msg::Pose> & poses,
+  const bool is_back)
+{
+  for (const auto & p : poses) {
+    autoware::freespace_planning_algorithms::PlannerWaypoint wp;
+    wp.pose.header = out.header;
+    wp.pose.pose = p;
+    wp.is_back = is_back;
+    out.waypoints.push_back(wp);
+  }
+}
+
 // the nearest point of the line to (x, y): its arc length s and how far (x, y) lies to its left
 void nero_line_project(
   const std::vector<std::array<double, 2>> & line, const double x, const double y, double & s_out, double & left_out)
@@ -1002,7 +1060,8 @@ void nero_line_project(
 }  // namespace
 
 FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_options)
-: Node("freespace_planner", node_options)
+: Node("freespace_planner", node_options),
+  speed_by_room_(declare_parameter<double>("pull_in.fastest_backwards_mps"))
 {
   using std::placeholders::_1;
 
@@ -1053,9 +1112,9 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
   route_sub_ = create_subscription<LaneletRoute>(
     "~/input/route", rclcpp::QoS{1}.transient_local(),
     std::bind(&FreespacePlannerNode::onRoute, this, _1));
-  if (nero_exit().on || nero_swing().on || nero_pass().on || nero_park_hazard_on()) {
-    // NERO_FREESPACE_EXIT: the lanes, to find the route's first lane from the spot (NERO_PARK_SWING: the spot's lane;
-    // NERO_PARK_HAZARD: the registered spots)
+  {
+    // the lanes: a pull-in needs them (NERO_FREESPACE_EXIT: to find the route's first lane from the spot; NERO_PARK_SWING: the spot's
+    // lane; NERO_PARK_HAZARD: the registered spots)
     nero_map_sub_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
       "/map/vector_map", rclcpp::QoS{1}.transient_local(),
       [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
@@ -1069,9 +1128,10 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
           nero_spots_.push_back(lanelet::utils::to2D(poly).basicPolygon());
         }
         nero_map_ = map;
+        nero_goal_lane_.reset();
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_EXIT] lanelet map received (%zu registered spots)", nero_spots_.size());
-        if (nero_exit().on && route_ && !nero_exit_active_) {
+        if (nero_exit().on && route_ && !nero_exit_active_ && !neroPullsIn()) {
           neroApplyExit();
           if (nero_exit_active_) reset();
         }
@@ -1116,7 +1176,9 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
     trajectory_pub_ = create_publisher<Trajectory>("~/output/trajectory", qos);
     debug_pose_array_pub_ = create_publisher<PoseArray>("~/debug/pose_array", qos);
     debug_partial_pose_array_pub_ = create_publisher<PoseArray>("~/debug/partial_pose_array", qos);
-    parking_state_pub_ = create_publisher<std_msgs::msg::Bool>("is_completed", qos);
+    completed_pub_ = create_publisher<std_msgs::msg::String>("~/output/completed", qos);
+    nero_pull_in_factor_ =
+      std::make_unique<autoware::planning_factor_interface::PlanningFactorInterface>(this, "pull_in");
     processing_time_pub_ = create_publisher<autoware_internal_debug_msgs::msg::Float64Stamped>(
       "~/debug/processing_time_ms", 1);
   }
@@ -1287,10 +1349,8 @@ bool FreespacePlannerNode::checkCurrentTrajectoryCollision()
 // only not get any nearer than it was then: measured once for the piece, or it would creep up to it cycle by cycle.
 bool FreespacePlannerNode::realBodyMeetsObstacle()
 {
-  constexpr double reaction = 0.5;      // [s] from a new map to the brake
-  constexpr double deceleration = 0.6;  // [m/s2] of the stop when something is on the path, measured on the vehicle
-  constexpr double jitter = 0.03;       // [m] nearer by less than this is the noise of position and cells
-  constexpr double step = 0.1;          // [m] a cell: the points of a searched plan are 0.5 m apart
+  constexpr double jitter = 0.03;  // [m] nearer by less than this is the noise of position and cells
+  constexpr double step = 0.1;     // [m] a cell: the points of a searched plan are 0.5 m apart
 
   const auto & points = partial_trajectory_.points;
   if (!occupancy_grid_ || points.size() < 2) return false;
@@ -1298,7 +1358,7 @@ bool FreespacePlannerNode::realBodyMeetsObstacle()
   const double speed = std::max(
     odom_ ? std::abs(odom_->twist.twist.linear.x) : 0.0,
     std::abs(static_cast<double>(points.at(nearest).longitudinal_velocity_mps)));
-  const double stop = speed * reaction + speed * speed / (2.0 * deceleration);
+  const double stop = room::stopping_distance(speed);
 
   // the plan from beside the vehicle to where it can stand
   std::vector<double> length{0.0};
@@ -1319,68 +1379,25 @@ bool FreespacePlannerNode::realBodyMeetsObstacle()
   }
   const double end = std::min(length.back(), begin + stop);
 
-  // the body's middle and heading now and at the plan's points up to there
-  struct Body
-  {
-    double x, y, c, s;
-  };
-  const double front = vehicle_shape_.length - vehicle_shape_.base2back;
-  const double middle = 0.5 * (front - vehicle_shape_.base2back);
-  const auto body_at = [middle](const geometry_msgs::msg::Pose & pose) {
-    const double yaw = tf2::getYaw(pose.orientation);
-    return Body{
-      pose.position.x + middle * std::cos(yaw), pose.position.y + middle * std::sin(yaw), std::cos(yaw), std::sin(yaw)};
-  };
+  // the body now and at the plan's points up to there
   const auto beside_plan = autoware_utils::inverse_transform_pose(current_pose_.pose, plan_at(begin));
-  const auto now = body_at(current_pose_.pose);
-  std::vector<Body> way;
+  const room::Body now(current_pose_.pose, vehicle_shape_);
+  std::vector<room::Body> way;
   for (double s = begin; s < end + step; s += step) {
-    way.push_back(body_at(autoware_utils::transform_pose(beside_plan, plan_at(std::min(s, end)))));
+    way.emplace_back(autoware_utils::transform_pose(beside_plan, plan_at(std::min(s, end))), vehicle_shape_);
   }
 
-  // how far a place is from the body, and on which side of it: what is beside its line of travel is passed, what is on it is met
-  enum Side : size_t { LEFT, RIGHT, FRONT, REAR };
-  const double half_length = 0.5 * vehicle_shape_.length;
-  const double half_width = 0.5 * vehicle_shape_.width;
-  const auto look = [half_length, half_width](const Body & at_pose, const std::array<double, 2> & at) {
-    const double u = at_pose.c * (at[0] - at_pose.x) + at_pose.s * (at[1] - at_pose.y);
-    const double v = -at_pose.s * (at[0] - at_pose.x) + at_pose.c * (at[1] - at_pose.y);
-    const double distance = std::hypot(std::max(0.0, std::abs(u) - half_length), std::max(0.0, std::abs(v) - half_width));
-    const Side side = std::abs(v) > half_width ? (v > 0.0 ? LEFT : RIGHT) : (u > 0.0 ? FRONT : REAR);
-    return std::make_pair(distance, side);
-  };
-
   // the occupied cells it could reach, without those under the body now
-  const auto & info = occupancy_grid_->info;
-  const double room = 0.25 * node_param_.vehicle_shape_margin_m + 0.5 * info.resolution;  // to a cell's middle
-  const double reach = stop + std::hypot(half_length, half_width) + room;
-  const double grid_yaw = tf2::getYaw(info.origin.orientation);
-  const double gc = std::cos(grid_yaw);
-  const double gs = std::sin(grid_yaw);
-  const double dx = now.x - info.origin.position.x;
-  const double dy = now.y - info.origin.position.y;
-  const auto first = [&](const double at) { return std::max(0, static_cast<int>((at - reach) / info.resolution)); };
-  const auto last = [&](const double at, const unsigned size) {
-    return std::min(static_cast<int>(size) - 1, static_cast<int>((at + reach) / info.resolution));
-  };
-  const double column = gc * dx + gs * dy;
-  const double row = -gs * dx + gc * dy;
-  const int threshold = static_cast<int>(get_parameter("obstacle_threshold").as_int());
-  std::vector<std::array<double, 2>> taken;  // their middles
-  std::array<double, 4> keep{room, room, room, room};
-  for (int j = first(row); j <= last(row, info.height); ++j) {
-    for (int i = first(column); i <= last(column, info.width); ++i) {
-      const int8_t cost = occupancy_grid_->data[j * info.width + i];
-      if (cost >= 0 && cost < threshold) continue;
-      const double lx = (i + 0.5) * info.resolution;
-      const double ly = (j + 0.5) * info.resolution;
-      const std::array<double, 2> at{
-        info.origin.position.x + gc * lx - gs * ly, info.origin.position.y + gs * lx + gc * ly};
-      const auto [distance, side] = look(now, at);
-      if (distance <= 0.0) continue;
-      keep[side] = std::min(keep[side], distance - jitter);
-      taken.push_back(at);
-    }
+  const double free = 0.25 * node_param_.vehicle_shape_margin_m + 0.5 * occupancy_grid_->info.resolution;  // to a cell's middle
+  const double reach = stop + std::hypot(0.5 * vehicle_shape_.length, 0.5 * vehicle_shape_.width) + free;
+  std::vector<room::Cell> taken;
+  std::array<double, 4> keep{free, free, free, free};
+  for (const auto & at : room::closed_cells(
+         *occupancy_grid_, static_cast<int>(get_parameter("obstacle_threshold").as_int()), {now.middle()}, reach)) {
+    const auto [distance, side] = now.look(at);
+    if (distance <= 0.0) continue;
+    keep[side] = std::min(keep[side], distance - jitter);
+    taken.push_back(at);
   }
 
   // what each side had when this piece of the plan began
@@ -1389,12 +1406,22 @@ bool FreespacePlannerNode::realBodyMeetsObstacle()
     piece_room_ = PieceRoom{rclcpp::Time(plan_stamp).nanoseconds(), prev_target_index_, keep};
   }
 
-  return std::any_of(way.begin(), way.end(), [&](const Body & body) {
+  return std::any_of(way.begin(), way.end(), [&](const auto & body) {
     return std::any_of(taken.begin(), taken.end(), [&](const auto & at) {
-      const auto [distance, side] = look(body, at);
+      const auto [distance, side] = body.look(at);
       return distance <= 0.0 || distance < piece_room_->keep[side];
     });
   });
+}
+
+// While it pulls in. (On the newest map: the one algo_ has is not renewed while the vehicle holds for a road user)
+void FreespacePlannerNode::neroLookAtRoom()
+{
+  if (!nero_pull_in_.place) return;
+  speed_by_room_.look(
+    partial_trajectory_.points, current_pose_.pose,
+    {rclcpp::Time(trajectory_.header.stamp).nanoseconds(), prev_target_index_}, *occupancy_grid_,
+    static_cast<int>(get_parameter("obstacle_threshold").as_int()), vehicle_shape_, get_clock()->now().seconds());
 }
 
 void FreespacePlannerNode::updateTargetIndex()
@@ -1487,9 +1514,6 @@ void FreespacePlannerNode::updateTargetIndex()
     // Finished publishing all partial trajectories
     is_completed_ = true;
     RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000, "Freespace planning completed");
-    std_msgs::msg::Bool is_completed_msg;
-    is_completed_msg.data = is_completed_;
-    parking_state_pub_->publish(is_completed_msg);
   } else if (changesDirectionAt(target_index_) && !(nero_one_move_plan_ || nero_swing_plan_ || nero_pass_plan_)) {
     planOnFromTurningPoint();
   } else {
@@ -1977,9 +2001,6 @@ bool FreespacePlannerNode::neroStallGuard()
       get_logger(), "[NERO_FREESPACE_STALL_S] standing %.1f s with a plan that says move (%.2f m left); %s: parked",
       stood, len, why.c_str());
     is_completed_ = true;
-    std_msgs::msg::Bool is_completed_msg;
-    is_completed_msg.data = true;
-    parking_state_pub_->publish(is_completed_msg);
     return true;
   }
   RCLCPP_INFO(
@@ -2009,9 +2030,13 @@ void FreespacePlannerNode::neroOnObjects(const autoware_perception_msgs::msg::Pr
 void FreespacePlannerNode::onRoute(const LaneletRoute::ConstSharedPtr msg)
 {
   route_ = msg;
+  task_.clear();
 
   goal_pose_.header = msg->header;
   goal_pose_.pose = msg->goal_pose;
+
+  nero_goal_lane_.reset();
+  nero_pull_in_ = pull_in::State();
 
   is_new_parking_cycle_ = true;
   nero_reparks_ = 0;
@@ -2046,6 +2071,17 @@ void FreespacePlannerNode::neroApplyExit()
   } else if (!why.empty()) {
     RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_EXIT] %s: the route's goal as upstream", why.c_str());
   }
+}
+
+// The robot pulls in at the end of the route: the way out of the spot it began in is over. Its goal and its rules (neroPredictedHold,
+// checkCurrentTrajectoryCollision: only what the robot meets within the time it needs to stop) are not those of a pull-in.
+void FreespacePlannerNode::neroEndExit()
+{
+  if (!nero_exit_active_) return;
+  nero_exit_active_ = false;
+  nero_exit_line_.clear();
+  nero_exit_via_.reset();
+  goal_pose_.pose = route_->goal_pose;
 }
 
 bool FreespacePlannerNode::neroExitGoal(
@@ -2309,6 +2345,7 @@ void FreespacePlannerNode::neroExitAddReturn()
 void FreespacePlannerNode::onOdometry(const Odometry::ConstSharedPtr msg)
 {
   odom_ = msg;
+  ground_seen_.vehicle_at(*msg);
 
   odom_buffer_.push_back(msg);
 
@@ -2335,6 +2372,18 @@ void FreespacePlannerNode::updateData()
       onOdometry(msg);
     }
   }
+
+  const auto ground = seen_ground_sub_.take_data();
+  // The route's own goal, not goal_pose_: on a route out of a spot that is the end of the way out (neroApplyExit), on another street than the
+  // customer. (An old one can still lie there.)
+  // It is kept over every new route: the ground does not move with the trip, and what lies straight before its bumper the vehicle cannot
+  // see again from its stop. It ends when the vehicle leaves the place or its position jumps (GroundSeen).
+  if (
+    ground && route_ && neroAlongGoalLane(route_->goal_pose) &&
+    (get_clock()->now() - ground->header.stamp).seconds() < 1.0) {
+    ground_seen_.add(*ground);
+  }
+  if (odom_) ground_seen_.add_body(odom_->pose.pose, vehicle_shape_);
 }
 
 bool FreespacePlannerNode::isDataReady()
@@ -2361,23 +2410,56 @@ bool FreespacePlannerNode::isDataReady()
 
 void FreespacePlannerNode::onTimer()
 {
+  cycle();
+
+  // in every cycle, whatever way it ended: whoever starts late or has missed one hears it 0.1 s later
+  std_msgs::msg::String completed;
+  if (is_completed_) completed.data = task_;
+  completed_pub_->publish(completed);
+}
+
+// The vehicle begins another parking move, or the same one of another route: from nothing. (Not the ground it has seen: that belongs to
+// the place.)
+void FreespacePlannerNode::beginTask(const std::string & task)
+{
+  task_ = task;
+  if (neroPullsIn()) neroEndExit();
+  nero_pull_in_ = pull_in::State();  // it can have been here before and been driven away by hand: all places are asked again
+  reset();
+}
+
+void FreespacePlannerNode::cycle()
+{
   autoware_utils::StopWatch<std::chrono::milliseconds> stop_watch;
+
+  updateData();  // also before the scenario begins: the ground of a place is seen on the way to it
 
   scenario_ = scenario_sub_.take_data();
   if (!utils::is_active(scenario_)) {
     reset();
+    task_.clear();
     nero_first_plan_ = true;  // NERO_FREESPACE_ROLL_IN: the next activation's first plan
     nero_roll_in_hold_ = false;
     return;
   }
 
-  updateData();
-
   if (!isDataReady()) {
     return;
   }
 
+  const auto order = parking_task::ordered(*scenario_);
+  if (!order.empty() && order != parking_task::pull_in(*route_) && order != parking_task::spot(*route_)) {
+    // The selector speaks about another route: it, or this node, has the new one a cycle earlier. No order about this one: stop until
+    // there is (silence would be an emergency stop after 1 s).
+    current_pose_.pose = odom_->pose.pose;
+    current_pose_.header = odom_->header;
+    trajectory_pub_->publish(utils::create_stop_trajectory(current_pose_, get_clock()));
+    return;
+  }
+  if (order != task_) beginTask(order);
+
   neroPublishHazard();  // NERO_PARK_HAZARD
+  neroPublishPullIn(get_clock()->now().seconds());
 
   if (is_completed_) {
     partial_trajectory_.header = odom_->header;
@@ -2477,6 +2559,7 @@ void FreespacePlannerNode::onTimer()
   partial_trajectory_ =
     utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
   neroCreepOut(get_clock()->now().seconds());
+  neroLookAtRoom();
   if (no_way_on_) {
     const auto stop = utils::create_stop_trajectory(partial_trajectory_);
     trajectory_pub_->publish(stop);
@@ -2535,15 +2618,13 @@ void FreespacePlannerNode::onTimer()
       if (nero_finish) {
         partial_trajectory_ =
           utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
+        neroLookAtRoom();
       } else if (
         last && nero_parked_box().on && neroParkedEnough(current_pose_.pose, trajectory_.points.back().pose, why)) {
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_MIN_SEGMENT] the last %s segment is %.2f m from here, too short to start; %s: parked",
           fwd ? "forward" : "reversing", len, why.c_str());
         is_completed_ = true;
-        std_msgs::msg::Bool is_completed_msg;
-        is_completed_msg.data = true;
-        parking_state_pub_->publish(is_completed_msg);
         trajectory_pub_->publish(utils::create_stop_trajectory(partial_trajectory_));
         return;
       }
@@ -2599,9 +2680,12 @@ void FreespacePlannerNode::onTimer()
     const char * v = std::getenv("NERO_FREESPACE_ONE_MOVE_EXT");  // research only (planning_validator relative angle)
     return v && std::atoi(v) == 1;
   }();
-  auto out = (nero_ext && nero_one_move_plan_ && partial_trajectory_.points.size() > 1)
-               ? neroExtendForMpc(partial_trajectory_, target_index_ + 1 >= trajectory_.points.size())
-               : partial_trajectory_;
+  // Pulling in, the published copy is as slow as the room beside the vehicle asks for.
+  auto piece = partial_trajectory_;
+  if (nero_pull_in_.place) speed_by_room_.limit(piece.points);
+  auto out = (nero_ext && nero_one_move_plan_ && piece.points.size() > 1)
+               ? neroExtendForMpc(piece, target_index_ + 1 >= trajectory_.points.size())
+               : piece;
   // NERO_PARK_SWING: the swing's published copy runs on 2 m straight past its end at 0 m/s, so the controller unwinds the
   // wheel into the end straight (n1 12-13: cut short at its end it kept turning, 11 deg past the planned heading)
   if (
@@ -2610,7 +2694,7 @@ void FreespacePlannerNode::onTimer()
     // NERO_PARK_PASS: 4.2 m. velocity_smoother samples 1 m densely, then one step of 4 m, and drops the stop point when
     // that step leaves the trajectory: a 1.8 m move with 2 m run-on got its stop at 1.0 m, where the MPC reads
     // "stopped state" and the robot never starts (sim 12-17: 7 s, then the stall guard's A*)
-    out = neroExtendForMpc(partial_trajectory_, true, nero_pass_plan_ ? 42 : 20);
+    out = neroExtendForMpc(piece, true, nero_pass_plan_ ? 42 : 20);
   }
   // NERO_FREESPACE_ROLL_IN: a plan made while the robot still rolls goes out at 0 m/s until it stands. Upstream plans only
   // at a standstill; given a reverse target while rolling forward, the longitudinal controller leaves STOPPING for the
@@ -3026,6 +3110,319 @@ bool FreespacePlannerNode::neroSwing(
   return true;
 }
 
+std::optional<FreespacePlannerNode::ForwardTo> FreespacePlannerNode::neroForwardTo(
+  const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & P, const double straight_end,
+  const std::function<double(double, double)> & across, const double most, const std::string & at, std::string & tried,
+  const std::function<bool(const std::vector<geometry_msgs::msg::Pose> &, const std::string &)> & free) const
+{
+  const double sx = start.position.x, sy = start.position.y, ys = tf2::getYaw(start.orientation);
+  const double qyaw = tf2::getYaw(P.orientation);
+  const double p1x = P.position.x - straight_end * std::cos(qyaw);
+  const double p1y = P.position.y - straight_end * std::sin(qyaw);
+  for (const double R : {8.0, 6.0, 4.5, 3.0}) {
+    // the gentlest two turns: the other way round (an S) beside its line, the same way round where the lane bends; a robot
+    // already lined up gets (nearly) a straight line
+    std::vector<std::array<double, 3>> pk;
+    double turned = 1e9;
+    for (const auto & [first_left, second_left] :
+         std::initializer_list<std::pair<bool, bool>>{{true, false}, {false, true}, {true, true}, {false, false}}) {
+      double b1 = 0.0, bm = 0.0, b2 = 0.0;
+      std::vector<std::array<double, 3>> c;
+      if (!nero_dubins_csc(sx, sy, ys, p1x, p1y, qyaw, R, first_left, second_left, 0.1, c, b1, bm, b2)) continue;
+      if (b1 > 0.8 || b2 > 0.8 || b1 + b2 >= turned) continue;  // not a loop, not a swing
+      turned = b1 + b2;
+      pk = c;
+    }
+    if (pk.empty()) continue;
+    ForwardTo f{{}, R, -1e9};
+    for (const auto & p : pk) {
+      nero_add_pose(f.poses, p[0], p[1], P.position.z, p[2]);
+      f.widest = std::max(f.widest, across(p[0], p[1]));
+    }
+    if (f.widest > most) {
+      tried += at + "R " + std::to_string(R).substr(0, 3) + " swings out; ";
+      continue;
+    }
+    const int ne = static_cast<int>(std::ceil(straight_end / 0.1));
+    for (int i = 1; i <= ne; ++i) {
+      const double d = straight_end * (1.0 - static_cast<double>(i) / ne);
+      nero_add_pose(f.poses, P.position.x - d * std::cos(qyaw), P.position.y - d * std::sin(qyaw), P.position.z, qyaw);
+    }
+    f.poses.back() = P;
+    if (free(f.poses, at + "R " + std::to_string(R).substr(0, 3) + " ahead ")) return f;
+  }
+  return std::nullopt;
+}
+
+const std::vector<std::array<double, 2>> & FreespacePlannerNode::neroGoalLane()
+{
+  if (nero_goal_lane_) return *nero_goal_lane_;
+  auto & line = nero_goal_lane_.emplace();
+  if (!route_ || !nero_map_ || route_->segments.empty()) return line;
+  const auto lane_of = [&](const size_t i) -> std::optional<lanelet::ConstLanelet> {
+    const auto id = route_->segments.at(i).preferred_primitive.id;
+    if (!nero_map_->laneletLayer.exists(id)) return std::nullopt;
+    return nero_map_->laneletLayer.get(id);
+  };
+  const auto length = [](const lanelet::ConstLanelet & l) {
+    return nero_polyline_length(lanelet::utils::to2D(l.centerline()));
+  };
+  const auto last = lane_of(route_->segments.size() - 1);
+  if (!last) return line;
+  constexpr double reach = 30.0;  // [m] of lane before and after the goal: more than the way past a place and back needs
+  std::deque<lanelet::ConstLanelet> lanes{*last};
+  double behind = 0.0;
+  for (size_t i = route_->segments.size() - 1; i > 0 && behind < reach; --i) {
+    const auto before = lane_of(i - 1);
+    if (!before || !lanelet::geometry::follows(*before, lanes.front())) break;
+    lanes.push_front(*before);
+    behind += length(*before);
+  }
+  for (double ahead = 0.0; ahead < reach;) {
+    const auto end = lanelet::utils::to2D(lanes.back().centerline()).back().basicPoint();
+    std::vector<lanelet::ConstLanelet> next;
+    for (const auto & near : lanelet::geometry::findWithin2d(nero_map_->laneletLayer, end, 0.5)) {
+      const lanelet::ConstLanelet l = near.second;
+      if (l.attributeOr(lanelet::AttributeName::Subtype, "") != std::string("road")) continue;
+      if (!l.hasAttribute("turn_direction") && lanelet::geometry::follows(lanes.back(), l)) next.push_back(l);
+    }
+    if (next.size() != 1) break;
+    lanes.push_back(next.front());
+    ahead += length(next.front());
+  }
+  for (const auto & l : lanes) {
+    for (const auto & p : lanelet::utils::to2D(l.centerline())) {
+      if (line.empty() || std::hypot(p.x() - line.back()[0], p.y() - line.back()[1]) > 1e-3) {
+        line.push_back({p.x(), p.y()});
+      }
+    }
+  }
+  if (line.size() < 2) {
+    line.clear();
+    return line;
+  }
+  // (averaging a line of kilometres takes seconds)
+  double goal_s = 0.0, goal_left = 0.0;
+  nero_line_project(line, route_->goal_pose.position.x, route_->goal_pose.position.y, goal_s, goal_left);
+  line = nero_line_averaged(nero_line_between(line, goal_s - reach, goal_s + reach), kNeroExitLineAverageM);
+  return line;
+}
+
+bool FreespacePlannerNode::neroAlongGoalLane(const geometry_msgs::msg::Pose & place)
+{
+  constexpr double beside = 5.0;  // [m] from the lane's middle; what lies further away lies beside another lane
+  constexpr double along = 0.35;  // [rad] a place that points further away from the lane's direction lies across it
+  const auto & line = neroGoalLane();
+  if (line.size() < 2) return false;
+  double s = 0.0, left = 0.0;
+  nero_line_project(line, place.position.x, place.position.y, s, left);
+  const double turn = autoware_utils::normalize_radian(tf2::getYaw(place.orientation) - nero_line_yaw(line, s));
+  return std::abs(left) < beside && std::abs(turn) < along;
+}
+
+// A place beside the lane and the way into it are chosen with a cell more room than the way is watched with
+// (checkCurrentTrajectoryCollision): free also with the robot one cell to any side. The map knows an edge no better than a cell, and what
+// just fits is blocked as soon as the next map has the edge one cell nearer. Autoware's goal planner too looks at the way it has chosen
+// with less than the margin it chose it with (decision_state.cpp).
+// Where the robot stands it has not chosen: a way that begins there (`from_here`) has the margin of the watch until it has moved off what
+// it stands beside, and a cell more from there on.
+bool FreespacePlannerNode::neroRoomToChoose(const std::vector<geometry_msgs::msg::Pose> & way, const bool from_here) const
+{
+  const double cell = occupancy_grid_->info.resolution;
+  const auto free = [this, cell](geometry_msgs::msg::Pose pose, const int i, const int j) {
+    pose.position.x += i * cell;
+    pose.position.y += j * cell;
+    geometry_msgs::msg::PoseArray there;
+    there.poses.push_back(pose);
+    return !algo_->hasObstacleOnTrajectory(there);
+  };
+  const auto a_cell_more = [&free](const geometry_msgs::msg::Pose & pose) {
+    for (const int i : {-1, 0, 1}) {
+      for (const int j : {-1, 0, 1}) {
+        if ((i != 0 || j != 0) && !free(pose, i, j)) return false;
+      }
+    }
+    return true;
+  };
+  bool leaving = from_here;
+  for (const auto & pose : way) {
+    if (!free(pose, 0, 0)) return false;
+    if (a_cell_more(pose)) {
+      leaving = false;
+    } else if (!leaving) {
+      return false;
+    }
+  }
+  return !leaving;
+}
+
+// Parallel parking: the shape is Autoware's geometric_parallel_parking (behavior_path_planner_common) and the circle arcs of Vorobieva
+// et al. 2015: two arcs, here with a straight between them, and the start they need computed from how far the place lies to the side.
+bool FreespacePlannerNode::neroPassAlong(
+  const geometry_msgs::msg::Pose & start, const geometry_msgs::msg::Pose & goal,
+  autoware::freespace_planning_algorithms::PlannerWaypoints & out, std::string & why, bool & blocked)
+{
+  constexpr double step = 0.1;           // [m]
+  constexpr double most_turn = 1.3;      // [rad] an arc of an S; more is a loop
+  constexpr double most_back = 10.0;     // [m] every S to 3.2 m beside is shorter, a third of them to 5 m beside
+  constexpr double least_ahead = 1.81;   // [m] the controllers start a move of 1.8 m (as for a spot across the lane)
+  constexpr double straight_end = 0.6;   // [m] the wheels stand straight at the gear change (as for a spot across the lane)
+  constexpr double swings_out = 0.35;    // [m] of its own line at most (as for a spot across the lane)
+  const auto & one = nero_one_move();
+  const std::vector<double> radii{one.r_max, 0.5 * (one.r_max + one.r_min), one.r_min};
+  const std::vector<double> ends{1.0, 0.5};           // [m] straight into the place
+  const std::vector<double> betweens{1.0, 0.5, 0.0};  // [m] straight between the arcs
+  const double yg = tf2::getYaw(goal.orientation);
+
+  if (!neroRoomToChoose({goal}, false)) {
+    blocked = true;
+    why = "blocked: something in the place";
+    return false;
+  }
+
+  // backwards from `from`: `lead` straight, the S, `end` straight into the place
+  std::string tried;
+  const auto reverse = [&](const geometry_msgs::msg::Pose & from, const double lead, const double end, const double R) {
+    std::vector<geometry_msgs::msg::Pose> poses;
+    const double yf = tf2::getYaw(from.orientation);
+    std::vector<std::array<double, 3>> s_curve;
+    double turned = 1e9, straight = 0.0;
+    for (const bool first_left : {true, false}) {
+      double a1 = 0.0, mid = 0.0, a2 = 0.0;
+      std::vector<std::array<double, 3>> c;
+      if (!nero_dubins_s(
+            from.position.x - lead * std::cos(yf), from.position.y - lead * std::sin(yf), yf + M_PI,
+            goal.position.x + end * std::cos(yg), goal.position.y + end * std::sin(yg), yg + M_PI, R, first_left, step, c, a1,
+            mid, a2)) {
+        continue;
+      }
+      if (a1 > most_turn || a2 > most_turn || a1 + a2 >= turned) continue;
+      turned = a1 + a2;
+      straight = mid;
+      s_curve = c;
+    }
+    if (s_curve.empty() || lead + end + straight + R * turned > most_back) return poses;
+    for (double d = 0.0; d < lead; d += step) {
+      nero_add_pose(poses, from.position.x - d * std::cos(yf), from.position.y - d * std::sin(yf), goal.position.z, yf);
+    }
+    for (const auto & p : s_curve) nero_add_pose(poses, p[0], p[1], goal.position.z, p[2] - M_PI);
+    const int n = static_cast<int>(std::ceil(end / step));
+    for (int i = 1; i <= n; ++i) {
+      const double d = end * (1.0 - static_cast<double>(i) / n);
+      nero_add_pose(poses, goal.position.x + d * std::cos(yg), goal.position.y + d * std::sin(yg), goal.position.z, yg);
+    }
+    poses.back() = goal;
+    return poses;
+  };
+  // off its own line, ahead or back: only over ground a lidar has seen on the way here
+  const auto free = [&](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what, const bool from_here) {
+    const bool obstacle = !neroRoomToChoose(poses, from_here);
+    if (!obstacle && ground_seen_.under(poses, vehicle_shape_)) return true;
+    blocked = true;
+    if (!obstacle) nero_way_over_unseen_ = true;
+    tried += what + (obstacle ? "blocked; " : "over ground no lidar has seen; ");
+    return false;
+  };
+  const auto label = [](const double R, const double end) {
+    return "R " + std::to_string(R).substr(0, 3) + "/" + std::to_string(end).substr(0, 3) + ": ";
+  };
+  const auto begin = [&]() {
+    out.waypoints.clear();
+    out.header.frame_id = occupancy_grid_->header.frame_id;
+    out.header.stamp = get_clock()->now();
+    nero_swing_fwd_end_ = 0;
+    nero_one_move_straight_from_ = 0;  // the reverse stays one piece: it is looked at to its end before it begins
+  };
+
+  // past the place already, or stopped on the way into it: only the reverse
+  for (const double end : ends) {
+    for (const double R : radii) {
+      const auto back = reverse(start, 0.0, end, R);
+      if (back.empty() || !free(back, label(R, end) + "reverse ", true)) continue;
+      begin();
+      nero_add_waypoints(out, back, true);
+      blocked = false;
+      char b[200];
+      std::snprintf(
+        b, sizeof(b), "a place along the lane, from where the robot stands: one reverse (R %.1f m, %.1f m straight at its end)",
+        R, end);
+      why = b;
+      return true;
+    }
+  }
+
+  const auto & line = neroGoalLane();
+  double s0 = 0.0, own = 0.0, sg = 0.0, there = 0.0;
+  nero_line_project(line, start.position.x, start.position.y, s0, own);
+  nero_line_project(line, goal.position.x, goal.position.y, sg, there);
+  const double side = std::abs(own - there);
+  const double street = own > there ? 1.0 : -1.0;  // the side of the lane away from the place: left (+), right (-)
+  if (
+    std::cos(tf2::getYaw(start.orientation) - nero_line_yaw(line, s0)) < std::cos(autoware_utils::deg2rad(35.0)) ||
+    side < vehicle_shape_.width) {
+    why = (blocked ? "blocked: " : "the robot does not stand in a line beside the place: ") + tried;
+    return false;
+  }
+  double line_end = 0.0;
+  for (size_t i = 0; i + 1 < line.size(); ++i) line_end += std::hypot(line[i + 1][0] - line[i][0], line[i + 1][1] - line[i][1]);
+  const double front = vehicle_shape_.length - vehicle_shape_.base2back;
+  for (const double end : ends) {
+    for (const double R : radii) {
+      for (const double between : betweens) {
+        // the turn p of both arcs that moves the robot `side` across: 2 R (1 - cos p) + between sin p
+        const auto moves = [&](const double p) { return 2.0 * R * (1.0 - std::cos(p)) + between * std::sin(p); };
+        if (moves(most_turn) < side) continue;
+        double lo = 0.0, hi = most_turn;
+        for (int i = 0; i < 40; ++i) (moves(0.5 * (lo + hi)) < side ? lo : hi) = 0.5 * (lo + hi);
+        const double past = sg + end + 2.0 * R * std::sin(lo) + between * std::cos(lo);
+        const double lead = std::max(0.0, s0 + least_ahead - past);
+        const auto at = label(R, end);
+        if (past + lead + front > line_end) {
+          tried += at + "the lane ends before the stop past it; ";
+          continue;
+        }
+        const auto p = nero_line_at(line, past + lead);
+        const double yaw = nero_line_yaw(line, past + lead);
+        geometry_msgs::msg::Pose P;
+        P.position.x = p[0] - own * std::sin(yaw);
+        P.position.y = p[1] + own * std::cos(yaw);
+        P.position.z = goal.position.z;
+        P.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
+        const auto back = reverse(P, lead, end, R);
+        if (back.empty() || !free(back, at + "reverse ", false)) continue;
+        // how far to the street the way ahead gets, measured from the piece of the lane beside it: from all 60 m of the line,
+        // for each point of each way, it is most of the time a look at all places takes
+        const auto beside_it = nero_line_between(line, s0 - 1.0, past + lead + 1.0);
+        const auto across = [&](const double x, const double y) {
+          double s = 0.0, left = 0.0;
+          nero_line_project(beside_it, x, y, s, left);
+          return street * left;
+        };
+        const auto free_from_here = [&free](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what) {
+          return free(poses, what, true);
+        };
+        const auto fwd = neroForwardTo(start, P, straight_end, across, street * own + swings_out, at, tried, free_from_here);
+        if (!fwd) continue;
+        begin();
+        nero_add_waypoints(out, fwd->poses, false);
+        nero_swing_fwd_end_ = out.waypoints.size() - 1;
+        nero_add_waypoints(out, {back.begin() + 1, back.end()}, true);
+        blocked = false;
+        char b[300];
+        std::snprintf(
+          b, sizeof(b),
+          "a place along the lane, %.2f m beside the robot's line: %.2f m forward to (%.2f, %.2f), then one reverse (R %.1f m, "
+          "%.1f m straight at its begin, %.1f m between the arcs, %.1f m at its end)",
+          side, past + lead - s0, P.position.x, P.position.y, R, lead, between, end);
+        why = b;
+        return true;
+      }
+    }
+  }
+  why = (blocked ? "blocked: " : "does not fit: ") + tried;
+  return false;
+}
+
 // NERO_PARK_PASS: see the switch. start / goal in the costmap frame (= map, checked). blocked: a plan fits but something
 // stands on it
 bool FreespacePlannerNode::neroPass(
@@ -3034,6 +3431,7 @@ bool FreespacePlannerNode::neroPass(
 {
   why.clear();
   blocked = false;
+  nero_way_over_unseen_ = false;
   const auto & pp = nero_park_past_f();
   if (!nero_pass().on || !pp.on || !nero_map_ || !occupancy_grid_) return false;
   if (occupancy_grid_->header.frame_id != "map") {
@@ -3041,9 +3439,11 @@ bool FreespacePlannerNode::neroPass(
     return false;
   }
   const double gx = goal.position.x, gy = goal.position.y, yg = tf2::getYaw(goal.orientation);
-  if (!neroInRegisteredSpot(gx, gy)) return false;  // only a park into a registered spot
+  const bool beside_lane = neroAlongGoalLane(goal);
+  if (!beside_lane && !neroInRegisteredSpot(gx, gy)) return false;  // only a park into a place along the lane or a registered spot
   const double sx = start.position.x, sy = start.position.y, ys = tf2::getYaw(start.orientation);
   if (neroInRegisteredSpot(sx, sy)) return false;  // already in it
+  if (beside_lane) return neroPassAlong(start, goal, out, why, blocked);
   // the spot's own lane: the road lanelet whose centre line the spot's axis (from its nose) crosses first
   lanelet::ConstLanelet lane;
   double best_t = 1e9, best_s = 0.0;
@@ -3152,85 +3552,44 @@ bool FreespacePlannerNode::neroPass(
         continue;
       }
       const size_t rev_straight_from = nero_one_move_straight_from_;
-      const double p1x = P.position.x - straight_end * std::cos(qyaw);
-      const double p1y = P.position.y - straight_end * std::sin(qyaw);
-      for (const double R : {8.0, 6.0, 4.5, 3.0}) {
-        // the gentlest S either way round; a robot already lined up gets (nearly) a straight line
-        std::vector<std::array<double, 3>> pts, pk;
-        double turned = 1e9;
-        for (const bool first_left : {true, false}) {
-          double b1 = 0.0, bm = 0.0, b2 = 0.0;
-          std::vector<std::array<double, 3>> c;
-          if (!nero_dubins_s(sx, sy, ys, p1x, p1y, qyaw, R, first_left, 0.1, c, b1, bm, b2)) continue;
-          if (b1 > 0.8 || b2 > 0.8 || b1 + b2 >= turned) continue;  // not a loop, not a swing
-          turned = b1 + b2;
-          pk = c;
-        }
-        if (pk.empty()) continue;
-        std::vector<geometry_msgs::msg::Pose> fwd;
-        const auto add = [&](const double x, const double y, const double a) {
-          if (!fwd.empty() && std::hypot(x - fwd.back().position.x, y - fwd.back().position.y) < 0.05) return;
-          geometry_msgs::msg::Pose q;
-          q.position.x = x;
-          q.position.y = y;
-          q.position.z = goal.position.z;
-          q.orientation = autoware_utils::create_quaternion_from_yaw(a);
-          fwd.push_back(q);
-        };
-        double widest = -1e9;
-        for (const auto & p : pk) {
-          add(p[0], p[1], p[2]);
-          // across the lane against the line through the robot's own place (the lane's bend counts for nobody)
-          double cx = 0.0, cy = 0.0, ca = 0.0;
-          const double s_p = std::clamp(
-            rs + (p[0] - rx) * std::cos(ryaw) + (p[1] - ry) * std::sin(ryaw), 0.0, cl_len);
-          nero_polyline_at(cl, s_p, cx, cy, ca);
-          widest = std::max(widest, sgn * (-(p[0] - cx) * std::sin(ca) + (p[1] - cy) * std::cos(ca)));
-        }
-        if (widest > std::max(rt, o) + 0.35) {
-          tried += at + "R " + std::to_string(R).substr(0, 3) + " swings out; ";
-          continue;
-        }
-        const int ne = static_cast<int>(std::ceil(straight_end / 0.1));
-        for (int i = 1; i <= ne; ++i) {
-          const double f = straight_end * (1.0 - static_cast<double>(i) / ne);
-          add(P.position.x - f * std::cos(qyaw), P.position.y - f * std::sin(qyaw), qyaw);
-        }
-        fwd.back() = P;
+      // across the lane against the line through the robot's own place (the lane's bend counts for nobody)
+      const auto across = [&](const double x, const double y) {
+        double cx = 0.0, cy = 0.0, ca = 0.0;
+        const double s_p =
+          std::clamp(rs + (x - rx) * std::cos(ryaw) + (y - ry) * std::sin(ryaw), 0.0, cl_len);
+        nero_polyline_at(cl, s_p, cx, cy, ca);
+        return sgn * (-(x - cx) * std::sin(ca) + (y - cy) * std::cos(ca));
+      };
+      const auto free = [&](const std::vector<geometry_msgs::msg::Pose> & poses, const std::string & what) {
         geometry_msgs::msg::PoseArray pa;
-        pa.poses = fwd;
-        if (algo_->hasObstacleOnTrajectory(pa)) {
-          blocked = true;
-          tried += at + "R " + std::to_string(R).substr(0, 3) + " blocked; ";
-          continue;
-        }
-        out.waypoints.clear();
-        out.header.frame_id = occupancy_grid_->header.frame_id;
-        out.header.stamp = get_clock()->now();
-        for (const auto & p : fwd) {
-          autoware::freespace_planning_algorithms::PlannerWaypoint wp;
-          wp.pose.header = out.header;
-          wp.pose.pose = p;
-          wp.is_back = false;
-          out.waypoints.push_back(wp);
-        }
-        nero_swing_fwd_end_ = out.waypoints.size() - 1;
-        for (size_t i = 1; i < rev.waypoints.size(); ++i) {  // its first point is P, the forward move's last
-          auto wp = rev.waypoints.at(i);
-          wp.pose.header = out.header;
-          out.waypoints.push_back(wp);
-        }
-        nero_one_move_straight_from_ = rev_straight_from > 0 ? nero_swing_fwd_end_ + rev_straight_from : 0;
-        blocked = false;
-        char b[420];
-        std::snprintf(
-          b, sizeof(b),
-          "in the spot's lane %ld: %.2f m forward along it (R %.1f m, %.2f m across the lane, at most %.2f m further into "
-          "the street) to (%.2f, %.2f), then %s",
-          lane.id(), ahead, R, o - rt, std::max(0.0, widest - rt), P.position.x, P.position.y, why_rev.c_str());
-        why = b;
-        return true;
+        pa.poses = poses;
+        if (!algo_->hasObstacleOnTrajectory(pa)) return true;
+        blocked = true;
+        tried += what + "blocked; ";
+        return false;
+      };
+      const auto fwd = neroForwardTo(start, P, straight_end, across, std::max(rt, o) + 0.35, at, tried, free);
+      if (!fwd) continue;
+      out.waypoints.clear();
+      out.header.frame_id = occupancy_grid_->header.frame_id;
+      out.header.stamp = get_clock()->now();
+      nero_add_waypoints(out, fwd->poses, false);
+      nero_swing_fwd_end_ = out.waypoints.size() - 1;
+      for (size_t i = 1; i < rev.waypoints.size(); ++i) {  // its first point is P, the forward move's last
+        auto wp = rev.waypoints.at(i);
+        wp.pose.header = out.header;
+        out.waypoints.push_back(wp);
       }
+      nero_one_move_straight_from_ = rev_straight_from > 0 ? nero_swing_fwd_end_ + rev_straight_from : 0;
+      blocked = false;
+      char b[420];
+      std::snprintf(
+        b, sizeof(b),
+        "in the spot's lane %ld: %.2f m forward along it (R %.1f m, %.2f m across the lane, at most %.2f m further into "
+        "the street) to (%.2f, %.2f), then %s",
+        lane.id(), ahead, fwd->radius, o - rt, std::max(0.0, fwd->widest - rt), P.position.x, P.position.y, why_rev.c_str());
+      why = b;
+      return true;
     }
   }
   why = (blocked ? "blocked: " : "does not fit: ") + tried;
@@ -3434,9 +3793,12 @@ bool FreespacePlannerNode::neroKeepPlan()
         get_logger(), "[NERO_FREESPACE_KEEP_PLAN] the path is clear again after %.1f s: going on with the plan",
         now - nero_blocked_since_);
       nero_blocked_since_ = -1.0;
+      nero_pull_in_.next = 0;
+      nero_pull_in_.again.reset();
     }
     return false;
   }
+  neroLookAtRoom();
   // blocked: the same stop upstream sends, at once; the plan stays. Stamped now: partial_trajectory_ keeps the stamp of
   // the last clear cycle, and the scenario selector drops a parking trajectory older than th_max_message_delay (1 s) ->
   // standing blocked > 1 s was an emergency stop (izpark-14, run 1217-005417 ghost_s: MRM x2)
@@ -3454,17 +3816,19 @@ bool FreespacePlannerNode::neroKeepPlan()
       get_logger(), "[NERO_FREESPACE_KEEP_PLAN] something on the path: stopping; the plan is kept and checked every cycle");
   }
   const bool stopped = utils::is_stopped(odom_buffer_, node_param_.th_stopped_velocity_mps);
-  if (!stopped || now - nero_blocked_since_ < nero_keep_plan_s() || now - nero_keep_try_t_ < nero_keep_plan_s()) {
+  const bool looking = nero_pull_in_.next > 0;  // neroPullIn: at the places beside the lane, some in each cycle
+  if (!stopped || (!looking && (now - nero_blocked_since_ < nero_keep_plan_s() || now - nero_keep_try_t_ < nero_keep_plan_s()))) {
     return true;
   }
   // still blocked, standing: look for another way from here; the kept plan stays until one is found
   nero_keep_try_t_ = now;
-  ++nero_keep_tries_;
+  nero_keep_tries_ += !looking;
   const auto kept = currentPlan();
   neroPlanWithHold();
   if (trajectory_.points.size() > 1) {
     partial_trajectory_ =
       utils::get_partial_trajectory(trajectory_, prev_target_index_, target_index_, get_clock());
+    neroLookAtRoom();  // who stands beside the new way now counts for it, also if he is lost in the next cycle
     RCLCPP_INFO(
       get_logger(), "[NERO_FREESPACE_KEEP_PLAN] blocked %.1f s: another way from here found (try %d): taking it",
       now - nero_blocked_since_, nero_keep_tries_);
@@ -3472,11 +3836,289 @@ bool FreespacePlannerNode::neroKeepPlan()
     return true;
   }
   takeBack(kept);
+  if (nero_pull_in_.next > 0) return true;  // not looked at all of them yet
   RCLCPP_INFO(
     get_logger(),
     "[NERO_FREESPACE_KEEP_PLAN] blocked %.1f s: no other way from here yet (try %d): the plan is kept, again in %.1f s",
     now - nero_blocked_since_, nero_keep_tries_, nero_keep_plan_s());
   return true;
+}
+
+void FreespacePlannerNode::neroStay()
+{
+  trajectory_ = utils::create_stop_trajectory(current_pose_, get_clock());
+  partial_trajectory_ = trajectory_;
+  reversing_indices_.clear();
+  prev_target_index_ = 0;
+  target_index_ = trajectory_.points.size() - 1;
+  is_completed_ = true;
+}
+
+// whether this parking move is the pull-in, the scenario selector says
+bool FreespacePlannerNode::neroPullsIn() const
+{
+  return route_ && task_ == parking_task::pull_in(*route_);
+}
+
+bool FreespacePlannerNode::neroStillInItsLine(const geometry_msgs::msg::Pose & pose)
+{
+  constexpr double off = 0.3;                            // [m] as far as it can stand beside a plan along the lane
+  const double turned = autoware_utils::deg2rad(5.0);    // [rad]
+  if (!nero_pull_in_.stop) return true;
+  const auto & line = neroGoalLane();
+  double s = 0.0, left = 0.0, s_stop = 0.0, left_stop = 0.0;
+  nero_line_project(line, pose.position.x, pose.position.y, s, left);
+  nero_line_project(line, nero_pull_in_.stop->position.x, nero_pull_in_.stop->position.y, s_stop, left_stop);
+  return std::abs(left - left_stop) < off &&
+         std::abs(autoware_utils::normalize_radian(tf2::getYaw(pose.orientation) - nero_line_yaw(line, s))) < turned;
+}
+
+// The place, once taken, stays the place: Autoware's goal planner decides once too (decision_state.cpp). A short blockage is
+// neroKeepPlan's: the same way goes on. A longer one: a new way into the same place from where the robot stands, then another place. In its
+// line in the lane that happens once: from there it could go back and forth between two. Half-way in, all places are asked for as long as
+// it is blocked, as Autoware's goal planner does when it is stuck, or it stands across the lane for good (T-2119_slow, 2026-12-30).
+void FreespacePlannerNode::neroPullIn(const geometry_msgs::msg::Pose & start, const double now_s)
+{
+  constexpr double again_after = 0.5;  // [s] between two looks while there is no plan
+  constexpr double give_up = 20.0;     // [s] without a way, still in the lane: it stays there
+  const double wait = nero_pass().wait;  // [s] for what is in the way to go, as with a spot across the lane
+  auto & p = nero_pull_in_;
+  nero_lead_in_now_ = false;  // (a straight move first helps the search's plans)
+  if (nero_repark_now_) {     // it stands in its place
+    reset();
+    return;
+  }
+  std::string why;
+  if (p.place && neroParkedEnough(start, *p.place, why)) {
+    RCLCPP_INFO(get_logger(), "[pull_in] in its place (%s): done", why.c_str());
+    neroStay();
+    return;
+  }
+
+  if (!p.stop) {
+    // the same route once more, and it stands beside the lane already: at least as far as the nearest place, less what it stops beside it
+    constexpr double beside = pull_in::least_right - 0.2;  // [m]
+    const double along = autoware_utils::deg2rad(15.0);  // [rad] as a place counts as reached (NERO_FREESPACE_PARKED_BOX)
+    const auto & line = neroGoalLane();
+    double s = 0.0, left = 0.0, s_goal = 0.0, left_goal = 0.0;
+    nero_line_project(line, start.position.x, start.position.y, s, left);
+    nero_line_project(line, route_->goal_pose.position.x, route_->goal_pose.position.y, s_goal, left_goal);
+    const double turned = autoware_utils::normalize_radian(tf2::getYaw(start.orientation) - nero_line_yaw(line, s));
+    if (left_goal - left > beside && std::abs(turned) < along) {
+      RCLCPP_INFO(get_logger(), "[pull_in] it stands %.1f m beside the lane already: done", left_goal - left);
+      neroStay();
+      return;
+    }
+  }
+
+  // blocked with a plan (neroKeepPlan asks), or without one
+  const bool has_plan = nero_blocked_since_ >= 0.0;
+  if (has_plan) {
+    p.since = -1.0;
+  } else {
+    if (p.next == 0 && now_s - p.tried_at < again_after && p.since >= 0.0) {
+      reset();
+      return;
+    }
+    if (p.since < 0.0) p.since = now_s;
+  }
+  p.tried_at = now_s;
+  const double waited = now_s - (has_plan ? nero_blocked_since_ : p.since);
+
+  autoware::freespace_planning_algorithms::PlannerWaypoints way;
+  bool blocked = false;
+  const auto take = [&](const std::string & what) {
+    RCLCPP_INFO(get_logger(), "[pull_in] %s: %s", what.c_str(), why.c_str());
+    neroTakePass(way);
+    p.next = 0;
+    p.closer.reset();
+    p.again.reset();
+    p.since = -1.0;
+    p.reason.clear();
+  };
+  if (p.place) {
+    if (neroPass(start, *p.place, way, why, blocked)) {
+      take("into its place");
+      return;
+    }
+    p.reason = why;
+  }
+
+  const bool first = !p.place;
+  // (out of its line, from 35 deg on, one reverse from where it stands is all neroPassAlong has: further in, never back and forth)
+  if (first || (waited >= wait && (!p.changed || !neroStillInItsLine(start)))) {
+    if (!p.stop) p.stop = start;
+    const auto & line = neroGoalLane();
+    double s_goal = 0.0, left_goal = 0.0, s_stop = 0.0, left_stop = 0.0;
+    nero_line_project(line, route_->goal_pose.position.x, route_->goal_pose.position.y, s_goal, left_goal);
+    nero_line_project(line, p.stop->position.x, p.stop->position.y, s_stop, left_stop);
+    // At a stop with many free places and no way into them, all of them take several cycles, and no path goes out meanwhile (T-2052: one
+    // every 0.3 s, the robot still rolling). So a look has half of each cycle and goes on in the next one with the place it came to.
+    const auto begun = std::chrono::steady_clock::now();
+    const std::chrono::duration<double> share(0.5 / node_param_.update_rate);
+    const auto places = pull_in::offsets();
+    const auto from_the_first = [&]() {
+      p.next = 0;
+      p.so_far = pull_in::Refused();
+      p.closer.reset();
+    };
+    bool in_this_cycle = p.next == 0;  // all of the look so far
+    if (in_this_cycle) from_the_first();
+    auto & refused = p.so_far;
+    // What stood in a nearer place when it was asked, cycles ago, can have gone since (T-2069: the car ahead drove off), and ground can have
+    // been seen. So a place is taken only when the nearer ones have been refused in this cycle, or once more since it was found. A look that
+    // begins again ends no further along the list than the one before, or takes what it finds: it cannot go on for ever.
+    const auto nearer_ones_still_refused = [&]() {
+      if (in_this_cycle || (p.again && p.next >= *p.again)) return true;
+      p.again = p.next;
+      from_the_first();
+      in_this_cycle = true;
+      return false;
+    };
+    const auto persons = nero_objects_ ? people::find(*nero_objects_) : std::vector<people::Person>();
+    const auto place_at = [&](const pull_in::Offset & o) {
+      const auto m = nero_line_at(line, s_goal + o.along);
+      const double yaw = nero_line_yaw(line, s_goal + o.along);
+      geometry_msgs::msg::Pose place = start;
+      place.position.x = m[0] - (left_stop - o.right) * std::sin(yaw);
+      place.position.y = m[1] + (left_stop - o.right) * std::cos(yaw);
+      place.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
+      return place;
+    };
+    const auto go_into = [&](const pull_in::Offset & o) {
+      p.changed = !first;
+      p.place = place_at(o);
+      p.refused = refused;
+      char b[120];
+      std::snprintf(
+        b, sizeof(b), "%s %.1f m to the right, %.1f m along the lane", first ? "a place" : "another place", o.right, o.along);
+      take(b + std::string(", before it ") + pull_in::to_text(refused));
+    };
+    // As near to the goal one place with the aim to everybody is better than one further right without it. None: the furthest right that the
+    // map leaves (it keeps the hard distance), slowly past them.
+    const auto go_closer = [&]() {
+      const auto o = *p.closer;
+      p.closer.reset();
+      if (!neroPass(start, place_at(o), way, why, blocked)) return false;
+      go_into(o);
+      return true;
+    };
+    const auto can_be_taken = [&](const pull_in::Offset & o) {
+      if (s_goal + o.along < 0.0) return false;  // before the lane this route came on
+      const auto place = place_at(o);
+      if (!neroRoomToChoose({place}, false)) {
+        ++refused.taken;
+        return false;
+      }
+      const bool before_a_person = std::any_of(persons.begin(), persons.end(), [&](const auto & person) {
+        return people::stands_before(person, place, o.right, vehicle_shape_);
+      });
+      const bool before_a_car =
+        nero_objects_ && std::any_of(nero_objects_->objects.begin(), nero_objects_->objects.end(), [&](const auto & object) {
+          return pull_in::a_car_waits(
+            object, nero_car_moved_at_.count(object.object_id.uuid) > 0, place, o.right, vehicle_shape_);
+        });
+      if (before_a_person || before_a_car) {
+        ++refused.waits;
+        return false;
+      }
+      if (!neroPass(start, place, way, why, blocked)) {
+        ++(nero_way_over_unseen_ ? refused.not_seen : blocked ? refused.blocked : refused.no_way);
+        return false;
+      }
+      if (std::any_of(way.waypoints.begin(), way.waypoints.end(), [&](const auto & w) {
+            return people::gap(w.pose.pose, persons, vehicle_shape_) < people::aim;
+          })) {
+        if (!p.closer) p.closer = o;
+        return false;
+      }
+      return true;
+    };
+    while (true) {
+      const bool all_asked = p.next == places.size();
+      if (p.closer && (all_asked || std::abs(places[p.next].along) > std::abs(p.closer->along) + 1e-6)) {
+        if (!nearer_ones_still_refused()) continue;
+        if (go_closer()) return;
+      }
+      if (all_asked) break;
+      if (can_be_taken(places[p.next])) {
+        if (!nearer_ones_still_refused()) continue;
+        go_into(places[p.next]);
+        return;
+      }
+      ++p.next;
+      if (std::chrono::steady_clock::now() - begun > share) {
+        reset();
+        return;
+      }
+    }
+    p.again.reset();
+    p.next = 0;
+    if (first) {
+      p.reason = refused.blocked + refused.not_seen + refused.no_way > 0 ? "no free way into a place beside the lane"
+                 : refused.waits > 0                                    ? "somebody waits at every free place beside the lane"
+                                                                        : "no free place beside the lane";
+    }
+    if (const auto text = pull_in::to_text(refused); !p.looked || text != pull_in::to_text(p.refused)) {
+      RCLCPP_INFO(get_logger(), "[pull_in] no way into %s: %s", first ? "a place" : "another place", text.c_str());
+    }
+    p.looked = true;
+    p.refused = refused;
+  }
+
+  if (waited >= (first ? wait : give_up) && neroStillInItsLine(start)) {
+    RCLCPP_INFO(get_logger(), "[pull_in] %s since %.0f s: it stays in the lane", p.reason.c_str(), waited);
+    neroStay();
+    return;
+  }
+  reset();
+}
+
+void FreespacePlannerNode::neroPublishPullIn(const double now_s)
+{
+  const auto & p = nero_pull_in_;
+  if (!nero_pull_in_factor_ || !p.stop) return;
+  const double since = nero_blocked_since_ >= 0.0 ? nero_blocked_since_ : p.since;
+  if (!is_completed_ && since >= 0.0) {
+    char b[80];
+    std::snprintf(
+      b, sizeof(b), "%s, for %.0f s: ", neroStillInItsLine(current_pose_.pose) ? "in the lane" : "half-way into its place",
+      now_s - since);
+    const std::string detail = b + (p.reason.empty() ? std::string("something on its way") : p.reason.substr(0, 200));
+    nero_pull_in_factor_->add(
+      0.0, current_pose_.pose, autoware::planning_factor_interface::PlanningFactor::STOP,
+      autoware::planning_factor_interface::SafetyFactorArray{}, true, 0.0, 0.0, detail);
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000, "[pull_in] stands %s", detail.c_str());
+  }
+  nero_pull_in_factor_->publish();
+}
+
+void FreespacePlannerNode::neroTakePass(const autoware::freespace_planning_algorithms::PlannerWaypoints & way)
+{
+  const bool forward_first = !way.waypoints.front().is_back;
+  nero_one_move_plan_ = true;
+  nero_swing_plan_ = forward_first;  // driven like the swing: the reverse takes over on the roll, the wheels unwind at its end
+  nero_pass_plan_ = forward_first;   // ... without the swing's gap rule (it crosses no other lane)
+  nero_pass_wait_since_ = -1.0;
+  nero_swing_waiting_ = false;
+  nero_straight_wait_since_ = -1.0;
+  nero_lead_end_ = -1;
+  const double kmh = nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity;
+  trajectory_ = utils::create_trajectory(current_pose_, way, kmh);
+  for (size_t i = 0; forward_first && i <= nero_swing_fwd_end_ && i < trajectory_.points.size(); ++i) {
+    trajectory_.points.at(i).longitudinal_velocity_mps = nero_pass().kmh / 3.6;
+  }
+  reversing_indices_ = utils::get_reversing_indices(trajectory_);
+  if (neroOwnStraight() && nero_one_move_straight_from_ > nero_swing_fwd_end_ + 1) {
+    const size_t cut = nero_straight_cut(trajectory_, nero_one_move_straight_from_);
+    if (cut + 5 < trajectory_.points.size() && cut > nero_swing_fwd_end_ + 5) {
+      reversing_indices_.push_back(cut);
+      std::sort(reversing_indices_.begin(), reversing_indices_.end());
+    }
+  }
+  prev_target_index_ = 0;
+  target_index_ = utils::get_next_target_index(
+    trajectory_.points.size(), reversing_indices_, prev_target_index_);
 }
 
 void FreespacePlannerNode::planTrajectory()
@@ -3517,6 +4159,19 @@ void FreespacePlannerNode::planTrajectory()
   const auto current_pose_in_costmap_frame = utils::transform_pose(
     current_pose_.pose,
     getTransform(occupancy_grid_->header.frame_id, current_pose_.header.frame_id));
+
+  if (neroPullsIn()) {  // never what comes below: there the vehicle that stands at its stop in the lane is parked at the goal
+    if (!nero_map_ || occupancy_grid_->header.frame_id != "map") {
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000, "[pull_in] waiting for the lanes and a parking map in the frame map");
+      reset();
+    } else if (neroGoalLane().size() < 2) {
+      RCLCPP_WARN(get_logger(), "[pull_in] no lane at the goal: it stays where it is");
+      neroStay();
+    } else {
+      neroPullIn(current_pose_in_costmap_frame, get_clock()->now().seconds());
+    }
+    return;
+  }
 
   auto goal_pose_in_costmap_frame = utils::transform_pose(
     goal_pose_.pose, getTransform(occupancy_grid_->header.frame_id, goal_pose_.header.frame_id));
@@ -3565,15 +4220,7 @@ void FreespacePlannerNode::planTrajectory()
     std::string why;
     if (neroParkedEnough(current_pose_.pose, goal_pose_.pose, why)) {
       RCLCPP_INFO(get_logger(), "[NERO_FREESPACE_PARKED_BOX] already parked at the goal (%s): done", why.c_str());
-      trajectory_ = utils::create_stop_trajectory(current_pose_, get_clock());
-      partial_trajectory_ = trajectory_;
-      reversing_indices_.clear();
-      prev_target_index_ = 0;
-      target_index_ = trajectory_.points.size() - 1;
-      is_completed_ = true;
-      std_msgs::msg::Bool is_completed_msg;
-      is_completed_msg.data = true;
-      parking_state_pub_->publish(is_completed_msg);
+      neroStay();
       return;
     }
   }
@@ -3727,29 +4374,7 @@ void FreespacePlannerNode::planTrajectory()
     bool blocked = false;
     if (neroPass(plan_start, goal_pose_in_costmap_frame, om, why, blocked)) {
       RCLCPP_INFO(get_logger(), "[NERO_PARK_PASS] %s", why.c_str());
-      nero_one_move_plan_ = true;
-      nero_swing_plan_ = true;  // driven like the swing: the reverse takes over on the roll, the wheels unwind at its end
-      nero_pass_plan_ = true;   // ... without the swing's gap rule (it crosses no other lane)
-      nero_pass_wait_since_ = -1.0;
-      nero_swing_waiting_ = false;
-      nero_straight_wait_since_ = -1.0;
-      nero_lead_end_ = -1;
-      const double kmh = nero_one_move().kmh > 0.0 ? nero_one_move().kmh : node_param_.waypoints_velocity;
-      trajectory_ = utils::create_trajectory(current_pose_, om, kmh);
-      for (size_t i = 0; i <= nero_swing_fwd_end_ && i < trajectory_.points.size(); ++i) {
-        trajectory_.points.at(i).longitudinal_velocity_mps = nero_pass().kmh / 3.6;
-      }
-      reversing_indices_ = utils::get_reversing_indices(trajectory_);
-      if (neroOwnStraight() && nero_one_move_straight_from_ > nero_swing_fwd_end_ + 1) {
-        const size_t cut = nero_straight_cut(trajectory_, nero_one_move_straight_from_);
-        if (cut + 5 < trajectory_.points.size() && cut > nero_swing_fwd_end_ + 5) {
-          reversing_indices_.push_back(cut);
-          std::sort(reversing_indices_.begin(), reversing_indices_.end());
-        }
-      }
-      prev_target_index_ = 0;
-      target_index_ = utils::get_next_target_index(
-        trajectory_.points.size(), reversing_indices_, prev_target_index_);
+      neroTakePass(om);
       return;
     }
     if (!why.empty()) {
@@ -3960,9 +4585,6 @@ void FreespacePlannerNode::planTrajectory()
       target_index_ = trajectory_.points.size() - 1;
       nero_lead_end_ = -1;
       is_completed_ = true;
-      std_msgs::msg::Bool is_completed_msg;
-      is_completed_msg.data = true;
-      parking_state_pub_->publish(is_completed_msg);
       return;
     }
     reversing_indices_ = utils::get_reversing_indices(trajectory_);
@@ -4045,9 +4667,6 @@ void FreespacePlannerNode::reset()
   trajectory_ = Trajectory();
   partial_trajectory_ = Trajectory();
   is_completed_ = false;
-  std_msgs::msg::Bool is_completed_msg;
-  is_completed_msg.data = is_completed_;
-  parking_state_pub_->publish(is_completed_msg);
   obs_found_time_ = {};
 }
 

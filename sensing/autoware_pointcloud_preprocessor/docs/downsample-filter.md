@@ -10,6 +10,8 @@ The `downsample_filter` is a node that reduces the number of points.
 
 `pcl::VoxelGridNearestCentroid` is used. The algorithm is described in [autoware_pcl_extensions](../../autoware_pcl_extensions/README.md)
 
+While the vehicle parks, pulls in or pulls out (topic `~/input/is_parking_move`, not older than `own_vehicle_word_timeout`), the output has one field more: `return_type`, 255 where **all** points of a voxel are marked as a part of the vehicle itself by the crop box filter. The outline of a thing is then drawn without them; the thing keeps its points. At any other time, and without that topic, the output is x, y, z only.
+
 ### Random Downsample Filter
 
 `pcl::RandomSample` is used, which points are sampled with uniform probability.

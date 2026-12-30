@@ -47,6 +47,7 @@
 #include "autoware/costmap_generator/utils/object_map_utils.hpp"
 #include "autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp"
 
+#include <autoware/freespace_planner/ends_with_pull_in.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
 #include <autoware_lanelet2_extension/utility/utilities.hpp>
@@ -66,7 +67,9 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -130,21 +133,38 @@ bool isInParkingLot(
 }
 
 // The lidar steps mark the points that are the vehicle's own parts. This map is for the parking
-// moves: the vehicle stands among them when they start and end, and it is no obstacle to itself. A
-// cloud without return types is used as it is.
+// moves: the vehicle stands among them when they start and end, and it is no obstacle to itself,
+// nor a step in the ground. No point of a cloud without return types is marked.
+class OwnVehicle
+{
+public:
+  explicit OwnVehicle(const sensor_msgs::msg::PointCloud2 & cloud) : cloud_(cloud)
+  {
+    const auto is_return_type = [](const auto & field) {
+      return field.name == "return_type" && field.datatype == sensor_msgs::msg::PointField::UINT8;
+    };
+    const auto it = std::find_if(cloud.fields.begin(), cloud.fields.end(), is_return_type);
+    if (it != cloud.fields.end()) return_type_ = it->offset;
+  }
+
+  [[nodiscard]] bool has(const size_t point) const
+  {
+    return return_type_ && cloud_.data[point * cloud_.point_step + *return_type_] ==
+                             autoware::pointcloud_preprocessor::own_vehicle_return_type;
+  }
+
+private:
+  const sensor_msgs::msg::PointCloud2 & cloud_;
+  std::optional<size_t> return_type_;  // [byte] in a point; none: the cloud has no such field
+};
+
 void eraseOwnVehicle(
   const sensor_msgs::msg::PointCloud2 & pointcloud_msg, pcl::PointCloud<pcl::PointXYZ> & points)
 {
-  const auto & fields = pointcloud_msg.fields;
-  const bool has_return_type = std::any_of(fields.begin(), fields.end(), [](const auto & field) {
-    return field.name == "return_type" && field.datatype == sensor_msgs::msg::PointField::UINT8;
-  });
-  if (!has_return_type) return;
-
-  sensor_msgs::PointCloud2ConstIterator<uint8_t> return_type(pointcloud_msg, "return_type");
+  const OwnVehicle own_vehicle(pointcloud_msg);
   size_t kept = 0;
-  for (size_t i = 0; i < points.size(); ++i, ++return_type) {
-    if (*return_type == autoware::pointcloud_preprocessor::own_vehicle_return_type) continue;
+  for (size_t i = 0; i < points.size(); ++i) {
+    if (own_vehicle.has(i)) continue;
     points[kept++] = points[i];
   }
   points.resize(kept);
@@ -164,6 +184,16 @@ pcl::PointCloud<pcl::PointXYZ> getTransformedPointCloud(
   eraseOwnVehicle(pointcloud_msg, transformed_pointcloud);
 
   return transformed_pointcloud;
+}
+
+bool hasCoordinates(const sensor_msgs::msg::PointCloud2 & cloud)
+{
+  const auto has = [&](const char * name) {
+    return std::any_of(cloud.fields.begin(), cloud.fields.end(), [&](const auto & field) {
+      return field.name == name && field.datatype == sensor_msgs::msg::PointField::FLOAT32;
+    });
+  };
+  return has("x") && has("y") && has("z");
 }
 
 std::vector<geometry_msgs::msg::Polygon> getTransformedPrimitives(
@@ -195,10 +225,19 @@ CostmapGenerator::CostmapGenerator(const rclcpp::NodeOptions & node_options)
     "~/input/vector_map", rclcpp::QoS{1}.transient_local(),
     std::bind(&CostmapGenerator::onLaneletMapBin, this, std::placeholders::_1));
 
+  sub_route_ = this->create_subscription<autoware_planning_msgs::msg::LaneletRoute>(
+    "~/input/route", rclcpp::QoS{1}.transient_local(),
+    [this](const autoware_planning_msgs::msg::LaneletRoute::ConstSharedPtr msg) {
+      route_ = msg;
+      update_pull_in_area();
+    });
+
   // Publishers
   pub_costmap_ = this->create_publisher<grid_map_msgs::msg::GridMap>("~/output/grid_map", 1);
   pub_occupancy_grid_ =
     this->create_publisher<nav_msgs::msg::OccupancyGrid>("~/output/occupancy_grid", 1);
+  pub_seen_ground_ =
+    this->create_publisher<nav_msgs::msg::OccupancyGrid>("~/output/seen_ground", 1);
   pub_processing_time_ =
     create_publisher<autoware_utils::ProcessingTimeDetail>("processing_time", 1);
   time_keeper_ = std::make_shared<autoware_utils::TimeKeeper>(pub_processing_time_);
@@ -213,6 +252,15 @@ CostmapGenerator::CostmapGenerator(const rclcpp::NodeOptions & node_options)
 
   // Initialize
   initGridmap();
+  const auto & box = param_->self_crop_box;
+  measured_ground_ = std::make_unique<MeasuredGround>(
+    SelfCropBox{box.at(0), box.at(1), box.at(2), box.at(3)}, param_->maximum_lidar_height_thres);
+  for (const auto & topic : param_->lidar_topics) {
+    // two: the timer and the lidars run at the same rate, in some cycles none has come, in the next
+    // two
+    sub_lidars_.push_back(
+      LidarSubscriber::create_subscription(this, topic, rclcpp::SensorDataQoS().keep_last(2)));
+  }
 }
 
 void CostmapGenerator::loadRoadAreasFromLaneletMap(
@@ -275,6 +323,23 @@ void CostmapGenerator::onLaneletMapBin(
     loadParkingAreasFromLaneletMap(lanelet_map_, polygons);
   }
   primitives_areas_ = object_map::to_bounded_areas(polygons);
+  update_pull_in_area();
+}
+
+void CostmapGenerator::update_pull_in_area()
+{
+  pull_in_area_.reset();
+  if (!route_ || !freespace_planner::ends_with_pull_in(lanelet_map_, route_->goal_pose.position)) {
+    return;
+  }
+  auto & polygon = pull_in_area_.emplace();
+  for (const auto & corner : freespace_planner::pull_in_area(route_->goal_pose)) {
+    geometry_msgs::msg::Point32 point;
+    point.x = static_cast<float>(corner.x());
+    point.y = static_cast<float>(corner.y());
+    point.z = static_cast<float>(route_->goal_pose.position.z);
+    polygon.points.push_back(point);
+  }
 }
 
 void CostmapGenerator::update_data()
@@ -282,6 +347,7 @@ void CostmapGenerator::update_data()
   objects_ = sub_objects_.take_data();
   points_ = sub_points_.take_data();
   scenario_ = sub_scenario_.take_data();
+  take_lidar_clouds();
 }
 
 void CostmapGenerator::set_current_pose()
@@ -299,6 +365,8 @@ void CostmapGenerator::onTimer()
   if (!param_->activate_by_scenario) set_current_pose();
 
   if (!isActive()) {
+    moments_.clear();
+    measured_ground_->forget();
     // Publish ProcessingTime
     autoware_internal_debug_msgs::msg::Float64Stamped processing_time_msg;
     processing_time_msg.stamp = get_clock()->now();
@@ -308,16 +376,16 @@ void CostmapGenerator::onTimer()
   }
 
   // Get current pose
-  time_keeper_->start_track("lookupTransform");
   geometry_msgs::msg::TransformStamped tf;
   try {
+    autoware_utils::ScopedTimeTrack st("lookupTransform", *time_keeper_);
     tf =
       tf_buffer_.lookupTransform(param_->costmap_frame, param_->vehicle_frame, tf2::TimePointZero);
   } catch (tf2::TransformException & ex) {
     RCLCPP_ERROR(this->get_logger(), "%s", ex.what());
+    moments_.clear();  // nor is it known where the vehicle was when these were measured
     return;
   }
-  time_keeper_->end_track("lookupTransform");
 
   set_grid_center(tf);
 
@@ -333,7 +401,14 @@ void CostmapGenerator::onTimer()
 
   if (param_->use_points && points_) {
     autoware_utils::ScopedTimeTrack st("generatePointsCostmap()", *time_keeper_);
-    costmap_[LayerName::points] = generatePointsCostmap(points_, tf.transform.translation.z);
+    placePoints(points_);
+    costmap_[LayerName::points] = generatePointsCostmap(tf.transform.translation.z);
+  }
+
+  {
+    autoware_utils::ScopedTimeTrack st("updateMeasuredGround()", *time_keeper_);
+    updateMeasuredGround();
+    costmap_[LayerName::steps] = generateStepsCostmap();
   }
 
   {
@@ -341,7 +416,11 @@ void CostmapGenerator::onTimer()
     costmap_[LayerName::combined] = generateCombinedCostmap();
   }
 
-  publishCostmap(costmap_, tf);
+  std_msgs::msg::Header header;
+  header.frame_id = param_->costmap_frame;
+  header.stamp = this->now();
+  publishSeenGround(header, tf.transform.translation.z);
+  publishCostmap(costmap_, header, tf);
 }
 
 void CostmapGenerator::set_grid_center(const geometry_msgs::msg::TransformStamped & tf)
@@ -370,6 +449,11 @@ bool CostmapGenerator::isActive()
   }
 
   if (!current_pose_) return false;
+  if (
+    pull_in_area_ &&
+    freespace_planner::in_pull_in_area(route_->goal_pose, current_pose_->pose.position)) {
+    return true;
+  }
   return isInParkingLot(lanelet_map_, current_pose_->pose);
 }
 
@@ -383,30 +467,248 @@ void CostmapGenerator::initGridmap()
   costmap_.add(LayerName::points, param_->grid_min_value);
   costmap_.add(LayerName::objects, param_->grid_min_value);
   costmap_.add(LayerName::primitives, param_->grid_min_value);
+  costmap_.add(LayerName::steps, param_->grid_min_value);
   costmap_.add(LayerName::combined, param_->grid_min_value);
 }
 
-grid_map::Matrix CostmapGenerator::generatePointsCostmap(
-  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points, const double vehicle_to_map_z)
+void CostmapGenerator::placePoints(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points)
 {
-  geometry_msgs::msg::TransformStamped points2costmap;
-  try {
-    points2costmap = tf_buffer_.lookupTransform(
-      param_->costmap_frame, in_points->header.frame_id, tf2::TimePointZero);
-  } catch (const tf2::TransformException & ex) {
-    RCLCPP_ERROR_THROTTLE(
-      rclcpp::get_logger("costmap_generator"), *get_clock(), 1000, "%s", ex.what());
+  std::string why;
+  const auto place = [this, &why](const sensor_msgs::msg::PointCloud2 & points) {
+    try {
+      const auto points2costmap = tf_buffer_.lookupTransform(
+        param_->costmap_frame, points.header.frame_id, tf2_ros::fromMsg(points.header.stamp));
+      placed_points_ = getTransformedPointCloud(points, points2costmap.transform);
+      return true;
+    } catch (const tf2::TransformException & ex) {
+      why = ex.what();
+      return false;
+    }
+  };
+
+  if (place(*in_points)) {
+    points_waiting_.reset();
+    return;
   }
+  // the one that has waited since the last cycle has its position by now
+  if (points_waiting_ && !place(*points_waiting_)) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 1000, "no position for the obstacle points, those before them stay: %s", why.c_str());
+  }
+  points_waiting_ = in_points;
+}
 
-  const auto transformed_points = getTransformedPointCloud(*in_points, points2costmap.transform);
-
+grid_map::Matrix CostmapGenerator::generatePointsCostmap(const double vehicle_to_map_z)
+{
   const auto maximum_height_thres = param_->maximum_lidar_height_thres + vehicle_to_map_z;
   const auto minimum_height_thres = param_->minimum_lidar_height_thres + vehicle_to_map_z;
   grid_map::Matrix points_costmap = points2costmap_.makeCostmapFromPoints(
     maximum_height_thres, minimum_height_thres, param_->grid_min_value, param_->grid_max_value,
-    costmap_, LayerName::points, transformed_points);
+    costmap_, LayerName::points, placed_points_);
 
   return points_costmap;
+}
+
+void CostmapGenerator::take_lidar_clouds()
+{
+  constexpr double same_time = MeasuredGround::period / 2.0;
+  const double now = this->now().seconds();
+  // nothing was measured later than now: the clock has been set back since
+  last_moment_ = std::min(last_moment_, now);
+  for (size_t lidar = 0; lidar < sub_lidars_.size(); ++lidar) {
+    for (const auto & cloud : sub_lidars_[lidar]->take_data()) {
+      const double stamp = rclcpp::Time(cloud->header.stamp).seconds();
+      if (stamp < last_moment_ + same_time) continue;  // its moment is over
+      auto moment = std::find_if(moments_.begin(), moments_.end(), [&](const auto & m) {
+        return std::abs(m.stamp - stamp) < same_time && !m.clouds[lidar];
+      });
+      if (moment == moments_.end()) {
+        const auto later = std::find_if(
+          moments_.begin(), moments_.end(), [&](const auto & m) { return m.stamp > stamp; });
+        moment = moments_.insert(later, Moment{stamp, now, {}});
+        moment->clouds.resize(sub_lidars_.size());
+      }
+      moment->clouds[lidar] = cloud;
+    }
+  }
+}
+
+void CostmapGenerator::updateMeasuredGround()
+{
+  ground_x_ = groundCells(0);
+  ground_y_ = groundCells(1);
+  GroundWindow window;
+  window.i0 = ground_x_.front().first;
+  window.j0 = ground_y_.front().first;
+  window.ni = ground_x_.back().second - window.i0;
+  window.nj = ground_y_.back().second - window.j0;
+  measured_ground_->move_to(window);
+
+  const double now = this->now().seconds();
+  constexpr double memory = MeasuredGround::moments * MeasuredGround::period;
+  for (size_t n = 0; n < moments_.size();) {
+    auto & moment = moments_[n];
+    const bool complete = std::count(moment.clouds.begin(), moment.clouds.end(), nullptr) == 0;
+    if (!complete && !moment.waited && n + 1 == moments_.size()) {
+      moment.waited = true;
+      break;
+    }
+    std::vector<LidarScan> scans;
+    if (!placeScans(moment, scans)) {
+      ++n;
+      continue;
+    }
+    {
+      autoware_utils::ScopedTimeTrack st("MeasuredGround::add()", *time_keeper_);
+      measured_ground_->add(scans, moment.stamp);
+    }
+    taken_in_ = now;
+    ++moments_taken_;
+    if (scans.size() < moment.clouds.size()) {
+      ++moments_incomplete_;
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "ground measured with %zu of %zu lidars (%zu of %zu moments so far were incomplete)",
+        scans.size(), moment.clouds.size(), moments_incomplete_, moments_taken_);
+    }
+    last_moment_ = moment.stamp;
+    // those before it will never have a position: the positions come in the order of their time
+    moments_.erase(moments_.begin(), moments_.begin() + n + 1);
+    n = 0;
+  }
+  const auto too_long = [&](const auto & m) { return std::abs(now - m.came) > memory; };
+  moments_.erase(std::remove_if(moments_.begin(), moments_.end(), too_long), moments_.end());
+  if (std::abs(now - taken_in_) > memory) measured_ground_->silence();
+}
+
+bool CostmapGenerator::placeScans(const Moment & moment, std::vector<LidarScan> & scans)
+{
+  autoware_utils::ScopedTimeTrack st("placeScans()", *time_keeper_);
+  for (const auto & cloud : moment.clouds) {
+    if (!cloud) continue;
+    const auto stamp = tf2_ros::fromMsg(cloud->header.stamp);
+    LidarScan scan;
+    try {
+      const auto place =
+        tf_buffer_.lookupTransform(param_->costmap_frame, param_->vehicle_frame, stamp).transform;
+      scan.x = place.translation.x;
+      scan.y = place.translation.y;
+      scan.yaw = tf2::getYaw(place.rotation);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000, "no position for the scan of a lidar yet: %s", ex.what());
+      return false;
+    }
+    if (!hasCoordinates(*cloud)) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 5000, "a cloud in %s has no x, y, z: left out",
+        cloud->header.frame_id.c_str());
+      continue;
+    }
+    Eigen::Isometry3f cloud2vehicle;
+    try {
+      cloud2vehicle = tf2::transformToEigen(
+                        tf_buffer_.lookupTransform(
+                          param_->vehicle_frame, cloud->header.frame_id, stamp))
+                        .cast<float>();
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 5000, "the place of a lidar is not known, left out: %s",
+        ex.what());
+      continue;
+    }
+    const bool same_frame = cloud->header.frame_id == param_->vehicle_frame;
+    scan.returns.reserve(static_cast<size_t>(cloud->width) * cloud->height);
+    sensor_msgs::PointCloud2ConstIterator<float> x(*cloud, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> y(*cloud, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> z(*cloud, "z");
+    const OwnVehicle own_vehicle(*cloud);
+    for (size_t point = 0; x != x.end(); ++x, ++y, ++z, ++point) {
+      if (own_vehicle.has(point)) continue;
+      Eigen::Vector3f r(*x, *y, *z);
+      if (!same_frame) r = cloud2vehicle * r;
+      scan.returns.push_back({r.x(), r.y(), r.z()});
+    }
+    scans.push_back(std::move(scan));
+  }
+  return true;
+}
+
+std::vector<std::pair<int, int>> CostmapGenerator::groundCells(const int axis) const
+{
+  constexpr double cell = GroundWindow::cell;
+  constexpr double rounding = 1e-6;  // [cells]
+  const double resolution = costmap_.getResolution();
+  const double lowest = costmap_.getPosition()[axis] - costmap_.getLength()[axis] / 2.0;
+  std::vector<std::pair<int, int>> cells;
+  for (int n = 0; n < costmap_.getSize()[axis]; ++n) {
+    cells.emplace_back(
+      static_cast<int>(std::floor((lowest + n * resolution) / cell + rounding)),
+      static_cast<int>(std::ceil((lowest + (n + 1) * resolution) / cell - rounding)));
+  }
+  return cells;
+}
+
+grid_map::Matrix CostmapGenerator::generateStepsCostmap() const
+{
+  const auto & window = measured_ground_->window();
+  const auto rows = static_cast<int>(ground_x_.size());
+  const auto cols = static_cast<int>(ground_y_.size());
+  grid_map::Matrix steps(rows, cols);
+  steps.setConstant(static_cast<float>(param_->grid_min_value));
+  for (int x = 0; x < rows; ++x) {
+    for (int y = 0; y < cols; ++y) {
+      for (int i = ground_x_[x].first; i < ground_x_[x].second; ++i) {
+        for (int j = ground_y_[y].first; j < ground_y_[y].second; ++j) {
+          if (!measured_ground_->closed(window.index(i - window.i0, j - window.j0))) continue;
+          // a grid map counts its cells from the far end of both axes
+          steps(rows - 1 - x, cols - 1 - y) = static_cast<float>(param_->grid_max_value);
+        }
+      }
+    }
+  }
+  return steps;
+}
+
+void CostmapGenerator::publishSeenGround(
+  const std_msgs::msg::Header & header, const double vehicle_to_map_z)
+{
+  autoware_utils::ScopedTimeTrack st("publishSeenGround()", *time_keeper_);
+  constexpr int8_t seen = 0;
+  constexpr int8_t not_seen = 100;
+  constexpr int8_t edge = -1;
+  const auto & window = measured_ground_->window();
+
+  nav_msgs::msg::OccupancyGrid message;
+  message.header = header;
+  message.info.map_load_time = header.stamp;
+  message.info.resolution = static_cast<float>(costmap_.getResolution());
+  message.info.width = ground_x_.size();
+  message.info.height = ground_y_.size();
+  message.info.origin.position.x = costmap_.getPosition().x() - costmap_.getLength().x() / 2.0;
+  message.info.origin.position.y = costmap_.getPosition().y() - costmap_.getLength().y() / 2.0;
+  message.info.origin.position.z = vehicle_to_map_z;
+  message.info.origin.orientation.w = 1.0;
+  message.data.reserve(ground_x_.size() * ground_y_.size());
+  for (const auto & [from_y, to_y] : ground_y_) {
+    for (const auto & [from_x, to_x] : ground_x_) {
+      // the worst of what lies in the cell
+      int8_t ground = seen;
+      for (int i = from_x; i < to_x; ++i) {
+        for (int j = from_y; j < to_y; ++j) {
+          const int k = window.index(i - window.i0, j - window.j0);
+          if (measured_ground_->closed(k) || measured_ground_->unknown(k)) {
+            ground = edge;
+          } else if (ground != edge && !measured_ground_->seen(k)) {
+            ground = not_seen;
+          }
+        }
+      }
+      message.data.push_back(ground);
+    }
+  }
+  pub_seen_ground_->publish(message);
 }
 
 PredictedObjects::ConstSharedPtr transformObjects(
@@ -452,7 +754,7 @@ grid_map::Matrix CostmapGenerator::generateObjectsCostmap(
 grid_map::Matrix CostmapGenerator::generatePrimitivesCostmap()
 {
   grid_map::GridMap lanelet2_costmap = costmap_;
-  if (primitives_areas_.empty()) {
+  if (primitives_areas_.empty() && !pull_in_area_) {
     return lanelet2_costmap[LayerName::primitives];
   }
 
@@ -467,14 +769,15 @@ grid_map::Matrix CostmapGenerator::generatePrimitivesCostmap()
   // only the areas the grid can touch: the circle around it, seen from the map frame
   tf2::Transform map2costmap;
   tf2::fromMsg(primitives2costmap.transform, map2costmap);
-  const auto grid_center = map2costmap.inverse() *
-                           tf2::Vector3(costmap_.getPosition().x(), costmap_.getPosition().y(), 0.0);
+  const auto grid_center =
+    map2costmap.inverse() *
+    tf2::Vector3(costmap_.getPosition().x(), costmap_.getPosition().y(), 0.0);
   const double grid_radius =
     0.5 * std::hypot(costmap_.getLength().x(), costmap_.getLength().y()) + costmap_.getResolution();
-  const auto transformed_primitives = getTransformedPrimitives(
-    object_map::select_areas_near(
-      primitives_areas_, grid_center.x(), grid_center.y(), grid_radius),
-    primitives2costmap);
+  auto areas =
+    object_map::select_areas_near(primitives_areas_, grid_center.x(), grid_center.y(), grid_radius);
+  if (pull_in_area_) areas.push_back(*pull_in_area_);
+  const auto transformed_primitives = getTransformedPrimitives(areas, primitives2costmap);
 
   object_map::fill_polygon_areas(
     lanelet2_costmap, transformed_primitives, LayerName::primitives, param_->grid_max_value,
@@ -499,17 +802,16 @@ grid_map::Matrix CostmapGenerator::generateCombinedCostmap()
   combined_costmap[LayerName::combined] =
     combined_costmap[LayerName::combined].cwiseMax(combined_costmap[LayerName::objects]);
 
+  combined_costmap[LayerName::combined] =
+    combined_costmap[LayerName::combined].cwiseMax(combined_costmap[LayerName::steps]);
+
   return combined_costmap[LayerName::combined];
 }
 
 void CostmapGenerator::publishCostmap(
-  const grid_map::GridMap & costmap, const geometry_msgs::msg::TransformStamped & tf)
+  const grid_map::GridMap & costmap, const std_msgs::msg::Header & header,
+  const geometry_msgs::msg::TransformStamped & tf)
 {
-  // Set header
-  std_msgs::msg::Header header;
-  header.frame_id = param_->costmap_frame;
-  header.stamp = this->now();
-
   // Publish OccupancyGrid
   nav_msgs::msg::OccupancyGrid out_occupancy_grid;
   grid_map::GridMapRosConverter::toOccupancyGrid(

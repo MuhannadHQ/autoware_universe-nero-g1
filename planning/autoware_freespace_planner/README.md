@@ -17,15 +17,29 @@ In other words, the output trajectory doesn't include both forward and backward 
 | ----------------------- | ----------------------------- | --------------------------------------------------------- |
 | `~input/route`          | autoware_planning_msgs::Route | route and goal pose                                       |
 | `~input/occupancy_grid` | nav_msgs::OccupancyGrid       | costmap, for drivable areas                               |
+| `~input/seen_ground`    | nav_msgs::OccupancyGrid       | 0 = a lidar has seen the ground, -1 = an edge lies there or may; for all ways off the lane |
 | `~input/odometry`       | nav_msgs::Odometry            | vehicle velocity, for checking whether vehicle is stopped |
-| `~input/scenario`       | tier4_planning_msgs::Scenario | scenarios to be activated, for node activation            |
+| `~input/scenario`       | tier4_planning_msgs::Scenario | scenarios to be activated, and which parking task it is   |
 
 ### Output topics
 
-| Name                 | Type                               | Description                                |
-| -------------------- | ---------------------------------- | ------------------------------------------ |
-| `~output/trajectory` | autoware_planning_msgs::Trajectory | trajectory to be followed                  |
-| `is_completed`       | bool (implemented as rosparam)     | whether all split trajectory are published |
+| Name                                 | Type                               | Description                                             |
+| ------------------------------------ | ---------------------------------- | ------------------------------------------------------- |
+| `~output/trajectory`                 | autoware_planning_msgs::Trajectory | trajectory to be followed                               |
+| `~output/completed`                  | std_msgs::String                   | the parking task it has completed, or empty; every cycle |
+| `/planning/planning_factors/pull_in` | PlanningFactorArray                | why the vehicle stands without a way while it pulls in  |
+
+### Pulling in
+
+A route that ends on a lane, not in a registered spot: at the end of the route the vehicle looks for a place to the right of the lane,
+parallel to it: the nearest to the goal along the lane, and there the furthest to the right. It drives past it and backs into it once, or
+backs into it from where it stands. It never uses the search for this. It leaves its line, ahead or back, only over ground a lidar has seen on
+the way there (`GroundSeen`): it keeps the ground seen since the route began, as far as the costmap reaches, and forgets all when the
+position jumps. It never stands between a waiting person and the house, nor in front of a car that waits to come out, and keeps 1 m to people
+where there is room. Without a place it stays in the lane and has arrived. The place changes once at most; half-way into it the vehicle never
+says it has arrived.
+
+No parking lot has to be drawn in the map: `pull_in_area()` (`ends_with_pull_in.hpp`) is the ground round the goal the costmap opens for it.
 
 ### Output TFs
 
@@ -56,6 +70,7 @@ None
 | `vehicle_shape_margin_m`     | double | vehicle margin                                                                  |
 | `replan_when_obstacle_found` | bool   | whether replanning when obstacle has found on the trajectory                    |
 | `replan_when_course_out`     | bool   | whether replanning when vehicle is out of course                                |
+| `pull_in.fastest_backwards_mps` | double | [m/s] the fastest it asks for in reverse while it pulls in at a customer (setting off, the velocity smoother goes over it for a moment); no other parking move is limited by it |
 
 #### Planner common parameters
 

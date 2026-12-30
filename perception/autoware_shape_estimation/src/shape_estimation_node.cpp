@@ -14,6 +14,7 @@
 
 #include "shape_estimation_node.hpp"
 
+#include "autoware/shape_estimation/outline_without_own_vehicle.hpp"
 #include "autoware/shape_estimation/shape_estimator.hpp"
 #include "autoware/shape_estimation/model/nero_chi_shape.hpp"
 #include "autoware_utils/math/unit_conversion.hpp"
@@ -195,17 +196,16 @@ void ShapeEstimationNode::callback(const DetectedObjectsWithFeature::ConstShared
     const auto is_vehicle = label_is_vehicle(label);
     const auto & feature = feature_object.feature;
     // convert ros to pcl
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZ>);
-    pcl::fromROSMsg(feature.cluster, *cluster);
+    const ClusterPoints points(feature.cluster);
 
     // check cluster data
-    if (cluster->empty()) {
+    if (points.all.empty()) {
       continue;
     }
 
 #ifdef USE_CUDA
     // If ml based shape estimation is enabled, add object to input batch and continue
-    if (is_vehicle && use_ml_shape_estimation_ && cluster->size() > min_points_) {
+    if (is_vehicle && use_ml_shape_estimation_ && points.all.size() > min_points_) {
       input_trt_batch.feature_objects.push_back(feature_object);
       continue;
     }
@@ -236,9 +236,11 @@ void ShapeEstimationNode::callback(const DetectedObjectsWithFeature::ConstShared
       return on;
     }();
     const bool nero_hull_this = nero_cam_hull && label != Label::UNKNOWN && label != Label::PEDESTRIAN;
-    const bool estimated_success = estimator_->estimateShapeAndPose(
-      nero_hull_this ? static_cast<uint8_t>(Label::UNKNOWN) : label, *cluster, nero_hull_this ? boost::none : ref_yaw_info,
-      nero_hull_this ? boost::none : ref_shape_size_info, ref_pose, shape, pose);
+    const bool estimated_success = fit_without_own_vehicle(points, [&](const auto & cluster) {
+      return estimator_->estimateShapeAndPose(
+        nero_hull_this ? static_cast<uint8_t>(Label::UNKNOWN) : label, cluster, nero_hull_this ? boost::none : ref_yaw_info,
+        nero_hull_this ? boost::none : ref_shape_size_info, ref_pose, shape, pose);
+    });
 
     // If the shape estimation fails, change to Unknown object.
     if (!fix_filtered_objects_label_to_unknown_ && !estimated_success) {

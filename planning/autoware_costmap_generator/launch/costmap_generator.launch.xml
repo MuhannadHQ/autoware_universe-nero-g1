@@ -2,9 +2,11 @@
   <arg name="input_objects" default="~/input/objects"/>
   <arg name="input_points_no_ground" default="~/input/points_no_ground"/>
   <arg name="input_lanelet_map" default="~/input/vector_map"/>
+  <arg name="input_route" default="~/input/route"/>
   <arg name="input_scenario" default="~/input/scenario"/>
   <arg name="output_grid_map" default="~/output/grid_map"/>
   <arg name="output_occupancy_grid" default="~/output/occupancy_grid"/>
+  <arg name="output_seen_ground" default="~/output/seen_ground"/>
 
   <arg name="costmap_generator_param_file" default="$(find-pkg-share autoware_costmap_generator)/config/costmap_generator.param.yaml"/>
 
@@ -12,9 +14,11 @@
     <remap from="~/input/objects" to="$(var input_objects)"/>
     <remap from="~/input/points_no_ground" to="$(var input_points_no_ground)"/>
     <remap from="~/input/vector_map" to="$(var input_lanelet_map)"/>
+    <remap from="~/input/route" to="$(var input_route)"/>
     <remap from="~/input/scenario" to="$(var input_scenario)"/>
     <remap from="~/output/grid_map" to="$(var output_grid_map)"/>
     <remap from="~/output/occupancy_grid" to="$(var output_occupancy_grid)"/>
+    <remap from="~/output/seen_ground" to="$(var output_seen_ground)"/>
 
     <param from="$(var costmap_generator_param_file)"/>
   </node>

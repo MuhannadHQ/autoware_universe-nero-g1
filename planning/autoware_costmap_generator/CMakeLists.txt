@@ -19,6 +19,8 @@ ament_auto_add_library(costmap_generator_lib SHARED
   src/utils/points_to_costmap.cpp
   src/utils/objects_to_costmap.cpp
   src/utils/object_map_utils.cpp
+  src/utils/ground_scan.cpp
+  src/utils/measured_ground.cpp
 )
 target_link_libraries(costmap_generator_lib
   ${PCL_LIBRARIES}
@@ -60,6 +62,8 @@ if(BUILD_TESTING)
     test/test_points_to_costmap.cpp
     test/test_objects_to_costmap.cpp
     test/test_object_map_utils.cpp
+    test/test_ground_scan.cpp
+    test/test_measured_ground.cpp
   )
   target_link_libraries(test_costmap_generator_lib
     costmap_generator_lib
@@ -67,6 +71,7 @@ if(BUILD_TESTING)
 
   ament_add_ros_isolated_gtest(test_${PROJECT_NAME}
     test/test_costmap_generator.cpp
+    TIMEOUT 180  # over the topics, by the clock: 1.5 s a drive
   )
   target_link_libraries(test_${PROJECT_NAME}
     costmap_generator_node
@@ -78,6 +83,7 @@ if(BUILD_TESTING)
 
   ament_add_ros_isolated_gtest(test_own_vehicle
     test/test_own_vehicle.cpp
+    TIMEOUT 180  # with a memory checker a map takes seconds
   )
   target_link_libraries(test_own_vehicle
     costmap_generator_node

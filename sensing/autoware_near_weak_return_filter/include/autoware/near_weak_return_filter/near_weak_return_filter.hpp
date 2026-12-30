@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace autoware::near_weak_return_filter
@@ -204,103 +203,6 @@ struct BloomStats
 // true = bloom. std::nullopt when the cloud lacks x / y / z / intensity / distance / azimuth / elevation (float32 + intensity).
 std::optional<std::vector<bool>> find_bloom(
   const sensor_msgs::msg::PointCloud2 & cloud, const BloomParams & params, BloomStats & stats);
-
-// [nero 2026-12-17 HANDLEDOTS, rule of 2026-12-22] The right door's handle stands in the right Airy's rearward beams. A beam
-// that clips its inner edge returns a weak mix of the handle and what is behind it: a dot in free air somewhere between the two,
-// 0.1 to 6 m behind the robot. Each one is an obstacle to the parking planner. A dot is recognised by its beam and by standing
-// alone, not by how far away it is. Read on 2026-12-22 (5 parkings, 3,000 frames): of the lone weak returns behind the robot
-// 2,050 of 2,073 cross the handle in a strip 3 cm wide (y -0.23..-0.20, z 0.60..0.92), intensity 3-13, in groups of 1-5.
-// Returns are HANDLE DOTS when ALL hold (base_link, the right Airy only):
-//  - behind the body (x < max_x), and the line from the lidar to it crosses the handle's window (min_y..max_y, min_z..max_z at
-//    x = plane_x),
-//  - intensity at most max_intensity (a brighter return is a real one),
-//  - higher than min_height: something low stands on the ground and has too few beams on it to be told by its size,
-//  - the group they belong to (returns linked by at most neighbor_radius, or neighbor_angle x range farther out, where the beams
-//    are wider apart) is made of such returns only and has at most max_returns of them. A real object returns in all the beams
-//    on it: a 3 cm rod 16 or more, a leg 44 or more, and most reach past the handle's window. The handle's own shadow can cut
-//    an object in two, so returns at the same distance on both sides of it (shadow_y, shadow_z at plane_x) are linked as well.
-// Off (handle.enabled false) = the component exactly as before.
-struct HandleParams
-{
-  bool enabled{false};
-  double lidar_x{0.609};  // [m] the right Airy's optical centre (sensor_kit_calibration.yaml + 0.0661 m up its axis)
-  double lidar_y{-0.183};
-  double lidar_z{0.717};
-  double plane_x{-0.14};  // [m] the handle (raw cloud 10-12: x -0.16..-0.07, y -0.27..-0.23, z 0.59..0.83)
-  double min_y{-0.29};
-  double max_y{-0.195};
-  double min_z{0.54};
-  double max_z{0.93};
-  double max_x{-0.3};     // [m] the body self-crop's rear end
-  double max_intensity{20.0};  // < 0 = no intensity test
-  double min_height{0.35};     // [m]
-  int max_returns{8};          // in one group
-  double neighbor_radius{0.3};    // [m]
-  double neighbor_angle{0.036};   // [rad] 2.2 times the Airy's channel spacing (0.94 deg): 0.3 m up to 8.3 m
-  double shadow_y{0.05};          // [m] the handle's shadow at plane_x (0.035 x 0.24) and one beam more
-  double shadow_z{0.27};
-};
-
-struct HandleStats
-{
-  size_t candidates{0};  // weak returns on the handle's beams
-  size_t dots{0};
-};
-
-// true = a handle dot. std::nullopt when there is nothing to drop or the cloud lacks x / y / z as float32.
-std::optional<std::vector<bool>> find_handle_dots(
-  const sensor_msgs::msg::PointCloud2 & cloud, const HandleParams & params, HandleStats & stats);
-
-// [nero izpark-17 2026-12-21 HANDLEPARK] Ahmed 12-20: "can the filter be applied only during parking and it lifts off when not
-// in parking because im concerned it will effect lane changing". handle.parking_only (NERO_AIRY_HANDLE_PARK_ONLY): the handle
-// stage acts only while the robot parks INTO a spot; closed, it is skipped before it reads the cloud, so the output is exactly
-// the cloud without the stage. Open when the inputs are fresh (each received within fresh_sec), the route's goal is within
-// goal_radius of the robot, the parking hazard lights are on (NERO_PARK_HAZARD: behavior_path_planner from 30 m before the
-// stop past a registered spot, the parking planner through every parking move until parked; never on a pull-out) and
-//  - the scenario is Parking, or
-//  - it is still LaneDriving at <= approach_max_speed: the last metre into the stop past the spot. The parking planner makes its
-//    first plan the moment Parking starts, from a costmap of clouds 0.1-0.3 s old: opening at the switch would let those dots in.
-// Anything missing or stale = closed at once. Fresh inputs that stop asking for it close it after hold_sec (a flicker).
-struct HandleGateParams
-{
-  bool parking_only{false};
-  double fresh_sec{1.0};
-  double hold_sec{0.5};
-  double goal_radius{20.0};          // [m] the parking moves stay within ~10 m of the spot (lane driving's stop: 4.6 / 9.4 m)
-  double approach_max_speed{1.0};    // [m/s] the scenario selector switches at <= 0.45 m/s (NERO_SCSEL_PARK_ROLL) or stopped
-};
-
-// times on one monotonic clock [s]; < 0 = never received
-struct HandleGateInputs
-{
-  double now{0.0};
-  double scenario_t{-1.0};
-  std::string scenario;
-  double hazard_t{-1.0};
-  bool hazard_on{false};
-  double odom_t{-1.0};
-  double x{0.0};
-  double y{0.0};
-  double speed{0.0};
-  bool has_route{false};
-  double goal_x{0.0};
-  double goal_y{0.0};
-};
-
-class HandleGate
-{
-public:
-  explicit HandleGate(const HandleGateParams & params) : params_(params) {}
-  // true = the handle stage acts on this frame. `change` = "on: <why>" / "off: <why>" when the state changed, else empty.
-  bool update(const HandleGateInputs & in, std::string & change);
-  bool open() const { return open_; }
-  const HandleGateParams & params() const { return params_; }
-
-private:
-  HandleGateParams params_;
-  bool open_{false};
-  double last_want_t_{-1.0};
-};
 
 // The input with the dropped points removed; every kept point's bytes and the order are unchanged.
 sensor_msgs::msg::PointCloud2 remove_points(
