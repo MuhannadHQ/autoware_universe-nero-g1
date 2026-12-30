@@ -1358,6 +1358,19 @@ PathWithLaneId create_lane_middle()
 }
 }  // namespace
 
+TEST(TestUtils, longThingIsBehindWhenItsFarEndIs)
+{
+  const auto path = create_lane_middle();
+  const auto parameters = get_wall_parameters();
+  const auto ask = [&](ObjectData thing, const double ego_x) {
+    return filtering_utils::isSatisfiedWithCommonCondition(
+      thing, path, 50.0, 100.0, create_point(ego_x, 0.85, 0.0), true, parameters);
+  };
+  EXPECT_TRUE(ask(create_wall(), -0.5));
+  EXPECT_TRUE(ask(create_wall(), 1.0));  // its near end 11 m behind, its far end 8.6 m ahead
+  EXPECT_FALSE(ask(create_wall(), 10.0));
+}
+
 TEST(TestUtils, fillObjectEnvelopePolygon)
 {
   const auto path = autoware::test_utils::generateTrajectory<PathWithLaneId>(

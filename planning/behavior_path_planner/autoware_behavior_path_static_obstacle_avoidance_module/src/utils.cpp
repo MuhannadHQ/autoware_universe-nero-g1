@@ -1885,7 +1885,10 @@ bool isSatisfiedWithCommonCondition(
   // Step3. filtered by longitudinal distance.
   fillLongitudinalAndLengthByClosestEnvelopeFootprint(path, ego_pos, object);
 
-  if (object.longitudinal < -parameters->object_check_backward_distance) {
+  // a long thing is behind when its far end is: a wall that began further back may still come across the lane ahead
+  if (
+    object.longitudinal < -parameters->object_check_backward_distance &&
+    object.longitudinal + object.length < 0.0) {
     object.info = ObjectInfo::FURTHER_THAN_THRESHOLD;
     return false;
   }
