@@ -2294,6 +2294,55 @@ TEST_F(PassTogetherTest, whoTheWayLeavesOnItsInsideDoesNotCallItBack)
   EXPECT_LT(remembered_end(1.9), 25.0);         // on its outside, nearer than the hard margin
 }
 
+TEST_F(PassTogetherTest, aLongThingIsOnTheSideOnWhichTheWayLeavesAllOfIt)
+{
+  auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+  odometry.pose.pose = ego_;
+  data_.reference_path_rough = data_.reference_path;
+  const auto & points = data_.reference_path.points;
+  data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(0.0, 0.0));
+  for (size_t i = 0; i < points.size(); ++i) {
+    data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, at(0.0, 0.0), i));
+  }
+  // of a wall 10 m long, 10 m ahead, from 0.4 m right to `left` m left of the lane's middle: its middle is left of it
+  const auto is_on_right = [&](const double left, const std::function<double(double)> & way) {
+    auto wall = thing({{-5.0, -0.4}, {5.0, -0.4}, {5.0, left}, {-5.0, left}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+    wall.object.kinematics.initial_pose_with_covariance.pose.position = at(15.0, 0.0);
+    data_.other_objects = {wall};
+    auto helper = std::make_shared<AvoidanceHelper>(parameters_);
+    helper->setData(planner_data_);
+    helper->setPreviousReferencePath(data_.reference_path);
+    ShiftedPath shifted;
+    shifted.path = data_.reference_path;
+    for (const auto arc : data_.arclength_from_ego) shifted.shift_length.push_back(way(arc));
+    helper->setPreviousSplineShiftPath(shifted);
+    helper->setPreviousLinearShiftPath(shifted);
+    ShiftLineGenerator generator(parameters_);
+    generator.setData(planner_data_);
+    generator.setHelper(helper);
+    generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 0.0)));
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    generator.setPathShifter(shifter);
+    DebugData debug;
+    generator.update(data_, debug);
+    const auto & flanks = generator.getFlanks();
+    EXPECT_FALSE(flanks.empty());
+    const auto on_right = std::count_if(flanks.begin(), flanks.end(), [](const auto & q) { return q.on_right; });
+    EXPECT_TRUE(on_right == 0 || on_right == static_cast<int64_t>(flanks.size()));
+    return on_right > 0;
+  };
+  const double clear = 0.5 * planner_data_->parameters.vehicle_width;
+  const auto level = [&](const double) { return 0.5 + clear + 0.1; };
+  EXPECT_TRUE(is_on_right(0.5, level));  // past all of it
+  // rising along it, clear of it at its middle and through its near end: as the lane has it
+  const auto rising = [&](const double s) { return 0.2 + std::clamp((s - 10.0) / 10.0, 0.0, 1.0) * 2.0 * (0.4 + clear); };
+  EXPECT_FALSE(is_on_right(0.5, rising));
+  // the same way, begun early enough
+  EXPECT_TRUE(is_on_right(0.5, [&](const double s) { return rising(s + 8.0); }));
+  EXPECT_FALSE(is_on_right(0.5, [](const double) { return 0.0; }));  // no way
+}
+
 TEST_F(PassTogetherTest, laidAnewTenTimesItIsStillOneWay)
 {
   // a narrow place: the thing on the right needs the way until 12 m, the one on the left lets the robot be 1.5 m aside at 8 m, the way

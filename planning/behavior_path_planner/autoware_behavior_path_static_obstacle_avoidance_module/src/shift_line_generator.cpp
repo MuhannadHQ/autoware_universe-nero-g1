@@ -2574,20 +2574,40 @@ void ShiftLineGenerator::updateSides(const AvoidancePlanningData & data)
     const double hard = utils::static_obstacle_avoidance::getLeastRoom(thing, parameters_);
     for (const auto & q : outline) flanks_.push_back({q.s, q.l, on_right, hard, hard + object_parameter.lateral_soft_margin});
   };
-  // On which side of the robot is it? Of the way it is on, where that passes the thing without touching it; only else of the lane's middle.
+  // the level of the way the robot is on, `s` ahead of it
+  const auto & points = data.reference_path.points;
+  const auto & arc = data.arclength_from_ego;
+  std::vector<std::optional<double>> levels(arc.size() == points.size() ? arc.size() : 0);
+  const auto way_at = [&](const double s) {
+    const auto level = [&](const size_t i) {
+      if (!levels.at(i)) levels.at(i) = helper_->getShift(points.at(i).point.pose.position);
+      return levels.at(i).value();
+    };
+    const auto after = static_cast<size_t>(std::lower_bound(arc.begin(), arc.end(), s) - arc.begin());
+    if (after == 0) return level(0);
+    if (after == arc.size()) return level(after - 1);
+    const double part = (s - arc.at(after - 1)) / std::max(arc.at(after) - arc.at(after - 1), 1.0e-3);
+    return level(after - 1) + part * (level(after) - level(after - 1));
+  };
+  // On which side of the robot is it? Of the way it is on, where that leaves every point of it that is not passed yet on the same side,
+  // without touching it; only else of the lane's middle.
   // (22 Dec 2026, 17:35:48: a person 0.1 m left of the lane's middle and 0.9 m right of the way round a car counted as standing on the outer
-  // side of it: the robot was called back into the lane before them, where another person walked)
+  // side of it: the robot was called back into the lane before them, where another person walked. Every point, each at its own place: a way
+  // that rises along a wall can be clear of it at its middle and lead through its near end)
   const auto is_on_right = [&](const ObjectData & thing) {
     const bool of_lane = thing.direction == Direction::RIGHT;
-    const double way_l = helper_->getShift(thing.getPosition());
-    const auto & outline = ruler_->outline(thing.object);
-    if (std::abs(way_l) < parameters_->lateral_execution_threshold || outline.empty()) return of_lane;
-    const auto [low, high] =
-      std::minmax_element(outline.begin(), outline.end(), [](const auto & a, const auto & b) { return a.l < b.l; });
+    if (levels.empty()) return of_lane;
     const double half = 0.5 * data_->parameters.vehicle_width;
-    if (high->l <= way_l - half) return true;
-    if (low->l >= way_l + half) return false;
-    return of_lane;
+    std::optional<bool> of_way;
+    for (const auto & q : ruler_->outline(thing.object)) {
+      if (q.s < -data_->parameters.base_link2rear) continue;
+      const double way_l = way_at(q.s);
+      if (std::abs(way_l) < parameters_->lateral_execution_threshold || std::abs(q.l - way_l) < half) return of_lane;
+      const bool on_right = q.l < way_l;
+      if (of_way.value_or(on_right) != on_right) return of_lane;
+      of_way = on_right;
+    }
+    return of_way.value_or(of_lane);
   };
   for (const auto * things : {&data.target_objects, &data.other_objects}) {
     for (const auto & thing : *things) {
