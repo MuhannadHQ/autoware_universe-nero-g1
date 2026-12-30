@@ -1850,7 +1850,40 @@ TEST_F(PassTogetherTest, whatStandsAtTheEndOfAWallIsPassedWithIt)
   ASSERT_TRUE(with_it.avoid_margin.has_value());
   // its left edge and at least its hard margin: the vehicle's middle 2.45 + 0.5 + 0.41 m out
   EXPECT_NEAR(with_it.overhang_points.front().first, 2.45, 0.05);
-  EXPECT_NEAR(with_it.avoid_margin.value(), 0.5 + 0.41, epsilon);  // the least room to its envelope, no more
+  EXPECT_GE(with_it.avoid_margin.value(), 0.5 + 0.41 - epsilon);  // at least the least room to its envelope
+}
+
+TEST_F(PassTogetherTest, theWayRoundWhoStandsIsLaidWithAReserve)
+{
+  // a way laid at the least room exactly has less of it once its levels are rounded (0.1 m) and their edge has moved (0.06 m): 28 Dec 2026,
+  // 14:52, it was laid at 0.91 m to the envelope and every second list said it was too near
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {person()};
+  pass();
+  ASSERT_EQ(data_.target_objects.size(), 2U);
+  EXPECT_NEAR(getReserve(parameters_), 0.5 * parameters_->quantize_size + 0.06, epsilon);
+  const ObjectDataArray gone_round{data_.target_objects.at(1)};
+  auto & who = data_.target_objects.at(1);
+  who.avoid_margin = 0.5 + 0.41;
+  const auto wall_margin = data_.target_objects.at(0).avoid_margin;
+  keepReserve(data_.target_objects, gone_round, planner_data_, parameters_);
+  ASSERT_TRUE(who.avoid_margin.has_value());
+  EXPECT_NEAR(who.avoid_margin.value(), 0.5 + 0.41 + getReserve(parameters_), epsilon);
+  EXPECT_EQ(data_.target_objects.at(0).avoid_margin, wall_margin);  // only who stands there
+  who.avoid_margin = 1.5;  // more is not taken away
+  keepReserve(data_.target_objects, gone_round, planner_data_, parameters_);
+  EXPECT_NEAR(who.avoid_margin.value(), 1.5, epsilon);
+  // the road has the least room, but not the reserve: no way is asked for
+  who.avoid_margin = 0.5 + 0.41;
+  who.to_road_shoulder_distance = parameters_->hard_drivable_bound_margin + 0.41 + 0.5 + 0.41 + 0.05;
+  keepReserve(data_.target_objects, gone_round, planner_data_, parameters_);
+  EXPECT_FALSE(who.avoid_margin.has_value());
+  // and nobody is taken along there: the vehicle's middle 2.45 + 0.5 + 0.41 m out, 0.41 + 0.3 m to the edge, 0.05 m over
+  set_road(-1.5, 2.45 + 0.5 + 0.41 + 0.41 + 0.3 + 0.05);
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {person()};
+  pass();
+  EXPECT_EQ(data_.target_objects.size(), 1U);
 }
 
 TEST_F(PassTogetherTest, whoIsGoneRoundIsWatchedUntilTheyAreBehind)
@@ -1901,7 +1934,7 @@ TEST_F(PassTogetherTest, whoIsGoneRoundIsWatchedUntilTheyAreBehind)
   const auto keeps_room = [&](const double level) {
     return keepsRoomToWhoStands(
       std::vector<double>(arc.size(), level), arc, 20, getGoneRound(ids, {}, data_, ruler, planner_data_), ruler, planner_data_->parameters,
-      parameters_, 0.1);
+      parameters_);
   };
   const double least = getLeastRoom(who, parameters_);
   for (int heading = 0; heading < 360; heading += 10) {
@@ -1917,7 +1950,7 @@ TEST_F(PassTogetherTest, whoIsGoneRoundIsWatchedUntilTheyAreBehind)
     EXPECT_EQ(watched(turned), 0) << heading;
     EXPECT_EQ(data_.target_objects.size(), 2U);
     EXPECT_TRUE(keeps_room(2.45 + 0.41 + least)) << heading;
-    EXPECT_FALSE(keeps_room(2.45 + 0.41 + least - 0.2)) << heading;
+    EXPECT_FALSE(keeps_room(2.45 + 0.41 + least - 0.03)) << heading;  // to the centimetre: the reserve is in the plan
     EXPECT_FALSE(keeps_room(2.0)) << heading;  // through them
   }
   // off the list for a cycle: not forgotten

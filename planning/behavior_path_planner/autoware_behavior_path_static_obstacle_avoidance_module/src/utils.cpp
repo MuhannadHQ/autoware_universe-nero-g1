@@ -4465,6 +4465,36 @@ double getReturnEnd(
   return std::min(nominal_end, std::max(end, from + shortest));
 }
 
+double getReserve(const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  // [m] the edge of who stands moves from one list to the next, 95 % by less than this (the block at the wall's end, 28 Dec 2026, 14:52
+  // and 16:45, 310 lists: 0.038 and 0.058)
+  constexpr double WANDER = 0.06;
+  return 0.5 * parameters->quantize_size + WANDER;
+}
+
+void keepReserve(
+  ObjectDataArray & targets, const ObjectDataArray & gone_round, const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  const double half = 0.5 * planner_data->parameters.vehicle_width;
+  for (auto & o : targets) {
+    if (!o.avoid_margin || std::none_of(gone_round.begin(), gone_round.end(), [&](const auto & g) {
+          return g.object.object_id == o.object.object_id;
+        })) {
+      continue;
+    }
+    const auto & p = parameters->object_parameters.at(utils::getHighestProbLabel(o.object.classification));
+    const double need =
+      (o.is_parked ? p.lateral_hard_margin_for_parked_vehicle : p.lateral_hard_margin) + half + getReserve(parameters);
+    if (o.to_road_shoulder_distance - parameters->hard_drivable_bound_margin - half < need) {
+      o.avoid_margin = std::nullopt;
+    } else {
+      o.avoid_margin = std::max(o.avoid_margin.value(), need);
+    }
+  }
+}
+
 ObjectDataArray passTogether(
   AvoidancePlanningData & data, LaneRuler & ruler, const Point & ego_pos, const std::function<double(const Point &)> & way_at,
   const std::shared_ptr<const PlannerData> & planner_data,
@@ -4558,7 +4588,7 @@ ObjectDataArray passTogether(
       }
       o.to_road_shoulder_distance = filtering_utils::getRoadShoulderDistance(o, data, planner_data);
       // its hard margin has to fit. Not getAvoidMargin: that one remembers per thing what it has answered, whatever the side
-      const double margin = member.margin + 0.5 * p.vehicle_width;
+      const double margin = member.margin + 0.5 * p.vehicle_width + (is_person(o) ? getReserve(parameters) : 0.0);
       if (
         o.to_road_shoulder_distance - parameters->hard_drivable_bound_margin - 0.5 * p.vehicle_width <
         margin) {
@@ -4584,11 +4614,8 @@ ObjectDataArray passTogether(
       const bool trusted = thing.is_target || thing.object.info != ObjectInfo::UNSTABLE_OBJECT;
       if (thing.object.direction == way.passed.at(k).direction && thing.is_target) continue;
       thing.object = way.passed.at(k);
-      // who stands there with it gets the least room, 1 m on the car, and no wish beyond it: the way round the wall is what is needed
       thing.object.avoid_margin =
-        is_person(thing.object) && !thing.is_target
-          ? thing.margin + 0.5 * p.vehicle_width
-          : filtering_utils::getAvoidMargin(thing.object, planner_data, parameters);
+        filtering_utils::getAvoidMargin(thing.object, planner_data, parameters);
       thing.is_target =
         thing.is_target ||
         (trusted && !filtering_utils::isNoNeedAvoidanceBehavior(thing.object, parameters));
@@ -4659,8 +4686,7 @@ ObjectDataArray passTogether(
 
 bool keepsRoomToWhoStands(
   const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const ObjectDataArray & gone_round,
-  LaneRuler & ruler, const BehaviorPathPlannerParameters & vehicle, const std::shared_ptr<AvoidanceParameters> & parameters,
-  const double tolerance)
+  LaneRuler & ruler, const BehaviorPathPlannerParameters & vehicle, const std::shared_ptr<AvoidanceParameters> & parameters)
 {
   const size_t size = std::min(levels.size(), arc.size());
   if (size == 0) return true;
@@ -4678,7 +4704,7 @@ bool keepsRoomToWhoStands(
     for (const auto & q : outline) flanks.push_back({q.s, q.l, on_right, room, room});
   }
   const auto shortfall = getShortfall(levels, arc, first, flanks, vehicle);
-  return std::all_of(shortfall.hard.begin(), shortfall.hard.end(), [&](const double v) { return v <= tolerance; });
+  return std::all_of(shortfall.hard.begin(), shortfall.hard.end(), [](const double v) { return v <= 1.0e-3; });
 }
 
 ObjectDataArray getGoneRound(

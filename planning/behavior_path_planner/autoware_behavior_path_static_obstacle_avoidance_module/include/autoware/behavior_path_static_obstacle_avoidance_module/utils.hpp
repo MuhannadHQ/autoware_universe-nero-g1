@@ -246,18 +246,30 @@ Shortfall getShortfall(
 bool isWorseWay(const Shortfall & planned, const Shortfall & registered, const double tolerance);
 
 /**
+ * @brief what the way round somebody who stands is laid further out than the least room (getLeastRoom) [m]: it is laid on levels rounded
+ * to quantize_size, and their edge moves from list to list. So the finished way still has the least room, which keepsRoomToWhoStands
+ * asks for without any allowance.
+ */
+double getReserve(const std::shared_ptr<AvoidanceParameters> & parameters);
+
+/**
+ * @brief the people the way goes round get their least room and the reserve; where the road has not got that, no way is asked for. After
+ * updateRoadShoulderDistance, which works out every target's margin anew.
+ */
+void keepReserve(
+  ObjectDataArray & targets, const ObjectDataArray & gone_round, const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters);
+
+/**
  * @brief does the finished way keep the least room (getLeastRoom) to everybody it goes round and who stands? isWorseWay only compares two
  * ways; this is asked of the one that is driven, in every cycle. On which side they are is read off the way itself.
  * @param levels of the way at its points [m], + left.
  * @param arc of the same points from the vehicle [m].
  * @param first point asked for.
- * @param tolerance [m].
  */
 bool keepsRoomToWhoStands(
   const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const ObjectDataArray & gone_round,
-  LaneRuler & ruler, const BehaviorPathPlannerParameters & vehicle, const std::shared_ptr<AvoidanceParameters> & parameters,
-  const double tolerance);
-
+  LaneRuler & ruler, const BehaviorPathPlannerParameters & vehicle, const std::shared_ptr<AvoidanceParameters> & parameters);
 
 /**
  * @brief a way back into the lane goes back before the next thing that stands on the side it comes from. The path shifter leads it

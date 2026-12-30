@@ -2474,6 +2474,7 @@ void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
     data, *ruler_, getEgoPosition(), [this](const auto & p) { return helper_->getShift(p); }, planner_data_, parameters_);
   gone_round_ = utils::static_obstacle_avoidance::getGoneRound(gone_round_ids_, passed_along_, data, *ruler_, planner_data_);
   updateRoadShoulderDistance(data, planner_data_, parameters_);
+  utils::static_obstacle_avoidance::keepReserve(data.target_objects, gone_round_, planner_data_, parameters_);
 
   // debug
   {
@@ -7618,12 +7619,9 @@ void StaticObstacleAvoidanceModule::neroInsertPauseStop(ShiftedPath & shifted_pa
 bool StaticObstacleAvoidanceModule::keepsRoomToWhoStands(const ShiftedPath & way) const
 {
   if (gone_round_.empty() || !ruler_) return true;
-  // [m] the way is laid on levels rounded to 0.1 m (quantize_size), up to half of that short, and the edge of who stands moves by 0.04 to
-  // 0.06 m from one list to the next (95 %, the block at the wall's end, 28 Dec 2026, 14:52 and 16:45, 310 lists)
-  constexpr double TOLERANCE = 0.05 + 0.05;
   if (utils::static_obstacle_avoidance::keepsRoomToWhoStands(
         way.shift_length, avoid_data_.arclength_from_ego, avoid_data_.ego_closest_path_index, gone_round_, *ruler_,
-        planner_data_->parameters, parameters_, TOLERANCE)) {
+        planner_data_->parameters, parameters_)) {
     return true;
   }
   RCLCPP_INFO_THROTTLE(getLogger(), *clock_, 500, "unsafe: the way has less than the least room to somebody who stands beside it");
