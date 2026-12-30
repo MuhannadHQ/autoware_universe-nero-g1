@@ -21,6 +21,13 @@ if(BUILD_TESTING)
   )
 
   target_include_directories(test_${PROJECT_NAME} PRIVATE src)
+
+  # a program of its own: the settings of the environment are read once in a program
+  ament_add_ros_isolated_gmock(test_side_within_a_cycle
+    test/test_side_within_a_cycle.cpp
+  )
+  target_link_libraries(test_side_within_a_cycle ${PROJECT_NAME})
+  target_include_directories(test_side_within_a_cycle PRIVATE src)
 endif()
 
 ament_auto_package(INSTALL_TO_SHARE config)

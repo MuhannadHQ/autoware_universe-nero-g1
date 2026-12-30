@@ -85,6 +85,7 @@ Count line;        // NOLINT
 Count curve;       // NOLINT
 int lane_ids = 0;  // NOLINT, how often the lanes of a point are looked up
 int whole_edges = 0;  // NOLINT, how often a whole edge of a lane is searched for one point
+int joined = 0;       // NOLINT, how often the target lanes are joined into one
 
 template <class F>
 F real(const char * name)
@@ -143,6 +144,18 @@ double getSignedDistanceFromLaneBoundary(
 }
 }  // namespace autoware::behavior_path_planner::utils
 
+namespace lanelet::utils
+{
+lanelet::ConstLanelet combineLaneletsShape(const lanelet::ConstLanelets & lanelets)
+{
+  ++asked::joined;
+  using Join = lanelet::ConstLanelet (*)(const lanelet::ConstLanelets &);
+  static const auto join = asked::real<Join>(
+    "_ZN7lanelet5utils20combineLaneletsShapeERKSt6vectorINS_12ConstLaneletESaIS2_EE");
+  return join(lanelets);
+}
+}  // namespace lanelet::utils
+
 namespace autoware::behavior_path_planner::utils::lane_change
 {
 std::vector<int64_t> replace_with_sorted_ids(
@@ -172,6 +185,7 @@ public:
   using NormalLaneChange::angled_;
   using NormalLaneChange::ask_across;
   using NormalLaneChange::body_over_line;
+  using NormalLaneChange::covers_prepare_phase;
   using NormalLaneChange::direction_;
   using NormalLaneChange::distance_to_waiting_place;
   using NormalLaneChange::ego_lateral;
@@ -1416,6 +1430,69 @@ TEST_F(TestNormalLaneChange, aPlaceWhereNothingCanBeginSaysSoForEveryCandidate)
   EXPECT_EQ(asked::line.all(), 0);  // nothing begins there: no line is needed
 }
 
+TEST_F(TestNormalLaneChange, aPlaceOutsideOfTheLanesSaysSoForEveryCandidate)
+{
+  // Whether a change may begin at a place is asked for each candidate: the limit and the number in
+  // the decision trace belong to the way there, not to the place. 20.0 and 20.001 m end at the same
+  // point of the path.
+  const auto refused = refused_after({20.0, 20.001}, [&](auto &) {
+    for (auto & point : normal_lane_change_->prev_module_output_.path.points) {
+      auto & at = point.point.pose.position;
+      if (at.x > 10.0) at.y += 30.0;
+    }
+  });
+  ASSERT_EQ(refused.size(), 2u);
+  for (const auto & [why, value] : refused) {
+    EXPECT_EQ(why, "its start lies outside of the lanes [m] ahead");
+  }
+  EXPECT_DOUBLE_EQ(refused.at(0).second, 20.0);
+  EXPECT_DOUBLE_EQ(refused.at(1).second, 20.001);
+}
+
+TEST_F(TestNormalLaneChange, whenTheFirstPathIsSafeItComesBackAlone)
+{
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  lc_param_ptr_ = parameters;
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  const auto stand_at = [&](const double x) {
+    ego_pose_ = autoware::test_utils::createPose(x, 1.75, 0.0, 0.0, 0.0, 0.0);
+    planner_data_->self_odometry = set_odometry(ego_pose_);
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+  };
+  stand_at(1.0);
+  constexpr double left = 10.0;  // [m] to the last place: the lane goes on after the change
+  stand_at(1.0 + get_common_data_ptr()->transient_data.dist_to_terminal_start - left);
+  ASSERT_TRUE(get_common_data_ptr()->transient_data.is_ego_near_current_terminal_start);
+  autoware::behavior_path_planner::LaneChangePaths paths;
+  ASSERT_TRUE(normal_lane_change_->get_lane_change_paths(paths));
+  EXPECT_EQ(paths.size(), 1u);
+  const auto & last = paths.back().path.points.back().point.pose.position;
+  const auto & end = paths.back().info.lane_changing_end.position;
+  EXPECT_GT(std::hypot(last.x - end.x, last.y - end.y), 2.0) << "the road after it is missing";
+}
+
+TEST_F(TestNormalLaneChange, whatASearchFindsOutIsAskedAgainInTheNext)
+{
+  using autoware::behavior_path_planner::lane_change::CandidateCheck;
+  using autoware::behavior_path_planner::lane_change::TargetObjects;
+  for (const bool covers : {true, false, true}) {
+    auto parameters =
+      std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+    parameters->safety.collision_check.enable_for_prepare_phase_in_general_lanes = covers;
+    lc_param_ptr_ = parameters;
+    init_module();
+    CandidateCheck search{TargetObjects{{}, {}}};
+    EXPECT_EQ(normal_lane_change_->covers_prepare_phase(search), covers);
+    EXPECT_EQ(normal_lane_change_->covers_prepare_phase(search), covers);
+  }
+}
+
 TEST_F(TestNormalLaneChange, aPlaceThatThrowsIsRefusedToTheNextCandidateToo)
 {
   const auto refused = refused_after({5.0, 5.001}, [](auto & data) {
@@ -1509,10 +1586,18 @@ TEST_F(TestNormalLaneChange, farFromTheLastPlaceARefusedShapeCostsLittle)
   normal_lane_change_->update_filtered_objects();
   normal_lane_change_->update_transient_data(false);
   ASSERT_FALSE(get_common_data_ptr()->transient_data.is_ego_near_current_terminal_start);
+  auto & trace = normal_lane_change_->decision_trace();
+  trace.enable(true);
+  trace.begin();
   asked::lane_ids = 0;
   autoware::behavior_path_planner::LaneChangePaths paths;
   ASSERT_FALSE(normal_lane_change_->get_lane_change_paths(paths));
   EXPECT_TRUE(paths.empty());
+  const auto & events = trace.cycle().events;
+  EXPECT_FALSE(events.empty());
+  for (const auto & event : events) {
+    EXPECT_EQ(event.why.rfind("Excessive yaw difference ", 0), 0u) << event.why;
+  }
   std::size_t shapes = 0;
   const auto & prepared = normal_lane_change_->getDebugData().lane_change_metrics;
   for (const auto & prepare : prepared) shapes += prepare.lc_metrics.size();
@@ -1546,6 +1631,43 @@ TEST_F(TestNormalLaneChange, theWholeEdgeOfTheLaneIsNotSearchedForEveryPointOfTh
   ASSERT_FALSE(paths.empty());
   EXPECT_GT(paths.back().info.velocity.prepare, parameters->trajectory.min_lane_changing_velocity);
   EXPECT_EQ(asked::whole_edges, 0) << paths.back().shifted_path.path.points.size() << " points";
+}
+
+TEST_F(TestNormalLaneChange, theEdgeOfTheLaneIsSortedOnceForAllShapes)
+{
+  // As above, now with the car close behind: every shape is asked, none may be driven.
+  using autoware_perception_msgs::msg::ObjectClassification;
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->safety.enable_target_lane_bound_check = true;
+  parameters->time_limit = 1.0e6;
+  lc_param_ptr_ = parameters;
+  auto objects = std::make_shared<PredictedObjects>();
+  objects->objects = {object_at(ObjectClassification::CAR, 1.0 - 9.0, -1.75, 6.0)};
+  auto & way = objects->objects.front().kinematics.predicted_paths.front().path;
+  for (std::size_t i = 0; i < way.size(); ++i) {
+    way.at(i).position.x += 6.0 * 0.5 * static_cast<double>(i);
+  }
+  planner_data_->dynamic_object = objects;
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 5.0;
+  planner_data_->self_odometry = odometry;
+  init_module();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  ASSERT_FALSE(get_common_data_ptr()->transient_data.is_ego_near_current_terminal_start);
+  asked::joined = 0;
+  autoware::behavior_path_planner::LaneChangePaths paths;
+  EXPECT_FALSE(normal_lane_change_->get_lane_change_paths(paths));
+  const auto held_inside = std::count_if(paths.begin(), paths.end(), [&](const auto & path) {
+    constexpr double margin = 0.1;  // [m/s] slower than that the body may leave the lane
+    const double slowest = parameters->trajectory.min_lane_changing_velocity;
+    return path.info.velocity.prepare > slowest + margin;
+  });
+  ASSERT_GT(held_inside, 1);  // or it proves nothing
+  EXPECT_EQ(asked::joined, 1) << "for " << held_inside << " shapes";
 }
 
 TEST_F(TestNormalLaneChange, theEdgeLiesOnTheSideThatTheSearchGoesTo)
