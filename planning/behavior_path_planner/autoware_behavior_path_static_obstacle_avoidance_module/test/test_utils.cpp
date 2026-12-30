@@ -2343,6 +2343,166 @@ TEST_F(PassTogetherTest, aLongThingIsOnTheSideOnWhichTheWayLeavesAllOfIt)
   EXPECT_FALSE(is_on_right(0.5, [](const double) { return 0.0; }));  // no way
 }
 
+/// 1.0 m aside round something, back in the lane 30 to 45 m ahead; what stands 25 m ahead on the outer side calls the way back
+class CalledBackTest : public PassTogetherTest
+{
+protected:
+  void SetUp() override
+  {
+    PassTogetherTest::SetUp();
+    parameters_->object_last_seen_threshold = 2.0;
+    data_.reference_path_rough = data_.reference_path;
+    drive_to(0.0);
+    somebody_ = thing({{-0.3, -0.3}, {0.3, -0.3}, {0.3, 0.3}, {-0.3, 0.3}}, ObjectClassification::PEDESTRIAN, Direction::LEFT);
+    somebody_.object.kinematics.initial_pose_with_covariance.pose.position = at(25.0, 1.9);
+    inner_ = thing({{-0.3, -0.3}, {0.3, -0.3}, {0.3, 0.3}, {-0.3, 0.3}}, ObjectClassification::PEDESTRIAN, Direction::RIGHT);
+    inner_.object.kinematics.initial_pose_with_covariance.pose.position = at(28.0, -0.9);
+
+    helper_ = std::make_shared<AvoidanceHelper>(parameters_);
+    helper_->setData(planner_data_);
+    helper_->setPreviousReferencePath(data_.reference_path);
+    set_level(1.0);
+    generator_ = std::make_unique<ShiftLineGenerator>(parameters_);
+    generator_->setData(planner_data_);
+    generator_->setHelper(helper_);
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    generator_->setPathShifter(shifter);
+    generator_->neroAnchorSetMemory({lay(0.0, 30.0, 1.0, 1.0), lay(30.0, 45.0, 1.0, 0.0)}, data_, -1.0e9, 2);
+  }
+
+  AvoidLine lay(const double from, const double to, const double start, const double end) const
+  {
+    AvoidLine l;
+    l.start_longitudinal = from;
+    l.end_longitudinal = to;
+    l.start_shift_length = start;
+    l.end_shift_length = end;
+    l.id = generate_uuid();
+    fillAdditionalInfoFromLongitudinal(data_, l);
+    return l;
+  }
+
+  void drive_to(const double s)
+  {
+    s_ = s;
+    auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+    odometry.pose.pose = ego_;
+    odometry.pose.pose.position = at(s, 1.0);
+    odometry.twist.twist.linear.x = 1.7;
+    const auto & points = data_.reference_path.points;
+    data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(s, 1.0));
+    data_.arclength_from_ego.clear();
+    for (size_t i = 0; i < points.size(); ++i) {
+      data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, at(s, 1.0), i));
+    }
+  }
+
+  void set_level(const double level)  // [m] the robot's own, on the way it drives
+  {
+    ShiftedPath way;
+    way.path = data_.reference_path;
+    for (const auto arc : data_.arclength_from_ego) {
+      way.shift_length.push_back(arc < 30.0 ? level : std::max(0.0, level * (45.0 - arc) / 15.0));
+    }
+    helper_->setPreviousSplineShiftPath(way);
+    helper_->setPreviousLinearShiftPath(way);
+  }
+
+  /// where the way is back in the lane [m from where the robot was at first], `dt` s after the list before; 0 if there is no way
+  double next_list(const ObjectDataArray & things, const double dt = 0.1)
+  {
+    auto & stamp = std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry)->header.stamp;
+    stamp = rclcpp::Time(stamp) + rclcpp::Duration::from_seconds(dt);
+    data_.other_objects = things;
+    generator_->setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(s_, 1.0)));
+    DebugData debug;
+    generator_->update(data_, debug);
+    double end = 0.0;
+    for (const auto & l : generator_->getRawRegisteredShiftLine()) {
+      if (std::abs(l.end_shift_length) < 0.1) end = std::max(end, l.end_longitudinal + s_);
+    }
+    return end;
+  }
+
+  void register_way()  // the plan of this cycle is registered: made from the lines the memory has now
+  {
+    auto plan = generator_->getRawRegisteredShiftLine();
+    for (auto & l : plan) l.parent_ids = {l.id};
+    generator_->neroAnchorSetMemory(plan, data_, -1.0e9, 0);
+  }
+
+  static constexpr double BEFORE_THEM = 26.0;  // [m] they stand at 25 m, the path has a point a metre
+  double s_{0.0};
+  ObjectData somebody_;
+  ObjectData inner_;
+  std::shared_ptr<AvoidanceHelper> helper_;
+  std::unique_ptr<ShiftLineGenerator> generator_;
+};
+
+TEST_F(CalledBackTest, asLaidWhenTheyAreGone)
+{
+  // 22 Dec 2026, 17:35:48: a person was on the list for 0.4 s; the way back was laid anew before them and stayed when they were gone
+  for (size_t i = 0; i < 4; ++i) EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  EXPECT_LT(next_list({}, 1.5), BEFORE_THEM);
+  EXPECT_NEAR(next_list({}, 1.0), 45.0, 1.0);
+}
+
+TEST_F(CalledBackTest, alsoIfTheWayBackWasRegistered)
+{
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  register_way();
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  EXPECT_NEAR(next_list({}, 2.5), 45.0, 1.0);
+}
+
+TEST_F(CalledBackTest, notForAMomentWithoutThem)
+{
+  // they stand there and the list loses them: for one list, for a second
+  for (size_t i = 0; i < 30; ++i) EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  EXPECT_LT(next_list({}), BEFORE_THEM);
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  register_way();
+  for (size_t i = 0; i < 10; ++i) EXPECT_LT(next_list({}), BEFORE_THEM);
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+}
+
+TEST_F(CalledBackTest, theListSpeaksIfTheyAreOnItSomewhereElse)
+{
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  auto aside = somebody_;
+  aside.object.kinematics.initial_pose_with_covariance.pose.position = at(25.0, 5.0);
+  EXPECT_NEAR(next_list({aside}), 45.0, 1.0);
+}
+
+TEST_F(CalledBackTest, onceBegunTheWayBackIsDriven)
+{
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  set_level(0.85);
+  EXPECT_LT(next_list({}), BEFORE_THEM);
+  for (size_t i = 0; i < 5; ++i) EXPECT_LT(next_list({}, 1.0), BEFORE_THEM);
+}
+
+TEST_F(CalledBackTest, atTheSamePlaceOnTheMap)
+{
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  drive_to(5.0);
+  set_level(1.0);
+  EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  EXPECT_NEAR(next_list({}, 2.5), 45.0, 1.0);
+}
+
+TEST_F(CalledBackTest, notAtTheMomentTheySetOff)
+{
+  // they stood there and begin to walk: they are on the list, and stand on it no more
+  for (size_t i = 0; i < 30; ++i) EXPECT_LT(next_list({somebody_}), BEFORE_THEM);
+  auto walker = somebody_;
+  walker.move_time = 10.0;
+  EXPECT_LT(next_list({walker}), BEFORE_THEM);
+  EXPECT_LT(next_list({walker}, 1.5), BEFORE_THEM);
+  EXPECT_NEAR(next_list({}, 1.0), 45.0, 1.0);
+}
+
 TEST_F(PassTogetherTest, laidAnewTenTimesItIsStillOneWay)
 {
   // a narrow place: the thing on the right needs the way until 12 m, the one on the left lets the robot be 1.5 m aside at 8 m, the way
@@ -2496,7 +2656,7 @@ TEST_F(PassTogetherTest, aRememberedWayBackWaitsUntilWhatWeAreBesideIsPassed)
   helper->setPreviousSplineShiftPath(way);
   helper->setPreviousLinearShiftPath(way);
 
-  const auto level_at = [&](const bool is_wall, const double s) {
+  const auto level_at = [&](const bool is_wall, const double s, const bool is_lost = false) {
     data_.other_objects.clear();
     if (is_wall) {
       data_.other_objects.push_back(thing(
@@ -2513,6 +2673,11 @@ TEST_F(PassTogetherTest, aRememberedWayBackWaitsUntilWhatWeAreBesideIsPassed)
     generator.neroAnchorSetMemory({back}, data_, -1.0e9, 1);
     DebugData debug;
     generator.update(data_, debug);
+    if (is_lost) {  // on this list, not on the next one
+      data_.other_objects.clear();
+      generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 1.0)));
+      generator.update(data_, debug);
+    }
     double level = 0.0;
     for (const auto & l : generator.getRawRegisteredShiftLine()) {
       if (s < l.start_longitudinal || s >= l.end_longitudinal) continue;
@@ -2524,6 +2689,8 @@ TEST_F(PassTogetherTest, aRememberedWayBackWaitsUntilWhatWeAreBesideIsPassed)
   // 0.2 m of the wall, 0.41 m of the vehicle and at least 0.3 m between them until its rear has passed the hump
   for (const double s : {1.0, 3.0, 5.0, 6.8}) EXPECT_GT(level_at(true, s), 0.91 - 0.02);
   EXPECT_LT(level_at(true, 22.0), 0.5);  // and back after it
+  // lost by the list while the robot is beside it: what has to be passed is remembered
+  for (const double s : {1.0, 3.0, 5.0, 6.8}) EXPECT_GT(level_at(true, s, true), 0.91 - 0.02);
   // nothing beside it: as it was laid, from 1 to 17 m (the path has a point a metre), half way back in the middle
   EXPECT_NEAR(level_at(false, 9.0), 0.5, 0.05);
   EXPECT_LT(level_at(false, 6.8), 0.8);

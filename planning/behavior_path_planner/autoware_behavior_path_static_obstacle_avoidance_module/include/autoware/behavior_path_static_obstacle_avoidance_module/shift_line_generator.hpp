@@ -125,6 +125,8 @@ public:
     base_offset_ = 0.0;
     raw_.clear();
     raw_registered_.clear();
+    laid_.reset();
+    callers_.clear();
   }
 
   AvoidLineArray generate(const AvoidancePlanningData & data, DebugData & debug) const;
@@ -330,8 +332,29 @@ private:
     // the same with the hard margin, of what the robot is beside now
     std::vector<utils::static_obstacle_avoidance::AlongPath> beside;
   };
-  void addToSide(const ObjectData & thing, Side & side) const;
-  void updateSides(const AvoidancePlanningData & data);
+  /// something on this cycle's list that stands, and on which side of the robot
+  struct Standing
+  {
+    const ObjectData * thing;
+    bool on_right;
+  };
+  void addToSide(const ObjectData & thing, const bool on_right, Side & side) const;
+  std::vector<Standing> updateSides(const AvoidancePlanningData & data);
+
+  /**
+   * @brief what of the remembered way holds now. What has to be passed is a need: it is remembered. What stands on the outer side is a
+   * limit: it calls the way back only while it stands there; after that the way is as it was laid, if the robot has not begun the way
+   * back.
+   */
+  void askRememberedWay(const std::vector<Standing> & standing, const AvoidancePlanningData & data);
+
+  /// is the robot on this way? Not if it is more than 0.1 m beside it
+  bool isOnWay(const AvoidLineArray & lines) const;
+
+  /// the first place where a way to the side `out` (+1 left, -1 right) is nearer than the hard margin to what stands on its `outer`
+  /// side, and how far aside it may be there (l, >= 0)
+  std::optional<utils::static_obstacle_avoidance::AlongPath> getFirstTooFar(
+    const AvoidLineArray & lines, const double out, const Side & outer) const;
 
   /**
    * @brief a remembered way that is further aside than what stands there now lets it, or that comes back while the robot is still beside
@@ -339,7 +362,7 @@ private:
    * there now and what the memory's lines were made for) to before what stands there. A way back is no need: what the memory holds
    * of it goes, with the levels past the end of what they were made for.
    */
-  void renewReturns(AvoidLineArray & lines, const AvoidancePlanningData & data) const;
+  void renewReturns(AvoidLineArray & lines, const AvoidancePlanningData & data, const bool ask_limits) const;
 
   Side on_left_;
   Side on_right_;
@@ -358,6 +381,18 @@ private:
   AvoidLineArray raw_;
 
   AvoidLineArray raw_registered_;
+
+  // the same way as it was laid, without the call-back, while something calls it back; else empty
+  std::optional<AvoidLineArray> laid_;
+
+  // who called it back, and when they were last seen [s]
+  struct Caller
+  {
+    ObjectData thing;
+    bool on_right;
+    double last_seen;
+  };
+  std::vector<Caller> callers_;
 
   std::optional<ShiftLine> nero_furthest_{std::nullopt};  // NERO_SOA_FLOOR_SPAN
 
