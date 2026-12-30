@@ -36,6 +36,7 @@
 
 #include <list>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -48,7 +49,8 @@ namespace bgi = boost::geometry::index;
 // Spatial index types for R-tree tracker lookup
 typedef bg::model::point<double, 2, bg::cs::cartesian> Point;
 typedef bg::model::box<Point> Box;
-typedef std::pair<Point, size_t> ValueType;  // (position, tracker index)
+typedef std::pair<Point, size_t> ValueType;    // (position, tracker index)
+typedef std::pair<Box, size_t> OutlineValueType;  // (bounds of the outline, tracker index)
 
 // Per-tracker entry bundling all precomputed data for one tracker
 struct TrackerBevEntry
@@ -57,6 +59,8 @@ struct TrackerBevEntry
   classes::Label label;
   types::TrackerType type;
   InverseCovariance2D inv_cov;
+  // An outline nobody recognised, where it is (object carries it at the filtered middle)
+  std::optional<types::DynamicObject> outline;
 };
 
 // Per-tracker precomputed data for a single association round
@@ -75,6 +79,8 @@ private:
 
   // R-tree for spatial indexing of trackers
   bgi::rtree<ValueType, bgi::quadratic<16>> rtree_;
+  // The same for the outlines nobody recognised, by their bounds
+  bgi::rtree<OutlineValueType, bgi::quadratic<16>> outline_rtree_;
 
   PreparationData prepareAssociationData(
     const types::DynamicObjectList & measurements,

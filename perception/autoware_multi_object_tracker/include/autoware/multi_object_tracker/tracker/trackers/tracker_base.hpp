@@ -137,6 +137,14 @@ public:
   // getTrackedObject() implementations). to_publish enables publish-time shape conversion.
   virtual void assembleShapeTo(types::DynamicObject & output, bool to_publish) const = 0;
 
+  // Where this tracker's outline is at this time: where it was last measured, moved on by the speed the
+  // tracker tells for it. nullopt: the tracker keeps no outline as measured.
+  virtual std::optional<geometry_msgs::msg::Pose> getOutlinePose(
+    const rclcpp::Time & /*time*/) const
+  {
+    return std::nullopt;
+  }
+
   // Apply a shape (e.g. from overlap-merge) by routing it to the shape model.
   // VehicleTracker overrides to also sync the motion-model length; composite trackers override to
   // forward to both inner trackers.

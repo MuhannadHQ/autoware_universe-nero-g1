@@ -157,6 +157,25 @@ double get2dMinimumGap(
   return boost::geometry::distance(source_polygon, target_polygon);
 }
 
+double get2dOutlineOffset(
+  const types::DynamicObject & source_object, const types::DynamicObject & target_object)
+{
+  const auto source_polygon =
+    autoware_utils_geometry::to_polygon2d(source_object.pose, source_object.shape);
+  const auto target_polygon =
+    autoware_utils_geometry::to_polygon2d(target_object.pose, target_object.shape);
+  const auto farthest_corner = [](const auto & corners_of, const auto & from) {
+    double farthest = 0.0;
+    for (const auto & corner : corners_of.outer()) {
+      farthest = std::max(farthest, boost::geometry::distance(corner, from));
+    }
+    return farthest;
+  };
+  return std::min(
+    farthest_corner(source_polygon, target_polygon),
+    farthest_corner(target_polygon, source_polygon));
+}
+
 bool get2dPrecisionRecallGIoU(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object,
   double & precision, double & recall, double & generalized_iou)

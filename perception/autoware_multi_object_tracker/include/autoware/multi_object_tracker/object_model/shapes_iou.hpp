@@ -38,6 +38,12 @@ double get2dGeneralizedIoU(
 double get2dMinimumGap(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object);
 
+// How far one outline lies off the other: the distance of its farthest corner from the other shape, for
+// the one of the two that lies on the other better. 0 when one covers the other, so an object of which
+// another part is seen now does not lie off; an unchanged convex outline moved by d lies off by d.
+double get2dOutlineOffset(
+  const types::DynamicObject & source_object, const types::DynamicObject & target_object);
+
 bool get2dPrecisionRecallGIoU(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object,
   double & precision, double & recall, double & generalized_iou);

@@ -18,11 +18,13 @@
 #include "autoware/multi_object_tracker/association/solver/gnn_solver.hpp"
 #include "autoware/multi_object_tracker/types.hpp"
 
+#include <autoware_utils_geometry/boost_polygon_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <memory>
 #include <unordered_map>
@@ -34,6 +36,23 @@ namespace autoware::multi_object_tracker
 namespace
 {
 constexpr double INVALID_SCORE = 0.0;
+
+// The bounds of an outline in the map, wider by margin on every side
+Box outlineBounds(const types::DynamicObject & object, const double margin)
+{
+  const auto polygon = autoware_utils_geometry::to_polygon2d(object.pose, object.shape);
+  double min_x = std::numeric_limits<double>::max();
+  double min_y = std::numeric_limits<double>::max();
+  double max_x = std::numeric_limits<double>::lowest();
+  double max_y = std::numeric_limits<double>::lowest();
+  for (const auto & corner : polygon.outer()) {
+    min_x = std::min(min_x, corner.x());
+    min_y = std::min(min_y, corner.y());
+    max_x = std::max(max_x, corner.x());
+    max_y = std::max(max_y, corner.y());
+  }
+  return Box(Point(min_x - margin, min_y - margin), Point(max_x + margin, max_y + margin));
+}
 }  // namespace
 
 using autoware_utils_debug::ScopedTimeTrack;
@@ -163,6 +182,8 @@ PreparationData BevAssociation::prepareAssociationData(
   std::vector<ValueType> rtree_points;
   rtree_.clear();
   rtree_points.reserve(trackers.size());
+  std::vector<OutlineValueType> rtree_outlines;
+  outline_rtree_.clear();
 
   size_t tracker_idx = 0;
   for (const auto & tracker : trackers) {
@@ -175,10 +196,20 @@ PreparationData BevAssociation::prepareAssociationData(
     Point p(entry.object.pose.position.x, entry.object.pose.position.y);
     rtree_points.emplace_back(p, tracker_idx);
 
+    const auto outline_pose = tracker->getOutlinePose(measurements.header.stamp);
+    if (
+      outline_pose && entry.label == classes::Label::UNKNOWN &&
+      !entry.object.shape.footprint.points.empty()) {
+      entry.outline = entry.object;
+      entry.outline->pose = *outline_pose;
+      rtree_outlines.emplace_back(outlineBounds(*entry.outline, 0.0), tracker_idx);
+    }
+
     prep_data.trackers.emplace_back(std::move(entry));
     ++tracker_idx;
   }
   rtree_.insert(rtree_points.begin(), rtree_points.end());
+  outline_rtree_.insert(rtree_outlines.begin(), rtree_outlines.end());
 
   return prep_data;
 }
@@ -212,9 +243,12 @@ void BevAssociation::processMeasurement(
     Point(measurement_point.get<0>() + max_dist, measurement_point.get<1>() + max_dist));
   rtree_.query(bgi::within(query_box), std::back_inserter(nearby_trackers));
 
+  const bool is_unknown_outline = measurement_label == classes::Label::UNKNOWN &&
+                                  !measurement_object.shape.footprint.points.empty();
   for (const auto & tracker_value : nearby_trackers) {
     const size_t tracker_idx = tracker_value.second;
     const auto & tracker_entry = prep_data.trackers[tracker_idx];
+    if (is_unknown_outline && tracker_entry.outline) continue;  // asked below, by the outlines
 
     const auto association_params_opt =
       get_map_value_if_exists(tracker_params_map, tracker_entry.type);
@@ -229,6 +263,26 @@ void BevAssociation::processMeasurement(
       association_data.entries.emplace_back(
         types::AssociationEntry{
           tracker_idx, measurement_idx, result.score, result.has_significant_shape_change});
+    }
+  }
+
+  // Outline against outline, nobody recognised either: both as they were measured
+  if (!is_unknown_outline) return;
+  std::vector<OutlineValueType> nearby_outlines;
+  outline_rtree_.query(
+    bgi::intersects(outlineBounds(measurement_object, max_dist)),
+    std::back_inserter(nearby_outlines));
+  for (const auto & outline_value : nearby_outlines) {
+    const size_t tracker_idx = outline_value.second;
+    const auto & tracker_entry = prep_data.trackers[tracker_idx];
+    if (!get_map_value_if_exists(tracker_params_map, tracker_entry.type)) continue;
+
+    const double score = calculateUnknownOutlineScore(
+      *tracker_entry.outline, measurement_object, max_dist,
+      config_.unknown_association_giou_threshold);
+    if (score > INVALID_SCORE) {
+      association_data.entries.emplace_back(
+        types::AssociationEntry{tracker_idx, measurement_idx, score, false});
     }
   }
 }
