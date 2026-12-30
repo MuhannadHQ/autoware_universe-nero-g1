@@ -53,7 +53,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/odometry.hpp>
-#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #ifdef ROS_DISTRO_GALACTIC
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
@@ -127,7 +127,7 @@ private:
   rclcpp::Publisher<Trajectory>::SharedPtr trajectory_pub_;
   rclcpp::Publisher<PoseArray>::SharedPtr debug_pose_array_pub_;
   rclcpp::Publisher<PoseArray>::SharedPtr debug_partial_pose_array_pub_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr parking_state_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr completed_pub_;
   rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr
     processing_time_pub_;
 
@@ -212,6 +212,7 @@ private:
   std::vector<size_t> reversing_indices_;
   size_t prev_target_index_ = 0;
   size_t target_index_ = 0;
+  std::string task_;  // what the plan and is_completed_ are about: the parking task the scenario selector ordered (parking_task)
   bool is_completed_ = false;
   bool reset_in_progress_ = false;
   bool is_new_parking_cycle_ = true;
@@ -233,6 +234,8 @@ private:
   void onOdometry(const Odometry::ConstSharedPtr msg);
 
   void onTimer();
+  void cycle();
+  void beginTask(const std::string & task);
   void updateData();
   void reset();
   void planTrajectory();
@@ -324,7 +327,7 @@ private:
   GroundSeen ground_seen_;  // on this route, also before the parking scenario begins
   // A route that ends on a lane inside a parking lot (a customer): at its end the robot picks a place to the right of the lane itself and
   // backs into it once. Never the search: it would back up first. No place, no way: it stays in the lane and has arrived.
-  bool neroPullsIn();                                                               // ... on this route, and the robot is there
+  bool neroPullsIn() const;                                                               // ... on this route, and the robot is there
   void neroPullIn(const geometry_msgs::msg::Pose & start, const double now_s);      // one look for a way (now_s [s]: the node's time)
   bool neroStillInItsLine(const geometry_msgs::msg::Pose & pose);                   // it has not turned out of the lane yet
   void neroPublishPullIn(const double now_s);                                       // why it stands, readable from outside

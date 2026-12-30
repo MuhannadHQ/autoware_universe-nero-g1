@@ -42,8 +42,6 @@ protected:
     odom_pub_ =
       node_->create_publisher<nav_msgs::msg::Odometry>("/localization/kinematic_state", 1);
     scenario_pub_ = node_->create_publisher<Scenario>("/planning/scenario_planning/scenario", 1);
-    done_pub_ = node_->create_publisher<std_msgs::msg::Bool>(
-      "/planning/scenario_planning/parking/is_completed", 1);
   }
   void TearDown() override
   {
@@ -65,9 +63,10 @@ protected:
   {
     ArrivalChecker::PoseWithUuidStamped goal;
     goal.header.frame_id = "map";
+    goal.header.stamp.sec = stamp_;
     goal.pose = at(0.0, 0.0).pose;
     goal.uuid.uuid[0] = ++routes_;
-    if (selector_knows) said_on_ = goal.uuid;
+    if (selector_knows) said_on_ = goal;
     checker_->set_goal(goal, ends_with_pull_in);
   }
   // standing for a little longer than the check asks for; pull_in: the scenario selector says that this parking is the pull-in
@@ -82,24 +81,25 @@ protected:
       odom_pub_->publish(odom);
       Scenario s;
       s.current_scenario = scenario;
-      if (scenario == Scenario::PARKING) s.activating_scenarios.push_back(scenario);
-      if (pull_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario(said_on_));
+      if (scenario == Scenario::PARKING) {
+        namespace parking_task = autoware::freespace_planner::parking_task;
+        const auto task = pull_in ? parking_task::pull_in(said_on_) : parking_task::spot(said_on_);
+        s.activating_scenarios = {scenario, task};
+        if (done) s.activating_scenarios.push_back(parking_task::done(task));
+      }
       scenario_pub_->publish(s);
-      std_msgs::msg::Bool b;
-      b.data = done;
-      done_pub_->publish(b);
       rclcpp::sleep_for(std::chrono::milliseconds(20));
       rclcpp::spin_some(node_);
     }
   }
   void pull_in(const bool done, const double speed = 0.0) { stand(Scenario::PARKING, done, speed, true); }
-  unique_identifier_msgs::msg::UUID said_on_;
+  ArrivalChecker::PoseWithUuidStamped said_on_;  // the route the scenario selector speaks about
   uint8_t routes_ = 0;
+  int stamp_ = 5;
   std::shared_ptr<rclcpp::Node> node_;
   std::unique_ptr<ArrivalChecker> checker_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<Scenario>::SharedPtr scenario_pub_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr done_pub_;
 };
 
 TEST_F(TestArrivalChecker, PullingInItHasArrivedWhenParkingIsDoneAndNotBefore)
@@ -154,6 +154,33 @@ TEST_F(TestArrivalChecker, WhatWasSaidOnTheRouteBeforeDoesNotCount)
   set_goal(true);
   pull_in(true);
   EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
+  set_goal(true, false);
+  pull_in(true);
+  EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
+}
+
+// the trip is cancelled while the selector still says what it said about it; the next one goes to the same goal
+TEST_F(TestArrivalChecker, ACancelledTripDoesNotArrive)
+{
+  set_goal(true);
+  pull_in(true);
+  EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
+  checker_->set_goal();
+  pull_in(true);
+  EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
+  set_goal(true, false);
+  pull_in(true);
+  EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));
+}
+
+// the second leg of a route: the same uuid, another goal
+TEST_F(TestArrivalChecker, WhatWasSaidOnTheFirstLegDoesNotCount)
+{
+  set_goal(true);
+  pull_in(true);
+  EXPECT_TRUE(checker_->is_arrived(at(0.0, -2.0)));
+  --routes_;
+  stamp_ = 7;
   set_goal(true, false);
   pull_in(true);
   EXPECT_FALSE(checker_->is_arrived(at(0.0, -2.0)));

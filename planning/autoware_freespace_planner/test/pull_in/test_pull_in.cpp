@@ -362,8 +362,9 @@ TEST_F(TestPullIn, HowManyPlacesFailedForWhichReason)
   EXPECT_EQ(refused().not_seen, 0);
   EXPECT_EQ(sum(refused()), all);
 
-  // nothing stands there, and no lidar has seen the ground beside the lane
+  // nothing stands there, and no lidar has seen the ground beside the lane, not on the trips before either
   std::fill(grid_.data.begin(), grid_.data.end(), 0);
+  forget_the_ground();
   hide(0.0, 39.9, lane_y - 6.0, lane_y - 0.8);
   arrive();
   EXPECT_FALSE(look(100.0));
@@ -576,6 +577,7 @@ TEST_F(TestPullIn, TheWayOutCompletedIsNotThePullInCompleted)
   set_map();
   new_route_from_home();
   stands(pose_at(stop_x, lane_y, 0.0));
+  selector_says(false);
   cycle_in_parking(true, true);
   EXPECT_FALSE(stays());
 }
@@ -597,10 +599,10 @@ TEST_F(TestPullIn, NextDoorItLeavesTheSpotFirst)
   set_map();
   new_route_from_home(4.0);
   ASSERT_TRUE(on_the_way_out());
-  stands(pose_at(spot_x, spot_y, M_PI_2));
+  stands(pose_at(spot_x, spot_y, M_PI_2), true, false);
   cycle_in_parking(false);
   EXPECT_TRUE(on_the_way_out());
-  stands(pose_at(spot_x, spot_y, M_PI_2));
+  stands(pose_at(spot_x, spot_y, M_PI_2), true, false);
   selector_says(false);
   EXPECT_FALSE(pulls_in());
 }
@@ -616,8 +618,111 @@ TEST_F(TestPullIn, OnlyAtTheEndOfARouteOnALane)
   set_map(false, false, false);  // at a customer the map has no parking lot
   arrive();
   EXPECT_TRUE(pulls_in());
+}
 
-  register_spot_at_the_stop();
+// The selector orders the pull-in and the planner has not got the lanes yet (it was started anew). The vehicle stands at its stop, at the
+// goal: for a parking move into a spot that would be "parked". It waits, and pulls in when they are there
+TEST_F(TestPullIn, WithoutTheLanesItWaits)
+{
   arrive();
-  EXPECT_FALSE(pulls_in());  // home: a registered spot
+  take_the_lanes();
+  const auto robot = pose_at(stop_x, lane_y, 0.0);
+  for (int i = 0; i < 3; ++i) {
+    cycle_with(parking(true), robot);
+    EXPECT_TRUE(said_a_plan());
+    EXPECT_FALSE(said_to_move());
+    EXPECT_EQ(completed(), "");
+  }
+  give_the_lanes();
+  for (int i = 0; i < 20 && !said_to_move(); ++i) cycle_with(parking(true), robot);
+  EXPECT_TRUE(said_to_move());
+}
+
+// What the selector orders is about the route before, or about one the planner has not got yet: it stops, and says so in every cycle
+// (silence for 1 s is an emergency stop); it plans nothing and completes nothing
+TEST_F(TestPullIn, AnOrderAboutAnotherRouteIsNone)
+{
+  arrive();
+  const auto before = parking(true);
+  new_route();
+  const auto robot = pose_at(stop_x, lane_y, 0.0);
+  for (int i = 0; i < 5; ++i) {
+    cycle_with(before, robot);
+    EXPECT_TRUE(said_a_plan());
+    EXPECT_FALSE(said_to_move());
+    EXPECT_EQ(completed(), "");
+  }
+  for (int i = 0; i < 20 && !said_to_move(); ++i) cycle_with(parking(true), robot);
+  EXPECT_TRUE(said_to_move());
+
+  // the other way round: the selector has a new route already. The way it drives is not that one's; the stop is where it stands, of now
+  auto next = parking(true);
+  next.activating_scenarios.back().back() = 'x';
+  const auto on_its_way = pose_at(stop_x + 1.0, lane_y, 0.0);
+  cycle_with(next, on_its_way);
+  EXPECT_TRUE(said_a_plan());
+  EXPECT_FALSE(said_to_move());
+  EXPECT_LT(age_of_the_plan(), 0.5);
+  EXPECT_LT(autoware_utils::calc_distance2d(first_point(), on_its_way), 0.1);
+}
+
+// Somebody drove it away by hand in the middle of the look for a place, minutes ago, and it comes back on the same route: all places are
+// asked again, and it looks as long as ever before it gives up (nothing is free here)
+TEST_F(TestPullIn, ComesBackAndLooksFromTheFirstPlaceOn)
+{
+  fill_beside(0.0, 39.9);
+  arrive();
+  in_the_middle_of_a_look();
+  autoware_internal_planning_msgs::msg::Scenario driving;
+  driving.current_scenario = autoware_internal_planning_msgs::msg::Scenario::LANEDRIVING;
+  const auto robot = pose_at(stop_x, lane_y, 0.0);
+  cycle_with(driving, robot);
+  size_t before = 0;
+  bool whole = false;  // one look at all places is through
+  for (int i = 0; i < 60 && !whole; ++i) {
+    cycle_with(parking(true), robot);
+    EXPECT_EQ(completed(), "") << "it stays in the lane after " << i + 1 << " cycles";
+    whole = i > 0 && asked() < before;
+    before = asked();
+  }
+  EXPECT_TRUE(whole);
+}
+
+// The map comes again while it pulls in on a trip that began in the spot at home: the rules of the way out do not come back
+TEST_F(TestPullIn, TheMapAgainIsNoWayOut)
+{
+  set_map();
+  new_route_from_home();
+  stands(pose_at(stop_x, lane_y, 0.0));
+  cycle_in_parking(true);
+  ASSERT_FALSE(on_the_way_out());
+  the_map_again();
+  EXPECT_FALSE(on_the_way_out());
+  EXPECT_TRUE(pulls_in());
+}
+
+// It names the task it has completed, in every cycle, and only that one
+TEST_F(TestPullIn, SaysWhichTaskIsCompleted)
+{
+  arrive();
+  const auto order = parking(true);
+  const auto in_its_place = pose_at(stop_x, lane_y - 2.0, 0.0);
+  for (int i = 0; i < 10 && completed().empty(); ++i) cycle_with(order, in_its_place);
+  EXPECT_EQ(completed(), autoware::freespace_planner::parking_task::ordered(order));
+  cycle_with(order, in_its_place);
+  EXPECT_EQ(completed(), autoware::freespace_planner::parking_task::ordered(order));
+  new_route();
+  cycle_with(order, in_its_place);
+  EXPECT_EQ(completed(), "");
+}
+
+// a selector that names no task (Autoware's own, the one for tests): worked on in the first cycle, as ever
+TEST_F(TestPullIn, AParkingWithoutANameIsWorkedOn)
+{
+  arrive();
+  auto order = parking(false);
+  order.activating_scenarios.resize(1);
+  cycle_with(order, pose_at(stop_x - 6.0, lane_y, 0.0));
+  EXPECT_TRUE(said_to_move());
+  EXPECT_FALSE(pulls_in());
 }

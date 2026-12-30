@@ -43,13 +43,8 @@ ArrivalChecker::ArrivalChecker(rclcpp::Node * node) : vehicle_stop_checker_(node
   nero_sub_scenario_ = node->create_subscription<autoware_internal_planning_msgs::msg::Scenario>(
     "/planning/scenario_planning/scenario", rclcpp::QoS{1},
     [this](const autoware_internal_planning_msgs::msg::Scenario::ConstSharedPtr msg) {
-      nero_scenario_ = msg->current_scenario;
-      pulling_in_ = goal_with_uuid_ &&
-                    autoware::freespace_planner::is_pulling_in(*msg, goal_with_uuid_->uuid);
+      scenario_ = *msg;
     });
-  nero_sub_parking_state_ = node->create_subscription<std_msgs::msg::Bool>(
-    "/planning/scenario_planning/parking/is_completed", rclcpp::QoS{1},
-    [this](const std_msgs::msg::Bool::ConstSharedPtr msg) { nero_parking_completed_ = msg->data; });
   if (nero_wait_parking_) {
     RCLCPP_INFO(
       node->get_logger(), "[NERO_MISSION_ARRIVAL_WAIT_PARKING] arrival waits for parking completed");
@@ -67,8 +62,6 @@ void ArrivalChecker::set_goal(const PoseWithUuidStamped & goal, const bool ends_
   // Ignore the modified goal for the previous route using uuid.
   goal_with_uuid_ = goal;
   ends_with_pull_in_ = ends_with_pull_in;
-  nero_parking_completed_ = false;  // that was the parking of the previous route
-  pulling_in_ = false;              // until the scenario selector says so on this route
 }
 
 bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
@@ -83,13 +76,12 @@ bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
     return false;
   }
 
-  const bool parking =
-    nero_scenario_ == autoware_internal_planning_msgs::msg::Scenario::PARKING;
+  namespace parking_task = autoware::freespace_planner::parking_task;
   if (ends_with_pull_in_) {
     // It stops at the goal first and moves on from there: ARRIVED there would end autonomous driving
     // and the trip before it has pulled in. Its place lies 1 to 7 m from the goal.
-    // The way out of the spot the route began in is a parking move too: the selector says which it is.
-    return pulling_in_ && nero_parking_completed_ &&
+    // The scenario selector says when the pull-in of this very route is over.
+    return parking_task::is_done(scenario_, parking_task::pull_in(goal)) &&
            vehicle_stop_checker_.isVehicleStopped(duration_);
   }
 
@@ -106,7 +98,9 @@ bool ArrivalChecker::is_arrived(const PoseStamped & pose) const
     return false;
   }
 
-  if (nero_wait_parking_ && parking && !nero_parking_completed_) {
+  const bool parking =
+    scenario_.current_scenario == autoware_internal_planning_msgs::msg::Scenario::PARKING;
+  if (nero_wait_parking_ && parking && !parking_task::is_done(scenario_, parking_task::spot(goal))) {
     return false;
   }
 

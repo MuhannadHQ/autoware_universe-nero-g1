@@ -1110,9 +1110,9 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
   route_sub_ = create_subscription<LaneletRoute>(
     "~/input/route", rclcpp::QoS{1}.transient_local(),
     std::bind(&FreespacePlannerNode::onRoute, this, _1));
-  if (nero_exit().on || nero_swing().on || nero_pass().on || nero_park_hazard_on()) {
-    // NERO_FREESPACE_EXIT: the lanes, to find the route's first lane from the spot (NERO_PARK_SWING: the spot's lane;
-    // NERO_PARK_HAZARD: the registered spots)
+  {
+    // the lanes: a pull-in needs them (NERO_FREESPACE_EXIT: to find the route's first lane from the spot; NERO_PARK_SWING: the spot's
+    // lane; NERO_PARK_HAZARD: the registered spots)
     nero_map_sub_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
       "/map/vector_map", rclcpp::QoS{1}.transient_local(),
       [this](const autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
@@ -1127,10 +1127,9 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
         }
         nero_map_ = map;
         nero_goal_lane_.reset();
-        nero_pull_in_.wanted.reset();
         RCLCPP_INFO(
           get_logger(), "[NERO_FREESPACE_EXIT] lanelet map received (%zu registered spots)", nero_spots_.size());
-        if (nero_exit().on && route_ && !nero_exit_active_ && !(scenario_ && is_pulling_in(*scenario_, route_->uuid))) {
+        if (nero_exit().on && route_ && !nero_exit_active_ && !neroPullsIn()) {
           neroApplyExit();
           if (nero_exit_active_) reset();
         }
@@ -1175,7 +1174,7 @@ FreespacePlannerNode::FreespacePlannerNode(const rclcpp::NodeOptions & node_opti
     trajectory_pub_ = create_publisher<Trajectory>("~/output/trajectory", qos);
     debug_pose_array_pub_ = create_publisher<PoseArray>("~/debug/pose_array", qos);
     debug_partial_pose_array_pub_ = create_publisher<PoseArray>("~/debug/partial_pose_array", qos);
-    parking_state_pub_ = create_publisher<std_msgs::msg::Bool>("is_completed", qos);
+    completed_pub_ = create_publisher<std_msgs::msg::String>("~/output/completed", qos);
     nero_pull_in_factor_ =
       std::make_unique<autoware::planning_factor_interface::PlanningFactorInterface>(this, "pull_in");
     processing_time_pub_ = create_publisher<autoware_internal_debug_msgs::msg::Float64Stamped>(
@@ -1548,9 +1547,6 @@ void FreespacePlannerNode::updateTargetIndex()
     // Finished publishing all partial trajectories
     is_completed_ = true;
     RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000, "Freespace planning completed");
-    std_msgs::msg::Bool is_completed_msg;
-    is_completed_msg.data = is_completed_;
-    parking_state_pub_->publish(is_completed_msg);
   } else if (changesDirectionAt(target_index_) && !(nero_one_move_plan_ || nero_swing_plan_ || nero_pass_plan_)) {
     planOnFromTurningPoint();
   } else {
@@ -2038,9 +2034,6 @@ bool FreespacePlannerNode::neroStallGuard()
       get_logger(), "[NERO_FREESPACE_STALL_S] standing %.1f s with a plan that says move (%.2f m left); %s: parked",
       stood, len, why.c_str());
     is_completed_ = true;
-    std_msgs::msg::Bool is_completed_msg;
-    is_completed_msg.data = true;
-    parking_state_pub_->publish(is_completed_msg);
     return true;
   }
   RCLCPP_INFO(
@@ -2070,6 +2063,7 @@ void FreespacePlannerNode::neroOnObjects(const autoware_perception_msgs::msg::Pr
 void FreespacePlannerNode::onRoute(const LaneletRoute::ConstSharedPtr msg)
 {
   route_ = msg;
+  task_.clear();
 
   goal_pose_.header = msg->header;
   goal_pose_.pose = msg->goal_pose;
@@ -2448,6 +2442,26 @@ bool FreespacePlannerNode::isDataReady()
 
 void FreespacePlannerNode::onTimer()
 {
+  cycle();
+
+  // in every cycle, whatever way it ended: whoever starts late or has missed one hears it 0.1 s later
+  std_msgs::msg::String completed;
+  if (is_completed_) completed.data = task_;
+  completed_pub_->publish(completed);
+}
+
+// The vehicle begins another parking move, or the same one of another route: from nothing. (Not the ground it has seen: that belongs to
+// the route.)
+void FreespacePlannerNode::beginTask(const std::string & task)
+{
+  task_ = task;
+  if (neroPullsIn()) neroEndExit();
+  nero_pull_in_ = pull_in::State();  // it can have been here before and been driven away by hand: all places are asked again
+  reset();
+}
+
+void FreespacePlannerNode::cycle()
+{
   autoware_utils::StopWatch<std::chrono::milliseconds> stop_watch;
 
   updateData();  // also before the scenario begins: the ground of a place is seen on the way to it
@@ -2455,18 +2469,26 @@ void FreespacePlannerNode::onTimer()
   scenario_ = scenario_sub_.take_data();
   if (!utils::is_active(scenario_)) {
     reset();
+    task_.clear();
     nero_first_plan_ = true;  // NERO_FREESPACE_ROLL_IN: the next activation's first plan
     nero_roll_in_hold_ = false;
     return;
-  }
-  if (nero_exit_active_ && is_pulling_in(*scenario_, route_->uuid)) {
-    neroEndExit();
-    reset();  // and nothing of it is completed here
   }
 
   if (!isDataReady()) {
     return;
   }
+
+  const auto order = parking_task::ordered(*scenario_);
+  if (!order.empty() && order != parking_task::pull_in(*route_) && order != parking_task::spot(*route_)) {
+    // The selector speaks about another route: it, or this node, has the new one a cycle earlier. No order about this one: stop until
+    // there is (silence would be an emergency stop after 1 s).
+    current_pose_.pose = odom_->pose.pose;
+    current_pose_.header = odom_->header;
+    trajectory_pub_->publish(utils::create_stop_trajectory(current_pose_, get_clock()));
+    return;
+  }
+  if (order != task_) beginTask(order);
 
   neroPublishHazard();  // NERO_PARK_HAZARD
   neroPublishPullIn(get_clock()->now().seconds());
@@ -2636,9 +2658,6 @@ void FreespacePlannerNode::onTimer()
           get_logger(), "[NERO_FREESPACE_MIN_SEGMENT] the last %s segment is %.2f m from here, too short to start; %s: parked",
           fwd ? "forward" : "reversing", len, why.c_str());
         is_completed_ = true;
-        std_msgs::msg::Bool is_completed_msg;
-        is_completed_msg.data = true;
-        parking_state_pub_->publish(is_completed_msg);
         trajectory_pub_->publish(utils::create_stop_trajectory(partial_trajectory_));
         return;
       }
@@ -3861,20 +3880,12 @@ void FreespacePlannerNode::neroStay()
   prev_target_index_ = 0;
   target_index_ = trajectory_.points.size() - 1;
   is_completed_ = true;
-  std_msgs::msg::Bool is_completed_msg;
-  is_completed_msg.data = true;
-  parking_state_pub_->publish(is_completed_msg);
 }
 
-bool FreespacePlannerNode::neroPullsIn()
+// whether this parking move is the pull-in, the scenario selector says
+bool FreespacePlannerNode::neroPullsIn() const
 {
-  if (!route_ || !nero_map_ || !occupancy_grid_ || occupancy_grid_->header.frame_id != "map") return false;
-  auto & p = nero_pull_in_;
-  if (!p.wanted) {
-    p.wanted = ends_with_pull_in(nero_map_, route_->goal_pose.position) && neroGoalLane().size() > 1;
-  }
-  // whether this parking move is the pull-in or the way out of the spot at home, the scenario selector says
-  return *p.wanted && scenario_ && is_pulling_in(*scenario_, route_->uuid);
+  return route_ && task_ == parking_task::pull_in(*route_);
 }
 
 bool FreespacePlannerNode::neroStillInItsLine(const geometry_msgs::msg::Pose & pose)
@@ -4175,8 +4186,16 @@ void FreespacePlannerNode::planTrajectory()
     current_pose_.pose,
     getTransform(occupancy_grid_->header.frame_id, current_pose_.header.frame_id));
 
-  if (neroPullsIn()) {
-    neroPullIn(current_pose_in_costmap_frame, get_clock()->now().seconds());
+  if (neroPullsIn()) {  // never what comes below: there the vehicle that stands at its stop in the lane is parked at the goal
+    if (!nero_map_ || occupancy_grid_->header.frame_id != "map") {
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000, "[pull_in] waiting for the lanes and a parking map in the frame map");
+      reset();
+    } else if (neroGoalLane().size() < 2) {
+      RCLCPP_WARN(get_logger(), "[pull_in] no lane at the goal: it stays where it is");
+      neroStay();
+    } else {
+      neroPullIn(current_pose_in_costmap_frame, get_clock()->now().seconds());
+    }
     return;
   }
 
@@ -4592,9 +4611,6 @@ void FreespacePlannerNode::planTrajectory()
       target_index_ = trajectory_.points.size() - 1;
       nero_lead_end_ = -1;
       is_completed_ = true;
-      std_msgs::msg::Bool is_completed_msg;
-      is_completed_msg.data = true;
-      parking_state_pub_->publish(is_completed_msg);
       return;
     }
     reversing_indices_ = utils::get_reversing_indices(trajectory_);
@@ -4677,9 +4693,6 @@ void FreespacePlannerNode::reset()
   trajectory_ = Trajectory();
   partial_trajectory_ = Trajectory();
   is_completed_ = false;
-  std_msgs::msg::Bool is_completed_msg;
-  is_completed_msg.data = is_completed_;
-  parking_state_pub_->publish(is_completed_msg);
   obs_found_time_ = {};
 }
 

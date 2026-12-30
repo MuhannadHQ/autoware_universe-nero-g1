@@ -72,7 +72,6 @@ std::string to_text(const Refused & refused);
 /// What has been decided on this route
 struct State
 {
-  std::optional<bool> wanted;                     // the route ends where the vehicle pulls in
   std::optional<geometry_msgs::msg::Pose> stop;   // where it stood when it first looked for a place
   std::optional<geometry_msgs::msg::Pose> place;  // the place taken
   bool changed{false};                            // for another one: that happens once

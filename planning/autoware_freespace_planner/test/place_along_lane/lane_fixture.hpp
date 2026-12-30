@@ -21,12 +21,14 @@
 #include "autoware/freespace_planner/freespace_planner_node.hpp"
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_test_utils/autoware_test_utils.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
 #include <autoware_utils/math/normalization.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <autoware_internal_planning_msgs/msg/planning_factor_array.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include <gtest/gtest.h>
 #include <lanelet2_core/LaneletMap.h>
@@ -110,6 +112,15 @@ protected:
       helper_->create_publisher<nav_msgs::msg::Odometry>("/freespace_planner/input/odometry", 10);
     scenario_pub_ = helper_->create_publisher<autoware_internal_planning_msgs::msg::Scenario>(
       "/freespace_planner/input/scenario", 1);
+    grid_pub_ = helper_->create_publisher<OccupancyGrid>("/freespace_planner/input/occupancy_grid", 1);
+    plan_sub_ = helper_->create_subscription<Trajectory>(
+      "/freespace_planner/output/trajectory", rclcpp::QoS{1}.transient_local(), [this](const Trajectory & t) {
+        plan_ = t;
+        ++plans_;
+      });
+    completed_sub_ = helper_->create_subscription<std_msgs::msg::String>(
+      "/freespace_planner/output/completed", rclcpp::QoS{1}.transient_local(),
+      [this](const std_msgs::msg::String & s) { completed_ = s.data; });
     grid_ = autoware::test_utils::makeCostMapMsg(400, 400, resolution);  // free, in the frame map
     seen_ = grid_;
     set_map();
@@ -255,29 +266,67 @@ protected:
   }
   static constexpr double street_y = lane_y - 14.0, spot_x = 4.0, spot_y = street_y - 2.75;
   bool on_the_way_out() const { return node_->nero_exit_active_; }
-  // the scenario selector's word: Parking, and whether it is the pull-in
+  // the scenario selector's order: Parking, and which move of this route it is
   autoware_internal_planning_msgs::msg::Scenario parking(const bool pulling_in) const
   {
+    namespace parking_task = autoware::freespace_planner::parking_task;
     using autoware_internal_planning_msgs::msg::Scenario;
     Scenario s;
     s.current_scenario = Scenario::PARKING;
-    s.activating_scenarios = {Scenario::PARKING};
-    if (pulling_in) s.activating_scenarios.push_back(autoware::freespace_planner::pull_in_scenario(node_->route_->uuid));
+    s.activating_scenarios = {
+      Scenario::PARKING, pulling_in ? parking_task::pull_in(*node_->route_) : parking_task::spot(*node_->route_)};
     return s;
   }
   void selector_says(const bool pulling_in)
   {
     node_->scenario_ = std::make_shared<autoware_internal_planning_msgs::msg::Scenario>(parking(pulling_in));
+    const auto order = autoware::freespace_planner::parking_task::ordered(*node_->scenario_);
+    if (order != node_->task_) node_->beginTask(order);
   }
+  // one cycle of the node in Parking with whatever the selector says; what it publishes then
+  void cycle_with(const autoware_internal_planning_msgs::msg::Scenario & scenario, const Pose & robot)
+  {
+    grid_.header.frame_id = seen_.header.frame_id = "map";
+    seen_.header.stamp = helper_->now();
+    grid_pub_->publish(grid_);
+    seen_pub_->publish(seen_);
+    scenario_pub_->publish(scenario);
+    nav_msgs::msg::Odometry odom;
+    odom.header.frame_id = "map";
+    odom.pose.pose = robot;
+    odom.header.stamp = helper_->now();
+    odom_pub_->publish(odom);
+    rclcpp::sleep_for(std::chrono::milliseconds(30));  // until it has arrived
+    plans_ = 0;
+    node_->onTimer();
+    rclcpp::sleep_for(std::chrono::milliseconds(30));
+    rclcpp::spin_some(helper_);
+  }
+  bool said_a_plan() const { return plans_ > 0; }
+  bool said_to_move() const
+  {
+    return std::any_of(plan_.points.begin(), plan_.points.end(), [](const auto & p) {
+      return std::abs(p.longitudinal_velocity_mps) > 0.01;
+    });
+  }
+  double age_of_the_plan() const { return (helper_->now() - rclcpp::Time(plan_.header.stamp)).seconds(); }  // [s]
+  Pose first_point() const { return plan_.points.front().pose; }
+  const std::string & completed() const { return completed_; }  // the task it says it has completed
+  void take_the_lanes() { lanes_ = node_->nero_map_; node_->nero_map_ = nullptr; node_->nero_goal_lane_.reset(); }
+  void forget_the_ground() { node_->ground_seen_.clear(); }
+  void in_the_middle_of_a_look() { node_->nero_pull_in_.next = 37; node_->nero_pull_in_.since = 1.0; }
+  void give_the_lanes() { node_->nero_map_ = lanes_; node_->nero_goal_lane_.reset(); }
   // one cycle of the node in Parking; `completed`: the parking move before it was done
   void cycle_in_parking(const bool pulling_in, const bool completed = false)
   {
     node_->is_completed_ = completed;
+    grid_.header.frame_id = "map";
+    grid_pub_->publish(grid_);
     scenario_pub_->publish(parking(pulling_in));
     rclcpp::sleep_for(std::chrono::milliseconds(50));  // until it has arrived
     node_->onTimer();
   }
-  void stands(const Pose & robot, const bool with_seen = true)
+  void stands(const Pose & robot, const bool with_seen = true, const bool pulling_in = true)
   {
     node_->current_pose_.header.frame_id = "map";
     node_->current_pose_.pose = robot;
@@ -293,7 +342,7 @@ protected:
       }
     }
     node_->updateData();
-    selector_says(true);
+    selector_says(pulling_in);
     node_->occupancy_grid_ = std::make_shared<OccupancyGrid>(grid_);
     node_->algo_->setMap(grid_);
   }
@@ -456,6 +505,21 @@ protected:
     return detail;
   }
   bool pulls_in() { return node_->neroPullsIn(); }
+  // over the topic, as the node gets it
+  void the_map_again()
+  {
+    autoware_map_msgs::msg::LaneletMapBin bin;
+    lanelet::utils::conversion::toBinMsg(node_->nero_map_, &bin);
+    const auto pub = helper_->create_publisher<autoware_map_msgs::msg::LaneletMapBin>(
+      "/map/vector_map", rclcpp::QoS{1}.transient_local());
+    pub->publish(bin);
+    const auto had = node_->nero_map_;
+    for (int i = 0; i < 100 && node_->nero_map_ == had; ++i) {
+      rclcpp::spin_some(node_);
+      rclcpp::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_NE(node_->nero_map_, had);
+  }
   void plan_as_the_car_does() { node_->planTrajectory(); }
   void stand_at(const Pose & pose) { node_->current_pose_.pose = pose; }
   void register_spot_at_the_stop()
@@ -473,7 +537,13 @@ protected:
   std::shared_ptr<FreespacePlannerNode> node_;
   std::shared_ptr<rclcpp::Node> helper_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
-  rclcpp::Publisher<OccupancyGrid>::SharedPtr seen_pub_;
+  rclcpp::Publisher<OccupancyGrid>::SharedPtr seen_pub_, grid_pub_;
+  rclcpp::Subscription<Trajectory>::SharedPtr plan_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr completed_sub_;
+  Trajectory plan_;        // what the node published last
+  size_t plans_ = 0;       // ... so many times in this cycle
+  std::string completed_;
+  lanelet::LaneletMapPtr lanes_;
   rclcpp::Publisher<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr scenario_pub_;
   OccupancyGrid grid_, seen_;
   autoware::freespace_planning_algorithms::PlannerWaypoints way_;

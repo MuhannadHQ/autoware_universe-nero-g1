@@ -13,7 +13,16 @@
 | `~input/lanelet_map`             | autoware_map_msgs::msg::LaneletMapBin |                                                       |
 | `~input/route`                   | autoware_planning_msgs::LaneletRoute  | route and goal pose                                   |
 | `~input/odometry`                | nav_msgs::Odometry                    | for checking whether vehicle is stopped               |
-| `is_parking_completed`           | bool (implemented as rosparam)        | whether all split trajectory of Parking are published |
+| `~input/parking/completed`       | std_msgs::String                      | the parking task the parking planner has completed, or empty |
+
+### Parking tasks
+
+With Parking the selector names the task in `activating_scenarios`: the move and the route message it belongs to (`PullIn <uuid> <stamp>`
+at a customer beside the lane, `Spot <uuid> <stamp>` at a registered spot, out of it or into it; `parking_task` in
+`autoware_freespace_planner/ends_with_pull_in.hpp`). The parking planner does what is ordered and answers with the name of what it has
+completed; then the selector says `Done <name>` beside it, and the arrival check of the mission planner listens to that alone. What names
+another task says nothing about this one: a new route can come at any moment, and nobody knows which program has it first.
+A pull-in is let go when the route gets another goal, or when the vehicle is 16 m or more from the goal (driven away by hand).
 
 ### Output topics
 

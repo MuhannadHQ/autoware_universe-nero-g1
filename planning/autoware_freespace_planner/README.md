@@ -19,14 +19,14 @@ In other words, the output trajectory doesn't include both forward and backward 
 | `~input/occupancy_grid` | nav_msgs::OccupancyGrid       | costmap, for drivable areas                               |
 | `~input/seen_ground`    | nav_msgs::OccupancyGrid       | 0 = a lidar has seen the ground, -1 = an edge lies there or may; for all ways off the lane |
 | `~input/odometry`       | nav_msgs::Odometry            | vehicle velocity, for checking whether vehicle is stopped |
-| `~input/scenario`       | tier4_planning_msgs::Scenario | scenarios to be activated, for node activation            |
+| `~input/scenario`       | tier4_planning_msgs::Scenario | scenarios to be activated, and which parking task it is   |
 
 ### Output topics
 
 | Name                                 | Type                               | Description                                             |
 | ------------------------------------ | ---------------------------------- | ------------------------------------------------------- |
 | `~output/trajectory`                 | autoware_planning_msgs::Trajectory | trajectory to be followed                               |
-| `is_completed`                       | bool (implemented as rosparam)     | whether all split trajectory are published              |
+| `~output/completed`                  | std_msgs::String                   | the parking task it has completed, or empty; every cycle |
 | `/planning/planning_factors/pull_in` | PlanningFactorArray                | why the vehicle stands without a way while it pulls in  |
 
 ### Pulling in

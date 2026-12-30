@@ -23,7 +23,6 @@
 #include <autoware_internal_planning_msgs/msg/scenario.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose.hpp>
-#include <unique_identifier_msgs/msg/uuid.hpp>
 
 #include <boost/geometry/algorithms/within.hpp>
 
@@ -64,24 +63,57 @@ inline bool ends_with_pull_in(
   });
 }
 
-/// A route that begins in the spot at home has two parking moves: out of the spot, and the pull-in at
-/// its end. Which one the Parking scenario is about, the scenario selector knows from its own states.
-/// It says so in the same message: this word stands beside Parking in activating_scenarios. The
-/// parking planner and the arrival check ask here and do not work it out themselves.
-/// The word names its route: a node that has a new route already can still hold, or still receive,
-/// what the selector said on the one before.
-inline std::string pull_in_scenario(const unique_identifier_msgs::msg::UUID & route)
+/// A parking task: one parking move of one route. A route that begins in the spot at home has two of
+/// them, out of the spot and the pull-in at its end, and a new route can come at any moment. So
+/// whatever is said about parking names its task: what was said about another one is no word about
+/// this one, however late it comes.
+/// The scenario selector alone orders a task (it stands beside Parking in activating_scenarios) and
+/// says when it is over ("Done" and the name, beside it). The parking planner does what is ordered
+/// and answers with the name of the task it has completed. The arrival check listens to the selector.
+/// The route message, not the route: a second leg keeps the uuid and has another goal and stamp.
+namespace parking_task
 {
-  return "PullIn " + autoware_utils::to_hex_string(route);
+constexpr char pull_in_move[] = "PullIn ";  // at a customer, beside the lane
+constexpr char spot_move[] = "Spot ";       // at a registered spot: out of it or into it
+
+/// \param[in] route: whatever carries the header and the uuid of the route message
+template <class Route>
+std::string name(const char * move, const Route & route)
+{
+  const auto & stamp = route.header.stamp;
+  return move + autoware_utils::to_hex_string(route.uuid) + " " + std::to_string(stamp.sec) + "." +
+         std::to_string(stamp.nanosec);
+}
+template <class Route>
+std::string pull_in(const Route & route)
+{
+  return name(pull_in_move, route);
+}
+template <class Route>
+std::string spot(const Route & route)
+{
+  return name(spot_move, route);
+}
+inline std::string done(const std::string & task)
+{
+  return "Done " + task;
 }
 
-inline bool is_pulling_in(
-  const autoware_internal_planning_msgs::msg::Scenario & scenario,
-  const unique_identifier_msgs::msg::UUID & route)
+/// what the scenario selector orders; empty: it names no task (a selector that does not know them)
+inline std::string ordered(const autoware_internal_planning_msgs::msg::Scenario & scenario)
+{
+  for (const auto & s : scenario.activating_scenarios) {
+    if (s.rfind(pull_in_move, 0) == 0 || s.rfind(spot_move, 0) == 0) return s;
+  }
+  return {};
+}
+inline bool is_done(
+  const autoware_internal_planning_msgs::msg::Scenario & scenario, const std::string & task)
 {
   const auto & s = scenario.activating_scenarios;
-  return std::find(s.begin(), s.end(), pull_in_scenario(route)) != s.end();
+  return std::find(s.begin(), s.end(), done(task)) != s.end();
 }
+}  // namespace parking_task
 
 /// Where the vehicle may drive beside the lanes when it pulls in at this goal, and where the ground
 /// is looked at on the way there: a rectangle along the goal's heading. Its corners, against the
@@ -112,6 +144,15 @@ inline bool in_pull_in_area(
   const geometry_msgs::msg::Pose & goal, const geometry_msgs::msg::Point & point)
 {
   return boost::geometry::within(lanelet::BasicPoint2d(point.x, point.y), pull_in_area(goal));
+}
+
+/// Is a vehicle that pulls in at this goal still there? The distance, not the area: where the lane bends it
+/// follows the lane out of the area on its way past the place and back.
+inline bool at_pull_in(
+  const geometry_msgs::msg::Pose & goal, const geometry_msgs::msg::Point & point)
+{
+  constexpr double reach = 16.0;  // [m] as the area; the furthest it drives itself is 12 m past the goal
+  return std::hypot(point.x - goal.position.x, point.y - goal.position.y) < reach;
 }
 }  // namespace autoware::freespace_planner
 

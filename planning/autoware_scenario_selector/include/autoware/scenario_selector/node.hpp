@@ -26,7 +26,7 @@
 #include <autoware_planning_msgs/msg/trajectory.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
-#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include <lanelet2_core/LaneletMap.h>
 #include <lanelet2_routing/RoutingGraph.h>
@@ -80,6 +80,8 @@ private:
   bool endsWithPullIn();
   bool isAtPullIn();  // ... and the vehicle has come to that goal
   bool isPullingIn();  // ... and the Parking scenario began there: not the way out of the spot the route began in
+  std::string parkingTask();  // the name of the parking move of now, on this route (parking_task)
+  bool isParkingCompleted();  // ... and the parking planner has completed that one
 
   inline bool isCurrentLaneDriving() const
   {
@@ -107,7 +109,7 @@ private:
   // polling subscribers
   autoware_utils::InterProcessPollingSubscriber<
     nav_msgs::msg::Odometry, autoware_utils::polling_policy::All>::SharedPtr sub_odom_;
-  autoware_utils::InterProcessPollingSubscriber<std_msgs::msg::Bool>::SharedPtr sub_parking_state_;
+  autoware_utils::InterProcessPollingSubscriber<std_msgs::msg::String>::SharedPtr sub_parking_completed_;
   autoware_utils::InterProcessPollingSubscriber<
     autoware_adapi_v1_msgs::msg::OperationModeState>::SharedPtr sub_operation_mode_state_;
 
@@ -131,7 +133,7 @@ private:
   double th_stopped_time_sec_;
   double th_stopped_velocity_mps_;
   bool enable_mode_switching_;
-  bool is_parking_completed_;
+  std::string completed_task_;  // the parking planner's last answer: the parking task it has completed, or none
   boost::optional<bool> ends_with_pull_in_;  // of the current route and map; none = not asked yet
   bool parking_from_lane_{false};            // on this route lane driving handed over to the Parking scenario of now
 

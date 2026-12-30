@@ -24,6 +24,7 @@ if(BUILD_TESTING)
   # pulling in at a customer, with the vehicle's switches for the hand-overs on the roll (read once per process)
   ament_add_ros_isolated_gtest(test_pull_in_handover
     test/test_pull_in_handover.cpp
+    TIMEOUT 150  # [s] most of it is a vehicle that stands: 5 s before lane driving hands over
     ENV
       NERO_SCSEL_PARK_ROLL=0.25,0.45
       NERO_SCSEL_EXIT_ROLL=4.5,15,1.5,0.3

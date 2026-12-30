@@ -76,13 +76,14 @@ protected:
     odom_pub_ = helper_->create_publisher<nav_msgs::msg::Odometry>("input/odometry", 100);
     lane_pub_ = helper_->create_publisher<Trajectory>("input/lane_driving/trajectory", 1);
     parking_pub_ = helper_->create_publisher<Trajectory>("input/parking/trajectory", 1);
-    done_pub_ = helper_->create_publisher<std_msgs::msg::Bool>("is_parking_completed", 1);
+    done_pub_ = helper_->create_publisher<std_msgs::msg::String>("input/parking/completed", 1);
     scenario_sub_ = helper_->create_subscription<Scenario>(
       "output/scenario", 1, [this](const Scenario & s) {
+        namespace parking_task = autoware::freespace_planner::parking_task;
         scenario_ = s.current_scenario;
-        unique_identifier_msgs::msg::UUID route;
-        route.uuid[0] = routes_;
-        pulling_in_ = autoware::freespace_planner::is_pulling_in(s, route);
+        ordered_ = parking_task::ordered(s);
+        pulling_in_ = ordered_ == parking_task::pull_in(route_);
+        done_ = parking_task::is_done(s, ordered_);
       });
     executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
     executor_->add_node(node_);
@@ -155,6 +156,7 @@ protected:
     segment.preferred_primitive.primitive_type = "lane";
     segment.primitives.push_back(segment.preferred_primitive);
     route.segments.push_back(segment);
+    route_ = route;
     route_pub_->publish(route);
   }
 
@@ -192,8 +194,8 @@ protected:
       }
       lane_pub_->publish(lane);
       parking_pub_->publish(parking);
-      std_msgs::msg::Bool completed;
-      completed.data = done;
+      std_msgs::msg::String completed;  // the parking planner: what it was ordered to do, once that is completed
+      if (done) completed.data = answer_.empty() ? ordered_ : answer_;
       done_pub_->publish(completed);
       for (int i = 0; i < 5; ++i) {
         executor_->spin_some();
@@ -212,10 +214,14 @@ protected:
   rclcpp::Publisher<OperationModeState>::SharedPtr mode_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<Trajectory>::SharedPtr lane_pub_, parking_pub_;
-  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr done_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr done_pub_;
   rclcpp::Subscription<Scenario>::SharedPtr scenario_sub_;
   std::string scenario_;
-  bool pulling_in_ = false;  // it says that this Parking is the pull-in
+  std::string ordered_;      // the parking task it orders
+  std::string answer_;       // the parking planner names this one instead
+  bool pulling_in_ = false;  // ... is the pull-in of this route
+  bool done_ = false;        // ... and is over
+  LaneletRoute route_;
   uint8_t routes_ = 0;
 };
 
@@ -326,6 +332,61 @@ TEST_F(TestPullInHandover, ThePullInToItsEndWhereverTheVehicleIs)
   hold(1.0, goal_x + 14.5, lane_y + 2.6, 0.0, goal_x);
   EXPECT_EQ(scenario_, Scenario::PARKING);
   EXPECT_TRUE(pulling_in_);
+}
+
+// ... and it is over only when the parking planner has completed this very task
+TEST_F(TestPullInHandover, SaysWhenThePullInOfThisRouteIsOver)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_GE(hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  hold(0.5, goal_x, lane_y - 2.0, 0.0, goal_x);
+  EXPECT_FALSE(done_);
+  // the way out of the spot on the same route; the pull-in of another route; of the same one with another stamp (its first leg)
+  namespace parking_task = autoware::freespace_planner::parking_task;
+  auto another = route_, first_leg = route_;
+  ++another.uuid.uuid[0];
+  --first_leg.header.stamp.sec;
+  for (const auto & answer : {parking_task::spot(route_), parking_task::pull_in(another), parking_task::pull_in(first_leg)}) {
+    answer_ = answer;
+    hold(0.4, goal_x, lane_y - 2.0, 0.0, goal_x, "", true);
+    EXPECT_FALSE(done_) << answer;
+  }
+  answer_.clear();
+  hold(0.5, goal_x, lane_y - 2.0, 0.0, goal_x, "", true);
+  EXPECT_TRUE(done_);
+}
+
+// The second leg of a route keeps its uuid and has another goal: the pull-in at the goal of before is no parking move of this one
+TEST_F(TestPullInHandover, TheSecondLegBeginsAnew)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_GE(hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  auto second = route_;
+  second.header.stamp = helper_->now();
+  second.goal_pose = pose_at(goal_x + 30.0, lane_y);
+  route_ = second;
+  route_pub_->publish(second);
+  hold(0.5, goal_x - 0.2, lane_y, 0.0, goal_x + 30.0);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+  // the lane-change button sends the route again with the same goal: nothing changes
+  hold(1.5, goal_x + 10.0, lane_y, 2.0, goal_x + 30.0);
+  EXPECT_GE(hold(4.0, goal_x + 29.8, lane_y, 0.0, goal_x + 30.0, Scenario::PARKING), 0.0);
+  route_pub_->publish(second);
+  EXPECT_LT(hold(1.0, goal_x + 29.8, lane_y, 0.0, goal_x + 30.0, Scenario::LANEDRIVING), 0.0);
+  EXPECT_TRUE(pulling_in_);
+}
+
+// Somebody drives it on by hand before it has pulled in: there is no pull-in here any more
+TEST_F(TestPullInHandover, DrivenAwayByHandThePullInIsOver)
+{
+  route_to_customer(false);
+  hold(1.5, goal_x - 20.0, lane_y, 2.0, goal_x);
+  EXPECT_GE(hold(4.0, goal_x - 0.2, lane_y, 0.0, goal_x, Scenario::PARKING), 0.0);
+  hold(0.5, goal_x + 20.0, lane_y, 0.0, goal_x);
+  EXPECT_EQ(scenario_, Scenario::LANEDRIVING);
+  EXPECT_FALSE(done_);
 }
 
 // The route to the same customer is sent again while the vehicle stands at the stop. The selector goes through lane driving within one

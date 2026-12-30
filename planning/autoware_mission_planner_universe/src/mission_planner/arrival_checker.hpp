@@ -22,7 +22,6 @@
 #include <autoware_planning_msgs/msg/pose_with_uuid_stamped.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
-#include <std_msgs/msg/bool.hpp>
 
 #include <string>
 
@@ -53,10 +52,7 @@ private:
   // NERO_MISSION_ARRIVAL_WAIT_PARKING (nero, 2026-10-24; upstream autoware_universe #11170)
   bool nero_wait_parking_ = false;
   rclcpp::Subscription<autoware_internal_planning_msgs::msg::Scenario>::SharedPtr nero_sub_scenario_;
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr nero_sub_parking_state_;
-  std::string nero_scenario_;
-  bool nero_parking_completed_ = false;
-  bool pulling_in_ = false;  // the Parking scenario of now is the pull-in at the end of the route
+  autoware_internal_planning_msgs::msg::Scenario scenario_;  // what the scenario selector said last
 };
 
 }  // namespace autoware::mission_planner_universe

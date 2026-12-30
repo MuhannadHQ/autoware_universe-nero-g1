@@ -28,7 +28,7 @@
         <remap from="~/input/seen_ground" to="costmap_generator/seen_ground"/>
         <remap from="~/input/odometry" to="/localization/kinematic_state"/>
         <remap from="~/output/trajectory" to="/planning/scenario_planning/parking/trajectory"/>
-        <remap from="is_completed" to="/planning/scenario_planning/parking/is_completed"/>
+        <remap from="~/output/completed" to="/planning/scenario_planning/parking/completed"/>
         <!-- params -->
         <param from="$(var vehicle_param_file)"/>
         <param from="$(var freespace_planner_param_path)"/>
