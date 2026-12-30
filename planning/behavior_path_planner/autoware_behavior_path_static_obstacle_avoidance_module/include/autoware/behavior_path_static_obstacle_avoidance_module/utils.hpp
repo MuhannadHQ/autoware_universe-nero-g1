@@ -187,6 +187,104 @@ ObjectDataArray passTogether(
   const std::shared_ptr<AvoidanceParameters> & parameters);
 
 /**
+ * @brief does one way out, on its curve, have at the end of each of the lines [first, end) at least that line's level? Nothing is let
+ * off: the level may have been cut to the hard margin already.
+ */
+bool meetsLevels(const AvoidLine & way, const AvoidLineArray & lines, const size_t first, const size_t end);
+
+/// a point of the outline of a thing that stands there, along the lane, and what the vehicle keeps to it [m]
+struct Flank
+{
+  double s{0.0};
+  double l{0.0};
+  bool on_right{true};  // it is passed on its left
+  double hard{0.0};     // the hard margin
+  double whole{0.0};    // the whole one
+};
+
+/// what a finished way is short of, at every point of it [m]; 0 everywhere: it clears everything
+struct Shortfall
+{
+  std::vector<double> hard;
+  std::vector<double> whole;
+};
+
+/**
+ * @brief the last question about a way, asked of what leaves the module: at every point of the finished path the vehicle's body stands
+ * in the direction the path has there; how much of its margin to the things beside it is missing?
+ * @param how far aside the finished path is at each of its points, and where these are from the vehicle [m].
+ * @param first point asked for (the vehicle's own).
+ */
+Shortfall getShortfall(
+  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const std::vector<Flank> & flanks,
+  const BehaviorPathPlannerParameters & vehicle);
+
+/**
+ * @brief is a new way worse than the one the vehicle is on? One that clears everything never is, also when it is nearer than the old
+ * one. Else the nearest place counts at which one of them is shorter by more than the tolerance (what lies beyond is laid anew on the
+ * way there), of the hard margin first, and where that is the same, of the whole one.
+ */
+bool isWorseWay(const Shortfall & planned, const Shortfall & registered, const double tolerance);
+
+/**
+ * @brief a way back into the lane goes back before the next thing that stands on the side it comes from. The path shifter leads it
+ * along its own curve, which moves aside most in its middle half (PathShifter::get_base_lengths_without_accel_limit).
+ * @param from where it begins to go back [m].
+ * @param shift it goes back from [m], + left.
+ * @param nominal end of the way back [m].
+ * @param shortest way back the vehicle can drive [m].
+ * @param standing things on that side, by the way each needs: at `s` the vehicle must not be further aside than `l`.
+ * @return end of the way back [m], the nominal one if nothing stands in it, the shortest one if that is not short enough.
+ */
+double getReturnEnd(
+  const double from, const double shift, const double nominal_end, const double shortest,
+  const std::vector<AlongPath> & limits);
+
+/**
+ * @brief the part of its length that a way of the path shifter has behind it where it is `across` (0 to 1) of its way across: it
+ * moves aside most in its middle half (PathShifter::get_base_lengths_without_accel_limit).
+ */
+double getPartAlong(const double across);
+
+/// the part of its way across (0 to 1) that a way of the path shifter has behind it after `along` (0 to 1) of its length
+double getPartAcross(const double along);
+
+/**
+ * @brief where a way back may begin at the earliest: it still clears, on its curve, what is passed on the inner side.
+ * @param earliest [m].
+ * @param latest [m]: returned if it clears it from nowhere before.
+ * @param shift it goes back from [m], as far aside is +.
+ * @param passed for what is passed: until `s` the vehicle has to be `l` aside, as far aside is +.
+ * @param end_of where a way back ends that begins there.
+ */
+double getReturnStart(
+  const double earliest, const double latest, const double shift, const std::vector<AlongPath> & passed,
+  const std::function<double(const double)> & end_of);
+
+/// how a way out is laid [m]
+struct WayOut
+{
+  double prepare{0.0};   // it begins so far ahead of the vehicle
+  double nominal{0.0};   // so long it is where there is room
+  double constant{0.0};  // it is at its full level so far before the thing begins (the vehicle's front and the margin to it)
+};
+
+/**
+ * @brief where the way round a thing has to be at its full level. That is the thing's near end while the way fits before it. Is the
+ * thing nearer than that, it is as late as the way clears all of the thing on its curve: a wall that began behind the vehicle and
+ * comes across the lane from 6 to 10 m ahead asks for the full level 10 m ahead and for less before that; for the full one 6 m ahead
+ * there is often no way at all. To clear is its whole avoid margin; its hard margin if the vehicle already has less than the whole one
+ * beside it. For what the vehicle clears as it goes, or has not even the hard margin to, it is the near end.
+ * The thing's own near end (ObjectData::longitudinal) is not touched: the stops before it are reckoned from that.
+ * @param thing with longitudinal and length filled from its envelope.
+ * @return [m] from the vehicle, on the same scale as ObjectData::longitudinal.
+ */
+double getFullLevelPlace(
+  const ObjectData & object, const std::vector<AlongPath> & outline, const PathWithLaneId & path, const Point & ego_pos,
+  const WayOut & way, const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters);
+
+/**
  * @brief calculate overhang distance for all of the envelope polygon outer points.
  * @param object data.
  * @param current path.

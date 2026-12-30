@@ -2696,6 +2696,61 @@ const std::vector<AlongPath> & LaneRuler::outline(const PredictedObject & object
   return it->second;
 }
 
+double getFullLevelPlace(
+  const ObjectData & object, const std::vector<AlongPath> & outline, const PathWithLaneId & path, const Point & ego_pos,
+  const WayOut & way, const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  const auto & p = planner_data->parameters;
+  const double far_end = object.longitudinal + object.length;
+  if (
+    object.longitudinal > way.constant + way.prepare + way.nominal || far_end < p.base_link2front ||
+    path.points.empty()) {
+    return object.longitudinal;
+  }
+
+  const auto & object_parameter =
+    parameters->object_parameters.at(utils::getHighestProbLabel(object.object.classification));
+  const double hard = object.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
+                                       : object_parameter.lateral_hard_margin;
+  const double whole = std::max(hard, object.avoid_margin.value_or(0.0) - 0.5 * p.vehicle_width);
+  const double ego_l = calc_lateral_deviation(
+    path.points.at(autoware::motion_utils::findNearestIndex(path.points, ego_pos)).point.pose, ego_pos);
+  const bool on_right = isOnRight(object);
+  const auto gap = [&](const AlongPath & q) {
+    return (on_right ? ego_l - q.l : q.l - ego_l) - 0.5 * p.vehicle_width;
+  };
+
+  double beside = std::numeric_limits<double>::infinity();
+  for (const auto & q : outline) {
+    if (q.s >= -p.base_link2rear && q.s <= p.base_link2front) beside = std::min(beside, gap(q));
+  }
+  if (beside < hard) return object.longitudinal;
+  const double margin = beside < whole ? hard : whole;
+
+  // what asks it to go aside most, with its whole margin, and where it would first be too near to it if it went on as it is
+  double first = std::numeric_limits<double>::infinity();
+  AlongPath most;
+  double aside = 0.0;
+  for (const auto & q : outline) {
+    if (q.s <= p.base_link2front) continue;
+    if (gap(q) < margin) first = std::min(first, q.s);
+    if (whole - gap(q) > aside) {
+      aside = whole - gap(q);
+      most = q;
+    }
+  }
+  if (aside <= 0.0) return object.longitudinal;
+  double end = std::min(way.prepare + way.nominal, most.s - way.constant);
+  for (const auto & q : outline) {
+    if (q.s <= p.base_link2front || gap(q) >= margin) continue;
+    const double part = getPartAlong((margin - gap(q)) / aside);
+    end = std::min(end, way.prepare + (q.s - way.constant - way.prepare) / part);
+  }
+  const double begin = std::isfinite(first) ? std::max(first, end + way.constant) : end + way.constant;
+  return begin > far_end ? object.longitudinal : std::max(begin, object.longitudinal);
+}
+
 std::vector<std::pair<double, Point>> calcEnvelopeOverhangDistance(
   const ObjectData & object_data, const PathWithLaneId & path)
 {
@@ -4293,6 +4348,105 @@ bool isRoomBetween(
     }
   }
   return true;
+}
+
+Shortfall getShortfall(
+  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const std::vector<Flank> & flanks,
+  const BehaviorPathPlannerParameters & vehicle)
+{
+  const size_t size = std::min(levels.size(), arc.size());
+  Shortfall ret{std::vector<double>(size, 0.0), std::vector<double>(size, 0.0)};
+  if (size < 2) return ret;
+  const double half = 0.5 * vehicle.vehicle_width;
+  // of a body across the lane its corner is so far along it from the base link
+  const double reach = std::hypot(std::max(vehicle.base_link2front, vehicle.base_link2rear), half);
+  for (const auto & q : flanks) {
+    auto i = static_cast<size_t>(std::lower_bound(arc.begin() + std::min(first, size), arc.begin() + size, q.s - reach) - arc.begin());
+    for (; i < size && arc.at(i) <= q.s + reach; ++i) {
+      const size_t from = i > 0 ? i - 1 : i;
+      const size_t to = i + 1 < size ? i + 1 : i;
+      const double heading = std::atan2(levels.at(to) - levels.at(from), std::max(arc.at(to) - arc.at(from), 1.0e-3));
+      const double ds = q.s - arc.at(i);
+      const double dl = q.l - levels.at(i);
+      const double x = ds * std::cos(heading) + dl * std::sin(heading);
+      const double y = -ds * std::sin(heading) + dl * std::cos(heading);
+      if (x < -vehicle.base_link2rear || x > vehicle.base_link2front) continue;
+      const double room = (q.on_right ? -y : y) - half;
+      ret.hard.at(i) = std::max(ret.hard.at(i), q.hard - room);
+      ret.whole.at(i) = std::max(ret.whole.at(i), q.whole - room);
+    }
+  }
+  return ret;
+}
+
+bool isWorseWay(const Shortfall & planned, const Shortfall & registered, const double tolerance)
+{
+  for (const auto margin : {&Shortfall::hard, &Shortfall::whole}) {
+    const auto & a = planned.*margin;
+    const auto & b = registered.*margin;
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+      if (std::abs(a.at(i) - b.at(i)) > tolerance) return a.at(i) > b.at(i);
+    }
+  }
+  return false;
+}
+
+double getPartAlong(const double across)
+{
+  const double a = std::clamp(across, 1.0e-3, 1.0);
+  if (a < 1.0 / 12.0) return 3.0 * a;
+  if (a < 11.0 / 12.0) return 0.25 + 0.6 * (a - 1.0 / 12.0);
+  return 0.75 + 3.0 * (a - 11.0 / 12.0);
+}
+
+double getPartAcross(const double along)
+{
+  const double x = std::clamp(along, 0.0, 1.0);
+  if (x < 0.25) return x / 3.0;
+  if (x < 0.75) return 1.0 / 12.0 + (x - 0.25) / 0.6;
+  return 11.0 / 12.0 + (x - 0.75) / 3.0;
+}
+
+bool meetsLevels(const AvoidLine & way, const AvoidLineArray & lines, const size_t first, const size_t end)
+{
+  const double side = way.end_shift_length < 0.0 ? -1.0 : 1.0;
+  for (size_t k = first; k < std::min(end, lines.size()); ++k) {
+    const double along =
+      (lines.at(k).end_longitudinal - way.start_longitudinal) / (way.end_longitudinal - way.start_longitudinal);
+    const double level =
+      way.start_shift_length + getPartAcross(along) * (way.end_shift_length - way.start_shift_length);
+    if (side * level < side * lines.at(k).end_shift_length - 1.0e-3) return false;
+  }
+  return true;
+}
+
+double getReturnStart(
+  const double earliest, const double latest, const double shift, const std::vector<AlongPath> & passed,
+  const std::function<double(const double)> & end_of)
+{
+  constexpr double STEP = 0.3;  // [m] the distance of two points of the path the way is drawn on: finer it cannot begin
+  for (double from = earliest; from < latest; from += STEP) {
+    const double length = std::max(end_of(from) - from, 1.0e-3);
+    if (std::all_of(passed.begin(), passed.end(), [&](const auto & q) {
+          return q.s <= from || shift * (1.0 - getPartAcross((q.s - from) / length)) >= std::min(q.l, shift) - 0.02;
+        })) {
+      return from;
+    }
+  }
+  return latest;
+}
+
+double getReturnEnd(
+  const double from, const double shift, const double nominal_end, const double shortest,
+  const std::vector<AlongPath> & limits)
+{
+  double end = nominal_end;
+  for (const auto & limit : limits) {
+    const double allowed = shift > 0.0 ? limit.l : -limit.l;
+    if (allowed >= std::abs(shift) || limit.s <= from) continue;
+    end = std::min(end, from + (limit.s - from) / getPartAlong(1.0 - allowed / std::abs(shift)));
+  }
+  return std::min(nominal_end, std::max(end, from + shortest));
 }
 
 ObjectDataArray passTogether(

@@ -1417,6 +1417,260 @@ TEST(TestUtils, longThingIsBehindWhenItsFarEndIs)
   EXPECT_FALSE(ask(create_wall(), 10.0));
 }
 
+TEST(TestUtils, getFullLevelPlace)
+{
+  const auto path = create_lane_middle();
+  const auto parameters = get_wall_parameters();
+  const auto planner_data = get_small_vehicle_data();
+  constexpr double PREPARE = 1.0;
+  constexpr double CONSTANT = 1.45;
+  const auto ask = [&](ObjectData thing, const double ego_l, const double room = 15.0) {
+    const auto ego = create_point(0.0, ego_l, 0.0);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(path, ego, thing);
+    const double far_end = thing.longitudinal + thing.length;
+    thing.longitudinal = getFullLevelPlace(
+      thing, LaneRuler(path, ego).measure(thing.object), path, ego, {PREPARE, room - PREPARE - CONSTANT, CONSTANT}, planner_data,
+      parameters);
+    thing.length = far_end - thing.longitudinal;
+    return thing;
+  };
+  // the least room beside the thing's right or left flank on the way that is at its full level where the thing begins now
+  const auto least_room = [&](const ObjectData & thing, const double ego_l, const double margin) {
+    const double side = thing.direction == Direction::RIGHT ? 1.0 : -1.0;
+    const auto outline = LaneRuler(path, create_point(0.0, ego_l, 0.0)).measure(thing.object);
+    double level = side * ego_l;
+    for (const auto & q : outline) level = std::max(level, side * q.l + 0.41 + margin);
+    const double length = thing.longitudinal - CONSTANT - PREPARE;
+    double least = std::numeric_limits<double>::max();
+    for (const auto & q : outline) {
+      if (q.s < 1.25) continue;
+      const double x = std::clamp((q.s - CONSTANT - PREPARE) / length, 0.0, 1.0);
+      const double across = x < 0.25   ? x / 3.0
+                            : x < 0.75 ? 1.0 / 12.0 + (x - 0.25) / 0.6
+                                       : 11.0 / 12.0 + (x - 0.75) / 3.0;
+      least = std::min(least, side * ego_l + across * (level - side * ego_l) - 0.41 - side * q.l);
+    }
+    return least;
+  };
+  // where the car stood, 0.85 m left of the lane's middle: too near to the wall 0.3 m short of it about 6.5 m ahead if it went on. The
+  // way out clears all of it and is at its full level only where the wall reaches furthest. (Drive 1230-224857: with the full level
+  // asked for where it gets too near, 2.6 m aside within 3.8 m, no way was found from there.)
+  {
+    const auto wall = ask(create_wall(), 0.85);
+    EXPECT_GT(wall.longitudinal, 9.0);
+    EXPECT_NEAR(wall.longitudinal + wall.length, 9.6, epsilon);
+    EXPECT_GT(least_room(wall, 0.85, 0.3), 0.3 - 0.01);
+    auto whole = create_wall();
+    whole.avoid_margin = 0.5 + 0.41;
+    EXPECT_GT(least_room(ask(whole, 0.85), 0.85, 0.5), 0.5 - 0.01);
+  }
+  // so far out that it clears all of it: nothing to go round, its near end stays
+  EXPECT_NEAR(ask(create_wall(), 3.0).longitudinal, -10.0, epsilon);
+  // beside a straight wall with 0.4 m, 4 to 5 m ahead it comes 0.3 m nearer: out to the whole margin there (sim 1230-232549, the way out)
+  {
+    auto hump = create_thing(
+      {{-10.0, -0.3}, {4.0, -0.3}, {5.0, 0.0}, {6.0, -0.3}, {6.0, -0.6}, {-10.0, -0.6}}, ObjectClassification::UNKNOWN);
+    hump.avoid_margin = 0.5 + 0.41;
+    const auto near = ask(hump, 0.51);
+    EXPECT_NEAR(near.longitudinal, 5.0, 0.3);
+    EXPECT_GT(least_room(near, 0.51, 0.5), 0.3 - 0.01);
+    // with the whole margin everywhere as it goes on: nothing to do, its near end stays
+    EXPECT_NEAR(ask(hump, 0.95).longitudinal, -10.0, epsilon);
+  }
+  // too near to it already where it stands: no way begins there, as before
+  EXPECT_NEAR(ask(create_wall(), 0.2).longitudinal, -10.0, epsilon);
+  // a thing ahead begins at its near end while the way round it fits before that, else where it comes across the lane
+  {
+    const auto ahead = create_thing(
+      {{3.0, -2.0}, {10.0, 1.0}, {10.0, -2.0}}, ObjectClassification::UNKNOWN);
+    EXPECT_NEAR(ask(ahead, 0.85, 2.0).longitudinal, 3.0, epsilon);
+    const auto near = ask(ahead, 0.85);
+    EXPECT_GT(near.longitudinal, 9.0);
+    EXPECT_NEAR(near.longitudinal + near.length, 10.0, epsilon);
+    EXPECT_GT(least_room(near, 0.85, 0.3), 0.3 - 0.01);
+  }
+  // one that stands steep across the lane asks for the full level soon
+  {
+    const auto steep = create_thing(
+      {{-3.0, -0.6}, {5.0, -0.6}, {5.4, 1.2}, {12.0, 1.4}, {12.0, -0.6}}, ObjectClassification::UNKNOWN);
+    const auto near = ask(steep, 0.85);
+    // at (5.4, 1.2) 1.06 of the 1.26 m have to be done, which the way has behind it after 0.705 of its length: 2.45 + 2.95 / 0.705
+    EXPECT_NEAR(near.longitudinal, 6.63, 0.05);
+    EXPECT_GT(least_room(near, 0.85, 0.3), 0.3 - 0.01);
+  }
+  // a parked car straight ahead begins at its near end, near or far
+  {
+    const auto car = create_thing(
+      {{3.0, -0.5}, {7.0, -0.5}, {7.0, 0.9}, {3.0, 0.9}}, ObjectClassification::UNKNOWN);
+    EXPECT_NEAR(ask(car, 0.0).longitudinal, 3.0, epsilon);
+  }
+  // the same on the left
+  {
+    auto left = create_thing(
+      {{-5.0, 1.5}, {4.0, 1.5}, {8.0, -1.0}, {8.0, 2.0}, {-5.0, 2.0}}, ObjectClassification::UNKNOWN);
+    left.direction = Direction::LEFT;
+    left = ask(left, 0.0);
+    EXPECT_GT(left.longitudinal, 7.0);
+    EXPECT_GT(least_room(left, 0.0, 0.3), 0.3 - 0.01);
+  }
+}
+
+TEST(TestUtils, getShortfall)
+{
+  const auto vehicle = get_small_vehicle_data()->parameters;  // half 0.41 m wide
+  std::vector<double> arc, straight, out;
+  for (int i = 0; i < 100; ++i) {
+    arc.push_back(0.3 * i);
+    straight.push_back(1.0);
+    out.push_back(std::min(0.3 * arc.back(), 3.0));  // 0.3 m aside for each metre
+  }
+  const auto worst = [](const std::vector<double> & v) { return *std::max_element(v.begin(), v.end()); };
+  // a flank 0.2 m left of the lane's middle at 10 m, 0.39 m beside the robot: the hard margin (0.3) is there, 0.11 m of the whole missing
+  const std::vector<Flank> wall{{10.0, 0.2, true, 0.3, 0.5}};
+  auto got = getShortfall(straight, arc, 0, wall, vehicle);
+  EXPECT_NEAR(worst(got.hard), 0.0, epsilon);
+  EXPECT_NEAR(worst(got.whole), 0.11, 1.0e-3);
+  // it is missing while the body is beside it, from the front on until the rear is past
+  for (size_t i = 0; i < arc.size(); ++i) {
+    const bool is_beside = arc.at(i) >= 10.0 - vehicle.base_link2front && arc.at(i) <= 10.0 + vehicle.base_link2rear;
+    EXPECT_EQ(got.whole.at(i) > 0.0, is_beside) << arc.at(i);
+  }
+  // the same thing on the other side is passed on the wrong side
+  EXPECT_GT(worst(getShortfall(straight, arc, 0, {{10.0, 0.2, false, 0.3, 0.5}}, vehicle).hard), 1.0);
+  // on a slanted way the body is slanted too: 0.7 m from the line at 5 m along the lane is 0.7 cos(16.7 deg) from it across the body
+  const std::vector<Flank> left{{5.0, 2.2, false, 0.3, 0.5}};
+  EXPECT_NEAR(worst(getShortfall(out, arc, 0, left, vehicle).hard), 0.3 - (0.7 / std::hypot(1.0, 0.3) - 0.41), 1.0e-3);
+}
+
+TEST(TestUtils, betweenTwoWallsOnOppositeSides)
+{
+  // 28 Dec 2026 at (73484, 41320), the way back, as four judged drives had it: the first wall reaches 2.35 m over the lane's middle, 3 m
+  // after it something on the other side begins 3.5 m from it. 3.1 m aside, and 3 m further on at most 2.8: the way back begins behind
+  // the one and is far enough back at the other, on the finished path
+  const auto vehicle = get_small_vehicle_data()->parameters;
+  constexpr double HARD = 0.3, WHOLE = 0.5;
+  const double half = 0.5 * vehicle.vehicle_width;
+  std::vector<Flank> flanks;
+  std::vector<AlongPath> passed, limits;
+  for (const auto & [s, l] : std::vector<std::pair<double, double>>{{6.0, 1.5}, {7.0, 2.1}, {8.0, 2.35}, {9.0, 2.25}, {10.0, 1.1}}) {
+    flanks.push_back({s, l, true, HARD, WHOLE});
+    passed.push_back({s + vehicle.base_link2rear, l + half + WHOLE});
+  }
+  for (const auto & [s, l] : std::vector<std::pair<double, double>>{{13.0, 3.55}, {14.0, 3.5}, {15.0, 3.4}, {17.0, 3.25}}) {
+    flanks.push_back({s, l, false, HARD, WHOLE});
+    limits.push_back({s - vehicle.base_link2front, l - half - HARD});
+  }
+  const double level = 2.35 + half + WHOLE;
+  const auto end_of = [&](const double from) { return getReturnEnd(from, level, from + 25.0, 4.0, limits); };
+  const double from = getReturnStart(0.0, 13.0 - vehicle.base_link2front, level, passed, end_of);
+  const double end = end_of(from);
+  std::vector<double> arc, levels, stays;
+  for (double s = 0.0; s < 30.0; s += 0.3) {
+    arc.push_back(s);
+    levels.push_back(level * (1.0 - getPartAcross(std::max(0.0, s - from) / (end - from))));
+    stays.push_back(level);
+  }
+  const auto got = getShortfall(levels, arc, 0, flanks, vehicle);
+  EXPECT_LT(*std::max_element(got.hard.begin(), got.hard.end()), 0.02) << "from " << from << " to " << end;
+  // the way that stays out is short at the second one, by what the drives had there (0.59 m in 1230-234246)
+  const auto too_far = getShortfall(stays, arc, 0, flanks, vehicle);
+  EXPECT_GT(*std::max_element(too_far.hard.begin(), too_far.hard.end()), 0.5);
+  EXPECT_FALSE(isWorseWay(got, too_far, 0.05));
+  EXPECT_TRUE(isWorseWay(too_far, got, 0.05));
+}
+
+TEST(TestUtils, isWorseWay)
+{
+  const auto way = [](const std::vector<double> & hard, const std::vector<double> & whole) { return Shortfall{hard, whole}; };
+  const auto clear = way({0, 0, 0, 0}, {0, 0, 0, 0});
+  // what clears everything is good, whatever it replaces: the way comes back into the lane
+  EXPECT_FALSE(isWorseWay(clear, clear, 0.05));
+  EXPECT_FALSE(isWorseWay(clear, way({0, 0.6, 0, 0}, {0, 0.8, 0, 0}), 0.05));
+  EXPECT_TRUE(isWorseWay(way({0, 0.6, 0, 0}, {0, 0.8, 0, 0}), clear, 0.05));
+  // sim 1230-235448, 13.45 s: the registered way 0.35 m short at the wall ahead, the new one clears it and is short at the thing after it
+  EXPECT_FALSE(isWorseWay(way({0, 0, 0, 0.2}, {0, 0, 0, 0.4}), way({0, 0.35, 0, 0}, {0, 0.55, 0, 0}), 0.05));
+  // and 0.5 s before: the new one had less room at the wall than the one it replaced
+  EXPECT_TRUE(isWorseWay(way({0, 0.35, 0, 0}, {0, 0.55, 0, 0}), way({0, 0.02, 0, 0.2}, {0, 0.2, 0, 0.4}), 0.05));
+  // the hard margin is there on both: the whole one counts
+  EXPECT_TRUE(isWorseWay(way({0, 0, 0, 0}, {0, 0.15, 0, 0}), way({0, 0, 0, 0}, {0, 0, 0.2, 0}), 0.05));
+  EXPECT_FALSE(isWorseWay(way({0, 0, 0, 0}, {0, 0.04, 0, 0}), clear, 0.05));
+}
+
+TEST(TestUtils, meetsLevels)
+{
+  AvoidLine way;
+  way.start_longitudinal = 0.0;
+  way.end_longitudinal = 8.0;
+  way.end_shift_length = 2.4;
+  AvoidLine first;  // half way the one curve is 1.20 m aside
+  first.end_longitudinal = 4.0;
+  first.end_shift_length = 1.19;
+  EXPECT_TRUE(meetsLevels(way, {first, way}, 0, 1));
+  first.end_shift_length = 1.23;  // cut to the hard margin already: 3 cm less is nearer than allowed
+  EXPECT_FALSE(meetsLevels(way, {first, way}, 0, 1));
+  first.end_shift_length = -1.23;
+  way.end_shift_length = -2.4;
+  EXPECT_FALSE(meetsLevels(way, {first, way}, 0, 1));
+}
+
+TEST(TestUtils, getReturnEnd)
+{
+  // 28 Dec 2026, 16:45:21: from 4.3 m aside at 12.65 m ahead back over 27 m, with a low thing on the left at 18.4 m that lets the
+  // vehicle be 2.24 m aside
+  const std::vector<AlongPath> thing{{18.4, 2.24}, {19.2, 2.3}};
+  const double end = getReturnEnd(12.65, 4.3, 39.35, 6.0, thing);
+  EXPECT_LT(end, 26.0);
+  EXPECT_GT(end, 20.0);
+  // and it is as far back there as it has to be, along the curve the path shifter makes
+  PathShifter shifter;
+  auto path = create_lane_middle();
+  shifter.setPath(path);
+  ShiftLine line;
+  line.start = path.points.at(20).point.pose;
+  line.end = path.points.at(20 + static_cast<size_t>(std::floor(end - 12.65))).point.pose;
+  line.start_shift_length = 0.0;
+  line.end_shift_length = -4.3;
+  shifter.addShiftLine(line);
+  ShiftedPath shifted;
+  ASSERT_TRUE(shifter.generate(&shifted, true, SHIFT_TYPE::SPLINE));
+  EXPECT_LT(4.3 + shifted.shift_length.at(20 + 6), 2.24 + 0.25);
+  // nothing there, or cleared anyway: as long as ever; no way back short enough: the shortest
+  EXPECT_NEAR(getReturnEnd(12.65, 4.3, 39.35, 6.0, {}), 39.35, epsilon);
+  EXPECT_NEAR(getReturnEnd(12.65, 4.3, 39.35, 6.0, {{18.4, 5.0}}), 39.35, epsilon);
+  EXPECT_NEAR(getReturnEnd(12.65, 4.3, 39.35, 6.0, {{14.0, 0.5}}), 18.65, epsilon);
+  EXPECT_NEAR(getReturnEnd(12.65, 4.3, 15.0, 6.0, {{14.0, 0.5}}), 15.0, epsilon);
+  // drive 1230-225828 past the wall's end: from 3.0 m aside at 4.2 m ahead, a wall on the left that lets it be 2.6 m aside at 6.75 m
+  // and 2.5 m further on. It was led back over 24 m and stood 0.2 m from that wall
+  {
+    const std::vector<AlongPath> wall{{4.75, 3.26}, {5.75, 2.89}, {6.75, 2.6}, {7.75, 2.5}, {12.0, 2.5}, {18.0, 2.5}};
+    const double back = getReturnEnd(4.2, 3.0, 28.8, 7.8, wall);
+    EXPECT_NEAR(back, 13.3, 0.2);
+  }
+  // the same to the other side
+  EXPECT_NEAR(getReturnEnd(12.65, -4.3, 39.35, 6.0, {{18.4, -2.24}}), end, 0.5);
+}
+
+TEST(TestUtils, getReturnStart)
+{
+  // drive 1230-230521, 24.0 s: 3.25 m aside beside the wall's end, that needs (with 0.5 m to it) more than that until 3.35 m, 3.01 m
+  // until 4.35 m and 1.63 m until 5.35 m; a way back from there is 15 m long
+  const std::vector<AlongPath> wall_end{{1.35, 2.44}, {2.35, 3.07}, {3.35, 3.34}, {4.35, 3.01}, {5.35, 1.63}};
+  const auto end_of = [](const double from) { return from + 15.0; };
+  const double start = getReturnStart(0.0, 6.75, 3.25, wall_end, end_of);
+  EXPECT_NEAR(start, 3.35, 0.31);
+  for (const auto & q : wall_end) {
+    if (q.s <= start) continue;
+    EXPECT_GT(3.25 * (1.0 - getPartAcross((q.s - start) / 15.0)), std::min(q.l, 3.25) - 0.03);
+  }
+  EXPECT_NEAR(getReturnStart(0.0, 6.75, 3.25, {}, end_of), 0.0, epsilon);              // nothing to pass
+  // 3.0 m until 9 m ahead: the curve has that after 0.23 of its length
+  EXPECT_NEAR(getReturnStart(0.0, 6.75, 3.25, {{9.0, 3.0}}, end_of), 9.0 - 0.24 * 15.0, 0.31);
+  EXPECT_NEAR(getReturnStart(0.0, 6.75, 3.25, {{20.0, 3.0}}, end_of), 6.75, epsilon);  // clear of it from nowhere before
+  for (double across = 0.05; across < 1.0; across += 0.1) {
+    EXPECT_NEAR(getPartAcross(getPartAlong(across)), across, 1.0e-6);
+  }
+}
+
 TEST(TestUtils, isRoomBetween)
 {
   const auto path = create_lane_middle();
@@ -1735,6 +1989,259 @@ TEST_F(PassTogetherTest, aThingNotTrustedYetIsNoTargetButOnTheSideWhereItIsPasse
   EXPECT_EQ(data_.other_objects.at(0).direction, Direction::RIGHT);
   EXPECT_EQ(data_.other_objects.at(0).info, ObjectInfo::UNSTABLE_OBJECT);
   EXPECT_EQ(data_.other_objects.at(1).direction, Direction::LEFT);
+}
+
+TEST_F(PassTogetherTest, aRememberedWayBackEndsBeforeWhatStandsThereNow)
+{
+  // drive 1230-225828 past the wall's end, 18.3 s: 3.0 m aside, the way back registered from 4.2 to 28.8 m ahead before the wall on the
+  // left was in sight (its numbers in the lane's frame)
+  auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+  odometry.pose.pose = ego_;
+  odometry.pose.pose.position = at(0.0, 3.0);
+  odometry.twist.twist.linear.x = 1.7;
+  const auto & points = data_.reference_path.points;
+  data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(0.0, 3.0));
+  for (size_t i = 0; i < points.size(); ++i) {
+    data_.arclength_from_ego.push_back(
+      autoware::motion_utils::calcSignedArcLength(points, at(0.0, 3.0), i));
+  }
+
+  const auto line = [&](const double from, const double to, const double start, const double end) {
+    AvoidLine l;
+    l.start_longitudinal = from;
+    l.end_longitudinal = to;
+    l.start_shift_length = start;
+    l.end_shift_length = end;
+    l.id = generate_uuid();
+    fillAdditionalInfoFromLongitudinal(data_, l);
+    return l;
+  };
+  const AvoidLineArray registered{line(0.0, 4.2, 3.0, 3.0), line(4.2, 28.8, 3.0, 0.0)};
+
+  auto helper = std::make_shared<AvoidanceHelper>(parameters_);
+  helper->setData(planner_data_);
+  helper->setPreviousReferencePath(data_.reference_path);
+  ShiftedPath way;
+  way.path = data_.reference_path;
+  for (const auto arc : data_.arclength_from_ego) {
+    way.shift_length.push_back(arc < 4.2 ? 3.0 : std::max(0.0, 3.0 * (28.8 - arc) / 24.6));
+  }
+  helper->setPreviousSplineShiftPath(way);
+  helper->setPreviousLinearShiftPath(way);
+
+  const auto remembered_end = [&](const bool is_wall) {
+    data_.other_objects.clear();
+    if (is_wall) {
+      data_.other_objects.push_back(thing(
+        {{4.0, 4.92}, {5.0, 4.39}, {6.0, 3.97}, {7.0, 3.6}, {8.0, 3.31}, {9.0, 3.24}, {20.0, 3.15}, {20.0, 5.0}, {4.0, 5.0}},
+        ObjectClassification::UNKNOWN, Direction::LEFT));
+    }
+    ShiftLineGenerator generator(parameters_);
+    generator.setData(planner_data_);
+    generator.setHelper(helper);
+    generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 3.0)));
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    generator.setPathShifter(shifter);
+    generator.neroAnchorSetMemory(registered, data_, -1.0e9, registered.size());
+    DebugData debug;
+    generator.update(data_, debug);
+    double end = 0.0;
+    for (const auto & l : generator.getRawRegisteredShiftLine()) {
+      if (std::abs(l.end_shift_length) < 0.1) end = std::max(end, l.end_longitudinal);
+    }
+    return end;
+  };
+  EXPECT_NEAR(remembered_end(false), 28.8, 1.0);  // nothing there: as it was laid
+  // as sharp as is comfortable at 1.7 m/s with these parameters: 11.4 m long
+  EXPECT_GT(remembered_end(true), 13.0);
+  EXPECT_LT(remembered_end(true), 16.5);
+}
+
+TEST_F(PassTogetherTest, laidAnewTenTimesItIsStillOneWay)
+{
+  // a narrow place: the thing on the right needs the way until 12 m, the one on the left lets the robot be 1.5 m aside at 8 m, the way
+  // is 2.5 m aside. And beside a wall. The robot stands, the way is laid anew every cycle
+  auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+  odometry.pose.pose = ego_;
+  const auto & points = data_.reference_path.points;
+  for (const bool is_narrow : {true, false}) {
+    const double ego_l = is_narrow ? 2.5 : 1.0;
+    odometry.pose.pose.position = at(0.0, ego_l);
+    data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(0.0, ego_l));
+    data_.arclength_from_ego.clear();
+    for (size_t i = 0; i < points.size(); ++i) {
+      data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, at(0.0, ego_l), i));
+    }
+    const auto on_right = is_narrow ? thing({{2.0, -0.4}, {11.0, -0.4}, {11.0, 0.2}, {2.0, 0.2}}, ObjectClassification::UNKNOWN, Direction::RIGHT)
+                                    : thing(
+                                        {{-10.0, -0.3}, {4.5, -0.2}, {5.5, 0.2}, {6.5, 0.2}, {7.5, -0.3}, {7.5, -0.9}, {-10.0, -0.9}},
+                                        ObjectClassification::UNKNOWN, Direction::RIGHT);
+    auto target = on_right;  // its need is there every cycle, so its memory is
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, ego_l), target);
+    target.avoid_margin = 0.5 + 0.41;
+    target.avoid_required = true;
+    data_.target_objects = {target};
+    data_.other_objects.clear();
+    data_.reference_path_rough = data_.reference_path;
+    if (is_narrow) {
+      data_.other_objects.push_back(thing(
+        {{8.0, 2.21}, {9.0, 2.21}, {9.0, 3.0}, {8.0, 3.0}}, ObjectClassification::UNKNOWN, Direction::LEFT));
+    }
+    AvoidLine hold;
+    hold.start_longitudinal = is_narrow ? -1.0 : 0.0;
+    hold.end_longitudinal = is_narrow ? 13.0 : 17.0;
+    hold.start_shift_length = ego_l;
+    hold.end_shift_length = is_narrow ? ego_l : 0.0;
+    hold.id = generate_uuid();
+    hold.object = on_right;
+    hold.object_on_right = true;
+    fillAdditionalInfoFromLongitudinal(data_, hold);
+    auto helper = std::make_shared<AvoidanceHelper>(parameters_);
+    helper->setData(planner_data_);
+    helper->setPreviousReferencePath(data_.reference_path);
+    ShiftedPath way;
+    way.path = data_.reference_path;
+    way.shift_length.assign(points.size(), ego_l);
+    helper->setPreviousSplineShiftPath(way);
+    helper->setPreviousLinearShiftPath(way);
+    AvoidLineArray memory{hold};
+    std::vector<size_t> sizes;
+    for (int cycle = 0; cycle < 10; ++cycle) {
+      ShiftLineGenerator generator(parameters_);
+      generator.setData(planner_data_);
+      generator.setHelper(helper);
+      generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, ego_l)));
+      PathShifter shifter;
+      shifter.setPath(data_.reference_path);
+      generator.setPathShifter(shifter);
+      generator.neroAnchorSetMemory(memory, data_, -1.0e9, 1);
+      DebugData debug;
+      generator.update(data_, debug);
+      memory = generator.getRawRegisteredShiftLine();
+      sizes.push_back(memory.size());
+    }
+    std::ostringstream ss;
+    for (const auto size : sizes) ss << " " << size;
+    for (const auto size : sizes) EXPECT_LE(size, sizes.front()) << (is_narrow ? "narrow:" : "beside a wall:") << ss.str();
+    std::cout << (is_narrow ? "narrow:" : "beside a wall:") << ss.str() << std::endl;
+    EXPECT_LE(sizes.front(), 3U);
+    if (is_narrow) {
+      for (const auto & l : memory) {  // what is too far aside is gone
+        if (l.start_longitudinal <= 8.0 && l.end_longitudinal > 8.0) {
+          EXPECT_LE(l.start_shift_length + getPartAcross((8.0 - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal)) * (l.end_shift_length - l.start_shift_length), 1.5 + 0.1);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(PassTogetherTest, theStopsKeepTheNearEnd)
+{
+  // the way round what comes across the lane further ahead may be at its full level later; where the thing begins stays, a stop before
+  // it (no way out) is where it was
+  auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+  odometry.pose.pose = ego_;
+  const auto & points = data_.reference_path.points;
+  data_.reference_path_rough = data_.reference_path;
+  data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(0.0, 0.0));
+  for (size_t i = 0; i < points.size(); ++i) {
+    data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, at(0.0, 0.0), i));
+  }
+  auto wall = thing({{4.0, -1.2}, {10.0, 0.6}, {10.0, -1.2}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+  fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 0.0), wall);
+  wall.avoid_margin = 0.5 + 0.41;
+  wall.avoid_required = true;
+  data_.target_objects = {wall};
+  auto helper = std::make_shared<AvoidanceHelper>(parameters_);
+  helper->setData(planner_data_);
+  helper->setPreviousReferencePath(data_.reference_path);
+  ShiftedPath way;
+  way.path = data_.reference_path;
+  way.shift_length.assign(points.size(), 0.0);
+  helper->setPreviousSplineShiftPath(way);
+  helper->setPreviousLinearShiftPath(way);
+  ShiftLineGenerator generator(parameters_);
+  generator.setData(planner_data_);
+  generator.setHelper(helper);
+  generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 0.0)));
+  PathShifter shifter;
+  shifter.setPath(data_.reference_path);
+  generator.setPathShifter(shifter);
+  DebugData debug;
+  generator.update(data_, debug);
+  ASSERT_EQ(data_.target_objects.size(), 1U);
+  // the way round it is at its full level only further on
+  EXPECT_GT(
+    getFullLevelPlace(
+      wall, LaneRuler(data_.reference_path, at(0.0, 0.0)).measure(wall.object), data_.reference_path, at(0.0, 0.0), {1.0, 12.0, 1.45},
+      planner_data_, parameters_),
+    wall.longitudinal + 1.0);
+  EXPECT_NEAR(data_.target_objects.front().longitudinal, wall.longitudinal, epsilon);
+  EXPECT_NEAR(data_.target_objects.front().length, wall.length, epsilon);
+}
+
+TEST_F(PassTogetherTest, aRememberedWayBackWaitsUntilWhatWeAreBesideIsPassed)
+{
+  // the way out, sim 1230-232549, 29 s: 1.0 m aside beside the wall on the right, whose hump (0.2 m past the lane's middle) is 6 m ahead,
+  // and the way back begins here. It came to the hump 0.28 m from it and stood there
+  auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+  odometry.pose.pose = ego_;
+  odometry.pose.pose.position = at(0.0, 1.0);
+  odometry.twist.twist.linear.x = 1.0;
+  const auto & points = data_.reference_path.points;
+  data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(0.0, 1.0));
+  for (size_t i = 0; i < points.size(); ++i) {
+    data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, at(0.0, 1.0), i));
+  }
+  AvoidLine back;
+  back.start_longitudinal = 0.0;
+  back.end_longitudinal = 17.0;
+  back.start_shift_length = 1.0;
+  back.end_shift_length = 0.0;
+  back.id = generate_uuid();
+  fillAdditionalInfoFromLongitudinal(data_, back);
+
+  auto helper = std::make_shared<AvoidanceHelper>(parameters_);
+  helper->setData(planner_data_);
+  helper->setPreviousReferencePath(data_.reference_path);
+  ShiftedPath way;
+  way.path = data_.reference_path;
+  for (const auto arc : data_.arclength_from_ego) way.shift_length.push_back(std::clamp(1.0 - arc / 17.0, 0.0, 1.0));
+  helper->setPreviousSplineShiftPath(way);
+  helper->setPreviousLinearShiftPath(way);
+
+  const auto level_at = [&](const bool is_wall, const double s) {
+    data_.other_objects.clear();
+    if (is_wall) {
+      data_.other_objects.push_back(thing(
+        {{-10.0, -0.3}, {4.5, -0.2}, {5.5, 0.2}, {6.5, 0.2}, {7.5, -0.3}, {7.5, -0.9}, {-10.0, -0.9}}, ObjectClassification::UNKNOWN,
+        Direction::RIGHT));
+    }
+    ShiftLineGenerator generator(parameters_);
+    generator.setData(planner_data_);
+    generator.setHelper(helper);
+    generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 1.0)));
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    generator.setPathShifter(shifter);
+    generator.neroAnchorSetMemory({back}, data_, -1.0e9, 1);
+    DebugData debug;
+    generator.update(data_, debug);
+    double level = 0.0;
+    for (const auto & l : generator.getRawRegisteredShiftLine()) {
+      if (s < l.start_longitudinal || s >= l.end_longitudinal) continue;
+      const double x = (s - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal);
+      level = std::max(level, l.start_shift_length + getPartAcross(x) * (l.end_shift_length - l.start_shift_length));
+    }
+    return level;
+  };
+  // 0.2 m of the wall, 0.41 m of the vehicle and at least 0.3 m between them until its rear has passed the hump
+  for (const double s : {1.0, 3.0, 5.0, 6.8}) EXPECT_GT(level_at(true, s), 0.91 - 0.02);
+  EXPECT_LT(level_at(true, 22.0), 0.5);  // and back after it
+  // nothing beside it: as it was laid, from 1 to 17 m (the path has a point a metre), half way back in the middle
+  EXPECT_NEAR(level_at(false, 9.0), 0.5, 0.05);
+  EXPECT_LT(level_at(false, 6.8), 0.8);
 }
 
 TEST(TestUtils, fillObjectEnvelopePolygon)

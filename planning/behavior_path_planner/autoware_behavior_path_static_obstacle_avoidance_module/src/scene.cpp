@@ -2096,6 +2096,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
 
   // arclength from ego pose (used in many functions)
   ruler_ = std::make_shared<utils::static_obstacle_avoidance::LaneRuler>(data.reference_path, getEgoPosition());
+  generator_.setRuler(ruler_);
   data.arclength_from_ego = utils::calcPathArcLengthArray(
     data.reference_path, 0, data.reference_path.points.size(),
     nero_mu::calcSignedArcLength(data.reference_path.points, getEgoPosition(), 0));
@@ -9460,6 +9461,19 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
   AvoidLineArray lines;
   std::string how;
   size_t carrier_relaxed = 0;
+  // a way out goes to its full level in one curve where that clears what is asked on the way. A level between is often only the place
+  // where an older way out ended: at the wall (sim 1230-232039, 12 to 19 s) 2.70 m at 5.7 m, then 3.10 at 6.9 m: too sharp a last bit,
+  // the whole plan refused, cycle after cycle, and the robot came to the wall's end 0.5 m too low and stood there for 5 s
+  const auto rises_until = [th](const AvoidLineArray & ls, const size_t first, const double from_level) {
+    const double out = ls.at(first).end_shift_length > 0.0 ? 1.0 : -1.0;
+    if (out * (ls.at(first).end_shift_length - from_level) < th) return first;
+    size_t last = first;
+    while (last + 1 < ls.size() &&
+           out * (ls.at(last + 1).end_shift_length - ls.at(last).end_shift_length) > 0.02) {
+      ++last;
+    }
+    return last;
+  };
   const double s_p = std::max(getEgoSpeed() * parameters_->min_prepare_time, parameters_->min_prepare_distance);
   const size_t idx_p = std::max(findPathIndexFromArclength(arc, s_p + 0.05), i0 + 1);
 
@@ -9476,7 +9490,12 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
       // 8.66 m, the registered path at 0.90": the registered rise [.. 0.58>0.90] ending at 8.67 m was kept (0.90 within 0.1 of the
       // merged needs 0.99 there), the fresh line after it was started at its 0.90, and the re-plan was the registered plan again:
       // nine cycles of re-plans that changed nothing, c4df's 1.00 never registered)
-      if (lon_k >= diff_lon - 0.5) break;
+      // (and from its end the need at the change can still be reached in comfort. At the wall (sim 1230-230521, 17.4 s) 3.20 m was needed
+      // at 3.6 m, the registered way out ended 2.80 m aside at 3.0 m and was kept, the fresh line to 3.20 left out as too short, plan
+      // after plan: the robot passed the wall's end 0.28 m from it)
+      const double to_need = std::abs(level_at(diff_lon) - k.end_shift_length);
+      const double room = to_need < th ? 0.5 : std::max(1.0, helper_->getSharpAvoidanceDistance(to_need));
+      if (lon_k >= diff_lon - room) break;
       const double level = cur.shift_length.at(k.end_idx);  // what the path really has at its end
       // (fb18: on a steep line one path step is worth slope x 0.3 m of level, as in the generator's comparison)
       const double k_slope = k.end_idx > k.start_idx && k.start_idx < N
@@ -9510,6 +9529,17 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
         if (l.end_longitudinal > lon_k + 1.0) lines.push_back(l);
       }
       if (!lines.empty() && lines.front().start_idx < last.end_idx) set_start(lines.front(), last.end_idx);
+      if (!lines.empty()) {  // too sharp after it: it is not kept
+        auto next = lines.front();
+        next.start_shift_length = last.end_shift_length;
+        if (
+          std::abs(next.end_shift_length) > std::abs(next.start_shift_length) &&
+          !helper_->isComfortable(AvoidLineArray{next})) {
+          lines.clear();
+          kept.pop_back();
+          continue;
+        }
+      }
       if (lines.empty()) {
         if (const auto h = hold_line(last.end_idx, last.end_shift_length)) lines.push_back(h.value());
       }
@@ -9593,6 +9623,19 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
     if (!lines.empty()) {
       if (std::abs(lines.front().start_shift_length - y0) >= 0.02) altered = true;
       lines.front().start_shift_length = y0;
+      for (size_t k = rises_until(lines, 0, y0); k > 0; --k) {
+        auto way = lines.front();
+        set_end(way, lines.at(k).end_idx);
+        way.end_shift_length = lines.at(k).end_shift_length;
+        if (!helper_->isComfortable(AvoidLineArray{way}) || !utils::static_obstacle_avoidance::meetsLevels(way, lines, 0, k)) continue;
+        for (size_t m = 1; m <= k; ++m) {
+          way.parent_ids = utils::static_obstacle_avoidance::concatParentIds(way.parent_ids, lines.at(m).parent_ids);
+        }
+        lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(k));
+        lines.front() = way;
+        altered = true;
+        break;
+      }
       nero_ra_.mode = 2;
       nero_ra_.base = y0;
       // fb18: lines registered as the generator made them keep the stock memory (their raw parents); a chord only for a first
@@ -9669,6 +9712,15 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
         c.end_shift_length = target;
         return true;
       };
+      for (size_t k = rises_until(plan, pin, y0); k > pin; --k) {
+        AvoidLine way = plan.at(k);
+        if (
+          carrier_to(plan.at(k).end_idx, plan.at(k).end_shift_length, way) &&
+          helper_->isComfortable(AvoidLineArray{way}) && utils::static_obstacle_avoidance::meetsLevels(way, plan, pin, k)) {
+          pin = k;
+          break;
+        }
+      }
       size_t ie = plan.at(pin).end_idx;
       double target = plan.at(pin).end_shift_length;
       // an S-curve that ends at a level dy further on has, at a distance e before its end, at most the slope 3 dy / e (its last
@@ -9816,9 +9868,11 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
   for (size_t k = (nero_ra_.mode >= 3 ? 1 : 0); k < lines.size(); ++k) {
     auto & l = lines.at(k);
     if (std::abs(l.end_shift_length) >= 0.1 || std::abs(l.start_shift_length) < 0.2) continue;
+    // (and before what stands on the side it comes from)
     const double nominal = helper_->getMaxAvoidanceDistance(std::abs(l.start_shift_length));
     const double end_max = std::min(arc.back() - 1.0, data.to_return_point);
-    const double end_lon = std::min(l.start_longitudinal + nominal, end_max);
+    const double end_lon = generator_.getReturnEnd(
+      l.start_longitudinal, l.start_shift_length, std::min(l.start_longitudinal + nominal, end_max));
     if (end_lon <= l.end_longitudinal + 0.5) continue;
     set_end(l, findPathIndexFromArclength(arc, end_lon));
     while (k + 1 < lines.size() && lines.at(k + 1).end_longitudinal <= l.end_longitudinal + 1.0) {
@@ -10079,22 +10133,26 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
       fail(drawn ? std::string(b) : std::string("the joined plan cannot be drawn"), y0, rate);
       return;
     }
-    // and it never takes a registered level away that this cycle's needs still have: at the end of every registered line ahead,
-    // the joined path is not under what is both registered and needed there by more than half of it (and 0.5 m: the trim's own
-    // tolerance, and an S-curve runs up to 1/6 of its size under its chord) (n24 s1 sim 1125-222241: a4d5's registered 1.90 at
-    // 19.95 m replaced by a plan at 0.00 there while the needs were 1.60)
-    for (const auto & sl : reg) {
-      if (sl.end_idx <= i1 + 3 || sl.end_idx >= N) continue;
-      const double need = generator_.neroAnchorEnvelope(sl.end_idx, sp.shift_length.at(sl.end_idx));
-      const double reg_level = cur.shift_length.at(sl.end_idx);
-      const double keep_level = std::abs(need) < std::abs(reg_level) ? need : reg_level;  // what is both registered and needed
-      const double got = sp.shift_length.at(sl.end_idx);
-      if (std::abs(keep_level) - (keep_level * got > 0.0 ? std::abs(got) : 0.0) > std::max(0.5, 0.5 * std::abs(keep_level))) {
-        char b[200];
+    // the last question, asked of the finished path: is there a place where it is nearer to something than allowed? If neither it nor the
+    // registered path clears everything, the one that is short later or less is driven. (Asked before at the place the plan was made for
+    // and at the ends of the registered lines: between them a plan got through that had 0.6 m less room beside the wall 7 m ahead, and
+    // 0.5 s later the one that had the room was refused for being further aside 17 m ahead; the robot stood there. Sim 1230-235448)
+    {
+      using utils::static_obstacle_avoidance::getShortfall;
+      const auto & flanks = generator_.getFlanks();
+      const auto planned = getShortfall(sp.shift_length, arc, i0, flanks, planner_data_->parameters);
+      const auto registered = getShortfall(cur.shift_length, arc, i0, flanks, planner_data_->parameters);
+      if (utils::static_obstacle_avoidance::isWorseWay(planned, registered, 0.5 * parameters_->quantize_size)) {
+        const auto most = [&arc](const std::vector<double> & v) {
+          const auto it = std::max_element(v.begin(), v.end());
+          return std::make_pair(it == v.end() ? 0.0 : *it, it == v.end() ? 0.0 : arc.at(it - v.begin()));
+        };
+        const auto [p, p_at] = most(planned.hard);
+        const auto [r, r_at] = most(registered.hard);
+        char b[240];
         std::snprintf(
-          b, sizeof(b),
-          "the joined plan (%s) is at %.2f at %.1f m where %.2f is registered and this cycle's needs are %.2f", how.c_str(), got,
-          arc.at(sl.end_idx), reg_level, need);
+          b, sizeof(b), "the joined plan (%s) is nearer: up to %.2f m short of the hard margin (at %.1f m), the registered path %.2f m (at %.1f m)",
+          how.c_str(), p, p_at, r, r_at);
         fail(std::string(b), y0, rate);
         return;
       }

@@ -19,6 +19,7 @@
 #include "autoware/behavior_path_static_obstacle_avoidance_module/data_structs.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/helper.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/type_alias.hpp"
+#include "autoware/behavior_path_static_obstacle_avoidance_module/utils.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -92,6 +93,12 @@ public:
 
   void setHelper(const std::shared_ptr<AvoidanceHelper> & helper) { helper_ = helper; }
 
+  /// everything that stands beside the way this cycle, with what the memory's lines were made for (it may be off the list just now)
+  const std::vector<utils::static_obstacle_avoidance::Flank> & getFlanks() const { return flanks_; }
+
+  /// where things lie along the reference path, for this cycle
+  void setRuler(const std::shared_ptr<utils::static_obstacle_avoidance::LaneRuler> & ruler) { ruler_ = ruler; }
+
   void setPathShifter(const PathShifter & path_shifter)
   {
     base_offset_ = path_shifter.getBaseOffset();
@@ -135,6 +142,14 @@ public:
   // a line end of the fresh plan that some raw line of this cycle (a target's avoid / plateau / return line, a memory line) ends at;
   // false for the end of the fill from ego (the linear plan's "hold ego's level for the prepare distance": not a place a level is needed)
   bool neroAnchorIsNeed(const AvoidLine & line) const;
+  /**
+   * @brief where a way back into the lane ends: before the next thing that stands NOW on the side it comes from, else at its nominal
+   * end. The one answer for every way back: a target's, a remembered one (planned before the thing was in sight), a joined one.
+   * @param from where it begins [m from the robot].
+   * @param shift it goes back from [m], + left.
+   * @param nominal_end [m from the robot].
+   */
+  double getReturnEnd(const double from, const double shift, const double nominal_end) const;
   // this cycle's merged shift (the max of the raw lines, before the trim simplifies it to few lines) at a path point
   double neroAnchorEnvelope(const size_t idx, const double fallback) const
   {
@@ -304,11 +319,39 @@ private:
    */
   void updateRegisteredRawShiftLines(const AvoidancePlanningData & data);
 
+  /// what stands on one side of the robot this cycle, in the lane's frame
+  struct Side
+  {
+    // not further aside than `l` when the robot is at `s`, with the hard margin and with the whole one
+    std::vector<utils::static_obstacle_avoidance::AlongPath> hard;
+    std::vector<utils::static_obstacle_avoidance::AlongPath> whole;
+    // to pass it the robot has to be `l` aside, with the whole margin, until it is at `s`
+    std::vector<utils::static_obstacle_avoidance::AlongPath> passed;
+    // the same with the hard margin, of what the robot is beside now
+    std::vector<utils::static_obstacle_avoidance::AlongPath> beside;
+  };
+  void addToSide(const ObjectData & thing, Side & side) const;
+  void updateSides(const AvoidancePlanningData & data);
+
+  /**
+   * @brief a remembered way that is further aside than what stands there now lets it, or that comes back while the robot is still beside
+   * something that needs it aside: its way back is laid anew, from the first place from which it clears what is passed (what stands
+   * there now and what the memory's lines were made for) to before what stands there. A way back is no need: what the memory holds
+   * of it goes, with the levels past the end of what they were made for.
+   */
+  void renewReturns(AvoidLineArray & lines, const AvoidancePlanningData & data) const;
+
+  Side on_left_;
+  Side on_right_;
+  std::vector<utils::static_obstacle_avoidance::Flank> flanks_;
+
   std::shared_ptr<const PlannerData> data_;
 
   std::shared_ptr<AvoidanceParameters> parameters_;
 
   std::shared_ptr<AvoidanceHelper> helper_;
+
+  std::shared_ptr<utils::static_obstacle_avoidance::LaneRuler> ruler_;
 
   std::optional<ShiftLine> last_{std::nullopt};
 

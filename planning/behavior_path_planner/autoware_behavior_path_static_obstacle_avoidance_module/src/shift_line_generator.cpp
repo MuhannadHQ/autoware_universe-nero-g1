@@ -29,6 +29,7 @@
 #include <limits>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdlib>
 #include <chrono>
 #include <cmath>
@@ -484,6 +485,8 @@ void ShiftLineGenerator::update(AvoidancePlanningData & data, DebugData & debug)
    * STEP1: Update registered shift line.
    */
   updateRegisteredRawShiftLines(data);
+  updateSides(data);
+  renewReturns(raw_registered_, data);  // laid before what stands there now was in sight
   neroReplanUpdate(data);  // NERO_SOA_REPLAN_HORIZON: split the registered lines into committed / re-plannable
 
   /**
@@ -504,6 +507,42 @@ void ShiftLineGenerator::update(AvoidancePlanningData & data, DebugData & debug)
    * STEP3: Create rough shift lines.
    */
   raw_ = applyPreProcess(outlines, data, debug);
+}
+
+void ShiftLineGenerator::addToSide(
+  const ObjectData & thing, Side & side) const
+{
+  const auto & p = data_->parameters;
+  const auto & object_parameter =
+    parameters_->object_parameters.at(utils::getHighestProbLabel(thing.object.classification));
+  const double hard = 0.5 * p.vehicle_width + (thing.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
+                                                               : object_parameter.lateral_hard_margin);
+  const double whole = hard + object_parameter.lateral_soft_margin;
+  const double out = &side == &on_right_ ? 1.0 : -1.0;  // the way past it goes to its other side
+  const auto & outline = ruler_->outline(thing.object);
+  const bool is_beside = std::any_of(outline.begin(), outline.end(), [&](const auto & q) {
+    return q.s >= -p.base_link2rear && q.s <= p.base_link2front;
+  });
+  for (const auto & q : outline) {
+    if (is_beside && q.s >= -p.base_link2rear) side.beside.push_back({q.s + p.base_link2rear, q.l + out * hard});
+    if (q.s >= p.base_link2front) {
+      side.hard.push_back({q.s - p.base_link2front, q.l + out * hard});
+      side.whole.push_back({q.s - p.base_link2front, q.l + out * whole});
+    }
+    if (q.s >= -p.base_link2rear) side.passed.push_back({q.s + p.base_link2rear, q.l + out * whole});
+  }
+}
+
+double ShiftLineGenerator::getReturnEnd(
+  const double from, const double shift, const double nominal_end) const
+{
+  // the sharpest way back that is still comfortable (as the join makes it, neroAnchorResolve)
+  const double sharpest = helper_->getSharpAvoidanceDistance(std::abs(shift)) * 1.05 + 0.3;
+  const auto & side = shift > 0.0 ? on_left_ : on_right_;
+  const double end =
+    utils::static_obstacle_avoidance::getReturnEnd(from, shift, nominal_end, sharpest, side.whole);
+  if (end > from + sharpest) return end;
+  return utils::static_obstacle_avoidance::getReturnEnd(from, shift, nominal_end, sharpest, side.hard);
 }
 
 AvoidLineArray ShiftLineGenerator::generate(
@@ -550,7 +589,8 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
   // Calculate feasible shift length
   const auto get_shift_profile =
     [&](
-      auto & object, const auto & desire_shift_length) -> std::optional<std::pair<double, double>> {
+      auto & object, const auto & desire_shift_length,
+      const double full_level_at) -> std::optional<std::pair<double, double>> {
     // use each object param
     const auto object_type = utils::getHighestProbLabel(object.object.classification);
     const auto object_parameter = parameters_->object_parameters.at(object_type);
@@ -564,8 +604,8 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
     const auto prepare_distance = helper_->getNominalPrepareDistance();
     const auto constant_distance = helper_->getFrontConstantDistance(object);
     const auto has_enough_distance =
-      object.longitudinal > constant_distance + prepare_distance + nominal_avoid_distance;
-    const auto remaining_distance = object.longitudinal - constant_distance - prepare_distance;
+      full_level_at > constant_distance + prepare_distance + nominal_avoid_distance;
+    const auto remaining_distance = full_level_at - constant_distance - prepare_distance;
     const auto avoidance_distance =
       has_enough_distance ? nominal_avoid_distance : remaining_distance;
 
@@ -613,7 +653,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
       object.info = ObjectInfo::INSUFFICIENT_LONGITUDINAL_DISTANCE;
       if (helper_->isVehicleStopped() && parameters_->policy_close_distance_avoidance != "ignore") {
         object.info = ObjectInfo::CLOSE_DISTANCE_AVOIDANCE;
-        return std::make_pair(desire_shift_length, object.longitudinal);
+        return std::make_pair(desire_shift_length, full_level_at);
       }
       return std::nullopt;
     }
@@ -651,7 +691,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
         if (
           helper_->isVehicleStopped() && parameters_->policy_close_distance_avoidance != "ignore") {
           object.info = ObjectInfo::CLOSE_DISTANCE_AVOIDANCE;
-          return std::make_pair(desire_shift_length, object.longitudinal);
+          return std::make_pair(desire_shift_length, full_level_at);
         }
         object.info = ObjectInfo::INSUFFICIENT_LONGITUDINAL_DISTANCE;
         return std::nullopt;
@@ -681,7 +721,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
       helper_->getMinAvoidanceDistance(feasible_shift_length) + LON_DIST_BUFFER) {
       if (helper_->isVehicleStopped() && parameters_->policy_close_distance_avoidance != "ignore") {
         object.info = ObjectInfo::CLOSE_DISTANCE_AVOIDANCE;
-        return std::make_pair(desire_shift_length, object.longitudinal);
+        return std::make_pair(desire_shift_length, full_level_at);
       }
       // NERO_SOA_DECEL_SOFT: as above
       object.info = nero_soft && !nero_line_keeps_hard_margin
@@ -707,7 +747,6 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
     return std::make_pair(feasible_shift_length - LAT_DIST_BUFFER, avoidance_distance);
   };
 
-  const auto is_forward_object = [](const auto & object) { return object.longitudinal > 0.0; };
 
   const auto is_on_path = [this](const auto & object) {
     const auto [overhang, point] = object.overhang_points.front();
@@ -830,7 +869,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
       } else {
         o.info = ObjectInfo::INSUFFICIENT_DRIVABLE_SPACE;
       }
-      if (o.avoid_required && is_forward_object(o) && is_on_path(o)) {
+      if (o.avoid_required && o.longitudinal > 0.0 && is_on_path(o)) {
         break;
       } else {
         unavoidable_objects.push_back(o);
@@ -862,9 +901,18 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
         desire_shift_length = planned;
       }
     }
+    // where the way round it has to be at its full level: later than its near end where that is too near (the stops keep the near end)
+    const double full_level_at = utils::static_obstacle_avoidance::getFullLevelPlace(
+      o, ruler_ ? ruler_->outline(o.object) : std::vector<utils::static_obstacle_avoidance::AlongPath>{}, data.reference_path_rough,
+      helper_->getEgoPosition(),
+      {helper_->getNominalPrepareDistance(), helper_->getMaxAvoidanceDistance(desire_shift_length - current_ego_shift),
+       helper_->getFrontConstantDistance(o)},
+      data_, parameters_);
+    const bool is_forward = full_level_at > 0.0;
+
     if (utils::static_obstacle_avoidance::isSameDirectionShift(isOnRight(o), desire_shift_length)) {
       o.info = ObjectInfo::SAME_DIRECTION_SHIFT;
-      if (o.avoid_required && is_forward_object(o) && is_on_path(o)) {
+      if (o.avoid_required && is_forward && is_on_path(o)) {
         break;
       } else {
         unavoidable_objects.push_back(o);
@@ -873,7 +921,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
     }
 
     // calculate feasible shift length based on behavior policy
-    const auto feasible_shift_profile = get_shift_profile(o, desire_shift_length);
+    const auto feasible_shift_profile = get_shift_profile(o, desire_shift_length, full_level_at);
     // NERO_SOA_AMBIGUOUS_FRAGMENT: as in get_shift_profile (a vehicle first avoided as its fragment)
     const auto approved_covers = [&]() {
       return is_approved(o) && !nero_seed_only(o) &&  // NERO_SOA_SEED_NOT_APPROVED
@@ -886,7 +934,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
         o.is_avoidable = true;
         continue;
       }
-      if (o.avoid_required && is_forward_object(o) && is_on_path(o)) {
+      if (o.avoid_required && is_forward && is_on_path(o)) {
         break;
       } else {
         unavoidable_objects.push_back(o);
@@ -930,8 +978,8 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
     {
       const auto constant_distance = helper_->getFrontConstantDistance(o);
       const auto to_shift_end = o.info == ObjectInfo::CLOSE_DISTANCE_AVOIDANCE
-                                  ? o.longitudinal
-                                  : o.longitudinal - constant_distance;
+                                  ? full_level_at
+                                  : full_level_at - constant_distance;
       const auto path_front_to_ego = data.arclength_from_ego.at(data.ego_closest_path_index);
 
       // start point (use previous linear shift length as start shift length.)
@@ -1037,6 +1085,9 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
 
         return to_shift_start + feasible_return_distance;
       }();
+      // back before the next thing on the side it goes back from
+      al_return.end_longitudinal =
+        getReturnEnd(to_shift_start, al_return.start_shift_length, al_return.end_longitudinal);
       al_return.end_shift_length = 0.0;
 
       // misc
@@ -2511,6 +2562,216 @@ void ShiftLineGenerator::neroReplanRaw(const AvoidOutlines & outlines, const Avo
 //     is returned and the scene joins it to the robot's state (neroAnchorResolve) and registers it in place of the registered lines.
 //  4. neroAnchorSetMemory: the memory after such a registration is the raw parents of the registered plan only.
 // ---------------------------------------------------------------------------------------------------------------------------------
+void ShiftLineGenerator::updateSides(const AvoidancePlanningData & data)
+{
+  on_left_ = Side{};
+  on_right_ = Side{};
+  flanks_.clear();
+  if (!ruler_) return;
+  std::unordered_set<std::string> known;
+  const auto add_flanks = [&](const ObjectData & thing, const bool on_right, const std::vector<utils::static_obstacle_avoidance::AlongPath> & outline) {
+    const auto & object_parameter =
+      parameters_->object_parameters.at(utils::getHighestProbLabel(thing.object.classification));
+    const double hard = thing.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
+                                        : object_parameter.lateral_hard_margin;
+    for (const auto & q : outline) flanks_.push_back({q.s, q.l, on_right, hard, hard + object_parameter.lateral_soft_margin});
+  };
+  for (const auto * things : {&data.target_objects, &data.other_objects}) {
+    for (const auto & thing : *things) {
+      known.insert(to_hex_string(thing.object.object_id));
+      const auto & object_parameter =
+        parameters_->object_parameters.at(utils::getHighestProbLabel(thing.object.classification));
+      if (thing.move_time > object_parameter.moving_time_threshold) continue;
+      addToSide(thing, thing.direction == Direction::RIGHT ? on_right_ : on_left_);
+      add_flanks(thing, thing.direction == Direction::RIGHT, ruler_->outline(thing.object));
+    }
+  }
+  for (const auto & l : raw_registered_) {
+    if (nero_uuid_zero(l) || !known.insert(to_hex_string(l.object.object.object_id)).second) continue;
+    add_flanks(l.object, l.object_on_right, ruler_->measure(l.object.object));
+  }
+}
+
+void ShiftLineGenerator::renewReturns(
+  AvoidLineArray & lines, const AvoidancePlanningData & data) const
+{
+  using utils::static_obstacle_avoidance::AlongPath;
+  using utils::static_obstacle_avoidance::lerpShiftLengthOnArc;
+  const double SAME = std::max(parameters_->quantize_size, 1.0e-3);  // [m] levels are rounded to it, less is no difference
+  constexpr double ROUNDING = 0.02;  // [m] a level read off the path between two of its points is so exact
+
+  for (const double out : {1.0, -1.0}) {
+    const auto & outer = out > 0.0 ? on_left_ : on_right_;
+    // the level of the remembered way there and the line that has it: on the curves the lines are driven on, between two lines at the
+    // level of the one before, before the first one at the level it begins from
+    const auto level_of = [&](const AvoidLine & l, const double s) {
+      if (s < l.start_longitudinal || s >= l.end_longitudinal) return 0.0;
+      const double across = utils::static_obstacle_avoidance::getPartAcross(
+        (s - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal));
+      return out * (l.start_shift_length + across * (l.end_shift_length - l.start_shift_length));
+    };
+    const auto highest_at = [&](const double s) {
+      const AvoidLine * highest = nullptr;
+      double level = 0.0;
+      const AvoidLine * before = nullptr;
+      const AvoidLine * after = nullptr;
+      for (const auto & l : lines) {
+        if (l.end_longitudinal <= s && (!before || l.end_longitudinal > before->end_longitudinal)) before = &l;
+        if (l.start_longitudinal > s && (!after || l.start_longitudinal < after->start_longitudinal)) after = &l;
+        const double here = level_of(l, s);
+        if (here > level) {
+          level = here;
+          highest = &l;
+        }
+      }
+      const bool is_gap = std::none_of(lines.begin(), lines.end(), [&](const auto & l) {
+        return s >= l.start_longitudinal && s < l.end_longitudinal;
+      });
+      if (is_gap && (before || after)) {
+        highest = before ? before : after;
+        level = std::max(0.0, out * (before ? before->end_shift_length : after->start_shift_length));
+      }
+      return std::make_pair(level, highest);
+    };
+
+    // the first place where it is too far aside: nearer than the hard margin, at which obstacle_stop stops
+    double too_far = std::numeric_limits<double>::infinity();
+    double allowed = std::numeric_limits<double>::infinity();
+    for (const auto & limit : outer.hard) {
+      if (limit.s <= 0.0 || limit.s >= too_far) continue;
+      if (highest_at(limit.s).first > std::max(0.0, out * limit.l) + ROUNDING) {
+        too_far = limit.s;
+        allowed = std::max(0.0, out * limit.l);
+      }
+    }
+    // or where it is back too soon: not 0.1 m more than the hard margin to what the robot is still beside, and lower than it is now. The
+    // new way has the whole margin there, so it is not laid anew for the next centimetre
+    const double now = highest_at(0.0).first;
+    double beside_until = 0.0;
+    bool is_too_soon = false;
+    for (const auto & q : out > 0.0 ? on_right_.beside : on_left_.beside) {
+      const double need = std::min(out * q.l + SAME, now);
+      if (q.s <= 0.0 || need < SAME) continue;
+      beside_until = std::max(beside_until, q.s);
+      is_too_soon = is_too_soon || highest_at(q.s).first < need - ROUNDING;
+    }
+    if (!std::isfinite(too_far) && !is_too_soon) continue;
+    const double before = std::isfinite(too_far) ? too_far : beside_until + SAME;
+
+    // what is passed before that: what stands there now, and what the lines were made for, also if it is not on the list just now
+    Side inner = out > 0.0 ? on_right_ : on_left_;
+    std::unordered_map<std::string, double> needed_until;  // by what a line was made for [m]: not how far it reaches, a wall goes on beside the lane
+    for (const auto & l : lines) {
+      if (nero_uuid_zero(l) || needed_until.count(nero_uuid_key(l)) != 0) continue;
+      double until = -std::numeric_limits<double>::infinity();
+      for (const auto & q : ruler_->measure(l.object.object)) {  // as it was when the line was made
+        const auto & object_parameter =
+          parameters_->object_parameters.at(utils::getHighestProbLabel(l.object.object.classification));
+        const double whole = 0.5 * data_->parameters.vehicle_width + object_parameter.lateral_hard_margin +
+                             object_parameter.lateral_soft_margin;
+        if (l.object_on_right != (out > 0.0) || q.s < -data_->parameters.base_link2rear) continue;
+        inner.passed.push_back({q.s + data_->parameters.base_link2rear, q.l + out * whole});
+        if (out * q.l + whole > SAME) until = std::max(until, q.s + data_->parameters.base_link2rear);
+      }
+      needed_until[nero_uuid_key(l)] = until;
+    }
+    std::vector<AlongPath> passed;
+    for (const auto & q : inner.passed) {
+      if (q.s < before && out * q.l > 0.0) passed.push_back({q.s, out * q.l});
+    }
+
+    double highest = highest_at(0.0).first;
+    for (const auto & l : lines) {
+      if (l.start_longitudinal < before && out * l.end_shift_length > out * l.start_shift_length - SAME) {
+        highest = std::max(highest, out * l.end_shift_length);
+      }
+    }
+    const auto end_of = [&](const double from) {
+      return getReturnEnd(from, out * highest, from + helper_->getMaxAvoidanceDistance(highest));
+    };
+    const double from =
+      utils::static_obstacle_avoidance::getReturnStart(0.0, before, highest, passed, end_of);
+    const auto [here, owner] = highest_at(from);
+    // it is not lower there than the robot is now and what it passes needs
+    const double start_level = is_too_soon ? std::max(here, now) : here;
+    if (start_level < SAME || owner == nullptr) continue;
+
+    AvoidLine back = *owner;
+    back.id = generate_uuid();
+    back.parent_ids.clear();
+    back.start_longitudinal = from;
+    back.start_shift_length = out * start_level;
+    back.end_longitudinal = getReturnEnd(from, back.start_shift_length, from + helper_->getMaxAvoidanceDistance(start_level));
+    back.end_shift_length = 0.0;
+    utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, back);
+
+    AvoidLineArray kept;
+    for (auto l : lines) {
+      const bool same_side = out * l.start_shift_length > 0.0 || out * l.end_shift_length > 0.0;
+      // for what comes later, if it is not itself what is too far aside
+      const bool is_ahead = !nero_uuid_zero(l) && needed_until.at(nero_uuid_key(l)) > before && level_of(l, before) <= allowed + ROUNDING;
+      const double until = is_too_soon ? 0.0 : from;  // from the robot on it is laid anew
+      if (!same_side || is_ahead || l.end_longitudinal <= until) {
+        kept.push_back(l);
+        continue;
+      }
+      if (l.start_longitudinal > until - SAME) continue;
+      l.end_shift_length = lerpShiftLengthOnArc(until, l);
+      l.end_longitudinal = until;
+      utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, l);
+      kept.push_back(l);
+    }
+    if (is_too_soon && from > 0.0) {  // as far aside as it is until then
+      AvoidLine hold = back;
+      hold.id = generate_uuid();
+      hold.start_longitudinal = 0.0;
+      hold.start_shift_length = out * now;
+      hold.end_longitudinal = from;
+      hold.end_shift_length = back.start_shift_length;
+      utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, hold);
+      kept.push_back(hold);
+    }
+    kept.push_back(back);
+
+    // of the lines made for one thing only those stay that make its way somewhere ahead, and the last one behind the robot: laid anew
+    // every cycle, the memory still holds one way round each thing
+    for (size_t i = 0; i < kept.size();) {
+      const auto & l = kept.at(i);
+      const auto is_other = [&](const AvoidLine & k) {
+        return &k != &l && !nero_uuid_zero(k) && nero_uuid_key(k) == nero_uuid_key(l) &&
+               (out * k.start_shift_length > 0.0 || out * k.end_shift_length > 0.0);
+      };
+      bool is_covered = !nero_uuid_zero(l) && (out * l.start_shift_length > 0.0 || out * l.end_shift_length > 0.0);
+      if (is_covered && l.end_longitudinal <= 0.0) {
+        is_covered = std::any_of(kept.begin(), kept.end(), [&](const auto & k) {
+          return is_other(k) && (k.end_longitudinal > l.end_longitudinal || (k.end_longitudinal == l.end_longitudinal && &k > &l));
+        });
+      }
+      for (double s = std::max(0.0, l.start_longitudinal); is_covered && s < l.end_longitudinal; s += SAME) {
+        is_covered = std::any_of(kept.begin(), kept.end(), [&](const auto & k) {
+          return is_other(k) && s >= k.start_longitudinal && s < k.end_longitudinal && level_of(k, s) >= level_of(l, s) - 1.0e-3;
+        });
+      }
+      if (is_covered) {
+        kept.erase(kept.begin() + i);
+      } else {
+        ++i;
+      }
+    }
+    AlongPath most;
+    for (const auto & q : passed) {
+      if (q.l > most.l) most = q;
+    }
+    RCLCPP_INFO(
+      rclcpp::get_logger("static_obstacle_avoidance"),
+      "[NERO_SOA_RETURN] the remembered way is %s (%.1f m): back from %.2f at %.1f m to the lane at %.1f m; to pass until then: %.2f m "
+      "aside until %.1f m; %zu of %zu lines stay",
+      std::isfinite(too_far) ? "too far aside for what stands there" : "back before what the robot is beside is passed", before,
+      back.start_shift_length, from, back.end_longitudinal, most.l, most.s, kept.size(), lines.size());
+    lines = kept;
+  }
+}
+
 void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const AvoidancePlanningData & data)
 {
   const auto & c = nero_ra::cfg();
@@ -2906,6 +3167,41 @@ AvoidLineArray ShiftLineGenerator::neroAnchorCandidates(
       nero_ra_diff_lon_ = lon;
       why.str("");
       why << "the registered path is at " << reg << " at " << lon << " m, the merged needs at " << fresh;
+    }
+  }
+  // the registered way is further aside than what stands there now lets it, and this cycle's lines are less far aside. Neither line ends
+  // nor levels say so: a way back laid before the wall on that side was in sight ends at the same level, only later (sim 1230-225828:
+  // back over 24 m, 0.2 m from a wall that begins 5 m on; the robot stood before it with 5 m of free lane beside it)
+  for (const bool left : {true, false}) {
+    const double sign = left ? 1.0 : -1.0;
+    // how far to that side the registered way goes at all: what lets it be further aside than that is no question
+    double furthest = sign * nero_ps_.getBaseOffset();
+    for (const auto & sl : nero_ps_.getShiftLines()) {
+      furthest = std::max({furthest, sign * sl.start_shift_length, sign * sl.end_shift_length});
+    }
+    constexpr double OVERSHOOT = 0.3;  // [m] of the curve over the ends of its lines, more than it can be
+    struct Registered
+    {
+      double line;
+      double driven;
+    };
+    std::unordered_map<size_t, Registered> registered;  // at a path point
+    for (const auto & limit : left ? on_left_.hard : on_right_.hard) {
+      if (sign * limit.l > furthest + OVERSHOOT) continue;
+      if (limit.s <= near_lon || limit.s >= arc.back() || (differs && limit.s >= nero_ra_diff_lon_)) continue;
+      const size_t idx = utils::static_obstacle_avoidance::findPathIndexFromArclength(arc, limit.s);
+      const auto [it, is_new] = registered.try_emplace(idx);
+      if (is_new) {
+        const auto & at = data.reference_path.points.at(idx).point.pose.position;
+        it->second = {sign * helper_->getLinearShift(at), sign * helper_->getShift(at)};
+      }
+      const auto [reg, driven] = it->second;
+      const double fresh = sign * neroAnchorEnvelope(idx, level_at(arc.at(idx)));
+      if (driven <= sign * limit.l + 0.02 || fresh >= reg - th_reg) continue;
+      differs = true;
+      nero_ra_diff_lon_ = limit.s;
+      why.str("");
+      why << "the registered path is at " << sign * driven << " at " << limit.s << " m, what stands there lets it be at " << limit.l;
     }
   }
   if (!differs) {
