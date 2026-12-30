@@ -1853,43 +1853,106 @@ TEST_F(PassTogetherTest, whatStandsAtTheEndOfAWallIsPassedWithIt)
   EXPECT_NEAR(with_it.avoid_margin.value(), 0.5 + 0.41, epsilon);  // the least room to its envelope, no more
 }
 
-TEST_F(PassTogetherTest, whatIsPassedAlongIsStillWatched)
+TEST_F(PassTogetherTest, whoIsGoneRoundIsWatchedUntilTheyAreBehind)
 {
-  // the safety check gets the same things as if nothing were passed together: whoever stands by the wall, and whoever starts to walk
-  // there (for its first second a walking person is still "standing" for the list, isMovingObject)
+  // as on the car: only the lane beside ours is looked at; whoever stands in our own lane was in no list of the safety check
   parameters_->check_other_object = true;
   parameters_->check_shift_side_lane = true;
-  parameters_->check_current_lane = true;
-  for (auto & [type, p] : parameters_->object_parameters) p.is_safety_check_target = true;
+  parameters_->check_current_lane = false;
+  for (auto & [type, p] : parameters_->object_parameters) {
+    p.is_safety_check_target = true;
+    p.moving_time_threshold = 1.0;
+    p.moving_speed_threshold = 0.28;
+  }
   parameters_->ego_predicted_path_params.time_resolution = 0.5;
   parameters_->ego_predicted_path_params.time_horizon_for_front_object = 8.0;
   parameters_->ego_predicted_path_params.time_horizon_for_rear_object = 10.0;
   auto odometry = std::make_shared<nav_msgs::msg::Odometry>();
   odometry->pose.pose = ego_;
   planner_data_->self_odometry = odometry;
-  const auto ask = [this](const ObjectDataArray & passed_along) {
-    DebugData debug;
-    return getSafetyCheckTargetObjects(data_, planner_data_, parameters_, true, false, debug, passed_along);
-  };
-  for (const double speed : {0.0, 1.2}) {
-    auto who = person();
-    who.object.kinematics.initial_twist_with_covariance.twist.linear.y = -speed;
-    who.object.kinematics.predicted_paths.resize(1);
-    who.object.kinematics.predicted_paths.front().path = {ego_, ego_};
-    who.object.kinematics.predicted_paths.front().time_step = rclcpp::Duration::from_seconds(0.5);
+
+  auto who = person();
+  // the same outline, their middle in our own lane
+  for (auto & q : who.object.shape.footprint.points) q.y += 0.5;
+  who.object.kinematics.initial_pose_with_covariance.pose.position = at(17.8, 1.5);
+  who.object.kinematics.predicted_paths.resize(1);
+  who.object.kinematics.predicted_paths.front().path = {ego_, ego_};
+  who.object.kinematics.predicted_paths.front().time_step = rclcpp::Duration::from_seconds(0.5);
+
+  std::vector<UUID> ids;
+  const auto watched = [&](const ObjectData & o) {
     data_.target_objects = {wall_end()};
-    data_.other_objects = {who};
-    const auto before = ask({});
-    ASSERT_EQ(before.size(), 1U);
+    data_.other_objects = {o};
     const auto passed_along = pass();
-    ASSERT_EQ(data_.target_objects.size(), 2U);  // it is passed with the wall
-    const auto after = ask(passed_along);
-    ASSERT_EQ(after.size(), 1U);  // and watched as before
-    EXPECT_EQ(after.front().uuid, who.object.object_id);
-    EXPECT_EQ(after.front().uuid, before.front().uuid);
-    EXPECT_NEAR(after.front().initial_twist.linear.y, -speed, epsilon);
-    EXPECT_EQ(after.front().predicted_paths.size(), before.front().predicted_paths.size());
+    LaneRuler ruler_now(data_.reference_path, at(0.0, 0.85));
+    const auto gone_round = getGoneRound(ids, passed_along, data_, ruler_now, planner_data_);
+    DebugData debug;
+    const auto ret =
+      getSafetyCheckTargetObjects(data_, planner_data_, parameters_, true, false, debug, passed_along, gone_round);
+    return std::count_if(ret.begin(), ret.end(), [&](const auto & t) { return t.uuid == o.object.object_id; });
+  };
+  // they stand and are gone round, whatever heading the list gives them: asked for their room, not by this check (it stretches them along
+  // their heading; the block at the wall's end had every heading from 0 to 350 degrees while it stood)
+  LaneRuler ruler(data_.reference_path, at(0.0, 0.85));
+  std::vector<double> arc;
+  for (const auto & q : data_.reference_path.points) {
+    arc.push_back(autoware::motion_utils::calcSignedArcLength(data_.reference_path.points, ego_.position, q.point.pose.position));
   }
+  const auto keeps_room = [&](const double level) {
+    return keepsRoomToWhoStands(
+      std::vector<double>(arc.size(), level), arc, 20, getGoneRound(ids, {}, data_, ruler, planner_data_), ruler, planner_data_->parameters,
+      parameters_, 0.1);
+  };
+  const double least = getLeastRoom(who, parameters_);
+  for (int heading = 0; heading < 360; heading += 10) {
+    auto turned = who;
+    const double yaw = heading * M_PI / 180.0;
+    auto & pose = turned.object.kinematics.initial_pose_with_covariance.pose;
+    pose.orientation = autoware_utils::calc_offset_pose(ego_, 0.0, 0.0, 0.0, yaw).orientation;
+    for (auto & q : turned.object.shape.footprint.points) {  // the same outline on the ground
+      const double x = q.x, y = q.y;
+      q.x = std::cos(yaw) * x + std::sin(yaw) * y;
+      q.y = -std::sin(yaw) * x + std::cos(yaw) * y;
+    }
+    EXPECT_EQ(watched(turned), 0) << heading;
+    EXPECT_EQ(data_.target_objects.size(), 2U);
+    EXPECT_TRUE(keeps_room(2.45 + 0.41 + least)) << heading;
+    EXPECT_FALSE(keeps_room(2.45 + 0.41 + least - 0.2)) << heading;
+    EXPECT_FALSE(keeps_room(2.0)) << heading;  // through them
+  }
+  // off the list for a cycle: not forgotten
+  data_.target_objects = {wall_end()};
+  data_.other_objects.clear();
+  EXPECT_TRUE(getGoneRound(ids, {}, data_, ruler, planner_data_).empty());
+  EXPECT_EQ(ids.size(), 1U);
+  // they set off straight across, 1.2 m/s: the list calls them no longer standing at once, moving after a second
+  auto walks = who;
+  walks.object.kinematics.initial_twist_with_covariance.twist.linear.x = 1.2;
+  walks.object.kinematics.initial_pose_with_covariance.pose.orientation =
+    autoware_utils::calc_offset_pose(ego_, 0.0, 0.0, 0.0, -M_PI_2).orientation;
+  walks.object.shape = create_thing({{-0.3, -0.3}, {0.3, -0.3}, {0.3, 0.3}, {-0.3, 0.3}}, ObjectClassification::PEDESTRIAN).object.shape;
+  walks.stop_time = 0.0;
+  for (const double move_time : {0.1, 1.1}) {
+    walks.move_time = move_time;
+    EXPECT_EQ(watched(walks), 1) << move_time;
+    EXPECT_EQ(data_.target_objects.size(), 1U);
+  }
+  // the list calls them moving now and fills neither longitudinal nor length for them: beside us they are kept, behind our rear not
+  walks.info = ObjectInfo::MOVING_OBJECT;
+  walks.longitudinal = 0.0;
+  walks.length = 0.0;
+  auto & place = walks.object.kinematics.initial_pose_with_covariance.pose.position;
+  place = at(0.0, 2.6);
+  EXPECT_EQ(watched(walks), 1);
+  EXPECT_EQ(ids.size(), 1U);
+  place = at(-4.0, 1.5);
+  EXPECT_EQ(watched(walks), 0);
+  EXPECT_TRUE(ids.empty());
+
+  // whom no way goes round is asked for as before: in our own lane not at all
+  auto crossing = who;
+  crossing.is_within_intersection = true;
+  EXPECT_EQ(watched(crossing), 0);
 }
 
 TEST_F(PassTogetherTest, whoIsNotGoneRoundStaysWhereTheListHasThem)

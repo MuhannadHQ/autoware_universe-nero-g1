@@ -1234,6 +1234,14 @@ bool isMovingObject(
   return object.move_time > object_parameter.moving_time_threshold;
 }
 
+/// its speed in this cycle, not for how long it has had it (isMovingObject)
+bool isFasterThanStanding(const ObjectData & object, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  const auto & v = object.object.kinematics.initial_twist_with_covariance.twist.linear;
+  return std::hypot(v.x, v.y) >
+         parameters->object_parameters.at(utils::getHighestProbLabel(object.object.classification)).moving_speed_threshold;
+}
+
 bool isWithinCrosswalk(
   const ObjectData & object,
   const std::shared_ptr<const lanelet::routing::RoutingGraphContainer> & overall_graphs)
@@ -4649,6 +4657,63 @@ ObjectDataArray passTogether(
   return passed_along;
 }
 
+bool keepsRoomToWhoStands(
+  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const ObjectDataArray & gone_round,
+  LaneRuler & ruler, const BehaviorPathPlannerParameters & vehicle, const std::shared_ptr<AvoidanceParameters> & parameters,
+  const double tolerance)
+{
+  const size_t size = std::min(levels.size(), arc.size());
+  if (size == 0) return true;
+  std::vector<Flank> flanks;
+  for (const auto & o : gone_round) {
+    if (filtering_utils::isFasterThanStanding(o, parameters)) continue;
+    const auto & outline = ruler.outline(o.object);
+    if (outline.empty()) continue;
+    const auto [low, high] =
+      std::minmax_element(outline.begin(), outline.end(), [](const auto & a, const auto & b) { return a.l < b.l; });
+    const auto i = std::min<size_t>(
+      std::lower_bound(arc.begin(), arc.begin() + size, 0.5 * (low->s + high->s)) - arc.begin(), size - 1);
+    const bool on_right = 0.5 * (low->l + high->l) < levels.at(i);
+    const double room = getLeastRoom(o, parameters);
+    for (const auto & q : outline) flanks.push_back({q.s, q.l, on_right, room, room});
+  }
+  const auto shortfall = getShortfall(levels, arc, first, flanks, vehicle);
+  return std::all_of(shortfall.hard.begin(), shortfall.hard.end(), [&](const double v) { return v <= tolerance; });
+}
+
+ObjectDataArray getGoneRound(
+  std::vector<UUID> & ids, const ObjectDataArray & passed_along, const AvoidancePlanningData & data, LaneRuler & ruler,
+  const std::shared_ptr<const PlannerData> & planner_data)
+{
+  const auto is_person = [](const ObjectData & o) {
+    return !filtering_utils::isVehicleTypeObject(o) && !filtering_utils::isUnknownTypeObject(o);
+  };
+  for (const auto & o : passed_along) {
+    if (is_person(o) && std::find(ids.begin(), ids.end(), o.object.object_id) == ids.end()) {
+      ids.push_back(o.object.object_id);
+    }
+  }
+  ObjectDataArray ret;
+  const auto is_behind = [&](const UUID & id) {
+    for (const auto objects : {&data.target_objects, &data.other_objects}) {
+      const auto it =
+        std::find_if(objects->begin(), objects->end(), [&](const auto & o) { return o.object.object_id == id; });
+      if (it == objects->end()) continue;
+      const auto & outline = ruler.outline(it->object);
+      if (!outline.empty() && std::all_of(outline.begin(), outline.end(), [&](const auto & q) {
+            return q.s < -planner_data->parameters.base_link2rear;
+          })) {
+        return true;
+      }
+      ret.push_back(*it);
+      return false;
+    }
+    return false;  // not on the list in this cycle: not known to be behind
+  };
+  ids.erase(std::remove_if(ids.begin(), ids.end(), is_behind), ids.end());
+  return ret;
+}
+
 AvoidLine fillAdditionalInfo(const AvoidancePlanningData & data, const AvoidLine & line)
 {
   AvoidLineArray ret{line};
@@ -4846,7 +4911,7 @@ lanelet::ConstLanelets getAdjacentLane(
 std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
   const AvoidancePlanningData & data, const std::shared_ptr<const PlannerData> & planner_data,
   const std::shared_ptr<AvoidanceParameters> & parameters, const bool has_left_shift,
-  const bool has_right_shift, DebugData & debug, const ObjectDataArray & passed_along)
+  const bool has_right_shift, DebugData & debug, const ObjectDataArray & passed_along, const ObjectDataArray & gone_round)
 {
   const auto & p = parameters;
   const auto check_right_lanes =
@@ -4888,6 +4953,15 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
       watched.push_back(thing);
     }
   }
+  watched.erase(
+    std::remove_if(
+      watched.begin(), watched.end(),
+      [&](const auto & o) {
+        return std::any_of(gone_round.begin(), gone_round.end(), [&](const auto & g) {
+          return g.object.object_id == o.object.object_id && !filtering_utils::isFasterThanStanding(g, parameters);
+        });
+      }),
+    watched.end());
 
   const auto unavoidable_objects = [&data]() {
     ObjectDataArray ret;
@@ -4980,6 +5054,18 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     debug.safety_check_lanes.insert(
       debug.safety_check_lanes.end(), check_lanes.begin(), check_lanes.end());
+  }
+
+  // whom the way goes round and who moves, each once
+  for (const auto & o : gone_round) {
+    if (
+      filtering_utils::isFasterThanStanding(o, parameters) &&
+      filtering_utils::isSafetyCheckTargetObjectType(o.object, parameters) &&
+      std::none_of(target_objects.begin(), target_objects.end(), [&](const auto & t) { return t.uuid == o.object.object_id; })) {
+      PredictedObjects one;
+      one.objects.push_back(o.object);
+      append(one);
+    }
   }
 
   return target_objects;

@@ -803,6 +803,13 @@ private:
   // this cycle's avoidance targets that are so only for what they stand beside, as the list had them: still watched by the safety check
   mutable ObjectDataArray passed_along_;
 
+  // the people the way goes round, until they are behind (getGoneRound): their numbers, and this cycle's objects
+  mutable std::vector<UUID> gone_round_ids_;
+  mutable ObjectDataArray gone_round_;
+
+  // does this way keep the least room to those of them who stand? Asked in every cycle, by both safety checks
+  bool keepsRoomToWhoStands(const ShiftedPath & way) const;
+
   utils::static_obstacle_avoidance::ShiftLineGenerator generator_;
 
   AvoidancePlanningData avoid_data_;

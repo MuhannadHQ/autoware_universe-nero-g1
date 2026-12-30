@@ -194,6 +194,18 @@ ObjectDataArray passTogether(
   const std::shared_ptr<AvoidanceParameters> & parameters);
 
 /**
+ * @brief the people (on foot or on a bicycle) the way goes round, as this cycle's list has them. Whom it has once gone round is
+ * remembered by their number until they are behind the vehicle's rear: in the cycle in which they set off they are no avoidance target
+ * any more, and that is the cycle in which it has to be known.
+ * @param ids of those remembered; updated.
+ * @param passed_along what passTogether returned in this cycle.
+ * @param ruler of this cycle: where they are is asked of their outline. ObjectData::longitudinal is not filled for who moves.
+ */
+ObjectDataArray getGoneRound(
+  std::vector<UUID> & ids, const ObjectDataArray & passed_along, const AvoidancePlanningData & data, LaneRuler & ruler,
+  const std::shared_ptr<const PlannerData> & planner_data);
+
+/**
  * @brief does one way out, on its curve, have at the end of each of the lines [first, end) at least that line's level? Nothing is let
  * off: the level may have been cut to the hard margin already.
  */
@@ -232,6 +244,20 @@ Shortfall getShortfall(
  * way there), of the hard margin first, and where that is the same, of the whole one.
  */
 bool isWorseWay(const Shortfall & planned, const Shortfall & registered, const double tolerance);
+
+/**
+ * @brief does the finished way keep the least room (getLeastRoom) to everybody it goes round and who stands? isWorseWay only compares two
+ * ways; this is asked of the one that is driven, in every cycle. On which side they are is read off the way itself.
+ * @param levels of the way at its points [m], + left.
+ * @param arc of the same points from the vehicle [m].
+ * @param first point asked for.
+ * @param tolerance [m].
+ */
+bool keepsRoomToWhoStands(
+  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const ObjectDataArray & gone_round,
+  LaneRuler & ruler, const BehaviorPathPlannerParameters & vehicle, const std::shared_ptr<AvoidanceParameters> & parameters,
+  const double tolerance);
+
 
 /**
  * @brief a way back into the lane goes back before the next thing that stands on the side it comes from. The path shifter leads it
@@ -478,10 +504,14 @@ AvoidLine fillAdditionalInfo(const AvoidancePlanningData & data, const AvoidLine
 AvoidLineArray combineRawShiftLinesWithUniqueCheck(
   const AvoidLineArray & base_lines, const AvoidLineArray & added_lines);
 
+/// @param gone_round (getGoneRound): from the first cycle in which they move they are asked for, whatever lane they are in. While they
+/// stand they are not asked for here but for their room (keepsRoomToWhoStands): this check stretches a thing beside the vehicle along
+/// its heading, and the heading of somebody who stands means nothing
 std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
   const AvoidancePlanningData & data, const std::shared_ptr<const PlannerData> & planner_data,
   const std::shared_ptr<AvoidanceParameters> & parameters, const bool has_left_shift,
-  const bool has_right_shift, DebugData & debug, const ObjectDataArray & passed_along = {});
+  const bool has_right_shift, DebugData & debug, const ObjectDataArray & passed_along = {},
+  const ObjectDataArray & gone_round = {});
 
 std::pair<PredictedObjects, PredictedObjects> separateObjectsByPath(
   const PathWithLaneId & reference_path, const PathWithLaneId & spline_path,

@@ -2472,6 +2472,7 @@ void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
   filterTargetObjects(objects, data, forward_detection_range, planner_data_, parameters_);
   passed_along_ = utils::static_obstacle_avoidance::passTogether(
     data, *ruler_, getEgoPosition(), [this](const auto & p) { return helper_->getShift(p); }, planner_data_, parameters_);
+  gone_round_ = utils::static_obstacle_avoidance::getGoneRound(gone_round_ids_, passed_along_, data, *ruler_, planner_data_);
   updateRoadShoulderDistance(data, planner_data_, parameters_);
 
   // debug
@@ -7614,6 +7615,21 @@ void StaticObstacleAvoidanceModule::neroInsertPauseStop(ShiftedPath & shifted_pa
     getEgoPosition(), stop_distance, 0.0, shifted_path.path, stop_pose_);
 }
 
+bool StaticObstacleAvoidanceModule::keepsRoomToWhoStands(const ShiftedPath & way) const
+{
+  if (gone_round_.empty() || !ruler_) return true;
+  // [m] the way is laid on levels rounded to 0.1 m (quantize_size), up to half of that short, and the edge of who stands moves by 0.04 to
+  // 0.06 m from one list to the next (95 %, the block at the wall's end, 28 Dec 2026, 14:52 and 16:45, 310 lists)
+  constexpr double TOLERANCE = 0.05 + 0.05;
+  if (utils::static_obstacle_avoidance::keepsRoomToWhoStands(
+        way.shift_length, avoid_data_.arclength_from_ego, avoid_data_.ego_closest_path_index, gone_round_, *ruler_,
+        planner_data_->parameters, parameters_, TOLERANCE)) {
+    return true;
+  }
+  RCLCPP_INFO_THROTTLE(getLogger(), *clock_, 500, "unsafe: the way has less than the least room to somebody who stands beside it");
+  return false;
+}
+
 bool StaticObstacleAvoidanceModule::isSafePath(
   ShiftedPath & shifted_path, [[maybe_unused]] DebugData & debug) const
 {
@@ -7669,11 +7685,16 @@ bool StaticObstacleAvoidanceModule::isSafePath(
     return true;
   }
 
+  if (!keepsRoomToWhoStands(shifted_path)) {
+    safe_count_ = 0;
+    return false;
+  }
+
   const auto hysteresis_factor = safe_ ? 1.0 : parameters_->hysteresis_factor_expand_rate;
 
   const auto safety_check_target_objects =
     utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_);
+      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_, gone_round_);
 
   if (safety_check_target_objects.empty()) {
     return true;
@@ -8044,11 +8065,12 @@ bool StaticObstacleAvoidanceModule::neroIsSafeRaw(
   if (!has_left_shift && !has_right_shift) {
     return true;
   }
+  if (!keepsRoomToWhoStands(shifted_path)) return false;
   const auto hysteresis_factor = safe_ ? 1.0 : parameters_->hysteresis_factor_expand_rate;
   std::vector<utils::path_safety_checker::ExtendedPredictedObject> own_targets;
   if (!ctx) {
     own_targets = utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_);
+      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_, gone_round_);
   }
   const auto & targets = ctx ? ctx->targets : own_targets;
   if (targets.empty()) {
@@ -8209,7 +8231,7 @@ void StaticObstacleAvoidanceModule::neroGapTiming(
     }
     if (ctx->has_left_shift || ctx->has_right_shift) {
       ctx->targets = utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-        avoid_data_, planner_data_, parameters_, ctx->has_left_shift, ctx->has_right_shift, tmp, passed_along_);
+        avoid_data_, planner_data_, parameters_, ctx->has_left_shift, ctx->has_right_shift, tmp, passed_along_, gone_round_);
     }
     ctx->bumps = neroBumpsOnPath(sp);
     ctx->side_plan_out = nero_side::cfg().on && nero_side_plan_out_;  // NERO_SOA_SIDE_LANE (isSafePath's, same candidate)
@@ -10711,6 +10733,8 @@ void StaticObstacleAvoidanceModule::initVariables()
   helper_->reset();
   generator_.reset();
   path_shifter_ = PathShifter{};
+  gone_round_ids_.clear();
+  gone_round_.clear();
   nero_anchor_on_ = false;  // NERO_SOA_EGO_ANCHOR
   nero_anchor_now_ = false;
   debug_data_ = DebugData();
