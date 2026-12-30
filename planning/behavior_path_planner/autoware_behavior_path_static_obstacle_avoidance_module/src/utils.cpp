@@ -2349,7 +2349,7 @@ double getRoadShoulderDistance(
   const auto centerline_pose =
     nero_geom_fast::getClosestCenterPose(object.overhang_lanelet, object.getPosition());
   // TODO(Satoshi OTA): check if the basic point is on right or left of bound.
-  const auto bound = isOnRight(object) ? data.left_bound : data.right_bound;
+  const auto & bound = isOnRight(object) ? data.left_bound : data.right_bound;
   const auto envelope_polygon_width = boost::geometry::area(object.envelope_poly) /
                                       std::max(object.length, 1e-3);  // prevent division by zero
 
@@ -2357,12 +2357,13 @@ double getRoadShoulderDistance(
   for (const auto & p1 : object.overhang_points) {
     const auto p_tmp =
       geometry_msgs::build<Pose>().position(p1.second).orientation(centerline_pose.orientation);
+    const auto far_out = calc_offset_pose(p_tmp, 0.0, (isOnRight(object) ? 100.0 : -100.0), 0.0).position;
+    const auto across =
+      calc_offset_pose(p_tmp, 0.0, (isOnRight(object) ? -0.5 : 0.5) * envelope_polygon_width, 0.0).position;
     for (size_t i = 1; i < bound.size(); i++) {
       {
-        const auto p2 =
-          calc_offset_pose(p_tmp, 0.0, (isOnRight(object) ? 100.0 : -100.0), 0.0).position;
         const auto opt_intersect =
-          autoware_utils::intersect(p1.second, p2, bound.at(i - 1), bound.at(i));
+          autoware_utils::intersect(p1.second, far_out, bound.at(i - 1), bound.at(i));
 
         if (opt_intersect.has_value()) {
           intersects.emplace_back(
@@ -2371,12 +2372,8 @@ double getRoadShoulderDistance(
         }
       }
       {
-        const auto p2 =
-          calc_offset_pose(
-            p_tmp, 0.0, (isOnRight(object) ? -0.5 : 0.5) * envelope_polygon_width, 0.0)
-            .position;
         const auto opt_intersect =
-          autoware_utils::intersect(p1.second, p2, bound.at(i - 1), bound.at(i));
+          autoware_utils::intersect(p1.second, across, bound.at(i - 1), bound.at(i));
 
         if (opt_intersect.has_value()) {
           intersects.emplace_back(
