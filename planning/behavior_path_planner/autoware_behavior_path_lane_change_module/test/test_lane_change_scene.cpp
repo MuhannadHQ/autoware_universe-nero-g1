@@ -192,10 +192,12 @@ public:
   using NormalLaneChange::end_of_change_on;
   using NormalLaneChange::end_reason_;
   using NormalLaneChange::evades_to;
+  using NormalLaneChange::filtered_objects_;
   using NormalLaneChange::gap_lane_width_;
   using NormalLaneChange::gentle_shapes;
   using NormalLaneChange::get_lane_change_paths;
   using NormalLaneChange::get_target_lanes;
+  using NormalLaneChange::get_target_objects;
   using NormalLaneChange::is_body_in_target_lane;
   using NormalLaneChange::isLaneChangePathSafe;
   using NormalLaneChange::keeps_place;
@@ -1215,6 +1217,72 @@ TEST_F(TestNormalLaneChange, aRefusedPathNamesWhoIsInTheWay)
     EXPECT_LT(event.value, trace::unknown);
   }
   EXPECT_GT(refused, 0);
+}
+
+TEST_F(TestNormalLaneChange, onlyWhatTheCheckIsGivenHasOutlinesOnItsPredictedWay)
+{
+  // 24 December, 17:05: every cycle made, copied and freed an outline for every half second of every
+  // predicted way of every object, also of those on neither lane, whose outlines nobody reads
+  using autoware_perception_msgs::msg::ObjectClassification;
+  auto objects = std::make_shared<PredictedObjects>();
+  objects->objects = {
+    object_at(ObjectClassification::CAR, 40.0, -1.75, 0.0),
+    object_at(ObjectClassification::CAR, 60.0, 30.0, 0.0),
+    object_at(ObjectClassification::CAR, 50.0, 1.75, 0.0),
+    object_at(ObjectClassification::CAR, 5.0, -1.75, 4.0)};
+  for (std::size_t i = 0; i < objects->objects.size(); ++i) {
+    objects->objects.at(i).object_id.uuid.fill(static_cast<std::uint8_t>(i + 1));
+  }
+  planner_data_->dynamic_object = objects;
+  ego_pose_ = autoware::test_utils::createPose(20.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  init_module();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+
+  const auto & sorted = normal_lane_change_->filtered_objects_;
+  int places = 0;
+  int outlines = 0;
+  for (const auto * list :
+       {&sorted.others, &sorted.current_lane, &sorted.target_lane_trailing,
+        &sorted.target_lane_leading.moving, &sorted.target_lane_leading.stopped,
+        &sorted.target_lane_leading.stopped_at_bound}) {
+    for (const auto & object : *list) {
+      for (const auto & predicted : object.predicted_paths) {
+        for (const auto & point : predicted.path) {
+          ++places;
+          outlines += point.poly.outer().empty() ? 0 : 1;
+        }
+      }
+    }
+  }
+  EXPECT_GE(places, 4 * 40);
+  EXPECT_EQ(outlines, 0) << "of " << places;
+
+  // what the check is given has them, the same as ever
+  const auto given =
+    normal_lane_change_->get_target_objects(sorted, normal_lane_change_->get_current_lanes());
+  ASSERT_FALSE(given.leading.empty());
+  ASSERT_FALSE(given.trailing.empty());
+  for (const auto * list : {&given.leading, &given.trailing}) {
+    for (const auto & object : *list) {
+      const auto & original = objects->objects.at(object.uuid.uuid.front() - 1U);
+      const auto whole =
+        autoware::behavior_path_planner::utils::lane_change::transform(original, *lc_param_ptr_);
+      ASSERT_EQ(object.predicted_paths.size(), whole.predicted_paths.size());
+      const auto & way = object.predicted_paths.front().path;
+      ASSERT_EQ(way.size(), whole.predicted_paths.front().path.size());
+      ASSERT_FALSE(way.empty());
+      for (std::size_t i = 0; i < way.size(); ++i) {
+        const auto expected = autoware_utils::to_polygon2d(way.at(i).pose, original.shape);
+        ASSERT_EQ(way.at(i).poly.outer().size(), expected.outer().size());
+        for (std::size_t k = 0; k < expected.outer().size(); ++k) {
+          EXPECT_EQ(way.at(i).poly.outer().at(k), expected.outer().at(k));
+        }
+      }
+    }
+  }
 }
 
 TEST_F(TestNormalLaneChange, aChangeThatStillRunsNeverEndsBehindTheRobot)

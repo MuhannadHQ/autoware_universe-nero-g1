@@ -163,6 +163,15 @@ bool is_delay_lane_change(
 lanelet::BasicPolygon2d create_polygon(
   const lanelet::ConstLanelets & lanes, const double start_dist, const double end_dist);
 
+/// The object with the places of its predicted paths, for the sorting. Only the check of a change
+/// reads the outlines there, and only of the few objects it is given (get_target_objects).
+ExtendedPredictedObject without_predicted_outlines(
+  const PredictedObject & object, const LaneChangeParameters & lane_change_parameters);
+
+/// Makes the outline at every place of the predicted paths.
+void add_predicted_outlines(ExtendedPredictedObject & object);
+
+/// Both: the object as the check of a change reads it.
 ExtendedPredictedObject transform(
   const PredictedObject & object, const LaneChangeParameters & lane_change_parameters);
 

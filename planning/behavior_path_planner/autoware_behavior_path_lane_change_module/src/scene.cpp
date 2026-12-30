@@ -1136,7 +1136,8 @@ FilteredLanesObjects NormalLaneChange::filter_objects() const
   filtered_objects.others.reserve(reserve_size);
 
   for (const auto & object : objects.objects) {
-    auto ext_object = utils::lane_change::transform(object, *lane_change_parameters_);
+    auto ext_object =
+      utils::lane_change::without_predicted_outlines(object, *lane_change_parameters_);
     const auto & ext_obj_pose = ext_object.initial_pose;
     ext_object.dist_from_ego = nero_mu::calcSignedArcLength(
       current_lanes_ref_path.points, current_pose.position, ext_obj_pose.position);

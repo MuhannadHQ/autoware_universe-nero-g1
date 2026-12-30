@@ -603,7 +603,7 @@ lanelet::BasicPolygon2d create_polygon(
   return lanelet::utils::to2D(polygon_3d).basicPolygon();
 }
 
-ExtendedPredictedObject transform(
+ExtendedPredictedObject without_predicted_outlines(
   const PredictedObject & object, const LaneChangeParameters & lane_change_parameters)
 {
   ExtendedPredictedObject extended_object(object);
@@ -625,13 +625,29 @@ ExtendedPredictedObject transform(
          t += time_resolution) {
       const auto obj_pose = autoware::object_recognition_utils::calcInterpolatedPose(path, t);
       if (obj_pose) {
-        const auto obj_polygon = autoware_utils::to_polygon2d(*obj_pose, object.shape);
         extended_object.predicted_paths.at(i).path.emplace_back(
-          t, *obj_pose, obj_vel_norm, obj_polygon);
+          t, *obj_pose, obj_vel_norm, Polygon2d{});
       }
     }
   }
 
+  return extended_object;
+}
+
+void add_predicted_outlines(ExtendedPredictedObject & object)
+{
+  for (auto & predicted : object.predicted_paths) {
+    for (auto & point : predicted.path) {
+      point.poly = autoware_utils::to_polygon2d(point.pose, object.shape);
+    }
+  }
+}
+
+ExtendedPredictedObject transform(
+  const PredictedObject & object, const LaneChangeParameters & lane_change_parameters)
+{
+  auto extended_object = without_predicted_outlines(object, lane_change_parameters);
+  add_predicted_outlines(extended_object);
   return extended_object;
 }
 

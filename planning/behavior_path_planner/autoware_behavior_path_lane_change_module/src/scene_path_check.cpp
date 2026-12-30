@@ -159,7 +159,9 @@ lane_change::TargetObjects NormalLaneChange::get_target_objects(
   const auto add = [&](ExtendedPredictedObjects & to, const auto & objects, const auto & counts) {
     for (const auto & object : objects) {
       if (is_judged_by_gap_decision(autoware_utils::to_hex_string(object.uuid))) continue;
-      if (counts(object)) to.push_back(object);
+      if (!counts(object)) continue;
+      to.push_back(object);
+      utils::lane_change::add_predicted_outlines(to.back());
     }
   };
   const auto always = [](const auto &) { return true; };
