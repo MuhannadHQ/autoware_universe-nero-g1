@@ -653,6 +653,23 @@ TEST_F(TestPullIn, WithoutTheLanesItWaits)
   EXPECT_TRUE(said_to_move());
 }
 
+// ... and with a map that has no lane at the goal it stays where it is: nothing to pull in beside, and that is the end of this task
+TEST_F(TestPullIn, WithoutALaneAtTheGoalItStaysWhereItIs)
+{
+  arrive();
+  lanes_elsewhere();
+  const auto robot = pose_at(stop_x, lane_y, 0.0);
+  const auto order = parking(true);
+  for (int i = 0; i < 10 && completed().empty(); ++i) {
+    cycle_with(order, robot);
+    EXPECT_FALSE(said_to_move());
+  }
+  EXPECT_EQ(completed(), order.activating_scenarios.at(1));
+  cycle_with(order, robot);
+  EXPECT_TRUE(said_a_plan());
+  EXPECT_FALSE(said_to_move());
+}
+
 // What the selector orders is about the route before, or about one the planner has not got yet: it stops, and says so in every cycle
 // (silence for 1 s is an emergency stop); it plans nothing and completes nothing
 TEST_F(TestPullIn, AnOrderAboutAnotherRouteIsNone)

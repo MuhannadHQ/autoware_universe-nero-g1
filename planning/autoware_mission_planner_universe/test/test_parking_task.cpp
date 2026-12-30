@@ -25,6 +25,7 @@
 #include <autoware/scenario_selector/node.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_utils/geometry/geometry.hpp>
+#include <autoware_utils/ros/uuid_helper.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <autoware_adapi_v1_msgs/msg/operation_mode_state.hpp>
@@ -129,6 +130,22 @@ protected:
     mode_pub_->publish(mode);
     map_ = make_map();
     send_map();
+    ASSERT_TRUE(hear_each_other());
+  }
+  // The programs find each other over the network when they start: on a busy computer that has taken 5 s, and what is sent before is lost,
+  // not late. (On the vehicle they have run for minutes when the first trip comes.)
+  bool hear_each_other() const
+  {
+    const auto all = [this] {
+      return map_pub_->get_subscription_count() >= 2 && mode_pub_->get_subscription_count() >= 1 &&
+             route_pub_->get_subscription_count() >= 2 && odom_pub_->get_subscription_count() >= 2 &&
+             lane_pub_->get_subscription_count() >= 1 && grid_pub_->get_subscription_count() >= 1 &&
+             seen_pub_->get_subscription_count() >= 1 && scenario_sub_->get_publisher_count() >= 1 &&
+             plan_sub_->get_publisher_count() >= 1 && world_->count_publishers(parking_topics + "completed") >= 1 &&
+             world_->count_subscribers(parking_topics + "completed") >= 1 && world_->count_subscribers(scenario_topic) >= 3;
+    };
+    for (int i = 0; i < 1000 && !all(); ++i) rclcpp::sleep_for(std::chrono::milliseconds(10));
+    return all();
   }
   // the scenario selector as it is on the vehicle; again: it was started anew
   void start_selector()
@@ -278,6 +295,7 @@ protected:
   {
     plan_ = Trajectory();
     const auto stamp = world_->now();
+    const bool ordered = says_this_trip();
     nav_msgs::msg::Odometry odom;
     odom.header.frame_id = "map";
     odom.header.stamp = stamp;
@@ -319,6 +337,7 @@ protected:
     }
     mission_cycle_->spin_some();
     world_cycle_->spin_some();
+    told_ = ordered && rclcpp::Time(plan_.header.stamp) >= stamp;
   }
   // so many cycles; true as soon as it has arrived. `drives`: it does what the parking planner says (at once at the end
   // of every move)
@@ -327,7 +346,7 @@ protected:
     for (int i = 0; i < static_cast<int>(seconds * 10.0); ++i) {
       step();
       if (arrived()) return true;
-      if (drives && parking() && moves()) robot_ = end_of_the_move();
+      if (drives && told_to_move()) robot_ = end_of_the_move();
     }
     return false;
   }
@@ -346,6 +365,18 @@ protected:
              return std::abs(p.longitudinal_velocity_mps) > 0.05;
            });
   }
+  // The selector has named the parking move of this trip
+  bool says_this_trip() const
+  {
+    const auto trip = autoware_utils::to_hex_string(route_.uuid);
+    const auto & words = scenario_.activating_scenarios;
+    return std::any_of(
+      words.begin(), words.end(), [&](const auto & word) { return word.find(trip) != std::string::npos; });
+  }
+  // The vehicle of this test is at the end of a move at once, so it follows only a plan made in this cycle, after the order for this
+  // trip. (The planner can send its plan for the trip before once more, when the new trip is there and it has not read it yet: a real
+  // vehicle rolls some centimetres in that cycle, this one would be metres past the stop before the selector looks.)
+  bool told_to_move() const { return told_ && parking() && moves(); }
   // where the move of now ends (a move can be published longer than it is, at 0 m/s)
   Pose end_of_the_move() const
   {
@@ -355,8 +386,8 @@ protected:
   }
   bool waits_for_a_move(const double seconds)
   {
-    for (int i = 0; i < static_cast<int>(seconds * 10.0) && !(parking() && moves()); ++i) step();
-    return parking() && moves();
+    for (int i = 0; i < static_cast<int>(seconds * 10.0) && !told_to_move(); ++i) step();
+    return told_to_move();
   }
   // the map comes again when it has done a third of its move: the way goes on as it was, in every cycle (a new one would begin where it is)
   void goes_on_when_the_map_comes_again()
@@ -420,6 +451,7 @@ protected:
   Pose robot_ = at_customer;
   double speed_ = 0.0;
   bool lane_plans_ = true;  // lane driving has a plan
+  bool told_ = false;       // the plan of this cycle was made for this trip
   uint8_t routes_ = 0;
   std::chrono::steady_clock::time_point next_ = std::chrono::steady_clock::now();
 };
@@ -500,6 +532,7 @@ TEST_P(TestParkingTask, TheParkingPlannerStartsAnew)
 {
   stand_at_the_customer();
   start_planner();
+  ASSERT_TRUE(hear_each_other());
   EXPECT_TRUE(arrives(20.0));
   EXPECT_GT(right(), 0.9) << "arrived " << from_goal() << " m from the goal";
 }
@@ -509,6 +542,7 @@ TEST_P(TestParkingTask, TheSelectorStartsAnew)
   ASSERT_TRUE(waits_for_a_move(10.0));
   robot_ = end_of_the_move();  // it does not know any more that it pulls in here: lane driving, and not arrived
   start_selector();
+  ASSERT_TRUE(hear_each_other());
   EXPECT_FALSE(arrives(3.0, false)) << "arrived " << from_goal() << " m from the goal";
   EXPECT_EQ(scenario_.current_scenario, Scenario::LANEDRIVING);
 }

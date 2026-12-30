@@ -314,6 +314,21 @@ protected:
   Pose first_point() const { return plan_.points.front().pose; }
   const std::string & completed() const { return completed_; }  // the task it says it has completed
   void take_the_lanes() { lanes_ = node_->nero_map_; node_->nero_map_ = nullptr; node_->nero_goal_lane_.reset(); }
+  // a map that has no lane where the route ends
+  void lanes_elsewhere()
+  {
+    const auto id = [] { return lanelet::utils::getId(); };
+    const auto line = [&](const double y) {
+      return lanelet::LineString3d(id(), {lanelet::Point3d(id(), 500.0, y, 0.0), lanelet::Point3d(id(), 540.0, y, 0.0)});
+    };
+    lanelet::Lanelet lane(300, line(502.5), line(497.5));
+    lane.attributes()["type"] = "lanelet";
+    lane.attributes()["subtype"] = "road";
+    auto map = std::make_shared<lanelet::LaneletMap>();
+    map->add(lane);
+    node_->nero_map_ = map;
+    node_->nero_goal_lane_.reset();
+  }
   void forget_the_ground() { node_->ground_seen_.clear(); }
   void in_the_middle_of_a_look() { node_->nero_pull_in_.next = 37; node_->nero_pull_in_.since = 1.0; }
   void give_the_lanes() { node_->nero_map_ = lanes_; node_->nero_goal_lane_.reset(); }
