@@ -20,9 +20,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_near_weak_return_filter test/test_near_weak_return_filter.cpp)
   target_link_libraries(test_near_weak_return_filter ${PROJECT_NAME})
 
-  ament_add_ros_isolated_gtest(test_handle_stage_node test/test_handle_stage_node.cpp)
-  target_link_libraries(test_handle_stage_node ${PROJECT_NAME})
-  target_compile_definitions(test_handle_stage_node PRIVATE COMPONENT_LIBRARY="$<TARGET_FILE:${PROJECT_NAME}>")
+  ament_add_ros_isolated_gtest(test_own_marks_node test/test_own_marks_node.cpp)
+  target_link_libraries(test_own_marks_node ${PROJECT_NAME})
+  target_compile_definitions(test_own_marks_node PRIVATE COMPONENT_LIBRARY="$<TARGET_FILE:${PROJECT_NAME}>")
 endif()
 
 ament_auto_package(INSTALL_TO_SHARE config)
