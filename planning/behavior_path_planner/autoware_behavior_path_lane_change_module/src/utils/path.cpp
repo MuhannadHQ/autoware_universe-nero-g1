@@ -631,6 +631,12 @@ LaneChangePath construct_candidate_path(
     throw std::logic_error("Lane change end idx not found on target path.");
   }
 
+  // Most of the shapes that are given up fail here: before the lanes of every point are looked up.
+  constexpr auto yaw_diff_th = autoware_utils::deg2rad(5.0);
+  if (const auto kink = find_kink(prepare_segment, shifted_path.path, yaw_diff_th, sharpest_turn)) {
+    throw std::logic_error(describe(*kink));
+  }
+
   std::vector<int64_t> prev_ids;
   std::vector<int64_t> prev_sorted_ids;
   for (size_t i = 0; i < shifted_path.path.points.size(); ++i) {
@@ -646,12 +652,6 @@ LaneChangePath construct_candidate_path(
     const auto nearest_idx = autoware::motion_utils::findNearestIndex(
       target_lane_reference_path.points, point.point.pose.position);
     point.lane_ids = target_lane_reference_path.points.at(nearest_idx).lane_ids;
-  }
-
-  constexpr auto yaw_diff_th = autoware_utils::deg2rad(5.0);
-  if (
-    const auto kink = find_kink(prepare_segment, shifted_path.path, yaw_diff_th, sharpest_turn)) {
-    throw std::logic_error(describe(*kink));
   }
 
   LaneChangePath candidate_path;

@@ -64,9 +64,9 @@ using autoware_perception_msgs::msg::PredictedObjects;
 using autoware_planning_msgs::msg::LaneletRoute;
 using geometry_msgs::msg::Pose;
 
-/// Counts how often one search asks for the line of the target lane and for the curve through it,
-/// and how often for the very same one. The module calls both through its library's table, so these
-/// definitions come first and hand on to the real ones.
+/// Counts what one search asks for, and how often for the very same thing: the line of the target
+/// lane, the curve through it, the lanes of a point. The module calls them through its library's
+/// table, so these definitions come first and hand on to the real ones.
 namespace asked
 {
 struct Count
@@ -81,8 +81,9 @@ struct Count
   }
   [[nodiscard]] int again() const { return all() - static_cast<int>(inputs.size()); }
 };
-Count line;   // NOLINT
-Count curve;  // NOLINT
+Count line;        // NOLINT
+Count curve;       // NOLINT
+int lane_ids = 0;  // NOLINT, how often the lanes of a point are looked up
 
 template <class F>
 F real(const char * name)
@@ -125,6 +126,25 @@ PathWithLaneId resamplePathWithSpline(
   return resample(path, interval, keep_input_points, target_section);
 }
 }  // namespace autoware::behavior_path_planner::utils
+
+namespace autoware::behavior_path_planner::utils::lane_change
+{
+std::vector<int64_t> replace_with_sorted_ids(
+  const std::vector<int64_t> & current_lane_ids,
+  const std::vector<std::vector<int64_t>> & sorted_lane_ids, std::vector<int64_t> & prev_lane_ids,
+  std::vector<int64_t> & prev_sorted_lane_ids)
+{
+  ++asked::lane_ids;
+  using Replace = std::vector<int64_t> (*)(
+    const std::vector<int64_t> &, const std::vector<std::vector<int64_t>> &, std::vector<int64_t> &,
+    std::vector<int64_t> &);
+  static const auto replace = asked::real<Replace>(
+    "_ZN8autoware21behavior_path_planner5utils11lane_change23replace_with_sorted_"
+    "idsERKSt6vectorIlSa"
+    "IlEERKS3_IS5_SaIS5_EERS5_SC_");
+  return replace(current_lane_ids, sorted_lane_ids, prev_lane_ids, prev_sorted_lane_ids);
+}
+}  // namespace autoware::behavior_path_planner::utils::lane_change
 
 namespace
 {
@@ -1442,6 +1462,45 @@ TEST_F(TestNormalLaneChange, whenNoneIsSafeTheFirstPathIsHandedBackWithoutTheRoa
     EXPECT_GT(std::hypot(road.x - end.x, road.y - end.y), 2.0) << "there is no road after it";
   }
   EXPECT_TRUE(is_tried);
+}
+
+TEST_F(TestNormalLaneChange, farFromTheLastPlaceARefusedShapeCostsLittle)
+{
+  // 24 December, 17:06:45, in the replay beside the car's beat: 72 shapes were given up for the
+  // turn they begin with, each after the lanes of its 300 m had been looked up point by point. The
+  // 73rd was good, after 113 ms of 100.
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  parameters->trajectory.th_prepare_curvature = 1.0;
+  parameters->time_limit = 1.0e6;
+  lc_param_ptr_ = parameters;
+  planner_data_->dynamic_object = std::make_shared<PredictedObjects>();
+  constexpr double away = 15.0 * M_PI / 180.0;  // the plan that it has points away from the lane
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 5.0;
+  planner_data_->self_odometry = odometry;
+  init_module();
+  for (auto & point : normal_lane_change_->prev_module_output_.path.points) {
+    const double x = point.point.pose.position.x;
+    const double y = 1.75 + std::tan(away) * std::clamp(x - 1.0, 0.0, 8.0);
+    point.point.pose = autoware::test_utils::createPose(x, y, 0.0, 0.0, 0.0, away);
+  }
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  ASSERT_FALSE(get_common_data_ptr()->transient_data.is_ego_near_current_terminal_start);
+  asked::lane_ids = 0;
+  autoware::behavior_path_planner::LaneChangePaths paths;
+  ASSERT_FALSE(normal_lane_change_->get_lane_change_paths(paths));
+  EXPECT_TRUE(paths.empty());
+  std::size_t shapes = 0;
+  const auto & prepared = normal_lane_change_->getDebugData().lane_change_metrics;
+  for (const auto & prepare : prepared) shapes += prepare.lc_metrics.size();
+  EXPECT_GE(shapes, 2 * prepared.size());
+  EXPECT_EQ(asked::lane_ids, 0) << shapes;
 }
 
 TEST_F(TestNormalLaneChange, atWalkingPaceTheWayToTheStartMayBend)
