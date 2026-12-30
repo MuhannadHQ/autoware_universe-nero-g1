@@ -2574,14 +2574,30 @@ void ShiftLineGenerator::updateSides(const AvoidancePlanningData & data)
     const double hard = utils::static_obstacle_avoidance::getLeastRoom(thing, parameters_);
     for (const auto & q : outline) flanks_.push_back({q.s, q.l, on_right, hard, hard + object_parameter.lateral_soft_margin});
   };
+  // On which side of the robot is it? Of the way it is on, where that passes the thing without touching it; only else of the lane's middle.
+  // (22 Dec 2026, 17:35:48: a person 0.1 m left of the lane's middle and 0.9 m right of the way round a car counted as standing on the outer
+  // side of it: the robot was called back into the lane before them, where another person walked)
+  const auto is_on_right = [&](const ObjectData & thing) {
+    const bool of_lane = thing.direction == Direction::RIGHT;
+    const double way_l = helper_->getShift(thing.getPosition());
+    const auto & outline = ruler_->outline(thing.object);
+    if (std::abs(way_l) < parameters_->lateral_execution_threshold || outline.empty()) return of_lane;
+    const auto [low, high] =
+      std::minmax_element(outline.begin(), outline.end(), [](const auto & a, const auto & b) { return a.l < b.l; });
+    const double half = 0.5 * data_->parameters.vehicle_width;
+    if (high->l <= way_l - half) return true;
+    if (low->l >= way_l + half) return false;
+    return of_lane;
+  };
   for (const auto * things : {&data.target_objects, &data.other_objects}) {
     for (const auto & thing : *things) {
       known.insert(to_hex_string(thing.object.object_id));
       const auto & object_parameter =
         parameters_->object_parameters.at(utils::getHighestProbLabel(thing.object.classification));
       if (thing.move_time > object_parameter.moving_time_threshold) continue;
-      addToSide(thing, thing.direction == Direction::RIGHT ? on_right_ : on_left_);
-      add_flanks(thing, thing.direction == Direction::RIGHT, ruler_->outline(thing.object));
+      const bool on_right = is_on_right(thing);
+      addToSide(thing, on_right ? on_right_ : on_left_);
+      add_flanks(thing, on_right, ruler_->outline(thing.object));
     }
   }
   for (const auto & l : raw_registered_) {

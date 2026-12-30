@@ -2236,6 +2236,64 @@ TEST_F(PassTogetherTest, aRememberedWayBackEndsBeforeWhatStandsThereNow)
   EXPECT_LT(remembered_end(true), 16.5);
 }
 
+TEST_F(PassTogetherTest, whoTheWayLeavesOnItsInsideDoesNotCallItBack)
+{
+  // the list of 22 Dec 2026, 17:35:48: on the way round a car, 1.0 m aside, back in the lane at 45 m. 25 m ahead a person, new on the list,
+  // 0.1 m left of the lane's middle: right of the way. The way back was laid anew before them, from 11.7 to 23.1 m
+  auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+  odometry.pose.pose = ego_;
+  odometry.pose.pose.position = at(0.0, 1.0);
+  odometry.twist.twist.linear.x = 1.7;
+  const auto & points = data_.reference_path.points;
+  data_.reference_path_rough = data_.reference_path;
+  data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(0.0, 1.0));
+  for (size_t i = 0; i < points.size(); ++i) {
+    data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, at(0.0, 1.0), i));
+  }
+  AvoidLineArray registered(2);
+  const auto lay = [&](AvoidLine & l, const double from, const double to, const double start, const double end) {
+    l.start_longitudinal = from;
+    l.end_longitudinal = to;
+    l.start_shift_length = start;
+    l.end_shift_length = end;
+    l.id = generate_uuid();
+    fillAdditionalInfoFromLongitudinal(data_, l);
+  };
+  lay(registered.at(0), 0.0, 30.0, 1.0, 1.0);
+  lay(registered.at(1), 30.0, 45.0, 1.0, 0.0);
+  auto helper = std::make_shared<AvoidanceHelper>(parameters_);
+  helper->setData(planner_data_);
+  helper->setPreviousReferencePath(data_.reference_path);
+  ShiftedPath way;
+  way.path = data_.reference_path;
+  for (const auto arc : data_.arclength_from_ego) way.shift_length.push_back(arc < 30.0 ? 1.0 : std::max(0.0, (45.0 - arc) / 15.0));
+  helper->setPreviousSplineShiftPath(way);
+  helper->setPreviousLinearShiftPath(way);
+  const auto remembered_end = [&](const double l) {  // [m] where the middle of the person is, + left
+    auto who = thing({{-0.3, -0.3}, {0.3, -0.3}, {0.3, 0.3}, {-0.3, 0.3}}, ObjectClassification::PEDESTRIAN, Direction::LEFT);
+    who.object.kinematics.initial_pose_with_covariance.pose.position = at(25.0, l);
+    data_.other_objects = {who};
+    ShiftLineGenerator generator(parameters_);
+    generator.setData(planner_data_);
+    generator.setHelper(helper);
+    generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 1.0)));
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    generator.setPathShifter(shifter);
+    generator.neroAnchorSetMemory(registered, data_, -1.0e9, registered.size());
+    DebugData debug;
+    generator.update(data_, debug);
+    double end = 0.0;
+    for (const auto & l_ : generator.getRawRegisteredShiftLine()) {
+      if (std::abs(l_.end_shift_length) < 0.1) end = std::max(end, l_.end_longitudinal);
+    }
+    return end;
+  };
+  EXPECT_NEAR(remembered_end(0.1), 45.0, 1.0);  // on the inside: the way back stays where it was laid, behind them
+  EXPECT_LT(remembered_end(1.2), 25.0);         // in the way, left of the lane's middle: back before them, as before
+  EXPECT_LT(remembered_end(1.9), 25.0);         // on its outside, nearer than the hard margin
+}
+
 TEST_F(PassTogetherTest, laidAnewTenTimesItIsStillOneWay)
 {
   // a narrow place: the thing on the right needs the way until 12 m, the one on the left lets the robot be 1.5 m aside at 8 m, the way
