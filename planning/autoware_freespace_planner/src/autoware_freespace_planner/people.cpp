@@ -34,7 +34,6 @@ using autoware_perception_msgs::msg::ObjectClassification;
 using autoware_perception_msgs::msg::PredictedObject;
 using autoware_perception_msgs::msg::PredictedObjects;
 using autoware_perception_msgs::msg::Shape;
-using autoware_planning_msgs::msg::TrajectoryPoint;
 using freespace_planning_algorithms::VehicleShape;
 using geometry_msgs::msg::Pose;
 
@@ -108,19 +107,5 @@ bool stands_before(
   const double rear = -vehicle.base2back - beside;
   return u_max >= rear && u_min <= front && v_min + v_max > 0.0 &&
          v_min < own_line + vehicle.width / 2.0;
-}
-
-size_t slow_down(
-  std::vector<TrajectoryPoint> & way, const std::vector<Person> & people,
-  const VehicleShape & vehicle)
-{
-  size_t slowed = 0;
-  for (auto & point : way) {
-    auto & v = point.longitudinal_velocity_mps;
-    if (gap(point.pose, people, vehicle) >= aim) continue;
-    v = std::clamp(v, static_cast<float>(-slowly), static_cast<float>(slowly));
-    ++slowed;
-  }
-  return slowed;
 }
 }  // namespace autoware::freespace_planner::people

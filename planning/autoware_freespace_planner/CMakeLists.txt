@@ -9,6 +9,7 @@ ament_auto_add_library(freespace_planner_node SHARED
   src/autoware_freespace_planner/ground_seen.cpp
   src/autoware_freespace_planner/people.cpp
   src/autoware_freespace_planner/pull_in.cpp
+  src/autoware_freespace_planner/room.cpp
   src/autoware_freespace_planner/utils.cpp
 )
 
@@ -32,6 +33,14 @@ if(BUILD_TESTING)
     test/people/test_people.cpp
   )
   target_link_libraries(test_people
+    freespace_planner_node
+  )
+
+  # how fast it may roll with the room it has
+  ament_add_ros_isolated_gtest(test_room
+    test/room/test_room.cpp
+  )
+  target_link_libraries(test_room
     freespace_planner_node
   )
 
@@ -110,6 +119,40 @@ if(BUILD_TESTING)
       NERO_PARK_PASS=0.5,4,3.6
   )
   target_link_libraries(test_pull_in
+    freespace_planner_node
+  )
+
+  # how fast it rolls while it pulls in, with the parking switches of the car (its nero_switches.sh, 2026-12-30)
+  ament_add_ros_isolated_gtest(test_pull_in_speed
+    test/pull_in_speed/test_pull_in_speed.cpp
+    ENV
+      NERO_FREESPACE_EXIT=8,3.9,0.2,20
+      NERO_FREESPACE_GOAL_SLIDE_M=0.8
+      NERO_FREESPACE_HALF_CELL=1
+      NERO_FREESPACE_KEEP_PLAN=1.0
+      NERO_FREESPACE_MIN_SEGMENT=1.5,1.0,0.5,20
+      NERO_FREESPACE_ONE_MOVE=2.4,4.0,1.5,3.6,0,1,0.25
+      NERO_FREESPACE_ONE_MOVE_CREEP=1.0,2.0,2.5
+      NERO_FREESPACE_PARKED_BOX=0.6,0.9,15
+      NERO_FREESPACE_PREDICTED_HOLD_MOVING=1
+      NERO_FREESPACE_PREDICTED_HOLD_RELEASE_S=1.0
+      NERO_FREESPACE_PREDICTED_HOLD_S=8,3
+      NERO_FREESPACE_REPARK_DEG=3
+      NERO_FREESPACE_ROLL_IN=0.45,0.3
+      NERO_FREESPACE_SEARCH_HOLD=0.2
+      NERO_FREESPACE_STALL_S=5
+      NERO_FREESPACE_START_ESCAPE=1,3
+      NERO_FREESPACE_STRAIGHT_FWD_MIN_M=1.2
+      NERO_FREESPACE_STRAIGHT_IN=1.2,0.25
+      NERO_FREESPACE_STRAIGHT_IN_STOP=1
+      NERO_FREESPACE_STRAIGHT_IN_WAIT_S=10
+      NERO_BPP_PARK_PAST=2.7,2.0,0.8,1.0
+      NERO_PARK_PASS=0.5,4,3.6
+      NERO_PARK_SHORT_REVERSE=0.2
+      NERO_PARK_SPOT_OFFLANE=1
+      NERO_PARK_SWING=3.0,1.0,12,5.4,0
+  )
+  target_link_libraries(test_pull_in_speed
     freespace_planner_node
   )
 

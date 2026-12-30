@@ -19,20 +19,18 @@
 #include <autoware_utils/geometry/boost_geometry.hpp>
 
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
-#include <autoware_planning_msgs/msg/trajectory_point.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 
 #include <vector>
 
 /// People beside the vehicle that pulls in at a customer. Ahmed, 2026-12-28: 1.0 m is the aim, 0.5 m
 /// is hard, between them the vehicle goes slower.
-/// Here: the aim, the slower, and on which side of a customer it stands. The hard distance has its
-/// owners: to who stands the map (expand_person_size of autoware_costmap_generator), to who walks
-/// the hold for road users (neroPredictedHold).
+/// Here: the aim, and on which side of a customer it stands. The hard distance has its owners: to
+/// who stands the map (expand_person_size of autoware_costmap_generator), to who walks the hold for
+/// road users (neroPredictedHold). Slower it goes near anything (room.hpp).
 namespace autoware::freespace_planner::people
 {
-constexpr double aim = 1.0;     // [m] body to person
-constexpr double slowly = 0.5;  // [m/s] nearer than the aim: it stops within 0.5 m, 0.5 s to notice included
+constexpr double aim = 1.0;  // [m] body to person
 
 struct Person
 {
@@ -59,13 +57,6 @@ double gap(
 /// place
 bool stands_before(
   const Person & person, const geometry_msgs::msg::Pose & place, const double own_line,
-  const freespace_planning_algorithms::VehicleShape & vehicle);
-
-/// Where the way leaves less than the aim to somebody, it is driven slowly, ahead or in reverse
-/// \return at how many of the points
-size_t slow_down(
-  std::vector<autoware_planning_msgs::msg::TrajectoryPoint> & way,
-  const std::vector<Person> & people,
   const freespace_planning_algorithms::VehicleShape & vehicle);
 }  // namespace autoware::freespace_planner::people
 

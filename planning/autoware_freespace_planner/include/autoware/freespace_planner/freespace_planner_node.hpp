@@ -33,6 +33,7 @@
 
 #include "autoware/freespace_planner/ground_seen.hpp"
 #include "autoware/freespace_planner/pull_in.hpp"
+#include "autoware/freespace_planner/room.hpp"
 #include "autoware_utils/ros/logger_level_configure.hpp"
 
 #include <autoware/freespace_planning_algorithms/astar_search.hpp>
@@ -396,6 +397,10 @@ private:
   };
 
   std::optional<PieceRoom> piece_room_;
+
+  // while it pulls in, the less room it has the slower it rolls: only what is published, the planner's own piece and its checks stay
+  void neroLookAtRoom();
+  room::SpeedByRoom speed_by_room_;
 
   // a plan with all that belongs to it, to be put aside while another one is looked for
   struct Plan

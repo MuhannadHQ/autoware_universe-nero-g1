@@ -30,13 +30,11 @@ using autoware::freespace_planner::people::find;
 using autoware::freespace_planner::people::gap;
 using autoware::freespace_planner::people::is_person;
 using autoware::freespace_planner::people::Person;
-using autoware::freespace_planner::people::slow_down;
 using autoware::freespace_planner::people::stands_before;
 using autoware_perception_msgs::msg::ObjectClassification;
 using autoware_perception_msgs::msg::PredictedObject;
 using autoware_perception_msgs::msg::PredictedObjects;
 using autoware_perception_msgs::msg::Shape;
-using autoware_planning_msgs::msg::TrajectoryPoint;
 using geometry_msgs::msg::Pose;
 
 namespace
@@ -76,19 +74,6 @@ std::vector<Person> person(
   PredictedObjects l;
   l.objects.push_back(object(ObjectClassification::PEDESTRIAN, at(x, y, yaw), 0.6, 0.6, speed));
   return find(l);
-}
-
-// in reverse from x = 5 to 0, 1.0 m/s
-std::vector<TrajectoryPoint> back_in(const double right)
-{
-  std::vector<TrajectoryPoint> way;
-  for (int i = 50; i >= 0; --i) {
-    TrajectoryPoint p;
-    p.pose = at(0.1 * i, -right);
-    p.longitudinal_velocity_mps = i == 0 ? 0.0 : -1.0;
-    way.push_back(p);
-  }
-  return way;
 }
 }  // namespace
 
@@ -176,31 +161,4 @@ TEST(People, theSideCountsAlongTheLaneNotAlongTheMap)
   l.objects.push_back(object(ObjectClassification::PEDESTRIAN, turned(0.5, -3.0), 0.6, 0.6));
   EXPECT_TRUE(stands_before(find(l).front(), turned(0.0, -4.2), 4.2, vehicle));
   EXPECT_FALSE(stands_before(find(l).front(), turned(0.0, -1.2), 1.2, vehicle));
-}
-
-TEST(People, itGoesSlowlyWhereItLeavesLessThanTheAim)
-{
-  const auto customer = person(0.5, -3.0);
-  auto far = back_in(1.2);  // 1.09 m beside them
-  EXPECT_EQ(slow_down(far, customer, vehicle), 0u);
-  EXPECT_FLOAT_EQ(far.at(45).longitudinal_velocity_mps, -1.0);
-
-  auto near = back_in(1.6);  // 0.69 m beside them
-  EXPECT_GT(slow_down(near, customer, vehicle), 0u);
-  EXPECT_FLOAT_EQ(near.at(0).longitudinal_velocity_mps, -1.0);    // 3.85 m before them
-  EXPECT_FLOAT_EQ(near.at(45).longitudinal_velocity_mps, -0.5);   // beside them
-  EXPECT_FLOAT_EQ(near.at(50).longitudinal_velocity_mps, 0.0);    // the end stays the end
-
-  for (auto & p : near) p.longitudinal_velocity_mps = 0.3;
-  slow_down(near, customer, vehicle);
-  EXPECT_FLOAT_EQ(near.at(45).longitudinal_velocity_mps, 0.3);  // never faster than it was
-}
-
-TEST(People, itDoesNotGoSlowlyForAParkedCarCalledPedestrian)  // T-2069
-{
-  PredictedObjects l;
-  l.objects.push_back(
-    object(ObjectClassification::PEDESTRIAN, at(0.5, -3.0), 3.62, 1.70, 0.0, 0.50));
-  auto way = back_in(1.6);
-  EXPECT_EQ(slow_down(way, find(l), vehicle), 0u);
 }

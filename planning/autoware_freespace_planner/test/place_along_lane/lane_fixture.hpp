@@ -41,6 +41,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -304,6 +305,29 @@ protected:
     rclcpp::spin_some(helper_);
   }
   bool said_a_plan() const { return plans_ > 0; }
+  const Trajectory & said() const { return plan_; }  // what it published last
+  // the end of the move ahead, where the reverse begins
+  const Pose & turning_point() const { return node_->trajectory_.points.at(node_->reversing_indices_.front()).pose; }
+  void clear() { std::fill(grid_.data.begin(), grid_.data.end(), 0); }
+  // as the car's own settings have it (th_obstacle_time_sec; the package's file says 1 s)
+  void stops_at_once() { node_->node_param_.th_obstacle_time_sec = 0.0; }
+  // [m] from the body of the robot there to the edge of the nearest thing on the map, looked up in every cell
+  double room_at(const Pose & robot) const
+  {
+    const auto & v = node_->vehicle_shape_;
+    const double yaw = tf2::getYaw(robot.orientation);
+    double nearest = std::numeric_limits<double>::max();
+    for (size_t k = 0; k < grid_.data.size(); ++k) {
+      if (grid_.data[k] < 100) continue;
+      const double dx = (static_cast<double>(k % grid_.info.width) + 0.5) * resolution - robot.position.x;
+      const double dy = (static_cast<double>(k / grid_.info.width) + 0.5) * resolution - robot.position.y;
+      const double u = std::cos(yaw) * dx + std::sin(yaw) * dy;
+      const double w = std::abs(-std::sin(yaw) * dx + std::cos(yaw) * dy) - v.width / 2.0;
+      nearest = std::min(
+        nearest, std::hypot(std::max({0.0, -v.base2back - u, u - (v.length - v.base2back)}), std::max(0.0, w)));
+    }
+    return std::max(0.0, nearest - resolution / 2.0);
+  }
   bool said_to_move() const
   {
     return std::any_of(plan_.points.begin(), plan_.points.end(), [](const auto & p) {
