@@ -184,6 +184,29 @@ struct TargetObjects
   [[nodiscard]] bool empty() const { return leading.empty() && trailing.empty(); }
 };
 
+/// Something that stands and that a change may pass.
+struct StandingObject
+{
+  const utils::path_safety_checker::ExtendedPredictedObject * object;
+  double margin;  ///< [m] the room to leave it
+};
+
+/// What all candidates of one search are checked against. Each value is worked out for the first
+/// candidate that asks for it. It belongs to that search: a change that runs asks anew.
+struct CandidateCheck
+{
+  explicit CandidateCheck(TargetObjects objects) : objects(std::move(objects)) {}
+
+  TargetObjects objects;
+  std::optional<bool> is_overtaken_at_turn;
+  std::optional<ExtendedPredictedObjects> parked_before_last_start;  ///< in the target lane
+  std::optional<lanelet::ConstLanelet> target_lane;                  ///< the target lanes as one
+  std::optional<std::vector<StandingObject>> standing_objects;
+  std::optional<std::vector<const utils::path_safety_checker::ExtendedPredictedObject *>>
+    standing_cars_in_own_lanes;
+  std::optional<bool> covers_prepare_phase;  ///< NormalLaneChange::check_prepare_phase
+};
+
 enum class ModuleType {
   NORMAL = 0,
   EXTERNAL_REQUEST,

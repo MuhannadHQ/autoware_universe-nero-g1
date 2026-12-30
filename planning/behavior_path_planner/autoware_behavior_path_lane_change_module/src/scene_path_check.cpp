@@ -17,11 +17,13 @@
 #include "autoware/behavior_path_lane_change_module/decision/way_past.hpp"
 #include "autoware/behavior_path_lane_change_module/scene.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/utils.hpp"
+#include "autoware/behavior_path_planner_common/utils/nero_mu.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/objects_filtering.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_safety_checker/safety_check.hpp"
 
 #include <autoware/motion_utils/trajectory/interpolation.hpp>
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
+#include <autoware_lanelet2_extension/utility/utilities.hpp>
 #include <autoware_utils/geometry/boost_geometry.hpp>
 #include <autoware_utils/geometry/boost_polygon_utils.hpp>
 #include <autoware_utils/ros/uuid_helper.hpp>
@@ -35,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +47,14 @@ namespace autoware::behavior_path_planner
 namespace
 {
 namespace mu = autoware::motion_utils;
+
+/// The value that all candidates share, worked out for the first one that asks for it.
+template <class T, class Work>
+const T & once(std::optional<T> & shared, const Work & work)
+{
+  if (!shared) shared = work();
+  return *shared;
+}
 
 struct Prediction
 {
@@ -63,7 +74,7 @@ Prediction drive_on(
   constexpr double dt = 0.05;                   // [s]
   const auto & points = change.path.points;
   const auto station_of = [&](const Pose & pose) {
-    return mu::calcSignedArcLength(points, 0, pose.position);
+    return nero_mu::calcSignedArcLength(points, size_t{0}, pose.position);
   };
   std::vector<double> stations(points.size(), 0.0);
   for (size_t i = 1; i < points.size(); ++i) {
@@ -124,7 +135,7 @@ std::vector<lane_change::decision::Body> way_of_change(
   if (points.size() < 2) return way;
   const auto last = mu::findNearestIndex(points, change.info.lane_changing_end.position);
   auto from = ego;
-  for (auto i = mu::findNearestSegmentIndex(points, ego.position) + 1; i <= last; ++i) {
+  for (auto i = nero_mu::findNearestSegmentIndex(points, ego.position) + 1; i <= last; ++i) {
     const auto & to = points.at(i).point.pose;
     const double parts = std::ceil(autoware_utils::calc_distance2d(from, to) / step);
     for (double part = 1.0; part < parts; part += 1.0) {
@@ -201,7 +212,7 @@ double NormalLaneChange::room_to_leave(const ExtendedPredictedObject & object) c
   return std::max(least, std::min(p.passed_object_margin, now - jitter));
 }
 
-bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & change) const
+std::vector<lane_change::StandingObject> NormalLaneChange::standing_objects_to_pass() const
 {
   // An object that stands beside or just behind the robot's front is neither leading nor trailing:
   // a change back into the lane of a parked car would sweep past its corner.
@@ -209,7 +220,7 @@ bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & cha
   constexpr double farthest_ahead = 5.0;    // [m]
   const auto & lanes_polygon = *common_data_ptr_->lanes_polygon_ptr;
   const auto stopped_speed = lane_change_parameters_->safety.th_stopped_object_velocity;
-  std::vector<std::pair<const ExtendedPredictedObject *, double>> passed;  // the room to leave it
+  std::vector<lane_change::StandingObject> passed;
   for (const auto * objects :
        {&filtered_objects_.others, &filtered_objects_.target_lane_leading.stopped,
         &filtered_objects_.target_lane_leading.stopped_at_bound}) {
@@ -219,9 +230,20 @@ bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & cha
       const auto & speed = object.initial_twist.linear;
       if (std::hypot(speed.x, speed.y) > stopped_speed) continue;
       if (boost::geometry::disjoint(object.initial_polygon, lanes_polygon.target)) continue;
-      passed.emplace_back(&object, room_to_leave(object));
+      passed.push_back({&object, room_to_leave(object)});
     }
   }
+  return passed;
+}
+
+bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & change) const
+{
+  return passes_closely(change, standing_objects_to_pass());
+}
+
+bool NormalLaneChange::passes_closely(
+  const LaneChangePath & change, const std::vector<lane_change::StandingObject> & passed) const
+{
   const auto & points = change.path.points;
   if (passed.empty() || points.size() < 2) return false;
 
@@ -244,25 +266,31 @@ bool NormalLaneChange::passes_standing_object_closely(const LaneChangePath & cha
 }
 
 bool NormalLaneChange::check_candidate_path_safety(
-  const LaneChangePath & candidate_path, const lane_change::TargetObjects & target_objects) const
+  const LaneChangePath & candidate_path, lane_change::CandidateCheck & shared) const
 {
   const auto & transient_data = common_data_ptr_->transient_data;
+  const auto & target_objects = shared.objects;
   const auto is_stuck = transient_data.is_ego_stuck;
-  if (utils::lane_change::has_overtaking_turn_lane_object(
-        common_data_ptr_, filtered_objects_.target_lane_trailing)) {
+  if (once(shared.is_overtaken_at_turn, [&] {
+        return utils::lane_change::has_overtaking_turn_lane_object(
+          common_data_ptr_, filtered_objects_.target_lane_trailing);
+      })) {
     throw std::logic_error("Ego is nearby intersection, and there might be overtaking vehicle.");
   }
 
   // Pass a car parked in the target lane first, if there is still room for the change after it.
-  auto parked_before_last_start = filtered_objects_.target_lane_leading.stopped;
-  parked_before_last_start.erase(
-    std::remove_if(
-      parked_before_last_start.begin(), parked_before_last_start.end(),
-      [&](const auto & object) {
-        const double far_end = object.dist_from_ego + 0.5 * object.shape.dimensions.x;
-        return far_end > transient_data.dist_to_terminal_start;
-      }),
-    parked_before_last_start.end());
+  const auto & parked_before_last_start = once(shared.parked_before_last_start, [&] {
+    auto parked = filtered_objects_.target_lane_leading.stopped;
+    parked.erase(
+      std::remove_if(
+        parked.begin(), parked.end(),
+        [&](const auto & object) {
+          const double far_end = object.dist_from_ego + 0.5 * object.shape.dimensions.x;
+          return far_end > transient_data.dist_to_terminal_start;
+        }),
+      parked.end());
+    return parked;
+  });
   if (
     !is_stuck && utils::lane_change::is_delay_lane_change(
                    common_data_ptr_, candidate_path, parked_before_last_start,
@@ -279,12 +307,20 @@ bool NormalLaneChange::check_candidate_path_safety(
     lane_change_parameters_->safety.enable_target_lane_bound_check &&
     lc_start_velocity > min_lc_velocity + margin &&
     utils::lane_change::path_footprint_exceeds_target_lane_bound(
-      common_data_ptr_, candidate_path.shifted_path.path, planner_data_->parameters.vehicle_info)) {
+      common_data_ptr_, candidate_path.shifted_path.path, planner_data_->parameters.vehicle_info,
+      once(shared.target_lane, [&] {
+        return lanelet::utils::combineLaneletsShape(common_data_ptr_->lanes_ptr->target);
+      }))) {
     throw std::logic_error("Path footprint exceeds target lane boundary. Skip lane change.");
   }
 
-  if (passes_standing_object_closely(candidate_path)) return false;
-  if (const auto car = standing_car_beside_path(candidate_path)) {
+  const auto & passed = once(shared.standing_objects, [&] { return standing_objects_to_pass(); });
+  if (passes_closely(candidate_path, passed)) return false;
+  const auto & standing_cars = once(shared.standing_cars_in_own_lanes, [&] {
+    constexpr double creeping = 1.0;  // [m/s] the avoidance module may be stopping for it
+    return standing_cars_in_own_lanes(creeping);
+  });
+  if (const auto car = standing_car_beside_path(candidate_path, standing_cars)) {
     decision_trace_.event(
       "candidate", "passes a standing car too closely [m]", car->id, car->room,
       lane_change_parameters_->standing_car_margin);
@@ -300,10 +336,13 @@ bool NormalLaneChange::check_candidate_path_safety(
   const auto ego_predicted_paths = utils::lane_change::convert_to_predicted_paths(
     common_data_ptr_, candidate_path, decel_sampling_num);
 
+  constexpr bool is_approved = false;
+  constexpr bool first_is_enough = true;
   const auto is_safe_with = [&](const RSSparams & rss_params) {
     return isLaneChangePathSafe(
              candidate_path, ego_predicted_paths, target_objects, rss_params,
-             candidate_path.info.duration.prepare, lane_change_debug_.collision_check_objects)
+             candidate_path.info.duration.prepare, lane_change_debug_.collision_check_objects,
+             is_approved, first_is_enough, covers_prepare_phase(shared))
       .is_safe;
   };
   const auto & safety = lane_change_parameters_->safety;
@@ -313,19 +352,27 @@ bool NormalLaneChange::check_candidate_path_safety(
   return false;
 }
 
+bool NormalLaneChange::covers_prepare_phase(lane_change::CandidateCheck & shared) const
+{
+  return once(shared.covers_prepare_phase, [&] { return check_prepare_phase(); });
+}
+
 bool NormalLaneChange::may_go_on_along(
-  const LaneChangePath & change, const lane_change::TargetObjects & target_objects) const
+  const LaneChangePath & change, lane_change::CandidateCheck & shared) const
 {
   constexpr bool first_is_enough = true;
   CollisionCheckDebugMap checked;
-  if (check_drive_on(change, target_objects, checked, first_is_enough).is_safe) return true;
+  const auto status =
+    check_drive_on(change, shared.objects, checked, first_is_enough, covers_prepare_phase(shared));
+  if (status.is_safe) return true;
   note_refused_path("it could start on it, but not go on", checked);
   return false;
 }
 
 PathSafetyStatus NormalLaneChange::check_drive_on(
   const LaneChangePath & path, const lane_change::TargetObjects & target_objects,
-  CollisionCheckDebugMap & debug_data, const bool first_is_enough) const
+  CollisionCheckDebugMap & debug_data, const bool first_is_enough,
+  const bool is_check_prepare_phase) const
 {
   const auto decel_sampling_num =
     static_cast<size_t>(lane_change_parameters_->cancel.deceleration_sampling_num);
@@ -343,7 +390,7 @@ PathSafetyStatus NormalLaneChange::check_drive_on(
   }
   return isLaneChangePathSafe(
     path, ego_predicted_paths, target_objects, lane_change_parameters_->safety.rss_params_for_abort,
-    prepare_time, debug_data, true, first_is_enough);
+    prepare_time, debug_data, true, first_is_enough, is_check_prepare_phase);
 }
 
 /// Whoever it is, a bicycle too: to wait for it across the lanes gives it nothing, the robot is in its
@@ -387,7 +434,8 @@ PathSafetyStatus NormalLaneChange::isApprovedPathSafe() const
     return status;
   }
 
-  auto safety_status = check_drive_on(path, target_objects, debug_data, false);
+  auto safety_status =
+    check_drive_on(path, target_objects, debug_data, false, check_prepare_phase());
   const double front = common_data_ptr_->bpp_param_ptr->vehicle_info.max_longitudinal_offset_m;
   safety_status.goes_on_over_line = !safety_status.is_safe;
   for (const auto & [uuid, checked] : debug_data) {
@@ -431,12 +479,23 @@ PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
   const double prepare_time, CollisionCheckDebugMap & debug_data, const bool is_approved,
   const bool first_is_enough) const
 {
+  return isLaneChangePathSafe(
+    lane_change_path, ego_predicted_paths, collision_check_objects, rss_params, prepare_time,
+    debug_data, is_approved, first_is_enough, check_prepare_phase());
+}
+
+PathSafetyStatus NormalLaneChange::isLaneChangePathSafe(
+  const LaneChangePath & lane_change_path,
+  const std::vector<std::vector<PoseWithVelocityStamped>> & ego_predicted_paths,
+  const lane_change::TargetObjects & collision_check_objects, const RSSparams & rss_params,
+  const double prepare_time, CollisionCheckDebugMap & debug_data, const bool is_approved,
+  const bool first_is_enough, const bool is_check_prepare_phase) const
+{
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   constexpr auto is_safe = true;
   constexpr auto is_moving_object_behind_ego = true;
   if (ego_predicted_paths.empty()) return {is_safe, !is_moving_object_behind_ego};
 
-  const auto is_check_prepare_phase = check_prepare_phase();
   const auto & safety = lane_change_parameters_->safety;
   std::vector<lane_change::decision::Body> way;
   const auto collides = [&](const auto & object, const auto & ego_predicted_path) {

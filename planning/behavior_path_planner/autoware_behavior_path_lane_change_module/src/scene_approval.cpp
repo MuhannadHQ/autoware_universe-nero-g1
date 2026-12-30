@@ -172,13 +172,11 @@ std::vector<const ExtendedPredictedObject *> NormalLaneChange::standing_cars_in_
 }
 
 std::optional<NormalLaneChange::StandingCar> NormalLaneChange::standing_car_beside_path(
-  const LaneChangePath & change) const
+  const LaneChangePath & change, const std::vector<const ExtendedPredictedObject *> & cars) const
 {
   // Nobody else looks at a standing car in the robot's own lane against this path: static avoidance
   // may be passing it at this moment, and an approved change drives its own path.
   const auto & points = change.path.points;
-  constexpr double creeping = 1.0;  // [m/s] the avoidance module may be stopping for it
-  const auto cars = standing_cars_in_own_lanes(creeping);
   if (points.size() < 2 || cars.empty()) return {};
   const auto & vehicle = common_data_ptr_->bpp_param_ptr->vehicle_info;
   const auto & end = change.info.lane_changing_end.position;

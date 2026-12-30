@@ -25,15 +25,19 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <autoware/motion_utils/trajectory/interpolation.hpp>
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
+#include <autoware_sampler_common/transform/spline_transform.hpp>
 
 #include <autoware_adapi_v1_msgs/msg/operation_mode_state.hpp>
 #include <autoware_perception_msgs/msg/predicted_objects.hpp>
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -60,6 +64,68 @@ using autoware_perception_msgs::msg::PredictedObjects;
 using autoware_planning_msgs::msg::LaneletRoute;
 using geometry_msgs::msg::Pose;
 
+/// Counts how often one search asks for the line of the target lane and for the curve through it,
+/// and how often for the very same one. The module calls both through its library's table, so these
+/// definitions come first and hand on to the real ones.
+namespace asked
+{
+struct Count
+{
+  std::map<std::vector<double>, int> inputs;
+  void note(std::vector<double> input) { ++inputs[std::move(input)]; }
+  [[nodiscard]] int all() const
+  {
+    int sum = 0;
+    for (const auto & [input, times] : inputs) sum += times;
+    return sum;
+  }
+  [[nodiscard]] int again() const { return all() - static_cast<int>(inputs.size()); }
+};
+Count line;   // NOLINT
+Count curve;  // NOLINT
+
+template <class F>
+F real(const char * name)
+{
+  return reinterpret_cast<F>(dlsym(RTLD_NEXT, name));  // NOLINT
+}
+}  // namespace asked
+
+namespace autoware::sampler_common::transform
+{
+Spline2D::Spline2D(const std::vector<double> & x, const std::vector<double> & y)
+{
+  auto input = x;
+  input.insert(input.end(), y.begin(), y.end());
+  asked::curve.note(std::move(input));
+  using Build = void (*)(Spline2D *, const std::vector<double> &, const std::vector<double> &);
+  static const auto build =
+    asked::real<Build>("_ZN8autoware14sampler_common9transform8Spline2DC1ERKSt6vectorIdSaIdEES7_");
+  build(this, x, y);
+}
+}  // namespace autoware::sampler_common::transform
+
+namespace autoware::behavior_path_planner::utils
+{
+PathWithLaneId resamplePathWithSpline(
+  const PathWithLaneId & path, const double interval, const bool keep_input_points,
+  const std::pair<double, double> target_section)
+{
+  std::vector<double> input{interval, target_section.first, target_section.second};
+  for (const auto & p : path.points) {
+    input.push_back(p.point.pose.position.x);
+    input.push_back(p.point.pose.position.y);
+  }
+  asked::line.note(std::move(input));
+  using Resample =
+    PathWithLaneId (*)(const PathWithLaneId &, double, bool, std::pair<double, double>);
+  static const auto resample = asked::real<Resample>(
+    "_ZN8autoware21behavior_path_planner5utils22resamplePathWithSplineERKN31autoware_internal_"
+    "planning_msgs3msg15PathWithLaneId_ISaIvEEEdbSt4pairIddE");
+  return resample(path, interval, keep_input_points, target_section);
+}
+}  // namespace autoware::behavior_path_planner::utils
+
 namespace
 {
 /// The lane change with what the way back is drawn from.
@@ -70,14 +136,15 @@ public:
   using NormalLaneChange::angled_;
   using NormalLaneChange::ask_across;
   using NormalLaneChange::body_over_line;
-  using NormalLaneChange::ego_lateral;
   using NormalLaneChange::distance_to_waiting_place;
+  using NormalLaneChange::ego_lateral;
   using NormalLaneChange::end_of_change_on;
   using NormalLaneChange::end_reason_;
   using NormalLaneChange::evades_to;
   using NormalLaneChange::gap_lane_width_;
-  using NormalLaneChange::get_target_lanes;
   using NormalLaneChange::gentle_shapes;
+  using NormalLaneChange::get_lane_change_paths;
+  using NormalLaneChange::get_target_lanes;
   using NormalLaneChange::is_body_in_target_lane;
   using NormalLaneChange::isLaneChangePathSafe;
   using NormalLaneChange::keeps_place;
@@ -281,6 +348,11 @@ public:
     module.lean_while_waiting();
     return module.prev_module_output_.path;
   }
+
+  /// The reasons for which `FrenetCandidates` refuses these prepare lengths, in their order.
+  std::vector<std::pair<std::string, double>> refused_after(
+    const std::vector<double> & lengths,
+    const std::function<void(autoware::behavior_path_planner::lane_change::CommonData &)> & change);
 
   void set_previous_approved_path()
   {
@@ -1214,6 +1286,162 @@ TEST_F(TestNormalLaneChange, aStandingRobotThatPointsAwayFromTheTargetLaneFindsI
   EXPECT_TRUE(finds_path(0.1, 0.0));
   EXPECT_TRUE(finds_path(1.0, 0.7));
   EXPECT_FALSE(finds_path(1.0, 2.0));  // faster, the limit for the road stays
+}
+
+TEST_F(TestNormalLaneChange, theSearchBuildsTheLineAndTheCurveOncePerStart)
+{
+  // 24 December, 17:05, three times: somebody is in the way of every path, the robot stands or
+  // creeps 3 m before its last place. 49 candidates begin at 6 places, and for each of them the
+  // line of the target lane and the curve through it were built again, until the time limit ended
+  // the search.
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  parameters->time_limit = 1.0e6;  // the test asks what is done, not how fast this machine is
+  lc_param_ptr_ = parameters;
+  using autoware_perception_msgs::msg::ObjectClassification;
+  const auto stand_at = [&](const double x, const double speed) {
+    ego_pose_ = autoware::test_utils::createPose(x, 1.75, 0.0, 0.0, 0.0, 0.0);
+    auto odometry = set_odometry(ego_pose_);
+    odometry->twist.twist.linear.x = speed;
+    planner_data_->self_odometry = odometry;
+    auto objects = std::make_shared<PredictedObjects>();
+    for (const double ahead : {4.0, 10.0, 16.0, 22.0}) {  // [m] a row of them in the target lane
+      objects->objects.push_back(object_at(ObjectClassification::CAR, x + ahead, -1.75, 0.0));
+      objects->objects.back().object_id.uuid.fill(static_cast<std::uint8_t>(ahead));
+    }
+    planner_data_->dynamic_object = objects;
+    init_module();
+    normal_lane_change_->update_lanes(false);
+    normal_lane_change_->update_filtered_objects();
+    normal_lane_change_->update_transient_data(false);
+    normal_lane_change_->observe_cars();
+  };
+  for (const double speed : {0.0, 1.4}) {
+    stand_at(1.0, speed);
+    stand_at(1.0 + get_common_data_ptr()->transient_data.dist_to_terminal_start - 2.9, speed);
+    ASSERT_TRUE(get_common_data_ptr()->transient_data.is_ego_near_current_terminal_start);
+    asked::line = {};
+    asked::curve = {};
+    autoware::behavior_path_planner::LaneChangePaths paths;
+    ASSERT_FALSE(normal_lane_change_->get_lane_change_paths(paths))
+      << speed << " " << normal_lane_change_->getDebugData().frenet_states.size();
+    const auto candidates = normal_lane_change_->getDebugData().frenet_states.size();
+    EXPECT_GT(candidates, 2 * asked::curve.inputs.size()) << speed;  // or it proves nothing
+    EXPECT_GT(asked::curve.inputs.size(), 1u) << speed;
+    EXPECT_EQ(asked::line.again(), 0) << "of " << asked::line.all() << " lines at " << speed;
+    EXPECT_EQ(asked::curve.again(), 0) << "of " << asked::curve.all() << " curves at " << speed;
+  }
+}
+
+std::vector<std::pair<std::string, double>> TestNormalLaneChange::refused_after(
+  const std::vector<double> & lengths,
+  const std::function<void(autoware::behavior_path_planner::lane_change::CommonData &)> & change)
+{
+  using autoware::behavior_path_planner::LaneChangePhaseMetrics;
+  using autoware::behavior_path_planner::utils::lane_change::FrenetCandidates;
+  ego_pose_ = autoware::test_utils::createPose(1.0, 1.75, 0.0, 0.0, 0.0, 0.0);
+  planner_data_->self_odometry = set_odometry(ego_pose_);
+  init_module();
+  normal_lane_change_->update_lanes(false);
+  normal_lane_change_->update_filtered_objects();
+  normal_lane_change_->update_transient_data(false);
+  change(*get_common_data_ptr());
+  std::vector<std::pair<std::string, double>> refused;
+  FrenetCandidates candidates(
+    get_common_data_ptr(), normal_lane_change_->prev_module_output_.path,
+    [&](const std::string_view why, const double value, double) {
+      refused.emplace_back(why, value);
+    });
+  for (const double length : lengths) {
+    const LaneChangePhaseMetrics metric(1.0, length, 2.0, 0.0, 0.0, 0.0);
+    EXPECT_FALSE(candidates.after(metric)) << length;
+  }
+  return refused;
+}
+
+TEST_F(TestNormalLaneChange, aPlaceWhereNothingCanBeginSaysSoForEveryCandidate)
+{
+  // The reasons go into the decision trace, which keeps the last number of each: a place that says
+  // why only once would leave the number of another place there. 5.0 and 5.001 m end at the same
+  // point of the path.
+  const auto refused = refused_after({5.0, 20.0, 5.001}, [](auto & data) {
+    data.transient_data.lane_changing_length.min = 1.0e4;
+    asked::line = {};
+  });
+  ASSERT_EQ(refused.size(), 3u);
+  for (const auto & [why, value] : refused) {
+    EXPECT_EQ(why, "it leaves too little road for the next change [m]");
+  }
+  EXPECT_GT(refused.at(0).second, refused.at(1).second + 1.0);
+  EXPECT_EQ(refused.at(0).second, refused.at(2).second);
+  EXPECT_EQ(asked::line.all(), 0);  // nothing begins there: no line is needed
+}
+
+TEST_F(TestNormalLaneChange, aPlaceThatThrowsIsRefusedToTheNextCandidateToo)
+{
+  const auto refused = refused_after({5.0, 5.001}, [](auto & data) {
+    // the target lane begins only ahead of the place
+    using autoware::behavior_path_planner::lane_change::Lanes;
+    auto lanes = std::make_shared<Lanes>(*data.lanes_ptr);
+    lanes->target.erase(lanes->target.begin(), std::prev(lanes->target.end()));
+    data.lanes_ptr = lanes;
+  });
+  ASSERT_EQ(refused.size(), 2u);
+  for (const auto & [why, value] : refused) {
+    EXPECT_EQ(why, "lane change start is behind target lanelet!");
+  }
+}
+
+TEST_F(TestNormalLaneChange, whenNoneIsSafeTheFirstPathIsHandedBackWithoutTheRoadAfterIt)
+{
+  auto parameters =
+    std::make_shared<autoware::behavior_path_planner::LaneChangeParameters>(*lc_param_ptr_);
+  parameters->trajectory.max_longitudinal_acc = 0.3;  // as on the robot
+  parameters->trajectory.min_lane_changing_velocity = 2.0;
+  parameters->time_limit = 1.0e6;
+  lc_param_ptr_ = parameters;
+  using autoware_perception_msgs::msg::ObjectClassification;
+  bool is_tried = false;
+  // somebody on foot in the target lane, just far enough ahead for the change itself
+  for (double ahead = 8.0; ahead < 40.0 && !is_tried; ahead += 0.5) {
+    const auto stand_at = [&](const double x) {
+      ego_pose_ = autoware::test_utils::createPose(x, 1.75, 0.0, 0.0, 0.0, 0.0);
+      planner_data_->self_odometry = set_odometry(ego_pose_);
+      auto objects = std::make_shared<PredictedObjects>();
+      objects->objects = {object_at(ObjectClassification::PEDESTRIAN, x + ahead, -1.75, 0.0)};
+      planner_data_->dynamic_object = objects;
+      init_module();
+      normal_lane_change_->update_lanes(false);
+      normal_lane_change_->update_filtered_objects();
+      normal_lane_change_->update_transient_data(false);
+      normal_lane_change_->observe_cars();
+    };
+    stand_at(1.0);
+    constexpr double left = 10.0;  // [m] to the last place: the lane goes on after the change
+    stand_at(1.0 + get_common_data_ptr()->transient_data.dist_to_terminal_start - left);
+    ASSERT_TRUE(get_common_data_ptr()->transient_data.is_ego_near_current_terminal_start);
+    auto & trace = normal_lane_change_->decision_trace();
+    trace.enable(true);
+    trace.begin();
+    autoware::behavior_path_planner::LaneChangePaths paths;
+    if (normal_lane_change_->get_lane_change_paths(paths)) continue;
+    // free to start on, but not to go on: that candidate has had the road after it added
+    const auto & events = trace.cycle().events;
+    const auto first = std::find_if(
+      events.begin(), events.end(), [](const auto & event) { return event.what == "candidate"; });
+    is_tried = first != events.end() && first->why.find("but not go on") != std::string::npos;
+    if (!is_tried) continue;
+    ASSERT_EQ(paths.size(), 1u);
+    const auto & path = paths.front();
+    const auto & last = path.path.points.back().point.pose.position;
+    const auto & end = path.info.lane_changing_end.position;
+    EXPECT_LT(std::hypot(last.x - end.x, last.y - end.y), 0.1) << ahead;
+    const auto & road = path.frenet_path.start->line.points.back().point.pose.position;
+    EXPECT_GT(std::hypot(road.x - end.x, road.y - end.y), 2.0) << "there is no road after it";
+  }
+  EXPECT_TRUE(is_tried);
 }
 
 TEST_F(TestNormalLaneChange, atWalkingPaceTheWayToTheStartMayBend)

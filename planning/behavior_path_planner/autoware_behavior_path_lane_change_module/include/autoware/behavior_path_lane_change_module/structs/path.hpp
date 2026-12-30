@@ -23,7 +23,7 @@
 
 #include <autoware_internal_planning_msgs/msg/path_with_lane_id.hpp>
 
-#include <utility>
+#include <memory>
 #include <vector>
 
 namespace autoware::behavior_path_planner::lane_change
@@ -32,31 +32,21 @@ enum class PathType { ConstantJerk = 0, FrenetPlanner };
 
 using autoware::behavior_path_planner::TurnSignalInfo;
 using autoware_internal_planning_msgs::msg::PathWithLaneId;
+/// A place where a change can begin, with what all changes that begin there have in common.
+struct ChangeStart
+{
+  PathWithLaneId prepare;            ///< the way to it
+  PathWithLaneId line;               ///< the line of the target lane from there on
+  std::vector<double> line_lengths;  ///< [m] along that line, one for each point
+  double longest_change{0.0};        ///< [m]
+};
+
 struct TrajectoryGroup
 {
-  PathWithLaneId prepare;
-  PathWithLaneId target_lane_ref_path;
-  std::vector<double> target_lane_ref_path_dist;
+  std::shared_ptr<const ChangeStart> start;
   LaneChangePhaseMetrics prepare_metric;
   frenet_planner::Trajectory lane_changing;
   frenet_planner::FrenetState initial_state;
-  double max_lane_changing_length{0.0};
-
-  TrajectoryGroup() = default;
-  TrajectoryGroup(
-    PathWithLaneId prepare, PathWithLaneId target_lane_ref_path,
-    std::vector<double> target_lane_ref_path_dist, LaneChangePhaseMetrics prepare_metric,
-    frenet_planner::Trajectory lane_changing, frenet_planner::FrenetState initial_state,
-    const double max_lane_changing_length)
-  : prepare(std::move(prepare)),
-    target_lane_ref_path(std::move(target_lane_ref_path)),
-    target_lane_ref_path_dist(std::move(target_lane_ref_path_dist)),
-    prepare_metric(prepare_metric),
-    lane_changing(std::move(lane_changing)),
-    initial_state(initial_state),
-    max_lane_changing_length(max_lane_changing_length)
-  {
-  }
 };
 
 struct Path

@@ -103,9 +103,10 @@ lanelet::ConstLanelets get_target_neighbor_lanes(
   const RouteHandler & route_handler, const lanelet::ConstLanelets & current_lanes,
   const LaneChangeModuleType & type);
 
+/// `combined_target_lane`: the target lanes as one, lanelet::utils::combineLaneletsShape.
 bool path_footprint_exceeds_target_lane_bound(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
-  const double margin = 0.1);
+  const lanelet::ConstLanelet & combined_target_lane, const double margin = 0.1);
 
 std::vector<DrivableLanes> generateDrivableLanes(
   const RouteHandler & route_handler, const lanelet::ConstLanelets & current_lanes,

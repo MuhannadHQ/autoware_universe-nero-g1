@@ -14,17 +14,16 @@
 
 #include "autoware/behavior_path_lane_change_module/utils/path.hpp"
 
-#include "autoware/behavior_path_lane_change_module/utils/decision_trace.hpp"
-
 #include "autoware/behavior_path_lane_change_module/structs/data.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/calculation.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/decision_trace.hpp"
 #include "autoware/behavior_path_lane_change_module/utils/utils.hpp"
+#include "autoware/behavior_path_planner_common/utils/nero_mu.hpp"
 #include "autoware/behavior_path_planner_common/utils/path_utils.hpp"
 #include "autoware/behavior_path_planner_common/utils/utils.hpp"
 
 #include <autoware/motion_utils/trajectory/path_shift.hpp>
 #include <autoware_frenet_planner/frenet_planner.hpp>
-#include <autoware_utils/system/stop_watch.hpp>
 #include <range/v3/action/insert.hpp>
 #include <range/v3/action/remove_if.hpp>
 #include <range/v3/algorithm.hpp>
@@ -36,7 +35,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -245,7 +246,7 @@ FrenetState init_frenet_state(
   return initial_state;
 }
 
-std::optional<SamplingParameters> init_sampling_parameters(
+SamplingParameters init_sampling_parameters(
   const CommonDataPtr & common_data_ptr, const LaneChangePhaseMetrics & prepare_metrics,
   const FrenetState & initial_state, const Spline2D & ref_spline)
 {
@@ -398,7 +399,7 @@ double calc_distance_to_target_end(const CommonDataPtr & common_data_ptr, const 
   const auto end = common_data_ptr->lanes_ptr->target_lane_in_goal_section
                      ? common_data_ptr->route_handler_ptr->getGoalPose().position
                      : points.back().point.pose.position;
-  return autoware::motion_utils::calcSignedArcLength(points, pose.position, end);
+  return nero_mu::calcSignedArcLength(points, pose.position, end);
 }
 
 /// No point of a change is driven faster than the robot can still stop from there before the target
@@ -471,37 +472,34 @@ PathWithLaneId without_stops(const PathWithLaneId & path, const PathWithLaneId &
   return result;
 }
 
-bool get_prepare_segment(
+namespace
+{
+size_t find_ego_segment(const CommonDataPtr & common_data_ptr, const PathWithLaneId & path)
+{
+  return nero_mu::findFirstNearestSegmentIndexWithSoftConstraints(
+    path.points, common_data_ptr->get_ego_pose(), 3.0, 1.0);
+}
+
+/// @throws std::logic_error when the change would start before the target lane begins
+WayToStart find_way_to_start(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & prev_module_path,
-  const double prep_length, PathWithLaneId & prepare_segment, const RefusedShape & refused)
+  const size_t ego_segment, const double prep_length)
 {
   const auto & current_lanes = common_data_ptr->lanes_ptr->current;
   const auto & target_lanes = common_data_ptr->lanes_ptr->target;
-  const auto backward_path_length = common_data_ptr->bpp_param_ptr->backward_path_length;
 
-  if (current_lanes.empty() || target_lanes.empty()) {
-    throw std::logic_error("Empty lanes!");
-  }
+  WayToStart way;
+  way.path = prev_module_path;
+  utils::clipPathLength(
+    way.path, ego_segment, prep_length, common_data_ptr->bpp_param_ptr->backward_path_length);
+  if (way.path.points.empty()) return way;
 
-  prepare_segment = prev_module_path;
-  const size_t current_seg_idx =
-    autoware::motion_utils::findFirstNearestSegmentIndexWithSoftConstraints(
-      prepare_segment.points, common_data_ptr->get_ego_pose(), 3.0, 1.0);
-  utils::clipPathLength(prepare_segment, current_seg_idx, prep_length, backward_path_length);
-
-  if (prepare_segment.points.empty()) {
-    refused("there is no path to its start", trace::unknown, trace::unknown);
-    return false;
-  }
-
-  const auto & lc_start_pose = prepare_segment.points.back().point.pose;
+  const auto & lc_start_pose = way.path.points.back().point.pose;
 
   // TODO(Quda, Azu): Is it possible to remove these checks if we ensure prepare segment length is
   // larger than distance to target lane start
-  if (!is_valid_start_point(common_data_ptr, lc_start_pose)) {
-    refused("its start lies outside of the lanes [m] ahead", prep_length, trace::unknown);
-    return false;
-  }
+  way.is_in_lanes = is_valid_start_point(common_data_ptr, lc_start_pose);
+  if (!way.is_in_lanes) return way;
 
   // lane changing start is at the end of prepare segment
   const auto target_length_from_lane_change_start_pose =
@@ -512,24 +510,53 @@ bool get_prepare_segment(
     throw std::logic_error("lane change start is behind target lanelet!");
   }
 
-  const auto curvatures = calc_curvatures(prepare_segment.points, common_data_ptr->get_ego_pose());
+  const auto curvatures = calc_curvatures(way.path.points, common_data_ptr->get_ego_pose());
 
   // curvatures may be empty if ego is near the terminal start of the path.
-  if (curvatures.empty()) {
-    return true;
+  if (!curvatures.empty()) way.bend = calc_average_curvature(curvatures);
+  return way;
+}
+
+/// May a change begin at the end of `way`, `prep_length` ahead?
+bool may_begin_after(
+  const CommonDataPtr & common_data_ptr, const WayToStart & way, const double prep_length,
+  const RefusedShape & refused)
+{
+  if (way.path.points.empty()) {
+    refused("there is no path to its start", trace::unknown, trace::unknown);
+    return false;
   }
+  if (!way.is_in_lanes) {
+    refused("its start lies outside of the lanes [m] ahead", prep_length, trace::unknown);
+    return false;
+  }
+  if (!way.bend) return true;
 
-  const auto average_curvature = calc_average_curvature(curvatures);
-
-  RCLCPP_DEBUG(get_logger(), "average curvature: %.3f", average_curvature);
+  RCLCPP_DEBUG(get_logger(), "average curvature: %.3f", *way.bend);
   // The robot drives this way with or without the change. The parameter is the limit for the road.
   constexpr double as_it_is = std::numeric_limits<double>::max();
   const auto limit = std::max(
     common_data_ptr->lc_param_ptr->trajectory.th_prepare_curvature,
     calc_sharpest_turn(common_data_ptr, as_it_is, prep_length));
-  if (average_curvature <= limit) return true;
-  refused("the way to its start bends too much [1/m]", average_curvature, limit);
+  if (*way.bend <= limit) return true;
+  refused("the way to its start bends too much [1/m]", *way.bend, limit);
   return false;
+}
+}  // namespace
+
+bool get_prepare_segment(
+  const CommonDataPtr & common_data_ptr, const PathWithLaneId & prev_module_path,
+  const double prep_length, PathWithLaneId & prepare_segment, const RefusedShape & refused)
+{
+  if (common_data_ptr->lanes_ptr->current.empty() || common_data_ptr->lanes_ptr->target.empty()) {
+    throw std::logic_error("Empty lanes!");
+  }
+  auto way = find_way_to_start(
+    common_data_ptr, prev_module_path, find_ego_segment(common_data_ptr, prev_module_path),
+    prep_length);
+  const bool may_begin = may_begin_after(common_data_ptr, way, prep_length, refused);
+  prepare_segment = std::move(way.path);
+  return may_begin;
 }
 
 LaneChangePath get_candidate_path(
@@ -636,123 +663,119 @@ LaneChangePath construct_candidate_path(
   return candidate_path;
 }
 
-std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
-  const CommonDataPtr & common_data_ptr, const PathWithLaneId & prev_module_path,
-  const std::vector<LaneChangePhaseMetrics> & prep_metrics, const RefusedShape & refused)
+FrenetCandidates::FrenetCandidates(
+  CommonDataPtr common_data_ptr, const PathWithLaneId & approach, RefusedShape refused)
+: common_data_ptr_(std::move(common_data_ptr)),
+  approach_(approach),
+  refused_(std::move(refused)),
+  own_lane_edge_(
+    get_linestring_bound(common_data_ptr_->lanes_ptr->current, common_data_ptr_->direction))
 {
-  std::vector<lane_change::TrajectoryGroup> trajectory_groups;
-  autoware_utils::StopWatch<std::chrono::microseconds> sw;
+}
 
-  const auto & transient_data = common_data_ptr->transient_data;
-  const auto & current_lanes = common_data_ptr->lanes_ptr->current;
-  const auto & target_lanes = common_data_ptr->lanes_ptr->target;
-  const auto direction = common_data_ptr->direction;
-  const auto current_lane_boundary = get_linestring_bound(current_lanes, direction);
+FrenetCandidates::Place & FrenetCandidates::place_after(const double prepare_length)
+{
+  if (!ego_segment_) ego_segment_ = find_ego_segment(common_data_ptr_, approach_);
+  const auto end = utils::getIdxByArclength(approach_, *ego_segment_, prepare_length);
+  const auto known = places_.find(end);
+  if (known != places_.end()) return known->second;
+  // A place that throws is not kept: the next candidate there is refused in the same way.
+  auto way = find_way_to_start(common_data_ptr_, approach_, *ego_segment_, prepare_length);
+  auto & place = places_[end];
+  place.way = std::move(way);
+  return place;
+}
 
-  for (const auto & metric : prep_metrics) {
-    PathWithLaneId prepare_segment;
-    try {
-      if (!utils::lane_change::get_prepare_segment(
-            common_data_ptr, prev_module_path, metric.length, prepare_segment, refused)) {
-        continue;
-      }
-    } catch (const std::exception & e) {
-      RCLCPP_WARN(get_logger(), "%s", e.what());
-      refused(e.what(), trace::unknown, trace::unknown);
-      break;
-    }
-    const auto lc_start_pose = prepare_segment.points.back().point.pose;
+void FrenetCandidates::work_out(Place & place) const
+{
+  const auto & transient_data = common_data_ptr_->transient_data;
+  const auto & lc_start_pose = place.way.path.points.back().point.pose;
 
-    const auto dist_to_end_from_lc_start =
-      calculation::calc_dist_from_pose_to_terminal_end(
-        common_data_ptr, target_lanes, lc_start_pose) -
-      common_data_ptr->lc_param_ptr->lane_change_finish_judge_buffer;
-    // The longest change has to leave room for the next one, or its reference path is refused below
-    // although a shorter change fits.
-    const auto max_lc_len = std::min(
-      transient_data.lane_changing_length.max,
-      calc_room_before_next_change(common_data_ptr, lc_start_pose));
-    if (max_lc_len < transient_data.lane_changing_length.min) {
-      refused(
-        "it leaves too little road for the next change [m]", max_lc_len,
-        transient_data.lane_changing_length.min);
-      continue;
-    }
-    const auto max_lane_changing_length = std::min(dist_to_end_from_lc_start, max_lc_len);
-
-    constexpr auto resample_interval = 0.5;
-    const auto target_lane_reference_path = get_reference_path_from_target_lane(
-      common_data_ptr, lc_start_pose, max_lane_changing_length, resample_interval);
-    if (target_lane_reference_path.points.empty()) {
-      refused(
-        "the target lane has no line to follow for its length [m]", max_lane_changing_length,
-        trace::unknown);
-      continue;
-    }
-
-    std::vector<double> target_ref_path_sums{0.0};
-    target_ref_path_sums.reserve(target_lane_reference_path.points.size() - 1);
-    double ref_s = 0.0;
-    for (auto it = target_lane_reference_path.points.begin();
-         std::next(it) != target_lane_reference_path.points.end(); ++it) {
-      ref_s += autoware_utils::calc_distance2d(*it, *std::next(it));
-      target_ref_path_sums.push_back(ref_s);
-    }
-
-    const auto reference_spline = init_reference_spline(target_lane_reference_path.points);
-
-    const auto initial_state = init_frenet_state(
-      reference_spline.frenet({lc_start_pose.position.x, lc_start_pose.position.y}), metric);
-
-    RCLCPP_DEBUG(
-      get_logger(), "Initial state [s=%2.2f, d=%2.2f, s'=%2.2f, d'=%2.2f, s''=%2.2f, d''=%2.2f]",
-      initial_state.position.s, initial_state.position.d, initial_state.longitudinal_velocity,
-      initial_state.lateral_velocity, initial_state.longitudinal_acceleration,
-      initial_state.lateral_acceleration);
-
-    const auto sampling_parameters_opt =
-      init_sampling_parameters(common_data_ptr, metric, initial_state, reference_spline);
-
-    if (!sampling_parameters_opt) {
-      continue;
-    }
-
-    auto frenet_trajectories = frenet_planner::generateTrajectories(
-      reference_spline, initial_state, *sampling_parameters_opt);
-
-    trajectory_groups.reserve(trajectory_groups.size() + frenet_trajectories.size());
-    for (const auto & traj : frenet_trajectories) {
-      if (!trajectory_groups.empty()) {
-        const auto diff = std::abs(
-          traj.frenet_points.back().s -
-          trajectory_groups.back().lane_changing.frenet_points.back().s);
-        if (diff < common_data_ptr->lc_param_ptr->trajectory.th_lane_changing_length_diff) {
-          continue;
-        }
-      }
-
-      const auto out_of_bound =
-        check_out_of_bound_paths(common_data_ptr, traj.poses, current_lane_boundary, direction);
-
-      if (out_of_bound) {
-        refused("it would cut across the other side of the lane", trace::unknown, trace::unknown);
-        continue;
-      }
-
-      trajectory_groups.emplace_back(
-        prepare_segment, target_lane_reference_path, target_ref_path_sums, metric, traj,
-        initial_state, max_lane_changing_length);
-    }
+  const auto dist_to_end_from_lc_start =
+    calculation::calc_dist_from_pose_to_terminal_end(
+      common_data_ptr_, common_data_ptr_->lanes_ptr->target, lc_start_pose) -
+    common_data_ptr_->lc_param_ptr->lane_change_finish_judge_buffer;
+  // The longest change has to leave room for the next one, or its reference path is refused below
+  // although a shorter change fits.
+  const auto max_lc_len = std::min(
+    transient_data.lane_changing_length.max,
+    calc_room_before_next_change(common_data_ptr_, lc_start_pose));
+  if (max_lc_len < transient_data.lane_changing_length.min) {
+    place.refusal = {
+      "it leaves too little road for the next change [m]", max_lc_len,
+      transient_data.lane_changing_length.min};
+    return;
   }
 
-  for (auto & group : trajectory_groups) limit_to_target_end(common_data_ptr, group);
+  auto start = std::make_shared<ChangeStart>();
+  start->longest_change = std::min(dist_to_end_from_lc_start, max_lc_len);
 
-  ranges::sort(trajectory_groups, [&](const auto & p1, const auto & p2) {
-    return calc_average_curvature(p1.lane_changing.curvatures) <
-           calc_average_curvature(p2.lane_changing.curvatures);
-  });
+  constexpr auto resample_interval = 0.5;
+  start->line = get_reference_path_from_target_lane(
+    common_data_ptr_, lc_start_pose, start->longest_change, resample_interval);
+  const auto & line = start->line.points;
+  if (line.empty()) {
+    place.refusal = {
+      "the target lane has no line to follow for its length [m]", start->longest_change,
+      trace::unknown};
+    return;
+  }
 
-  return trajectory_groups;
+  start->line_lengths.reserve(line.size());
+  start->line_lengths.push_back(0.0);
+  double ref_s = 0.0;
+  for (auto it = line.begin(); std::next(it) != line.end(); ++it) {
+    ref_s += autoware_utils::calc_distance2d(*it, *std::next(it));
+    start->line_lengths.push_back(ref_s);
+  }
+
+  place.curve = init_reference_spline(line);
+  place.on_curve = place.curve.frenet({lc_start_pose.position.x, lc_start_pose.position.y});
+  start->prepare = place.way.path;
+  place.start = std::move(start);
+}
+
+std::optional<TrajectoryGroup> FrenetCandidates::after(
+  const LaneChangePhaseMetrics & prepare_metric)
+{
+  Place * place = nullptr;
+  try {
+    place = &place_after(prepare_metric.length);
+    if (!may_begin_after(common_data_ptr_, place->way, prepare_metric.length, refused_)) return {};
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(get_logger(), "%s", e.what());
+    refused_(e.what(), trace::unknown, trace::unknown);
+    return {};
+  }
+
+  if (!place->start && !place->refusal) work_out(*place);
+  if (place->refusal) {
+    refused_(place->refusal->why, place->refusal->value, place->refusal->limit);
+    return {};
+  }
+
+  const auto initial_state = init_frenet_state(place->on_curve, prepare_metric);
+
+  RCLCPP_DEBUG(
+    get_logger(), "Initial state [s=%2.2f, d=%2.2f, s'=%2.2f, d'=%2.2f, s''=%2.2f, d''=%2.2f]",
+    initial_state.position.s, initial_state.position.d, initial_state.longitudinal_velocity,
+    initial_state.lateral_velocity, initial_state.longitudinal_acceleration,
+    initial_state.lateral_acceleration);
+
+  const auto trajectories = frenet_planner::generateTrajectories(
+    place->curve, initial_state,
+    init_sampling_parameters(common_data_ptr_, prepare_metric, initial_state, place->curve));
+  const auto & trajectory = trajectories.front();  // one set of parameters gives one of them
+
+  if (check_out_of_bound_paths(
+        common_data_ptr_, trajectory.poses, own_lane_edge_, common_data_ptr_->direction)) {
+    refused_("it would cut across the other side of the lane", trace::unknown, trace::unknown);
+    return {};
+  }
+
+  TrajectoryGroup candidate{place->start, prepare_metric, trajectory, initial_state};
+  limit_to_target_end(common_data_ptr_, candidate);
+  return candidate;
 }
 
 std::optional<LaneChangePath> get_candidate_path(
@@ -767,11 +790,11 @@ std::optional<LaneChangePath> get_candidate_path(
   std::vector<int64_t> prev_ids;
   std::vector<int64_t> prev_sorted_ids;
   const auto & lane_changing_candidate = trajectory_group.lane_changing;
-  const auto & target_lane_ref_path = trajectory_group.target_lane_ref_path;
-  const auto & prepare_segment = trajectory_group.prepare;
+  const auto & target_lane_ref_path = trajectory_group.start->line;
+  const auto & prepare_segment = trajectory_group.start->prepare;
   const auto & prepare_metric = trajectory_group.prepare_metric;
   const auto & initial_state = trajectory_group.initial_state;
-  const auto & target_ref_sums = trajectory_group.target_lane_ref_path_dist;
+  const auto & target_ref_sums = trajectory_group.start->line_lengths;
   auto zipped_candidates = ranges::views::zip(
     lane_changing_candidate.poses, lane_changing_candidate.frenet_points,
     lane_changing_candidate.longitudinal_velocities, lane_changing_candidate.lateral_velocities,
@@ -843,7 +866,7 @@ std::optional<LaneChangePath> get_candidate_path(
   LaneChangePath candidate_path;
   candidate_path.path = utils::combinePath(prepare_segment, shifted_path.path);
   candidate_path.info = info;
-  candidate_path.shifted_path = shifted_path;
+  candidate_path.shifted_path = std::move(shifted_path);
   candidate_path.frenet_path = trajectory_group;
   candidate_path.type = PathType::FrenetPlanner;
 
@@ -853,7 +876,7 @@ std::optional<LaneChangePath> get_candidate_path(
 void append_target_ref_to_candidate(
   LaneChangePath & frenet_candidate, const double th_curvature_smoothing)
 {
-  const auto & target_lane_ref_path = frenet_candidate.frenet_path.target_lane_ref_path.points;
+  const auto & target_lane_ref_path = frenet_candidate.frenet_path.start->line.points;
   const auto & lc_end_pose = frenet_candidate.info.lane_changing_end;
   const auto lc_end_idx =
     motion_utils::findNearestIndex(target_lane_ref_path, lc_end_pose.position);

@@ -137,16 +137,13 @@ lanelet::ConstLanelets get_target_neighbor_lanes(
 
 bool path_footprint_exceeds_target_lane_bound(
   const CommonDataPtr & common_data_ptr, const PathWithLaneId & path, const VehicleInfo & ego_info,
-  const double margin)
+  const lanelet::ConstLanelet & combined_target_lane, const double margin)
 {
   if (common_data_ptr->direction == Direction::NONE || path.points.empty()) {
     return false;
   }
 
-  const auto & target_lanes = common_data_ptr->lanes_ptr->target;
   const bool is_left = common_data_ptr->direction == Direction::LEFT;
-
-  const auto combined_target_lane = lanelet::utils::combineLaneletsShape(target_lanes);
 
   for (const auto & path_point : path.points) {
     const auto & pose = path_point.point.pose;
@@ -1228,7 +1225,7 @@ std::vector<PoseWithVelocityStamped> convert_to_predicted_path(
     common_data_ptr->lc_param_ptr->safety.collision_check.prediction_time_resolution;
   const auto prepare_acc = frenet_candidate.prepare_metric.sampled_lon_accel;
   std::vector<PoseWithVelocityStamped> predicted_path;
-  const auto & path = frenet_candidate.prepare.points;
+  const auto & path = frenet_candidate.start->prepare.points;
   const auto & vehicle_pose = common_data_ptr->get_ego_pose();
   const auto & bpp_param_ptr = common_data_ptr->bpp_param_ptr;
   const auto nearest_seg_idx = nero_mu::findFirstNearestSegmentIndexWithSoftConstraints(

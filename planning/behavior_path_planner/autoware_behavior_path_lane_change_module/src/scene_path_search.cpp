@@ -176,7 +176,7 @@ bool NormalLaneChange::get_lane_change_paths(LaneChangePaths & candidate_paths) 
     return false;
   }
 
-  const auto target_objects = get_target_objects(filtered_objects_, get_current_lanes());
+  lane_change::CandidateCheck shared{get_target_objects(filtered_objects_, get_current_lanes())};
   const auto approach = path_without_stops();
 
   const auto prepare_phase_metrics = get_prepare_metrics();
@@ -193,17 +193,16 @@ bool NormalLaneChange::get_lane_change_paths(LaneChangePaths & candidate_paths) 
     common_data_ptr_->lc_param_ptr->frenet.enable &&
     common_data_ptr_->transient_data.is_ego_near_current_terminal_start) {
     return get_path_using_frenet(
-      approach, prepare_phase_metrics, target_objects, sorted_lane_ids, candidate_paths);
+      approach, prepare_phase_metrics, shared, sorted_lane_ids, candidate_paths);
   }
 
   return get_path_using_path_shifter(
-    approach, prepare_phase_metrics, target_objects, sorted_lane_ids, candidate_paths);
+    approach, prepare_phase_metrics, shared, sorted_lane_ids, candidate_paths);
 }
 
 bool NormalLaneChange::get_path_using_frenet(
   const PathWithLaneId & approach, const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
-  const lane_change::TargetObjects & target_objects,
-  const std::vector<std::vector<int64_t>> & sorted_lane_ids,
+  lane_change::CandidateCheck & shared, const std::vector<std::vector<int64_t>> & sorted_lane_ids,
   LaneChangePaths & candidate_paths) const
 {
   stop_watch_.tic(__func__);
@@ -219,61 +218,53 @@ bool NormalLaneChange::get_path_using_frenet(
     decision_trace_.event("candidate", why, "", value, limit);
   };
 
-  // The candidates of one prepare phase after the other, the shortest first: to generate them is
-  // what costs, and usually the first one is taken.
+  // One prepare phase after the other, the shortest first: usually the first one is taken.
+  utils::lane_change::FrenetCandidates candidates(common_data_ptr_, approach, refused);
   for (const auto & prepare_metric : prepare_metrics) {
-    const auto frenet_candidates =
-      utils::lane_change::generate_frenet_candidates(
-        common_data_ptr_, approach, {prepare_metric}, refused);
-    RCLCPP_DEBUG(
-      logger_, "Generated %lu candidate paths in %2.2f[us]", frenet_candidates.size(),
-      stop_watch_.toc(__func__));
+    const auto frenet_candidate = candidates.after(prepare_metric);
+    if (!frenet_candidate) continue;
 
-    for (const auto & frenet_candidate : frenet_candidates) {
-      if (stop_watch_.toc(__func__) >= lane_change_parameters_->time_limit) {
-        decision_trace_.event("candidate", "no time left for the search");
-        return !found_safe_path;
-      }
-
-      lane_change_debug_.frenet_states.emplace_back(
-        frenet_candidate.prepare_metric, frenet_candidate.lane_changing.sampling_parameter,
-        frenet_candidate.max_lane_changing_length);
-
-      std::optional<LaneChangePath> candidate_path_opt;
-      try {
-        candidate_path_opt = utils::lane_change::get_candidate_path(
-          frenet_candidate, common_data_ptr_, sorted_lane_ids);
-      } catch (const std::exception & e) {
-        RCLCPP_DEBUG(logger_, "%s", e.what());
-        decision_trace_.event("candidate", e.what());
-      }
-
-      if (!candidate_path_opt) {
-        continue;
-      }
-
-      try {
-        if (check_candidate_path_safety(*candidate_path_opt, target_objects)) {
-          auto whole = *candidate_path_opt;
-          utils::lane_change::append_target_ref_to_candidate(
-            whole, common_data_ptr_->lc_param_ptr->frenet.th_curvature_smoothing);
-          if (may_go_on_along(whole, target_objects)) {
-            RCLCPP_DEBUG(
-              logger_, "Found safe path. Total time: %2.2f[us]", stop_watch_.toc(__func__));
-            candidate_paths.push_back(whole);
-            return found_safe_path;
-          }
-        }
-      } catch (const std::exception & e) {
-        RCLCPP_DEBUG(logger_, "%s", e.what());
-        decision_trace_.event("candidate", e.what());
-      }
-
-      // appending all paths affect performance
-      if (candidate_paths.empty()) {
-        candidate_paths.push_back(*candidate_path_opt);
-      }
+    if (stop_watch_.toc(__func__) >= lane_change_parameters_->time_limit) {
+      decision_trace_.event("candidate", "no time left for the search");
+      return !found_safe_path;
     }
+
+    lane_change_debug_.frenet_states.emplace_back(
+      frenet_candidate->prepare_metric, frenet_candidate->lane_changing.sampling_parameter,
+      frenet_candidate->start->longest_change);
+
+    std::optional<LaneChangePath> candidate_path;
+    try {
+      candidate_path = utils::lane_change::get_candidate_path(
+        *frenet_candidate, common_data_ptr_, sorted_lane_ids);
+    } catch (const std::exception & e) {
+      RCLCPP_DEBUG(logger_, "%s", e.what());
+      decision_trace_.event("candidate", e.what());
+    }
+
+    if (!candidate_path) {
+      continue;
+    }
+
+    // The first one is handed back when none is safe, as it is before the road after it is added.
+    const bool is_first = candidate_paths.empty();
+    if (is_first) candidate_paths.push_back(*candidate_path);
+
+    try {
+      if (!check_candidate_path_safety(*candidate_path, shared)) continue;
+      utils::lane_change::append_target_ref_to_candidate(
+        *candidate_path, common_data_ptr_->lc_param_ptr->frenet.th_curvature_smoothing);
+      if (!may_go_on_along(*candidate_path, shared)) continue;
+    } catch (const std::exception & e) {
+      RCLCPP_DEBUG(logger_, "%s", e.what());
+      decision_trace_.event("candidate", e.what());
+      continue;
+    }
+
+    RCLCPP_DEBUG(logger_, "Found safe path. Total time: %2.2f[us]", stop_watch_.toc(__func__));
+    if (is_first) candidate_paths.clear();
+    candidate_paths.push_back(std::move(*candidate_path));
+    return found_safe_path;
   }
 
   RCLCPP_DEBUG(logger_, "No safe path. Total time: %2.2f[us]", stop_watch_.toc(__func__));
@@ -282,8 +273,7 @@ bool NormalLaneChange::get_path_using_frenet(
 
 bool NormalLaneChange::get_path_using_path_shifter(
   const PathWithLaneId & approach, const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
-  const lane_change::TargetObjects & target_objects,
-  const std::vector<std::vector<int64_t>> & sorted_lane_ids,
+  lane_change::CandidateCheck & shared, const std::vector<std::vector<int64_t>> & sorted_lane_ids,
   LaneChangePaths & candidate_paths) const
 {
   stop_watch_.tic(__func__);
@@ -390,8 +380,8 @@ bool NormalLaneChange::get_path_using_path_shifter(
 
       try {
         if (
-          check_candidate_path_safety(candidate_path, target_objects) &&
-          may_go_on_along(candidate_path, target_objects)) {
+          check_candidate_path_safety(candidate_path, shared) &&
+          may_go_on_along(candidate_path, shared)) {
           debug_print_lat("ACCEPT!!!: it is valid and safe!");
           return true;
         }

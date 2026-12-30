@@ -18,8 +18,14 @@
 #include "autoware/behavior_path_lane_change_module/structs/path.hpp"
 
 #include <autoware/behavior_path_planner_common/utils/utils.hpp>
+#include <autoware_sampler_common/transform/spline_transform.hpp>
+#include <autoware_utils/geometry/boost_geometry.hpp>
 
 #include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -29,6 +35,7 @@ namespace autoware::behavior_path_planner::utils::lane_change
 using RefusedShape = std::function<void(std::string_view why, double value, double limit)>;
 
 using behavior_path_planner::LaneChangePath;
+using behavior_path_planner::lane_change::ChangeStart;
 using behavior_path_planner::lane_change::CommonDataPtr;
 using behavior_path_planner::lane_change::TrajectoryGroup;
 
@@ -136,27 +143,65 @@ LaneChangePath construct_candidate_path(
   const PathWithLaneId & target_lane_reference_path,
   const std::vector<std::vector<int64_t>> & sorted_lane_ids, double sharpest_turn);
 
+/// The way to a place where a change can begin, and what can be said about it without knowing how
+/// it is driven.
+struct WayToStart
+{
+  PathWithLaneId path;
+  bool is_in_lanes{false};     ///< it ends where the target lane is beside
+  std::optional<double> bend;  ///< [1/m] on average, from the ego on
+};
+
 /**
- * @brief Generates candidate trajectories in the Frenet frame for a lane change maneuver.
+ * @brief The candidates of one search near the last place, one for each prepare phase.
  *
- * This function computes a set of candidate trajectories for the ego vehicle in the Frenet frame,
- * based on the provided metrics, target lane reference path, and preparation segments. It ensures
- * that the generated trajectories adhere to specified constraints, such as lane boundaries and
- * velocity limits, while optimizing for smoothness and curvature.
+ * A change begins at a point of the path, so most of the prepare phases end at a few places. What
+ * belongs to such a place, above all the line of the target lane and the curve through it, is
+ * worked out for the first candidate that begins there and is shared by the others.
  *
- * @param common_data_ptr Shared pointer to CommonData containing route, lane, and transient
- * information.
- * @param prev_module_path The previous module's path used as a base for preparation segments.
- * @param prep_metric Metrics for the preparation phase, including path length and velocity.
- * @param refused Told about each shape that is given up here.
- *
- * @return std::vector<lane_change::TrajectoryGroup> A vector of trajectory groups representing
- * valid lane change candidates, each containing the prepare segment, target reference path, and
- * Frenet trajectory.
+ * It lives as long as one search. What it looks at, `approach` too, has to stay as it is until
+ * then.
  */
-std::vector<lane_change::TrajectoryGroup> generate_frenet_candidates(
-  const CommonDataPtr & common_data_ptr, const PathWithLaneId & prev_module_path,
-  const std::vector<LaneChangePhaseMetrics> & prep_metrics, const RefusedShape & refused);
+class FrenetCandidates
+{
+public:
+  /**
+   * @param common_data_ptr Lanes, parameters and state of the ego.
+   * @param approach The path a change leaves from.
+   * @param refused Told about each shape that is given up here.
+   */
+  FrenetCandidates(
+    CommonDataPtr common_data_ptr, const PathWithLaneId & approach, RefusedShape refused);
+
+  /// The change after this prepare phase. Nothing when it has no valid shape: `refused` knows why.
+  std::optional<TrajectoryGroup> after(const LaneChangePhaseMetrics & prepare_metric);
+
+private:
+  struct Refusal
+  {
+    std::string why;
+    double value;
+    double limit;
+  };
+  struct Place
+  {
+    WayToStart way;
+    std::optional<Refusal> refusal;  ///< no change can begin here, however it is driven
+    std::shared_ptr<const ChangeStart> start;
+    sampler_common::transform::Spline2D curve;       ///< through the line of the target lane
+    sampler_common::FrenetPoint on_curve{0.0, 0.0};  ///< the place itself
+  };
+
+  Place & place_after(double prepare_length);
+  void work_out(Place & place) const;
+
+  CommonDataPtr common_data_ptr_;
+  const PathWithLaneId & approach_;
+  RefusedShape refused_;
+  autoware_utils::LineString2d own_lane_edge_;  ///< on the side of the change
+  std::optional<size_t> ego_segment_;           ///< of the approach
+  std::map<size_t, Place> places_;              ///< by the point of the approach
+};
 
 /**
  * @brief Constructs a lane change path candidate based on a Frenet trajectory group.

@@ -290,7 +290,7 @@ protected:
     double max_speed) const;
   /// The path of the change comes too close to a car that stands in the ego's own lanes.
   [[nodiscard]] std::optional<StandingCar> standing_car_beside_path(
-    const LaneChangePath & change) const;
+    const LaneChangePath & change, const std::vector<const ExtendedPredictedObject *> & cars) const;
   /// Taken back, the robot would drive onto a car parked in its own lane.
   [[nodiscard]] std::optional<StandingCar> parked_car_on_way_back() const;
   /// the path of the module before, without the lean this change writes into it
@@ -445,14 +445,12 @@ protected:
 
   bool get_path_using_frenet(
     const PathWithLaneId & approach, const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
-    const lane_change::TargetObjects & target_objects,
-    const std::vector<std::vector<int64_t>> & sorted_lane_ids,
+    lane_change::CandidateCheck & shared, const std::vector<std::vector<int64_t>> & sorted_lane_ids,
     LaneChangePaths & candidate_paths) const;
 
   bool get_path_using_path_shifter(
     const PathWithLaneId & approach, const std::vector<LaneChangePhaseMetrics> & prepare_metrics,
-    const lane_change::TargetObjects & target_objects,
-    const std::vector<std::vector<int64_t>> & sorted_lane_ids,
+    lane_change::CandidateCheck & shared, const std::vector<std::vector<int64_t>> & sorted_lane_ids,
     LaneChangePaths & candidate_paths) const;
 
   /// [m] The room that a path which is chosen has to leave something that stands. The margin says how
@@ -462,19 +460,23 @@ protected:
 
   /// Something stands beside the path of the change with less than the margin.
   bool passes_standing_object_closely(const LaneChangePath & path) const;
+  std::vector<lane_change::StandingObject> standing_objects_to_pass() const;
+  bool passes_closely(
+    const LaneChangePath & change, const std::vector<lane_change::StandingObject> & passed) const;
 
+  /// `shared`: what the candidates of one search have in common.
   bool check_candidate_path_safety(
-    const LaneChangePath & candidate_path, const lane_change::TargetObjects & target_objects) const;
+    const LaneChangePath & candidate_path, lane_change::CandidateCheck & shared) const;
 
   /// Who starts has to be able to go on: the question of the running change, asked before the go
   /// about the whole path, with what follows the change.
-  bool may_go_on_along(
-    const LaneChangePath & change, const lane_change::TargetObjects & target_objects) const;
+  bool may_go_on_along(const LaneChangePath & change, lane_change::CandidateCheck & shared) const;
+  bool covers_prepare_phase(lane_change::CandidateCheck & shared) const;
 
   /// The robot drives on along the path of a change from where it is: does it stay clear?
   PathSafetyStatus check_drive_on(
     const LaneChangePath & path, const lane_change::TargetObjects & target_objects,
-    CollisionCheckDebugMap & debug_data, bool first_is_enough) const;
+    CollisionCheckDebugMap & debug_data, bool first_is_enough, bool is_check_prepare_phase) const;
 
   std::optional<PathWithLaneId> compute_terminal_lane_change_path() const;
 
@@ -487,6 +489,14 @@ protected:
     const utils::path_safety_checker::RSSparams & rss_params, double prepare_time,
     CollisionCheckDebugMap & debug_data, bool is_approved = false,
     bool first_is_enough = true) const;
+  /// `is_check_prepare_phase`: the answer of check_prepare_phase() in this cycle.
+  PathSafetyStatus isLaneChangePathSafe(
+    const LaneChangePath & lane_change_path,
+    const std::vector<std::vector<PoseWithVelocityStamped>> & ego_predicted_paths,
+    const lane_change::TargetObjects & collision_check_objects,
+    const utils::path_safety_checker::RSSparams & rss_params, double prepare_time,
+    CollisionCheckDebugMap & debug_data, bool is_approved, bool first_is_enough,
+    bool is_check_prepare_phase) const;
 
   /// A car or something larger. People, bicycles, motorcycles and unknown objects never count as it.
   bool is_vehicle_with_a_box(const ExtendedPredictedObject & object) const;
