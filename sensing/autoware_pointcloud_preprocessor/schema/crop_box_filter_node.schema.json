@@ -69,6 +69,76 @@
           },
           "required": ["channel", "azimuth", "distance"],
           "additionalProperties": false
+        },
+        "grazed_part": {
+          "type": "object",
+          "description": "a part of the vehicle that this lidar's beams only graze: such a beam returns a mix of the part and of what lies behind it, a weak point anywhere along the beam; a group of points on these beams gets the return type 255 (own vehicle) if it stands alone, with no other point near it; all values or none",
+          "properties": {
+            "channel": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 0 },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "first and last beam that grazes it"
+            },
+            "azimuth": {
+              "type": "array",
+              "items": { "type": "number", "minimum": 0.0, "maximum": 6.283185307179586 },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "smallest and largest azimuth on it, in radians from 0 to 2 pi, as for own_part"
+            },
+            "distance": {
+              "type": "array",
+              "items": { "type": "number", "minimum": 0.0 },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "smallest and largest distance from the lidar in meters at which its points are looked for"
+            },
+            "max_intensity": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255,
+              "description": "a brighter point is a real one"
+            },
+            "min_height": {
+              "type": "number",
+              "minimum": 0.0,
+              "description": "a point lower than this, in meters in the output frame, is not marked: it may stand on the ground"
+            },
+            "max_points": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "a group of more points is a real thing"
+            },
+            "neighbor_distance": {
+              "type": "number",
+              "minimum": 0.0,
+              "description": "points no farther apart than this, in meters, are one group"
+            },
+            "shadow_channels": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "the part hides what is right behind it: points on both sides of its shadow, up to this many beams apart and at the same distance, are one group as well"
+            },
+            "shadow_azimuth": {
+              "type": "number",
+              "minimum": 0.0,
+              "description": "the same in azimuth, in radians"
+            }
+          },
+          "required": [
+            "channel",
+            "azimuth",
+            "distance",
+            "max_intensity",
+            "min_height",
+            "max_points",
+            "neighbor_distance",
+            "shadow_channels",
+            "shadow_azimuth"
+          ],
+          "additionalProperties": false
         }
       },
       "required": ["min_x", "min_y", "min_z", "max_x", "max_y", "max_z", "negative"],

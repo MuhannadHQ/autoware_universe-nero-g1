@@ -58,14 +58,27 @@
 
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace autoware::pointcloud_preprocessor
 {
+namespace
+{
+// how a part of the vehicle is mounted does not change while it drives
+rcl_interfaces::msg::ParameterDescriptor fixedAtStart()
+{
+  rcl_interfaces::msg::ParameterDescriptor fixed;
+  fixed.read_only = true;
+  return fixed;
+}
+}  // namespace
+
 CropBoxFilterComponent::CropBoxFilterComponent(const rclcpp::NodeOptions & options)
 : Filter("CropBoxFilter", options)
 {
@@ -92,7 +105,8 @@ CropBoxFilterComponent::CropBoxFilterComponent(const rclcpp::NodeOptions & optio
     if (tf_input_frame_.empty()) {
       throw std::invalid_argument("Crop box requires non-empty input_frame");
     }
-    own_part_ = declareOwnPart();
+    own_part_ = declareBeamWindow("own_part");
+    grazed_part_ = declareGrazedPart();
   }
 
   // set additional publishers
@@ -111,17 +125,15 @@ CropBoxFilterComponent::CropBoxFilterComponent(const rclcpp::NodeOptions & optio
   }
 }
 
-std::optional<CropBoxFilterComponent::OwnPart> CropBoxFilterComponent::declareOwnPart()
+std::optional<BeamWindow> CropBoxFilterComponent::declareBeamWindow(const std::string & part)
 {
-  // read at the start only: how a part of the vehicle is mounted does not change while it drives
-  rcl_interfaces::msg::ParameterDescriptor fixed;
-  fixed.read_only = true;
+  const auto fixed = fixedAtStart();
   const auto channel =
-    declare_parameter<std::vector<int64_t>>("own_part.channel", std::vector<int64_t>{}, fixed);
+    declare_parameter<std::vector<int64_t>>(part + ".channel", std::vector<int64_t>{}, fixed);
   const auto azimuth =
-    declare_parameter<std::vector<double>>("own_part.azimuth", std::vector<double>{}, fixed);
+    declare_parameter<std::vector<double>>(part + ".azimuth", std::vector<double>{}, fixed);
   const auto distance =
-    declare_parameter<std::vector<double>>("own_part.distance", std::vector<double>{}, fixed);
+    declare_parameter<std::vector<double>>(part + ".distance", std::vector<double>{}, fixed);
   if (channel.empty() && azimuth.empty() && distance.empty()) return std::nullopt;
 
   const auto is_range = [](const auto & range, const double largest) {
@@ -131,16 +143,61 @@ std::optional<CropBoxFilterComponent::OwnPart> CropBoxFilterComponent::declareOw
     !is_range(channel, std::numeric_limits<uint16_t>::max()) || !is_range(azimuth, 2.0 * M_PI) ||
     !is_range(distance, std::numeric_limits<float>::max())) {
     throw std::invalid_argument(
-      "own_part needs channel, azimuth [rad] and distance [m], each as [smallest, largest], none "
-      "below 0");
+      part +
+      " needs channel, azimuth [rad] and distance [m], each as [smallest, largest], none below 0");
   }
-  return OwnPart{
+  return BeamWindow{
     static_cast<uint16_t>(channel[0]),
     static_cast<uint16_t>(channel[1]),
     static_cast<float>((azimuth[0] + azimuth[1]) / 2.0),
     static_cast<float>((azimuth[1] - azimuth[0]) / 2.0),
     static_cast<float>(distance[0]),
     static_cast<float>(distance[1])};
+}
+
+std::optional<GrazedPart> CropBoxFilterComponent::declareGrazedPart()
+{
+  const auto window = declareBeamWindow("grazed_part");
+  constexpr int64_t none = -1;
+  const auto whole = [this](const std::string & name) {
+    return declare_parameter<int64_t>("grazed_part." + name, none, fixedAtStart());
+  };
+  const auto real = [this](const std::string & name) {
+    return declare_parameter<double>("grazed_part." + name, none, fixedAtStart());
+  };
+  const auto max_intensity = whole("max_intensity");
+  const auto min_height = real("min_height");
+  const auto max_points = whole("max_points");
+  const auto neighbor_distance = real("neighbor_distance");
+  const auto shadow_channels = whole("shadow_channels");
+  const auto shadow_azimuth = real("shadow_azimuth");
+
+  const auto is_missing = [](const auto value) { return !(value >= 0); };
+  const std::vector<bool> missing{
+    !window,
+    is_missing(max_intensity),
+    is_missing(min_height),
+    is_missing(max_points),
+    is_missing(neighbor_distance),
+    is_missing(shadow_channels),
+    is_missing(shadow_azimuth)};
+  const auto count = std::count(missing.begin(), missing.end(), true);
+  if (count == static_cast<std::ptrdiff_t>(missing.size())) return std::nullopt;
+  if (
+    count > 0 || max_intensity > std::numeric_limits<uint8_t>::max() ||
+    shadow_channels > std::numeric_limits<uint16_t>::max()) {
+    throw std::invalid_argument(
+      "grazed_part needs channel, azimuth, distance, max_intensity (up to 255), min_height, "
+      "max_points, neighbor_distance, shadow_channels and shadow_azimuth, none below 0");
+  }
+  return GrazedPart{
+    *window,
+    static_cast<uint8_t>(max_intensity),
+    static_cast<float>(min_height),
+    static_cast<size_t>(max_points),
+    static_cast<float>(neighbor_distance),
+    static_cast<uint16_t>(shadow_channels),
+    static_cast<float>(shadow_azimuth)};
 }
 
 // TODO(sykwer): Temporary Implementation: Delete this function definition when all the filter nodes
@@ -172,9 +229,9 @@ void CropBoxFilterComponent::faster_filter(
   int z_offset = input->fields[pcl::getFieldIndex(*input, "z")].offset;
 
   using autoware::point_types::PointXYZIRCAEDT;
-  const bool mark_own_part =
-    own_part_ && utils::is_data_layout_compatible_with_point_xyzircaedt(*input);
-  if (own_part_ && !mark_own_part) {
+  const bool sees_own_vehicle = own_part_ || grazed_part_;
+  const bool knows_beams = utils::is_data_layout_compatible_with_point_xyzircaedt(*input);
+  if (sees_own_vehicle && !knows_beams) {
     RCLCPP_ERROR_THROTTLE(
       get_logger(), *get_clock(), 1000,
       "The cloud has no channel, azimuth and distance: the vehicle's own part is not marked in it");
@@ -182,11 +239,10 @@ void CropBoxFilterComponent::faster_filter(
   const auto is_own_part = [&](const size_t offset) {
     PointXYZIRCAEDT p;
     std::memcpy(&p, &input->data[offset], sizeof(p));
-    return p.channel >= own_part_->min_channel && p.channel <= own_part_->max_channel &&
-           p.distance >= own_part_->min_distance && p.distance <= own_part_->max_distance &&
-           std::abs(std::remainder(
-             p.azimuth - own_part_->middle_azimuth, 2.0f * static_cast<float>(M_PI))) <=
-             own_part_->half_width_azimuth;
+    return own_part_->contains(p);
+  };
+  const auto mark = [&](const size_t offset) {
+    output.data[offset + offsetof(PointXYZIRCAEDT, return_type)] = own_vehicle_return_type;
   };
 
   output.data.resize(input->data.size());
@@ -223,9 +279,7 @@ void CropBoxFilterComponent::faster_filter(
         std::memcpy(&output.data[output_size + z_offset], &point[2], sizeof(float));
       }
 
-      if (mark_own_part && is_own_part(global_offset)) {
-        output.data[output_size + offsetof(PointXYZIRCAEDT, return_type)] = own_vehicle_return_type;
-      }
+      if (own_part_ && knows_beams && is_own_part(global_offset)) mark(output_size);
 
       output_size += input->point_step;
     }
@@ -238,6 +292,12 @@ void CropBoxFilterComponent::faster_filter(
   }
 
   output.data.resize(output_size);
+
+  if (grazed_part_ && knows_beams) {
+    // only now, without the body: the part itself stands right beside its false points
+    const size_t step = input->point_step;
+    for (const auto i : findGrazedPart(output.data, step, *grazed_part_)) mark(i * step);
+  }
 
   // Note that tf_input_orig_frame_ is the input frame, while tf_input_frame_ is the frame of the
   // crop box

@@ -53,6 +53,7 @@
 #ifndef AUTOWARE__POINTCLOUD_PREPROCESSOR__CROP_BOX_FILTER__CROP_BOX_FILTER_NODE_HPP_
 #define AUTOWARE__POINTCLOUD_PREPROCESSOR__CROP_BOX_FILTER__CROP_BOX_FILTER_NODE_HPP_
 
+#include "autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp"
 #include "autoware/pointcloud_preprocessor/filter.hpp"
 #include "autoware/pointcloud_preprocessor/transform_info.hpp"
 
@@ -60,8 +61,8 @@
 
 #include <pcl/filters/crop_box.h>
 
-#include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace autoware::pointcloud_preprocessor
@@ -92,22 +93,15 @@ private:
     bool negative{false};
   } param_;
 
-  // A part of the vehicle that the box cannot hold: it stands in this lidar's view, and a beam that
-  // grazes it returns a point behind it, outside the vehicle. It is known by the lidar's own
-  // fields: the beam (channel), the azimuth and the distance. Its points stay in the cloud and are
-  // marked (own_vehicle.hpp): what they mean depends on the manoeuvre, which is not known here.
-  struct OwnPart
-  {
-    uint16_t min_channel;
-    uint16_t max_channel;
-    float middle_azimuth;      // [rad] of the lidar, not of the vehicle
-    float half_width_azimuth;  // [rad]
-    float min_distance;        // [m] from the lidar
-    float max_distance;        // [m]
-  };
-  std::optional<OwnPart> own_part_;  // none: this lidar sees no such part
+  // The parts of the vehicle that the box cannot hold: they stand in this lidar's view and send
+  // points back from outside of it. They are known by the lidar's own fields. Their points stay in
+  // the cloud and are marked (own_vehicle.hpp): what they mean depends on the manoeuvre, which is
+  // not known here.
+  std::optional<BeamWindow> own_part_;     // always returns itself: every point of these beams
+  std::optional<GrazedPart> grazed_part_;  // returns a mix with what lies behind it
 
-  std::optional<OwnPart> declareOwnPart();
+  std::optional<BeamWindow> declareBeamWindow(const std::string & part);
+  std::optional<GrazedPart> declareGrazedPart();
 
   rclcpp::Publisher<geometry_msgs::msg::PolygonStamped>::SharedPtr crop_box_polygon_pub_;
 
