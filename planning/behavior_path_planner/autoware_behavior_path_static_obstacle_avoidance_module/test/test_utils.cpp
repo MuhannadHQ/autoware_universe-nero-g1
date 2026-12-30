@@ -15,9 +15,11 @@
 #include "../src/utils.cpp"  // NOLINT
 #include "autoware/behavior_path_static_obstacle_avoidance_module/data_structs.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/helper.hpp"
+#include "autoware/behavior_path_static_obstacle_avoidance_module/shift_line_generator.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/type_alias.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/utils.hpp"
 #include "autoware_test_utils/autoware_test_utils.hpp"
+#include "autoware_test_utils/mock_data_parser.hpp"
 #include "autoware_utils/math/unit_conversion.hpp"
 
 #include <autoware_perception_msgs/msg/object_classification.hpp>
@@ -1280,6 +1282,82 @@ TEST(TestUtils, fillLongitudinalAndLengthByClosestEnvelopeFootprint)
   EXPECT_NEAR(object_data.length, 3.0, epsilon);
 }
 
+namespace
+{
+/// the vehicle of the tests below: 1.6 m long, 0.82 m wide, its base 0.35 m before its rear
+auto get_small_vehicle_data() -> std::shared_ptr<PlannerData>
+{
+  auto planner_data = get_planner_data();
+  planner_data->parameters.vehicle_width = 0.82;
+  planner_data->parameters.base_link2front = 1.25;
+  planner_data->parameters.base_link2rear = 0.35;
+  return planner_data;
+}
+
+/// a standing thing by the corners of its outline, x along the lane and y left of its middle
+ObjectData create_thing(const std::vector<std::pair<double, double>> & corners, const uint8_t type)
+{
+  Shape shape;
+  shape.type = Shape::POLYGON;
+  for (const auto & [x, y] : corners) {
+    shape.footprint.points.push_back(
+      geometry_msgs::build<geometry_msgs::msg::Point32>().x(x).y(y).z(0.0));
+  }
+  const auto pose = geometry_msgs::build<geometry_msgs::msg::Pose>()
+                      .position(create_point(0.0, 0.0, 0.0))
+                      .orientation(create_quaternion_from_rpy(0.0, 0.0, 0.0));
+  auto thing = create_test_object(pose, create_vector3(0.0, 0.0, 0.0), shape, type);
+  thing.envelope_poly = createEnvelopePolygon(thing, pose, 0.0);
+  thing.direction = Direction::RIGHT;
+  return thing;
+}
+
+/// the concrete wall of 28 Dec 2026, 16:45:27, as the car had it on its list: 10 m behind the vehicle to 9.6 m ahead of it, straight
+/// beside it at -0.35 m and from 5 m on across the lane, to 2.19 m left of its middle
+ObjectData create_wall()
+{
+  return create_thing(
+    {{-10.0, -0.30},
+     {5.0, -0.26},
+     {6.0, 0.0},
+     {7.0, 0.37},
+     {8.0, 1.05},
+     {9.0, 1.78},
+     {9.6, 2.19},
+     {9.0, 1.51},
+     {8.0, 0.82},
+     {7.0, 0.19},
+     {5.0, -0.48},
+     {-10.0, -0.60}},
+    ObjectClassification::UNKNOWN);
+}
+
+auto get_wall_parameters() -> std::shared_ptr<AvoidanceParameters>
+{
+  auto parameters = get_parameters();
+  parameters->object_parameters.at(ObjectClassification::UNKNOWN).lateral_hard_margin = 0.3;
+  parameters->object_parameters.at(ObjectClassification::UNKNOWN).is_avoidance_target = true;
+  parameters->object_check_backward_distance = 10.0;
+  auto person = parameters->object_parameters.at(ObjectClassification::UNKNOWN);
+  person.lateral_hard_margin = 0.5;
+  parameters->object_parameters.emplace(ObjectClassification::PEDESTRIAN, person);
+  return parameters;
+}
+
+/// the middle of the lane, 20 m behind the vehicle to 60 m ahead of it
+PathWithLaneId create_lane_middle()
+{
+  PathWithLaneId path;
+  for (double x = -20.0; x < 60.0; x += 1.0) {
+    PathPointWithLaneId p;
+    p.point.pose.position = create_point(x, 0.0, 0.0);
+    p.point.pose.orientation = create_quaternion_from_rpy(0.0, 0.0, 0.0);
+    path.points.push_back(p);
+  }
+  return path;
+}
+}  // namespace
+
 TEST(TestUtils, fillObjectEnvelopePolygon)
 {
   const auto path = autoware::test_utils::generateTrajectory<PathWithLaneId>(
@@ -1476,6 +1554,130 @@ TEST(TestUtils, fillObjectEnvelopePolygon)
     EXPECT_NEAR(object_data.envelope_poly.outer().at(3).y(), -0.5, epsilon);
     EXPECT_NEAR(object_data.envelope_poly.outer().at(4).x(), 1.0, epsilon);
     EXPECT_NEAR(object_data.envelope_poly.outer().at(4).y(), -0.5, epsilon);
+  }
+}
+
+/// the wall of 30 Dec 2026 (1230-222507) as it was on the list of two moments, beside the bend of its lane; places from (73505, 41315)
+class WallBesideABendTest : public ::testing::Test
+{
+protected:
+  using Corners = std::vector<std::pair<double, double>>;
+
+  static PathWithLaneId lane()
+  {
+    const Corners middle = {
+      {25.44, 8.80},   {21.83, 7.08},   {18.22, 5.36},   {14.61, 3.64},   {10.99, 1.92},   {7.38, 0.20},    {3.77, -1.51},
+      {1.95, -2.35},   {0.11, -3.12},   {-1.75, -3.85},  {-3.63, -4.55},  {-5.60, -4.88},  {-7.59, -4.72},  {-9.52, -4.21},
+      {-11.38, -3.47}, {-13.13, -2.51}, {-14.73, -1.31}, {-16.05, 0.19},  {-16.99, 1.94},  {-17.85, 3.75},  {-19.56, 7.37}};
+    PathWithLaneId path;
+    for (size_t i = 0; i + 1 < middle.size(); ++i) {
+      const auto & [ax, ay] = middle.at(i);
+      const auto & [bx, by] = middle.at(i + 1);
+      const int parts = static_cast<int>(std::ceil(std::hypot(bx - ax, by - ay) / 0.5));
+      for (int k = 0; k < parts; ++k) {
+        PathPointWithLaneId p;
+        p.point.pose.position = create_point(ax + (bx - ax) * k / parts, ay + (by - ay) * k / parts, 0.0);
+        p.point.pose.orientation = create_quaternion_from_rpy(0.0, 0.0, std::atan2(by - ay, bx - ax));
+        path.points.push_back(p);
+      }
+    }
+    return path;
+  }
+
+  static ObjectData thing(const Corners & corners, const std::pair<double, double> & place)
+  {
+    Shape shape;
+    shape.type = Shape::POLYGON;
+    for (const auto & [x, y] : corners) {
+      shape.footprint.points.push_back(
+        geometry_msgs::build<geometry_msgs::msg::Point32>().x(x - place.first).y(y - place.second).z(0.0));
+    }
+    const auto pose = geometry_msgs::build<geometry_msgs::msg::Pose>()
+                        .position(create_point(place.first, place.second, 0.0))
+                        .orientation(create_quaternion_from_rpy(0.0, 0.0, 0.0));
+    auto wall = create_test_object(pose, create_vector3(0.0, 0.0, 0.0), shape, ObjectClassification::UNKNOWN);
+    wall.direction = Direction::RIGHT;
+    return wall;
+  }
+
+  static ObjectData earlier()
+  {
+    return thing(
+      {{-5.50, -0.25}, {1.44, 2.89},   {8.24, 2.91},   {7.45, 1.89},   {-0.65, -1.74}, {-1.59, -2.10}, {-7.41, -4.88}, {-9.36, -5.52},
+       {-9.64, -5.36}, {-9.39, -5.85}, {-2.70, -2.97}, {8.99, 2.51},   {8.02, 4.56},   {6.42, 7.47},   {6.25, 7.61},   {3.31, 5.91},
+       {-1.22, 3.94},  {-5.34, 2.49},  {-7.02, 1.53},  {-5.89, -0.35}, {-11.26, -2.80}, {-12.39, -3.74}, {-11.76, -3.91}, {-7.33, -1.17}},
+      {-1.33, 0.33});
+  }
+  static ObjectData later()
+  {
+    return thing(
+      {{9.60, 8.82},   {10.65, 9.14},  {10.07, 9.14},   {-6.44, 1.39},   {-6.01, 0.56},   {-2.02, 3.12}, {-1.37, 2.02},
+       {-6.93, -0.90}, {-10.70, -2.54}, {-12.17, -3.44}, {-12.25, -3.99}, {-11.76, -4.00}, {2.14, 3.01},  {8.32, 2.70},
+       {-1.03, -1.64}, {-8.64, -5.48}, {-10.81, -5.93}, {-11.32, -5.87}, {-10.43, -5.97}, {-9.67, -6.00}, {-2.72, -2.96},
+       {8.99, 2.51},   {6.35, 5.46},   {8.29, 8.16}},
+      {-2.10, 0.40});
+  }
+
+  /// is all of what is seen of it in its envelope
+  static bool isAllIn(const ObjectData & o)
+  {
+    const auto outline = autoware_utils::to_polygon2d(o.object);
+    return std::all_of(outline.outer().begin(), outline.outer().end(), [&](const auto & q) {
+      return boost::geometry::distance(q, o.envelope_poly) < 0.02;
+    });
+  }
+
+  /// how far it reaches past the lane's middle [m]
+  double reach(ObjectData & object, const ObjectDataArray & registered = {}) const
+  {
+    const auto idx = autoware::motion_utils::findNearestIndex(path_.points, object.getPosition());
+    fillObjectEnvelopePolygon(object, registered, path_.points.at(idx).point.pose, parameters_);
+    return calcEnvelopeOverhangDistance(object, path_).front().first;
+  }
+
+  PathWithLaneId path_{lane()};
+  std::shared_ptr<AvoidanceParameters> parameters_{get_wall_parameters()};
+};
+
+TEST_F(WallBesideABendTest, itReachesAsFarAsItsOutline)
+{
+  const double buffer = parameters_->object_parameters.at(ObjectClassification::UNKNOWN).envelope_buffer_margin;
+  auto a = earlier();
+  auto b = later();
+  EXPECT_NEAR(reach(a), 1.55 + buffer, 0.1);
+  EXPECT_NEAR(reach(b), 2.21 + buffer, 0.1);
+  EXPECT_TRUE(isAllIn(a));
+  EXPECT_TRUE(isAllIn(b));
+}
+
+TEST_F(WallBesideABendTest, whatIsThereNowIsAlwaysInIt)
+{
+  // the next list has the same number 3 m further on: nothing of the new one may be lost for the old one
+  const Corners stone = {{-9.5, -3.2}, {-9.0, -3.1}, {-9.1, -2.7}, {-9.6, -2.8}};
+  auto before = thing(stone, {-9.3, -3.0});
+  before.object.object_id = generate_uuid();
+  reach(before);
+  auto moved = stone;
+  for (auto & [x, y] : moved) x += 3.0;
+  auto now = thing(moved, {-6.3, -3.0});
+  now.object.object_id = before.object.object_id;
+  reach(now, {before});
+  EXPECT_TRUE(isAllIn(now));
+}
+
+TEST_F(WallBesideABendTest, whatHasNoOutlineIsMeasuredByItsBoxAsBefore)
+{
+  for (const auto type : {Shape::BOUNDING_BOX, Shape::CYLINDER}) {
+    auto o = thing({}, {-6.0, -2.0});
+    o.object.shape.type = type;
+    o.object.shape.dimensions = create_vector3(0.8, 0.6, 1.7);
+    reach(o);
+    const auto idx = autoware::motion_utils::findNearestIndex(path_.points, o.getPosition());
+    const auto box = createEnvelopePolygon(o, path_.points.at(idx).point.pose, 0.0);
+    ASSERT_EQ(o.envelope_poly.outer().size(), box.outer().size());
+    for (size_t i = 0; i < box.outer().size(); ++i) {
+      EXPECT_NEAR(boost::geometry::distance(o.envelope_poly.outer().at(i), box.outer().at(i)), 0.0, epsilon);
+    }
   }
 }
 

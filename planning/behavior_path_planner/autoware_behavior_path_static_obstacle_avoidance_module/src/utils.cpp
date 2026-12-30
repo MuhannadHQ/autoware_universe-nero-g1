@@ -3006,6 +3006,25 @@ Polygon2d hull(const Polygon2d & in)
   boost::geometry::correct(out);
   return out;
 }
+// an object that comes with an outline (a wall, a barrier, what is not recognised)
+bool hasOutline(const ObjectData & o)
+{
+  return o.object.shape.type == autoware_perception_msgs::msg::Shape::POLYGON;
+}
+// the hull of its outline, every side out by the buffer. Rounded: the end of a thin wall is so sharp a corner that expand_polygon
+// carries it a metre on. Empty if the outline has no area.
+Polygon2d ownOutline(const ObjectData & o, const double buffer)
+{
+  namespace bg = boost::geometry;
+  const auto h = hull(autoware_utils::to_polygon2d(o.object));
+  if (h.outer().size() < 4 || std::abs(bg::area(h)) < 1e-4) return {};
+  if (buffer < 1e-3) return h;
+  bg::model::multi_polygon<Polygon2d> out;
+  bg::buffer(
+    h, out, bg::strategy::buffer::distance_symmetric<double>(buffer), bg::strategy::buffer::side_straight(),
+    bg::strategy::buffer::join_round(16), bg::strategy::buffer::end_round(16), bg::strategy::buffer::point_circle(16));
+  return out.empty() ? Polygon2d{} : out.front();
+}
 // extent of a polygon in the frame of the path pose: lon [lo hi], lat [lo hi] (left +)
 std::array<double, 4> extent(const Polygon2d & poly, const Pose & pose)
 {
@@ -3060,14 +3079,23 @@ void fillObjectEnvelopePolygon(
   const auto & oe = nero_own_env::cfg();
   const bool own_cand = (oe.on || oe.debug > 0) && nero_own_env::isVehicleBox(object_data);
   const auto stock_one_shot = createEnvelopePolygon(object_data, closest_pose, envelope_buffer_margin);
+  // An object with an outline is measured by the outline, not by its box in the frame of ONE path pose: a wall 13 m long beside a bend
+  // reached 2.2 m past the lane's middle at its far end and its box 3.0 m, from its near end on (30 Dec 2026, 1230-222507): the way round
+  // that box was 4 m out within 5 m, and the one round the wall was dropped for it.
+  const auto own_shape = [&](const double buffer) {
+    return nero_own_env::hasOutline(object_data) ? nero_own_env::ownOutline(object_data, buffer)
+                                                 : nero_own_env::ownBox(object_data, buffer);
+  };
   Polygon2d own_poly{};
+  if (nero_own_env::hasOutline(object_data)) own_poly = own_shape(envelope_buffer_margin);
+  const bool own_outline = !own_poly.outer().empty();
   bool own_skew = false;
   if (own_cand) {
     own_poly = nero_own_env::ownBox(object_data, envelope_buffer_margin);
     const double a_own = boost::geometry::area(own_poly);
     own_skew = a_own > 1e-3 && boost::geometry::area(stock_one_shot) > oe.min_ratio * a_own;
   }
-  const bool own = oe.on && own_skew;
+  const bool own = own_outline || (oe.on && own_skew);
   const auto nero_dbg = [&](const char * branch) {
     if (own_cand && (own_skew || oe.debug >= 2)) {
       nero_own_env::debugLine(object_data, closest_pose, branch, stock_one_shot, own_poly, object_data.envelope_poly, own);
@@ -3078,7 +3106,7 @@ void fillObjectEnvelopePolygon(
       return nero_env_cap::capKept(kept, object_data, closest_pose, envelope_buffer_margin, one_shot, branch);
     }
     // own: the kept part cut to the own box + buffer + cap, its hull (never smaller than the one-shot: the cut contains it)
-    const auto cap_poly = nero_own_env::ownBox(object_data, envelope_buffer_margin + nero_env_cap::cfg().cap);
+    const auto cap_poly = own_shape(envelope_buffer_margin + nero_env_cap::cfg().cap);
     std::vector<Polygon2d> cut;
     boost::geometry::intersection(kept, cap_poly, cut);
     if (cut.empty()) return one_shot;
@@ -3134,7 +3162,14 @@ void fillObjectEnvelopePolygon(
 
   boost::geometry::correct(unions.front());
 
-  // NERO_SOA_OWN_ENVELOPE: the hull of the union (no frame) instead of its box in the current nearest pose's frame
+  // own: the hull of both (no frame) instead of the box of the union in the current nearest pose's frame. Of both, also if they do not
+  // touch: the union is then two pieces and the first one may be the old one alone.
+  if (own) {
+    for (size_t i = 1; i < unions.size(); ++i) {
+      const auto & more = unions.at(i).outer();
+      unions.front().outer().insert(unions.front().outer().end(), more.begin(), more.end());
+    }
+  }
   const auto multi_step_envelope_poly =
     own ? nero_own_env::hull(unions.front()) : createEnvelopePolygon(unions.front(), closest_pose, 0.0);
 
