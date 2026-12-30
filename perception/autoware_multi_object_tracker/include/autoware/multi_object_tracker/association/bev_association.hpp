@@ -59,8 +59,8 @@ struct TrackerBevEntry
   classes::Label label;
   types::TrackerType type;
   InverseCovariance2D inv_cov;
-  // An outline nobody recognised, where it is (object carries it at the filtered middle)
-  std::optional<types::DynamicObject> outline;
+  // An outline nobody recognised, where it is in the map (object carries it at the filtered middle)
+  std::optional<autoware_utils_geometry::Polygon2d> outline;
 };
 
 // Per-tracker precomputed data for a single association round

@@ -37,10 +37,16 @@ namespace
 {
 constexpr double INVALID_SCORE = 0.0;
 
-// The bounds of an outline in the map, wider by margin on every side
-Box outlineBounds(const types::DynamicObject & object, const double margin)
+Box widened(const Box & box, const double margin)
 {
-  const auto polygon = autoware_utils_geometry::to_polygon2d(object.pose, object.shape);
+  return Box(
+    Point(box.min_corner().get<0>() - margin, box.min_corner().get<1>() - margin),
+    Point(box.max_corner().get<0>() + margin, box.max_corner().get<1>() + margin));
+}
+
+// The bounds of an outline in the map
+Box outlineBounds(const autoware_utils_geometry::Polygon2d & polygon)
+{
   double min_x = std::numeric_limits<double>::max();
   double min_y = std::numeric_limits<double>::max();
   double max_x = std::numeric_limits<double>::lowest();
@@ -51,7 +57,7 @@ Box outlineBounds(const types::DynamicObject & object, const double margin)
     max_x = std::max(max_x, corner.x());
     max_y = std::max(max_y, corner.y());
   }
-  return Box(Point(min_x - margin, min_y - margin), Point(max_x + margin, max_y + margin));
+  return Box(Point(min_x, min_y), Point(max_x, max_y));
 }
 }  // namespace
 
@@ -200,9 +206,8 @@ PreparationData BevAssociation::prepareAssociationData(
     if (
       outline_pose && entry.label == classes::Label::UNKNOWN &&
       !entry.object.shape.footprint.points.empty()) {
-      entry.outline = entry.object;
-      entry.outline->pose = *outline_pose;
-      rtree_outlines.emplace_back(outlineBounds(*entry.outline, 0.0), tracker_idx);
+      entry.outline = autoware_utils_geometry::to_polygon2d(*outline_pose, entry.object.shape);
+      rtree_outlines.emplace_back(outlineBounds(*entry.outline), tracker_idx);
     }
 
     prep_data.trackers.emplace_back(std::move(entry));
@@ -268,18 +273,26 @@ void BevAssociation::processMeasurement(
 
   // Outline against outline, nobody recognised either: both as they were measured
   if (!is_unknown_outline) return;
+  const auto cluster =
+    autoware_utils_geometry::to_polygon2d(measurement_object.pose, measurement_object.shape);
+  const Box measurement_bounds = outlineBounds(cluster);
+  const Box wide_measurement_bounds = widened(measurement_bounds, max_dist);
   std::vector<OutlineValueType> nearby_outlines;
   outline_rtree_.query(
-    bgi::intersects(outlineBounds(measurement_object, max_dist)),
-    std::back_inserter(nearby_outlines));
+    bgi::intersects(wide_measurement_bounds), std::back_inserter(nearby_outlines));
   for (const auto & outline_value : nearby_outlines) {
     const size_t tracker_idx = outline_value.second;
     const auto & tracker_entry = prep_data.trackers[tracker_idx];
     if (!get_map_value_if_exists(tracker_params_map, tracker_entry.type)) continue;
+    // All of one outline has to lie within max_dist of the other: not possible unless its bounds do
+    if (
+      !bg::covered_by(outline_value.first, wide_measurement_bounds) &&
+      !bg::covered_by(measurement_bounds, widened(outline_value.first, max_dist))) {
+      continue;
+    }
 
     const double score = calculateUnknownOutlineScore(
-      *tracker_entry.outline, measurement_object, max_dist,
-      config_.unknown_association_giou_threshold);
+      *tracker_entry.outline, cluster, max_dist, config_.unknown_association_giou_threshold);
     if (score > INVALID_SCORE) {
       association_data.entries.emplace_back(
         types::AssociationEntry{tracker_idx, measurement_idx, score, false});

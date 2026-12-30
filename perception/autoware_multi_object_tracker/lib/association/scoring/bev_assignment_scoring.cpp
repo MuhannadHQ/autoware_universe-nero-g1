@@ -31,24 +31,21 @@ inline double getMahalanobisDistanceFast(double dx, double dy, const InverseCova
 }
 
 // Two shapes nobody recognised: their generalized IoU above the threshold, as a share of [0, 1]
-double getUnknownScore(
-  const types::DynamicObject & tracked_object, const types::DynamicObject & measurement_object,
-  const double threshold)
+double getUnknownScore(const double generalized_iou, const double threshold)
 {
-  const double generalized_iou = shapes::get2dGeneralizedIoU(tracked_object, measurement_object);
   if (generalized_iou < threshold) return INVALID_SCORE;
   return (generalized_iou - threshold) / (1.0 - threshold);
 }
 }  // namespace
 
 double calculateUnknownOutlineScore(
-  const types::DynamicObject & outline_object, const types::DynamicObject & measurement_object,
-  const double max_dist, const double unknown_association_giou_threshold)
+  const autoware_utils_geometry::Polygon2d & outline,
+  const autoware_utils_geometry::Polygon2d & cluster, const double max_dist,
+  const double unknown_association_giou_threshold)
 {
-  if (shapes::get2dOutlineOffset(outline_object, measurement_object) > max_dist) {
-    return INVALID_SCORE;
-  }
-  return getUnknownScore(outline_object, measurement_object, unknown_association_giou_threshold);
+  if (!shapes::is2dOutlineWithin(outline, cluster, max_dist)) return INVALID_SCORE;
+  return getUnknownScore(
+    shapes::get2dGeneralizedIoU(outline, cluster), unknown_association_giou_threshold);
 }
 
 ScoringResult calculateBevAssignmentScore(
@@ -61,8 +58,9 @@ ScoringResult calculateBevAssignmentScore(
 
   // When both tracker and measurement are unknown, use generalized IoU only
   if (tracker_label == classes::Label::UNKNOWN && measurement_label == classes::Label::UNKNOWN) {
-    result.score =
-      getUnknownScore(tracked_object, measurement_object, unknown_association_giou_threshold);
+    result.score = getUnknownScore(
+      shapes::get2dGeneralizedIoU(tracked_object, measurement_object),
+      unknown_association_giou_threshold);
     return result;
   }
 

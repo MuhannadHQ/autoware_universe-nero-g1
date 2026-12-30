@@ -131,18 +131,29 @@ double get2dIoU(
 double get2dGeneralizedIoU(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object)
 {
-  const auto source_polygon =
-    autoware_utils_geometry::to_polygon2d(source_object.pose, source_object.shape);
+  return get2dGeneralizedIoU(
+    autoware_utils_geometry::to_polygon2d(source_object.pose, source_object.shape),
+    autoware_utils_geometry::to_polygon2d(target_object.pose, target_object.shape));
+}
+
+double get2dGeneralizedIoU(
+  const autoware_utils_geometry::Polygon2d & source_polygon,
+  const autoware_utils_geometry::Polygon2d & target_polygon)
+{
   const double source_area = boost::geometry::area(source_polygon);
-  const auto target_polygon =
-    autoware_utils_geometry::to_polygon2d(target_object.pose, target_object.shape);
   const double target_area = boost::geometry::area(target_polygon);
   if (source_area < MIN_AREA && target_area < MIN_AREA) return -1.0;
 
+  // One union for both its area and its hull: it is the expensive part of an outline of many corners
+  boost::geometry::model::multi_polygon<autoware_utils_geometry::Polygon2d> union_polygons;
+  boost::geometry::union_(source_polygon, target_polygon, union_polygons);
+  autoware_utils_geometry::Polygon2d hull;
+  boost::geometry::convex_hull(union_polygons, hull);
+
   const double intersection_area = getIntersectionArea(source_polygon, target_polygon);
-  const double union_area = getUnionArea(source_polygon, target_polygon);
+  const double union_area = boost::geometry::area(union_polygons);
   const double iou = union_area < 0.01 ? 0.0 : std::min(1.0, intersection_area / union_area);
-  const double convex_shape_area = getConvexShapeArea(source_polygon, target_polygon);
+  const double convex_shape_area = boost::geometry::area(hull);
 
   return iou - (convex_shape_area - union_area) / convex_shape_area;
 }
@@ -157,23 +168,22 @@ double get2dMinimumGap(
   return boost::geometry::distance(source_polygon, target_polygon);
 }
 
-double get2dOutlineOffset(
-  const types::DynamicObject & source_object, const types::DynamicObject & target_object)
+bool is2dOutlineWithin(
+  const autoware_utils_geometry::Polygon2d & source_polygon,
+  const autoware_utils_geometry::Polygon2d & target_polygon, const double max_offset)
 {
-  const auto source_polygon =
-    autoware_utils_geometry::to_polygon2d(source_object.pose, source_object.shape);
-  const auto target_polygon =
-    autoware_utils_geometry::to_polygon2d(target_object.pose, target_object.shape);
-  const auto farthest_corner = [](const auto & corners_of, const auto & from) {
-    double farthest = 0.0;
-    for (const auto & corner : corners_of.outer()) {
-      farthest = std::max(farthest, boost::geometry::distance(corner, from));
-    }
-    return farthest;
+  if (source_polygon.outer().empty() || target_polygon.outer().empty()) return false;
+  const auto all_corners_within = [max_offset](const auto & corners_of, const auto & of) {
+    const auto & any_corner = of.outer().front();
+    return std::all_of(
+      corners_of.outer().begin(), corners_of.outer().end(), [&](const auto & corner) {
+        // near one corner of the other is near the other: spares the way along its edges for small objects
+        return boost::geometry::distance(corner, any_corner) <= max_offset ||
+               boost::geometry::distance(corner, of) <= max_offset;
+      });
   };
-  return std::min(
-    farthest_corner(source_polygon, target_polygon),
-    farthest_corner(target_polygon, source_polygon));
+  return all_corners_within(source_polygon, target_polygon) ||
+         all_corners_within(target_polygon, source_polygon);
 }
 
 bool get2dPrecisionRecallGIoU(
