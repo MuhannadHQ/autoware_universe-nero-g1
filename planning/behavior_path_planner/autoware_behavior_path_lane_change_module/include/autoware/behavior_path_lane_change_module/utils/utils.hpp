@@ -171,6 +171,12 @@ ExtendedPredictedObject without_predicted_outlines(
 /// Makes the outline at every place of the predicted paths.
 void add_predicted_outlines(ExtendedPredictedObject & object);
 
+/// [m] Along the path from a position to its points from index `first` on, which is the nearest one
+/// to it: for each what calcSignedArcLength gives, summed once and not anew for every point.
+std::vector<double> lengths_ahead(
+  const std::vector<autoware_internal_planning_msgs::msg::PathPointWithLaneId> & points,
+  const geometry_msgs::msg::Point & position, const size_t first);
+
 /// Both: the object as the check of a change reads it.
 ExtendedPredictedObject transform(
   const PredictedObject & object, const LaneChangeParameters & lane_change_parameters);

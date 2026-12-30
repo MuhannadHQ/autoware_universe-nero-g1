@@ -15,6 +15,7 @@
 // turns the planner's data into its plain numbers and puts the answer on the path.
 
 #include "autoware/behavior_path_lane_change_module/scene.hpp"
+#include "autoware/behavior_path_lane_change_module/utils/utils.hpp"
 
 #include <autoware/motion_utils/trajectory/trajectory.hpp>
 
@@ -64,8 +65,9 @@ void NormalLaneChange::plan_waiting_speed(PathWithLaneId & path)
     set_stop_pose(
       to_ego + std::max(0.0, plan.to_stop), path, "waits for a gap at the last place");
   }
+  const auto lengths = utils::lane_change::lengths_ahead(path.points, position, ego_index);
   for (auto i = ego_index; i < path.points.size(); ++i) {
-    const double distance = std::max(0.0, mu::calcSignedArcLength(path.points, position, i));
+    const double distance = std::max(0.0, lengths.at(i - ego_index));
     auto & speed = path.points.at(i).point.longitudinal_velocity_mps;
     speed = std::min(speed, static_cast<float>(planner.speed_at(distance, plan, situation)));
   }
@@ -95,8 +97,10 @@ void NormalLaneChange::slow_down_to(const double speed, PathWithLaneId & path) c
   namespace mu = autoware::motion_utils;
   const double v = std::abs(common_data_ptr_->get_ego_speed());
   const auto & position = getEgoPosition();
-  for (auto i = mu::findNearestIndex(path.points, position); i < path.points.size(); ++i) {
-    const double ahead = std::max(0.0, mu::calcSignedArcLength(path.points, position, i));
+  const auto nearest = mu::findNearestIndex(path.points, position);
+  const auto lengths = utils::lane_change::lengths_ahead(path.points, position, nearest);
+  for (auto i = nearest; i < path.points.size(); ++i) {
+    const double ahead = std::max(0.0, lengths.at(i - nearest));
     const double braked = v * v - 2.0 * lane_change_parameters_->waiting.brake * ahead;
     const double limit = std::max(speed, std::sqrt(std::max(0.0, braked)));
     auto & planned = path.points.at(i).point.longitudinal_velocity_mps;

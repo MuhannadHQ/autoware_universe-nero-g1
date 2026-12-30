@@ -86,6 +86,7 @@ Count curve;       // NOLINT
 int lane_ids = 0;  // NOLINT, how often the lanes of a point are looked up
 int whole_edges = 0;  // NOLINT, how often a whole edge of a lane is searched for one point
 int joined = 0;       // NOLINT, how often the target lanes are joined into one
+int lengths = 0;      // NOLINT, how often a length along a path is summed from a position
 
 template <class F>
 F real(const char * name)
@@ -93,6 +94,22 @@ F real(const char * name)
   return reinterpret_cast<F>(dlsym(RTLD_NEXT, name));  // NOLINT
 }
 }  // namespace asked
+
+using PathPoints = std::vector<autoware_internal_planning_msgs::msg::PathPointWithLaneId>;
+extern "C" double length_from_a_position(
+  const PathPoints & points, const geometry_msgs::msg::Point & position, size_t index)
+  __asm__("_ZN8autoware12motion_utils19calcSignedArcLengthISt6vectorIN31autoware_internal_planning_"
+          "msgs3msg20PathPointWithLaneId_ISaIvEEESaIS7_EEEEdRKT_RKN13geometry_msgs3msg6Point_IS6_"
+          "EEm");
+double length_from_a_position(
+  const PathPoints & points, const geometry_msgs::msg::Point & position, size_t index)
+{
+  ++asked::lengths;
+  static const auto sum = asked::real<decltype(&length_from_a_position)>(
+    "_ZN8autoware12motion_utils19calcSignedArcLengthISt6vectorIN31autoware_internal_planning_msgs3"
+    "msg20PathPointWithLaneId_ISaIvEEESaIS7_EEEEdRKT_RKN13geometry_msgs3msg6Point_IS6_EEm");
+  return sum(points, position, index);
+}
 
 namespace autoware::sampler_common::transform
 {
@@ -212,6 +229,7 @@ public:
   using NormalLaneChange::phase_;
   using NormalLaneChange::prev_module_output_;
   using NormalLaneChange::rear_view_;
+  using NormalLaneChange::slow_down_to;
   using NormalLaneChange::standing_vehicles_passed_with_room;
   using NormalLaneChange::status_;
   using NormalLaneChange::stay_for_passing;
@@ -1283,6 +1301,41 @@ TEST_F(TestNormalLaneChange, onlyWhatTheCheckIsGivenHasOutlinesOnItsPredictedWay
       }
     }
   }
+}
+
+TEST_F(TestNormalLaneChange, theLengthsOfAWaitingPathAreSummedOnce)
+{
+  // 30 December, 21:17: 2.3 ms of every cycle. Each point of the path asked for its length from the
+  // robot, and each time the nearest piece was searched again and the path copied
+  ego_pose_ = autoware::test_utils::createPose(23.37, 0.4, 0.0, 0.0, 0.0, 0.0);
+  auto odometry = set_odometry(ego_pose_);
+  odometry->twist.twist.linear.x = 5.0;
+  planner_data_->self_odometry = odometry;
+  init_module();
+  autoware_internal_planning_msgs::msg::PathWithLaneId path;
+  for (int i = 0; i < 200; ++i) {
+    autoware_internal_planning_msgs::msg::PathPointWithLaneId point;
+    point.point.pose =
+      autoware::test_utils::createPose(0.51 * i, 0.3 * std::sin(0.1 * i), 0.0, 0.0, 0.0, 0.0);
+    point.point.longitudinal_velocity_mps = 6.0F;
+    path.points.push_back(point);
+  }
+  auto expected = path;
+  const auto & position = ego_pose_.position;
+  const double brake = lc_param_ptr_->waiting.brake;
+  for (auto i = autoware::motion_utils::findNearestIndex(path.points, position);
+       i < path.points.size(); ++i) {
+    const double ahead =
+      std::max(0.0, autoware::motion_utils::calcSignedArcLength(path.points, position, i));
+    const double limit = std::max(1.0, std::sqrt(std::max(0.0, 25.0 - 2.0 * brake * ahead)));
+    auto & speed = expected.points.at(i).point.longitudinal_velocity_mps;
+    speed = std::min(speed, static_cast<float>(limit));
+  }
+  asked::lengths = 0;
+  normal_lane_change_->slow_down_to(1.0, path);
+  EXPECT_EQ(asked::lengths, 0) << "for " << path.points.size() << " points";
+  EXPECT_EQ(path, expected);
+  EXPECT_LT(path.points.back().point.longitudinal_velocity_mps, 5.0F);  // or it proves nothing
 }
 
 TEST_F(TestNormalLaneChange, aChangeThatStillRunsNeverEndsBehindTheRobot)

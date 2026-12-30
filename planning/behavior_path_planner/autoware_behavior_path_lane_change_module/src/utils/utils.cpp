@@ -634,6 +634,23 @@ ExtendedPredictedObject without_predicted_outlines(
   return extended_object;
 }
 
+std::vector<double> lengths_ahead(
+  const std::vector<PathPointWithLaneId> & points, const geometry_msgs::msg::Point & position,
+  const size_t first)
+{
+  namespace mu = autoware::motion_utils;
+  const auto segment = mu::findNearestSegmentIndex(points, position);
+  const double offset = mu::calcLongitudinalOffsetToSegment(points, segment, position);
+  double length = mu::calcSignedArcLength(points, segment, first);
+  std::vector<double> lengths;
+  lengths.reserve(points.size() - first);
+  for (size_t i = first; i < points.size(); ++i) {
+    if (i > first) length += autoware_utils::calc_distance2d(points.at(i - 1), points.at(i));
+    lengths.push_back(length - offset);
+  }
+  return lengths;
+}
+
 void add_predicted_outlines(ExtendedPredictedObject & object)
 {
   for (auto & predicted : object.predicted_paths) {
