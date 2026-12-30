@@ -147,7 +147,8 @@ DetectionByTracker::DetectionByTracker(const rclcpp::NodeOptions & node_options)
 
 // NERO_DBT_VISIBLE_END: remove the points inside (box + 0.2 m) of any tracked pedestrian, bicycle or motorcycle
 void DetectionByTracker::neroDropOthersPoints(
-  const autoware_perception_msgs::msg::DetectedObjects & tracked_objects, pcl::PointCloud<pcl::PointXYZ> & cluster)
+  const autoware_perception_msgs::msg::DetectedObjects & tracked_objects,
+  autoware::shape_estimation::ClusterPoints & points)
 {
   using Label = autoware_perception_msgs::msg::ObjectClassification;
   constexpr double margin = 0.2;
@@ -161,20 +162,24 @@ void DetectionByTracker::neroDropOthersPoints(
     double hl = 0.5 * other.shape.dimensions.x + margin;
     double hw = 0.5 * other.shape.dimensions.y + margin;
     if (other.shape.type == autoware_perception_msgs::msg::Shape::CYLINDER) hw = hl;
-    const size_t before = cluster.points.size();
-    cluster.points.erase(
-      std::remove_if(
-        cluster.points.begin(), cluster.points.end(),
-        [&](const pcl::PointXYZ & q) {
-          const double dx = q.x - p.position.x;
-          const double dy = q.y - p.position.y;
-          return std::abs(c * dx + s * dy) <= hl && std::abs(-s * dx + c * dy) <= hw;
-        }),
-      cluster.points.end());
-    nero_ve_others_points_ += before - cluster.points.size();
+    const size_t before = points.all.size();
+    for (auto * cluster : {&points.all, &points.not_own}) {
+      cluster->points.erase(
+        std::remove_if(
+          cluster->points.begin(), cluster->points.end(),
+          [&](const pcl::PointXYZ & q) {
+            const double dx = q.x - p.position.x;
+            const double dy = q.y - p.position.y;
+            return std::abs(c * dx + s * dy) <= hl && std::abs(-s * dx + c * dy) <= hw;
+          }),
+        cluster->points.end());
+    }
+    nero_ve_others_points_ += before - points.all.size();
   }
-  cluster.width = static_cast<uint32_t>(cluster.points.size());
-  cluster.height = 1;
+  for (auto * cluster : {&points.all, &points.not_own}) {
+    cluster->width = static_cast<uint32_t>(cluster->points.size());
+    cluster->height = 1;
+  }
 }
 
 namespace
@@ -532,7 +537,7 @@ void DetectionByTracker::mergeOverSegmentedObjects(
     autoware_perception_msgs::msg::DetectedObject extended_tracked_object = tracked_object;
     extended_tracked_object.shape = extendShape(tracked_object.shape, /*scale*/ 1.1);
 
-    pcl::PointCloud<pcl::PointXYZ> pcl_merged_cluster;
+    autoware::shape_estimation::ClusterPoints merged_points;
     for (const auto & initial_object : in_cluster_objects.feature_objects) {
       const float distance = autoware_utils::calc_distance2d(
         tracked_object.kinematics.pose_with_covariance.pose,
@@ -548,16 +553,14 @@ void DetectionByTracker::mergeOverSegmentedObjects(
       if (precision < precision_threshold) {
         continue;
       }
-      pcl::PointCloud<pcl::PointXYZ> pcl_cluster;
-      pcl::fromROSMsg(initial_object.feature.cluster, pcl_cluster);
-      pcl_merged_cluster += pcl_cluster;
+      merged_points += autoware::shape_estimation::ClusterPoints(initial_object.feature.cluster);
     }
 
     // NERO_DBT_VISIBLE_END: points a tracked pedestrian / bicycle / motorcycle explains are not this vehicle's
     if (nero_ve_tol_ >= 0.0 && autoware::object_recognition_utils::isCarLikeVehicle(label)) {
-      neroDropOthersPoints(tracked_objects, pcl_merged_cluster);
+      neroDropOthersPoints(tracked_objects, merged_points);
     }
-    if (pcl_merged_cluster.points.empty()) {  // if clusters aren't found
+    if (merged_points.all.empty()) {  // if clusters aren't found
       out_no_found_tracked_objects.objects.push_back(tracked_object);
       continue;
     }
@@ -566,13 +569,16 @@ void DetectionByTracker::mergeOverSegmentedObjects(
     tier4_perception_msgs::msg::DetectedObjectWithFeature feature_object;
     feature_object.object.classification = tracked_object.classification;
 
-    bool is_shape_estimated = shape_estimator_->estimateShapeAndPose(
-      label, pcl_merged_cluster,
-      getReferenceYawInfo(
-        label, tf2::getYaw(tracked_object.kinematics.pose_with_covariance.pose.orientation)),
-      getReferenceShapeSizeInfo(label, tracked_object.shape),
-      tracked_object.kinematics.pose_with_covariance.pose, feature_object.object.shape,
-      feature_object.object.kinematics.pose_with_covariance.pose);
+    const bool is_shape_estimated = autoware::shape_estimation::fit_without_own_vehicle(
+      merged_points, [&](const pcl::PointCloud<pcl::PointXYZ> & cluster) {
+        return shape_estimator_->estimateShapeAndPose(
+          label, cluster,
+          getReferenceYawInfo(
+            label, tf2::getYaw(tracked_object.kinematics.pose_with_covariance.pose.orientation)),
+          getReferenceShapeSizeInfo(label, tracked_object.shape),
+          tracked_object.kinematics.pose_with_covariance.pose, feature_object.object.shape,
+          feature_object.object.kinematics.pose_with_covariance.pose);
+      });
     if (!is_shape_estimated) {
       out_no_found_tracked_objects.objects.push_back(tracked_object);
       continue;
@@ -584,7 +590,7 @@ void DetectionByTracker::mergeOverSegmentedObjects(
 
     feature_object.object.existence_probability =
       autoware::object_recognition_utils::get2dIoU(tracked_object, feature_object.object);
-    setClusterInObjectWithFeature(in_cluster_objects.header, pcl_merged_cluster, feature_object);
+    setClusterInObjectWithFeature(in_cluster_objects.header, merged_points.all, feature_object);
     out_objects.feature_objects.push_back(feature_object);
   }
 }

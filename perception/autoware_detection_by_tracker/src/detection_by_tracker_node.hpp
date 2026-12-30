@@ -18,6 +18,7 @@
 #include "autoware/euclidean_cluster/euclidean_cluster.hpp"
 #include "autoware/euclidean_cluster/utils.hpp"
 #include "autoware/euclidean_cluster/voxel_grid_based_euclidean_cluster.hpp"
+#include "autoware/shape_estimation/outline_without_own_vehicle.hpp"
 #include "autoware/shape_estimation/shape_estimator.hpp"
 #include "autoware_utils/ros/published_time_publisher.hpp"
 #include "debugger/debugger.hpp"
@@ -86,7 +87,8 @@ private:
   uint64_t nero_ve_others_points_{0};
   std::vector<float> nero_fs_r1_;  // nearest hit range per bearing bin of this frame's clusters (inf = no hit)
   void neroDropOthersPoints(
-    const autoware_perception_msgs::msg::DetectedObjects & tracked_objects, pcl::PointCloud<pcl::PointXYZ> & cluster);
+    const autoware_perception_msgs::msg::DetectedObjects & tracked_objects,
+    autoware::shape_estimation::ClusterPoints & points);
   rclcpp::Time nero_ve_last_log_{0, 0, RCL_ROS_TIME};
   void neroBuildFirstHits(const tier4_perception_msgs::msg::DetectedObjectsWithFeature & clusters);
   double neroSeenFreeDepth(
