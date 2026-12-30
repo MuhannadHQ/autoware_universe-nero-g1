@@ -4097,6 +4097,9 @@ void updateRoadShoulderDistance(
   }
 }
 
+// TODO(Satoshi Ota) parametrize stop time threshold if need.
+constexpr double STOP_TIME_THRESHOLD = 3.0;  // [s] so long still, an unrecognised thing or a person stands there
+
 void filterTargetObjects(
   ObjectDataArray & objects, AvoidancePlanningData & data, const double forward_detection_range,
   const std::shared_ptr<const PlannerData> & planner_data,
@@ -4164,8 +4167,6 @@ void filterTargetObjects(
     if (filtering_utils::isUnknownTypeObject(o)) {
       // TARGET: UNKNOWN
 
-      // TODO(Satoshi Ota) parametrize stop time threshold if need.
-      constexpr double STOP_TIME_THRESHOLD = 3.0;  // [s]
       const bool stable_by_place =
         nero_filter::env().unknown_stable_s > 0.0 &&
         (nero_hold::env().fp_on  // NERO_SOA_UNKNOWN_STABLE_FOOTPRINT
@@ -4476,6 +4477,9 @@ ObjectDataArray passTogether(
     bool side_by_way{false};  // the way the vehicle is on leaves it on this side
   };
   std::vector<Thing> things;
+  const auto is_person = [](const ObjectData & o) {  // or on a bicycle: whom filterTargetObjects asks isSatisfiedWithNonVehicleCondition for
+    return !filtering_utils::isVehicleTypeObject(o) && !filtering_utils::isUnknownTypeObject(o);
+  };
   const auto ego_idx = autoware::motion_utils::findNearestIndex(data.reference_path.points, ego_pos);
   const double ego_l =
     calc_lateral_deviation(data.reference_path.points.at(ego_idx).point.pose, ego_pos);
@@ -4489,12 +4493,15 @@ ObjectDataArray passTogether(
                   : object_parameter.lateral_hard_margin,
       getLeastRoom(o, parameters), is_target,
       // only what the planner lets be for where it stands is part of it: out of the way, or an unrecognised thing whose middle is near
-      // the lane's (a piece of a wall has its middle anywhere). What it does not pass for what it is, or without a reason given (a
-      // vehicle: traffic; a person in the middle of the lane, at a crosswalk or in an intersection; near the goal), is not
+      // the lane's (a piece of a wall has its middle anywhere). What it does not pass for what it is (a vehicle: traffic; near the
+      // goal), or without a reason given, is not. A person is part of it if they stand, for as long as an unrecognised thing has to;
+      // whether they are gone round is asked below, for the side on which they would be passed
       (filtering_utils::isVehicleTypeObject(o) && !filtering_utils::isUnknownTypeObject(o)) ||
+        (is_person(o) && !is_target && o.stop_time < STOP_TIME_THRESHOLD) ||
         !(is_target || o.info == ObjectInfo::UNSTABLE_OBJECT || o.info == ObjectInfo::ENOUGH_LATERAL_DISTANCE ||
           o.info == ObjectInfo::LESS_THAN_EXECUTION_THRESHOLD ||
-          (o.info == ObjectInfo::TOO_NEAR_TO_CENTERLINE && filtering_utils::isUnknownTypeObject(o)))};
+          (o.info == ObjectInfo::TOO_NEAR_TO_CENTERLINE && filtering_utils::isUnknownTypeObject(o)) ||
+          (o.info == ObjectInfo::NONE && is_person(o)))};
     // only what is not passed yet
     t.outline.erase(
       std::remove_if(
@@ -4532,6 +4539,15 @@ ObjectDataArray passTogether(
       o.direction = side;
       o.overhang_points = calcEnvelopeOverhangDistance(o, data.reference_path);
       if (o.overhang_points.empty()) return std::nullopt;
+      // Whom the planner does not go round (at a crosswalk, in the middle of the lane, in an intersection) it does not go round here
+      // either. One of its rules is about the side: nobody is passed between them and a neighbouring lane, they may be on their way
+      // across. With the wall they stand at, a person is one obstacle that reaches from the road's edge to them: on the side on which
+      // that is passed there is nothing behind them, they are at the edge. So the rules are asked for that side. (28 Dec 2026, 14:52
+      // and 16:45: a block with a road sign at the wall's end, on the list as a person left of the lane's middle, was refused for the
+      // side it stands on; the way round the wall was laid as if it were not there, and never taken)
+      if (auto asked = o; is_person(o) && !filtering_utils::isSatisfiedWithNonVehicleCondition(asked, data, planner_data, parameters)) {
+        return std::nullopt;
+      }
       o.to_road_shoulder_distance = filtering_utils::getRoadShoulderDistance(o, data, planner_data);
       // its hard margin has to fit. Not getAvoidMargin: that one remembers per thing what it has answered, whatever the side
       const double margin = member.margin + 0.5 * p.vehicle_width;
@@ -4560,8 +4576,11 @@ ObjectDataArray passTogether(
       const bool trusted = thing.is_target || thing.object.info != ObjectInfo::UNSTABLE_OBJECT;
       if (thing.object.direction == way.passed.at(k).direction && thing.is_target) continue;
       thing.object = way.passed.at(k);
+      // who stands there with it gets the least room, 1 m on the car, and no wish beyond it: the way round the wall is what is needed
       thing.object.avoid_margin =
-        filtering_utils::getAvoidMargin(thing.object, planner_data, parameters);
+        is_person(thing.object) && !thing.is_target
+          ? thing.margin + 0.5 * p.vehicle_width
+          : filtering_utils::getAvoidMargin(thing.object, planner_data, parameters);
       thing.is_target =
         thing.is_target ||
         (trusted && !filtering_utils::isNoNeedAvoidanceBehavior(thing.object, parameters));

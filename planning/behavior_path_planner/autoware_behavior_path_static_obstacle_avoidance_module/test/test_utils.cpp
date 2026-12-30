@@ -1748,7 +1748,17 @@ protected:
     planner_data_->route_handler = route_handler;
     data_.reference_path =
       route_handler->getCenterLinePath(route_handler->getPreferredLanelets(), 0.0, 100.0);
+    data_.current_lanelets = route_handler->getPreferredLanelets();
     ASSERT_GT(data_.reference_path.points.size(), 60U);
+    // a lane as at the wall: the road's edge on its right, on its left a lane
+    for (const auto & lane : route_handler->getLaneletMapPtr()->laneletLayer) {
+      const bool is_left =
+        route_handler->getLeftLanelet(lane, true, true).has_value() || !route_handler->getLeftOppositeLanelets(lane).empty();
+      const bool is_right =
+        route_handler->getRightLanelet(lane, true, true).has_value() || !route_handler->getRightOppositeLanelets(lane).empty();
+      if (is_left && !is_right) edge_lane_ = lane;
+    }
+    ASSERT_NE(edge_lane_.id(), lanelet::InvalId);
     ego_ = data_.reference_path.points.at(20).point.pose;
 
     parameters_ = get_wall_parameters();
@@ -1799,7 +1809,16 @@ protected:
     auto o = thing(
       {{17.5, 1.6}, {18.1, 1.6}, {18.1, 2.45}, {17.5, 2.45}}, ObjectClassification::PEDESTRIAN,
       Direction::LEFT);
-    o.info = ObjectInfo::ENOUGH_LATERAL_DISTANCE;
+    // left of the lane's middle, oncoming traffic beyond: "never avoid it", with no reason given
+    o.info = ObjectInfo::NONE;
+    o.overhang_lanelet = edge_lane_;
+    o.stop_time = 3.5;
+    // its place is its middle
+    for (auto & q : o.object.shape.footprint.points) {
+      q.x -= 17.8;
+      q.y -= 2.0;
+    }
+    o.object.kinematics.initial_pose_with_covariance.pose.position = at(17.8, 2.0);
     return o;
   }
 
@@ -1814,6 +1833,7 @@ protected:
   std::shared_ptr<AvoidanceParameters> parameters_;
   AvoidancePlanningData data_;
   Pose ego_;
+  lanelet::ConstLanelet edge_lane_;
 };
 }  // namespace
 
@@ -1830,7 +1850,7 @@ TEST_F(PassTogetherTest, whatStandsAtTheEndOfAWallIsPassedWithIt)
   ASSERT_TRUE(with_it.avoid_margin.has_value());
   // its left edge and at least its hard margin: the vehicle's middle 2.45 + 0.5 + 0.41 m out
   EXPECT_NEAR(with_it.overhang_points.front().first, 2.45, 0.05);
-  EXPECT_GE(with_it.avoid_margin.value(), 0.5 + 0.41);
+  EXPECT_NEAR(with_it.avoid_margin.value(), 0.5 + 0.41, epsilon);  // the least room to its envelope, no more
 }
 
 TEST_F(PassTogetherTest, whatIsPassedAlongIsStillWatched)
@@ -1844,7 +1864,6 @@ TEST_F(PassTogetherTest, whatIsPassedAlongIsStillWatched)
   parameters_->ego_predicted_path_params.time_resolution = 0.5;
   parameters_->ego_predicted_path_params.time_horizon_for_front_object = 8.0;
   parameters_->ego_predicted_path_params.time_horizon_for_rear_object = 10.0;
-  data_.current_lanelets = planner_data_->route_handler->getPreferredLanelets();
   auto odometry = std::make_shared<nav_msgs::msg::Odometry>();
   odometry->pose.pose = ego_;
   planner_data_->self_odometry = odometry;
@@ -1873,6 +1892,28 @@ TEST_F(PassTogetherTest, whatIsPassedAlongIsStillWatched)
   }
 }
 
+TEST_F(PassTogetherTest, whoIsNotGoneRoundStaysWhereTheListHasThem)
+{
+  // somebody in an intersection stays in the list the safety check reads, in the same cycle
+  auto crossing = person();
+  crossing.is_within_intersection = true;
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {crossing};
+  EXPECT_TRUE(pass().empty());
+  ASSERT_EQ(data_.other_objects.size(), 1U);
+  EXPECT_EQ(data_.other_objects.front().object.object_id, crossing.object.object_id);
+  EXPECT_EQ(data_.other_objects.front().direction, Direction::LEFT);
+
+  // the road ends 0.8 m beyond the person: the room to them and the vehicle do not fit there. Nobody changes sides, the vehicle waits
+  set_road(-1.5, 2.45 + 0.8);
+  data_.target_objects = {wall_end()};
+  data_.other_objects = {person()};
+  EXPECT_TRUE(pass().empty());
+  EXPECT_EQ(data_.target_objects.size(), 1U);
+  ASSERT_EQ(data_.other_objects.size(), 1U);
+  EXPECT_EQ(data_.other_objects.front().direction, Direction::LEFT);
+}
+
 TEST_F(PassTogetherTest, onlyWithAReasonThatAllowsIt)
 {
   parameters_->object_parameters.emplace(
@@ -1885,14 +1926,35 @@ TEST_F(PassTogetherTest, onlyWithAReasonThatAllowsIt)
     pass();
     return data_.target_objects.size() == 2U;
   };
-  EXPECT_TRUE(is_passed(person(), ObjectInfo::ENOUGH_LATERAL_DISTANCE, ObjectClassification::PEDESTRIAN));
   EXPECT_TRUE(is_passed(person(), ObjectInfo::TOO_NEAR_TO_CENTERLINE, ObjectClassification::UNKNOWN));
-  // somebody in the middle of the lane; no reason given: somebody in an intersection, or not at the edge of the road
   for (const auto type : {ObjectClassification::PEDESTRIAN, ObjectClassification::BICYCLE}) {
-    EXPECT_FALSE(is_passed(person(), ObjectInfo::TOO_NEAR_TO_CENTERLINE, type));
-    EXPECT_FALSE(is_passed(person(), ObjectInfo::NONE, type));
+    // who stands is asked for with the side on which the wall is passed
+    EXPECT_TRUE(is_passed(person(), ObjectInfo::NONE, type));
+    EXPECT_TRUE(is_passed(person(), ObjectInfo::ENOUGH_LATERAL_DISTANCE, type));
+    // who has just stopped, or walks, is not
+    auto passer_by = person();
+    passer_by.stop_time = 2.9;
+    EXPECT_FALSE(is_passed(passer_by, ObjectInfo::NONE, type));
+    EXPECT_FALSE(is_passed(passer_by, ObjectInfo::ENOUGH_LATERAL_DISTANCE, type));
+    passer_by.stop_time = 10.0;
+    passer_by.move_time = 1.1;
+    EXPECT_FALSE(is_passed(passer_by, ObjectInfo::MOVING_OBJECT, type));
+    // in an intersection, whatever the reason the list was given first; at a crosswalk; a lane on the other side too
+    auto crossing = person();
+    crossing.is_within_intersection = true;
+    EXPECT_FALSE(is_passed(crossing, ObjectInfo::NONE, type));
+    EXPECT_FALSE(is_passed(crossing, ObjectInfo::ENOUGH_LATERAL_DISTANCE, type));
     EXPECT_FALSE(is_passed(person(), ObjectInfo::CROSSWALK_USER, type));
+    auto between = person();
+    for (const auto & lane : planner_data_->route_handler->getLaneletMapPtr()->laneletLayer) {
+      if (planner_data_->route_handler->getRightLanelet(lane, true, true).has_value()) between.overhang_lanelet = lane;
+    }
+    ASSERT_NE(between.overhang_lanelet.id(), edge_lane_.id());
+    EXPECT_FALSE(is_passed(between, ObjectInfo::NONE, type));
   }
+  // in the middle of the lane
+  parameters_->threshold_distance_object_is_on_center = 2.5;
+  EXPECT_FALSE(is_passed(person(), ObjectInfo::NONE, ObjectClassification::PEDESTRIAN));
   EXPECT_FALSE(is_passed(person(), ObjectInfo::NONE, ObjectClassification::UNKNOWN));
 }
 
