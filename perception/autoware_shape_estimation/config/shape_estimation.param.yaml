@@ -7,7 +7,7 @@
     use_boost_bbox_optimizer: false
     fix_filtered_objects_label_to_unknown: true
     model_params:
-      use_ml_shape_estimator: false
+      use_ml_shape_estimator: false  # it reads the clusters itself: switched on, it would draw the points of the vehicle's own parts into outlines while parking
       minimum_points: 16
       precision: "fp32"
       batch_size: 32
