@@ -37,6 +37,7 @@ PolygonTracker::PolygonTracker(
 {
   tracker_type_ = TrackerType::POLYGON;
   shape_model_.init(object);
+  last_pose_ = object.pose;
 
   if (enable_velocity_estimation_) {
     // Set motion model parameters
