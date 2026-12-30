@@ -215,13 +215,13 @@ protected:
     new_route();
     stands(robot, with_seen);
   }
-  void new_route()
+  void new_route(const Pose & goal = pose_at(stop_x, lane_y, 0.0))
   {
     LaneletRoute route;
     route.uuid.uuid[0] = ++routes_;
     route.header.frame_id = "map";
     route.start_pose = pose_at(2.0, lane_y, 0.0);
-    route.goal_pose = pose_at(stop_x, lane_y, 0.0);
+    route.goal_pose = goal;
     autoware_planning_msgs::msg::LaneletSegment segment;
     segment.preferred_primitive.id = 100;
     route.segments.push_back(segment);

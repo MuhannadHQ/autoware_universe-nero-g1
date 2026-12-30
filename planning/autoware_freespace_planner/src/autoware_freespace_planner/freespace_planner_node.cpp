@@ -2069,7 +2069,6 @@ void FreespacePlannerNode::onRoute(const LaneletRoute::ConstSharedPtr msg)
   goal_pose_.pose = msg->goal_pose;
 
   nero_goal_lane_.reset();
-  ground_seen_.clear();
   nero_pull_in_ = pull_in::State();
 
   is_new_parking_cycle_ = true;
@@ -2410,9 +2409,11 @@ void FreespacePlannerNode::updateData()
   const auto ground = seen_ground_sub_.take_data();
   // The route's own goal, not goal_pose_: on a route out of a spot that is the end of the way out (neroApplyExit), on another street than the
   // customer. (An old one can still lie there.)
-  if (
-    ground && route_ && neroAlongGoalLane(route_->goal_pose) &&
-    (get_clock()->now() - ground->header.stamp).seconds() < 1.0) {
+  // It is kept over a new route: the ground does not move with the trip, and what lies straight before its bumper the vehicle cannot see
+  // again from its stop. It ends where the parking map leaves it behind, when the position jumps, and with a route that does not pull in.
+  if (route_ && !neroAlongGoalLane(route_->goal_pose)) {
+    ground_seen_.clear();
+  } else if (ground && route_ && (get_clock()->now() - ground->header.stamp).seconds() < 1.0) {
     ground_seen_.add(*ground);
   }
   if (odom_) ground_seen_.add_body(odom_->pose.pose, vehicle_shape_);
@@ -2451,7 +2452,7 @@ void FreespacePlannerNode::onTimer()
 }
 
 // The vehicle begins another parking move, or the same one of another route: from nothing. (Not the ground it has seen: that belongs to
-// the route.)
+// the place.)
 void FreespacePlannerNode::beginTask(const std::string & task)
 {
   task_ = task;
