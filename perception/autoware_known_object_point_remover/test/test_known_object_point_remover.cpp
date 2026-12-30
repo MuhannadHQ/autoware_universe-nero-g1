@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -107,11 +108,31 @@ DetectedObjects known(const std::vector<DetectedObject> & objects)
   return msg;
 }
 
+// the mark that the lidar's own step writes (autoware_pointcloud_preprocessor, own_vehicle.hpp) and the thinning hands on:
+// field "return_type", 255 = a part of the vehicle itself, in the byte behind x, y, z
+void markOwnVehicle(
+  sensor_msgs::msg::PointCloud2 & cloud, const std::function<bool(const pcl::PointXYZ &)> & own)
+{
+  pcl::PointCloud<pcl::PointXYZ> points;
+  pcl::fromROSMsg(cloud, points);
+  sensor_msgs::msg::PointField field;
+  field.name = "return_type";
+  field.offset = 12;
+  field.datatype = sensor_msgs::msg::PointField::UINT8;
+  field.count = 1;
+  cloud.fields.push_back(field);
+  for (size_t i = 0; i < points.size(); ++i) {
+    cloud.data[i * cloud.point_step + field.offset] = own(points[i]) ? 255 : 0;
+  }
+}
+
 // what the clustering and the shape estimation in front of the node make of the points
-DetectedObjectsWithFeature clusters(const PointCloud & cloud)
+DetectedObjectsWithFeature clusters(
+  const PointCloud & cloud, const std::function<bool(const pcl::PointXYZ &)> & own = {})
 {
   auto msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
   pcl::toROSMsg(cloud, *msg);
+  if (own) markOwnVehicle(*msg, own);
   msg->header.frame_id = "base_link";
   DetectedObjectsWithFeature output;
   clustering()->cluster(msg, output);
@@ -258,4 +279,39 @@ TEST(KnownObjectPointRemover, NamedClusterIsUnchanged)
 
   ASSERT_EQ(output.objects.size(), 1U);
   EXPECT_EQ(output.objects.front(), input.feature_objects.front().object);
+}
+
+// The vehicle's own door handle returns a dot 0.5 m beside a barrier. It belongs to the same cluster, but not to the
+// outline that is drawn anew from the points a known car leaves.
+TEST(KnownObjectPointRemover, TheVehiclesOwnPointsStayOutOfTheNewOutline)
+{
+  PointCloud cloud;
+  addRectangle(cloud, 4.4, 1.8);
+  addLine(cloud, -10.0, 1.3, 10.0, 1.3);
+  addLine(cloud, -10.0, 1.4, 10.0, 1.4);  // points on one line make no outline of their own
+  addLine(cloud, 4.0, 0.8, 4.0, 0.8);
+  const auto own = [](const pcl::PointXYZ & p) { return p.x > 3.0 && p.y < 1.2; };
+  const auto input = clusters(cloud, own);
+  ASSERT_EQ(input.feature_objects.size(), 1U);
+
+  const auto output = remover().remove(input, known({car()}));
+
+  ASSERT_EQ(output.objects.size(), 1U);
+  EXPECT_FALSE(covered(output, 4.0, 0.8));
+  for (double x = -10.0; x <= 10.0; x += 0.5) EXPECT_TRUE(covered(output, x, 1.3)) << x;
+}
+
+// Without the mark (the vehicle does not park) every point counts, as ever.
+TEST(KnownObjectPointRemover, WithoutTheMarkEveryPointCounts)
+{
+  PointCloud cloud;
+  addRectangle(cloud, 4.4, 1.8);
+  addLine(cloud, -10.0, 1.3, 10.0, 1.3);
+  addLine(cloud, -10.0, 1.4, 10.0, 1.4);  // points on one line make no outline of their own
+  addLine(cloud, 4.0, 0.8, 4.0, 0.8);
+
+  const auto output = remover().remove(clusters(cloud), known({car()}));
+
+  ASSERT_EQ(output.objects.size(), 1U);
+  EXPECT_TRUE(covered(output, 4.0, 0.8));
 }
