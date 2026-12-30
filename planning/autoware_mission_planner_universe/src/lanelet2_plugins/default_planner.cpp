@@ -2277,6 +2277,30 @@ PlannerPlugin::LaneletRoute DefaultPlanner::plan(const RoutePoints & points)
   return route_msg;
 }
 
+// The time estimate of the way-out pick (nero_route_time), for any route: out of a registered spot with the way out this route
+// takes, from anywhere else from standing on its first lane.
+std::optional<PlannerPlugin::Drive> DefaultPlanner::nero_drive(const LaneletRoute & route) const
+{
+  if (route.segments.empty()) return std::nullopt;
+  lanelet::ConstLanelets lls;
+  for (const auto & seg : route.segments) lls.push_back(route_handler_.getLaneletsFromId(seg.preferred_primitive.id));
+  auto p = nero_spot_exit_time().value_or(NeroSpotExitTime{});
+
+  const auto & start = route.start_pose;
+  const auto & exit = g_nero_exit;  // what the search found for the plan that gave this route
+  if (exit.valid && nero_in_registered_spot(route_handler_.getLaneletMapPtr(), start.position.x, start.position.y)) {
+    for (int k = 0; k < 2; ++k) {
+      if (!exit.routed[k] || exit.ll[k] != lls.front().id()) continue;
+      const bool crosses = exit.found[1 - k] && exit.t[1 - k] < exit.t[k];
+      const auto t = nero_route_time(route_handler_, lls, exit.pose[k], route.goal_pose, exit.t[k], crosses, p);
+      return Drive{exit.t[k] + t.route_m, t.total_s};
+    }
+  }
+  p.exit_along_m = 0.0;  // no parking move
+  const auto t = nero_route_time(route_handler_, lls, start, route.goal_pose, 0.0, false, p);
+  return Drive{t.route_m, t.total_s};
+}
+
 geometry_msgs::msg::Pose DefaultPlanner::refine_goal_height(
   const Pose & goal, const RouteSections & route_sections)
 {

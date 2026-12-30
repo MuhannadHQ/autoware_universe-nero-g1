@@ -1,0 +1,18 @@
+# In which order the robot drives to these stops, from `start` and to `home` after the last one.
+# Asked of the route planner's own search on the map it drives with. Nothing is set: no route, no mode, no motion.
+
+geometry_msgs/Pose start      # map frame, as all poses here
+geometry_msgs/Pose[] stops    # as they came in: who ordered first is first
+uint8 fixed                   # so many of them, from the front, are set by hand: they stay first, in the order given
+geometry_msgs/Pose home
+---
+bool success                  # false: too many stops, see message; nothing below is filled
+string message
+
+uint8[] order                 # which stop is driven to first, second, ... (index into stops)
+uint8[] best                  # the same with nothing set by hand
+
+# Every drive between two of the places, row by row: from start, then from each stop; to each stop, then to home.
+# NaN: the planner has no route there, or it was not asked: from a stop to itself, from start straight home.
+float32[] metres
+float32[] seconds             # the planner's own estimate of the driving time

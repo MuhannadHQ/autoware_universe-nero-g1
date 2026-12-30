@@ -201,6 +201,22 @@ The new route generated here is sent to the AD API so that it can also be refere
 - The safety judgment of rerouting is not guaranteed to the level of trajectory or control. Therefore, the distance to the reroute change must be large for the safety.
 - The validity of the `modified_goal` needs to be guaranteed by the behavior_path_planner, e.g., that it is not placed in the wrong lane, that it can be safely rerouted, etc.
 
+## The order of several stops (`stop_order`, nero)
+
+A route has one goal, and going from stop to stop is the application's job. Which stop comes first is asked of this
+package: the node `/nero/stop_order` plans every drive between the stops with a `DefaultPlanner` of its own (the same map,
+parameters and `NERO_*` switches as the mission planner, so the same routes) and compares the orders by the planner's own
+estimate of the driving time (`nero_route_time`), from where the robot is past every stop and home.
+
+| Name                         | Type                                     | Description                                      |
+| ---------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| `/nero/stop_order/compare`   | nero_stop_order_msgs/srv/CompareStops    | in which order to drive, and every drive's m and s |
+
+- Who ordered first is next unless another order saves more than a minute (`best_order.hpp`).
+- It sets no route and publishes nothing the planners read. It runs in a process of its own because `plan()` changes the
+  planner it is called on: the route handler then holds the new route instead of the one that is driven.
+- The service is there once the map is loaded.
+
 ## Limitations
 
 - Dynamic objects (e.g. pedestrians and other vehicles) and dynamic map information (e.g. road construction which blocks some lanes) are not considered during route planning.

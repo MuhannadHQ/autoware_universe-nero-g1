@@ -54,6 +54,7 @@ public:
   void updateRoute(const PlannerPlugin::LaneletRoute & route) override;
   void clearRoute() override;
   bool nero_stock_routing(const bool on) override;  // NERO_MISSION_LC_ROOM
+  [[nodiscard]] std::optional<Drive> nero_drive(const LaneletRoute & route) const override;
   [[nodiscard]] MarkerArray visualize(const LaneletRoute & route) const override;
   [[nodiscard]] static MarkerArray visualize_debug_footprint(
     autoware_utils::LinearRing2d goal_footprint);

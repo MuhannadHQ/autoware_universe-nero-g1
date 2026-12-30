@@ -58,6 +58,9 @@ struct DefaultPlanner : public autoware::mission_planner_universe::lanelet2::Def
     return is_goal_valid(goal, path_lanelets);
   }
 
+  // on the route the planner holds, i.e. what the next plan() starts from
+  bool holds(const lanelet::Id id) { return route_handler_.isRouteLanelet(route_handler_.getLaneletsFromId(id)); }
+
   lanelet::ConstLanelets get_lanelets_from_ids(const std::vector<lanelet::Id> & ids)
   {
     const auto lanelet_map_ptr = route_handler_.getLaneletMapPtr();
@@ -373,6 +376,43 @@ TEST_F(DefaultPlannerTest, plan)
                   return primitive.id == path_lanelet_to_road_shoulder_ids[i];
                 }) != primitives.end());
   }
+}
+
+// Why src/stop_order has a planner of its own: a plan() that is only asked for takes the place of the route that is driven.
+TEST_F(DefaultPlannerTest, planTakesThePlaceOfTheRoute)
+{
+  planner_.set_default_test_map();
+  Pose start;
+  start.position.x = 3717.239501953125;
+  start.position.y = 73720.84375;
+  start.orientation.z = 0.2412209576008544;
+  start.orientation.w = 0.97047;
+  Pose far;
+  far.position.x = 3810.24951171875;
+  far.position.y = 73769.2578125;
+  far.orientation.z = 0.23908402523702438;
+  far.orientation.w = 0.9709988820160721;
+  Pose near;
+  near.position.x = 3742.3825513144147;
+  near.position.y = 73737.75783925217;
+  near.orientation.z = 0.23721495449671745;
+  near.orientation.w = 0.9714571865826721;
+
+  const auto driven = planner_.plan({start, far});
+  planner_.updateRoute(driven);
+  ASSERT_TRUE(planner_.holds(124));  // the lanelet of the far goal
+  const auto asked = planner_.plan({start, near});
+  ASSERT_FALSE(asked.segments.empty());
+  EXPECT_FALSE(planner_.holds(124));
+
+  // How far and how long: longer to the far goal, and the straight line between start and goal at least.
+  const auto to_near = planner_.nero_drive(asked);
+  const auto to_far = planner_.nero_drive(planner_.plan({start, far}));
+  ASSERT_TRUE(to_near && to_far);
+  EXPECT_GE(to_far->metres, std::hypot(far.position.x - start.position.x, far.position.y - start.position.y) - 0.5);
+  EXPECT_GT(to_far->metres, to_near->metres + 50.0);
+  EXPECT_GT(to_far->seconds, to_near->seconds + 5.0);
+  EXPECT_FALSE(planner_.nero_drive(LaneletRoute{}));
 }
 
 //  `visualize` function is used for user too, so it is more important than debug functions

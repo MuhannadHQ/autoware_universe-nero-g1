@@ -25,4 +25,11 @@
     </composable_node>
     <composable_node pkg="autoware_glog_component" plugin="autoware::glog_component::GlogComponent" name="glog_component" namespace=""/>
   </node_container>
+
+  <!-- Which of several stops the robot drives to first: src/stop_order. It drives nothing, so it is kept off the planners'
+       processor cores (/planning/*: nero_jetson_bridge tools/cpu_partition) and behind everything else that runs. -->
+  <node pkg="autoware_mission_planner_universe" exec="stop_order" name="stop_order" namespace="/nero" launch-prefix="nice -n 10">
+    <param from="$(var mission_planner_param_path)"/>
+    <remap from="~/input/vector_map" to="$(var map_topic_name)"/>
+  </node>
 </launch>

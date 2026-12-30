@@ -30,6 +30,16 @@ rclcpp_components_register_node(${PROJECT_NAME}_component
   EXECUTABLE route_selector
 )
 
+ament_auto_add_library(stop_order_component SHARED
+  src/stop_order/best_order.cpp
+  src/stop_order/stop_order.cpp
+)
+
+rclcpp_components_register_node(stop_order_component
+  PLUGIN "autoware::mission_planner_universe::stop_order::StopOrder"
+  EXECUTABLE stop_order
+)
+
 ament_auto_add_library(${PROJECT_NAME}_lanelet2_plugins SHARED
   src/lanelet2_plugins/default_planner.cpp
   src/lanelet2_plugins/utility_functions.cpp
@@ -40,9 +50,11 @@ if(BUILD_TESTING)
   ament_add_ros_isolated_gtest(test_${PROJECT_NAME}
   test/test_lanelet2_plugins_default_planner.cpp
   test/test_utility_functions.cpp
+  test/test_best_order.cpp
   )
   target_link_libraries(test_${PROJECT_NAME}
     ${PROJECT_NAME}_lanelet2_plugins
+    stop_order_component
   )
   ament_target_dependencies(test_${PROJECT_NAME}
     autoware_test_utils

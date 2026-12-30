@@ -22,6 +22,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include <optional>
 #include <vector>
 
 namespace autoware::mission_planner_universe
@@ -46,6 +47,14 @@ public:
   // NERO_MISSION_LC_ROOM: true = the next plans use the stock route search (false = back to the room-priced one). Returns whether
   // the planner has a room-priced search at all (false: nothing to switch, the default for every other planner).
   virtual bool nero_stock_routing(const bool /*on*/) { return false; }
+  // How far and how long the robot drives a route plan() just gave, from standing at its start to standing at its goal, by the
+  // planner's own estimate. nullopt: an empty route, or a planner without an estimate (the default for every other planner).
+  struct Drive
+  {
+    double metres;
+    double seconds;
+  };
+  [[nodiscard]] virtual std::optional<Drive> nero_drive(const LaneletRoute & /*route*/) const { return std::nullopt; }
 };
 
 }  // namespace autoware::mission_planner_universe
