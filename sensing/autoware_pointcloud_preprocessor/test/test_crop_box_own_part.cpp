@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -434,4 +435,274 @@ TEST_F(OwnPart, HalfADescriptionIsRefused)
   EXPECT_THROW(
     Step{options(channel, azimuth, std::vector<double>{0.9, std::nan("")})}, std::invalid_argument);
   EXPECT_NO_THROW(Step{options(channel, azimuth, distance)});
+}
+
+// ---- the part that beams only graze: the right door's handle in the right lidar's view. Recorded
+// on 30 Dec 2026, 14:41, on the way out of the spot at home, where 39 stops followed such a dot
+namespace
+{
+// one sweep each; the first is the one before the first stop
+const std::vector<Points> & handleDots()
+{
+  static const std::vector<Points> sweeps{
+    {at(-0.438f, -0.245f, 0.592f, 7, 2, -1.7240f, 0.071f, 1.110f)},  // 14:41:19.6
+    {at(-1.097f, -0.250f, 0.506f, 7, 2, -1.7170f, 0.056f, 1.775f),   // 14:41:19.7
+     at(-1.193f, -0.251f, 0.506f, 7, 2, -1.7100f, 0.054f, 1.870f)},
+    {at(-2.132f, -0.291f, 0.871f, 4, 2, -1.5360f, 0.047f, 2.750f),  // 14:41:18.3
+     at(-2.106f, -0.321f, 0.869f, 6, 3, -1.5360f, 0.058f, 2.725f),
+     at(-3.738f, -0.328f, 0.969f, 4, 2, -1.5290f, 0.041f, 4.360f)},
+    {at(-0.563f, -0.269f, 0.593f, 10, 3, -1.7110f, 0.079f, 1.210f),  // 14:41:20.5
+     at(-0.614f, -0.271f, 0.604f, 9, 3, -1.6970f, 0.077f, 1.260f)},
+    {at(-1.958f, -0.263f, 0.426f, 7, 2, -1.7030f, 0.047f, 2.640f)},   // 14:41:20.1
+    {at(-1.459f, -0.305f, 0.519f, 9, 3, -1.6900f, 0.063f, 2.105f)}};  // 14:41:21.1
+  return sweeps;
+}
+
+// the road under the last two: up to 0.6 m from the dot, some of it as far from the lidar as the
+// dot
+const Points & road()
+{
+  static const Points dots{
+    at(-1.834f, -0.262f, 0.021f, 36, 2, -1.8640f, 0.048f, 2.600f),  // 14:41:20.1
+    at(-1.969f, -0.263f, 0.021f, 31, 2, -1.8500f, 0.047f, 2.730f),
+    at(-2.027f, -0.407f, 0.025f, 25, 5, -1.8430f, 0.098f, 2.790f),
+    at(-2.181f, -0.498f, 0.025f, 18, 7, -1.8290f, 0.125f, 2.945f),
+    at(-1.202f, -0.344f, 0.025f, 19, 4, -1.9550f, 0.088f, 1.975f),  // 14:41:21.1
+    at(-1.272f, -0.348f, 0.028f, 13, 4, -1.9410f, 0.087f, 2.040f),
+    at(-1.433f, -0.432f, 0.035f, 13, 6, -1.9120f, 0.119f, 2.195f),
+    at(-1.499f, -0.361f, 0.026f, 15, 4, -1.9070f, 0.085f, 2.255f)};
+  return dots;
+}
+
+// something dark that stood 0.2 m behind the robot in the spot, 14:41:00.1: one return on the
+// handle's beams, the others beside them
+const Points & darkThing()
+{
+  static const Points dots{
+    at(-0.581f, -0.256f, 0.848f, 56, 2, -1.5010f, 0.068f, 1.200f),
+    at(-0.606f, -0.320f, 0.876f, 29, 5, -1.4800f, 0.119f, 1.230f),
+    at(-0.667f, -0.323f, 0.737f, 30, 5, -1.5920f, 0.117f, 1.285f),
+    at(-0.682f, -0.325f, 0.746f, 35, 5, -1.5850f, 0.117f, 1.300f),
+    at(-0.620f, -0.320f, 0.686f, 27, 5, -1.6340f, 0.118f, 1.240f),
+    at(-0.599f, -0.340f, 0.816f, 18, 6, -1.5280f, 0.136f, 1.220f),
+    at(-0.619f, -0.341f, 0.704f, 92, 6, -1.6190f, 0.135f, 1.240f),
+    at(-0.547f, -0.348f, 0.828f, 37, 7, -1.5150f, 0.148f, 1.170f),
+    at(-0.589f, -0.352f, 0.602f, 84, 7, -1.7040f, 0.147f, 1.220f),
+    at(-0.610f, -0.382f, 0.782f, 15, 8, -1.5560f, 0.169f, 1.235f),
+    at(-0.637f, -0.407f, 0.783f, 22, 9, -1.5550f, 0.185f, 1.265f)};
+  return dots;
+}
+
+// the rear right edge and the handle as the right lidar's instance is told of them
+// (right_lidar_own_part.param.yaml)
+rclcpp::NodeOptions boxEdgeAndHandle(const std::string & without = "")
+{
+  auto options = boxAndEdge();
+  const auto set = [&](const std::string & name, const auto & value) {
+    if (name != without) options.append_parameter_override("grazed_part." + name, value);
+  };
+  set("channel", std::vector<int64_t>{1, 3});
+  set("azimuth", std::vector<double>{4.5332, 4.8832});
+  set("distance", std::vector<double>{0.95, 7.0});
+  set("max_intensity", 20);
+  set("min_height", 0.35);
+  set("max_points", 8);
+  set("neighbor_distance", 0.3);
+  set("shadow_channels", 4);
+  set("shadow_azimuth", 0.353);
+  return options;
+}
+
+constexpr float quarter_turn = static_cast<float>(M_PI) / 2.0f;
+
+// the return at a distance on one beam of the right lidar: it lies on its side, so its channels
+// stand side by side and its azimuth goes up and down (-quarter_turn: level, straight back)
+PointXYZIRCAEDT onBeam(uint16_t channel, float azimuth, float distance, uint8_t intensity = 5)
+{
+  const float side = -0.0082f + 0.0168f * static_cast<float>(channel);  // fitted, 39 sweeps
+  const float ahead = std::sqrt(1.0f - side * side) * distance;
+  return at(
+    0.609f + ahead * std::sin(azimuth), -0.177f - side * distance,
+    0.717f + ahead * std::cos(azimuth), intensity, channel, azimuth, side, distance);
+}
+
+// what the right lidar returns of an upright board at x. Behind the handle channels 0 and 1 return
+// nothing (4,237 recorded sweeps)
+Points board(float x, float y0, float y1, float z0, float z1, uint8_t intensity = 5)
+{
+  Points points;
+  for (uint16_t channel = 0; channel < 96; ++channel) {
+    for (float azimuth = -3.0f; azimuth < -0.2f; azimuth += 0.00698f) {
+      if (channel < 2 && azimuth > -1.77f && azimuth < -1.40f) continue;
+      const float distance = (x - 0.609f) / (onBeam(channel, azimuth, 1.0f).x - 0.609f);
+      const auto p = onBeam(channel, azimuth, distance, intensity);
+      if (p.y >= y0 && p.y <= y1 && p.z >= z0 && p.z <= z1) points.push_back(p);
+    }
+  }
+  return points;
+}
+
+size_t howManyMarked(Step & step, const Points & points)
+{
+  const auto out = step(cloudOf(points));
+  EXPECT_EQ(out.size(), points.size());
+  return std::count_if(out.begin(), out.end(), [](const auto & p) { return p.return_type == own; });
+}
+}  // namespace
+
+using GrazedPart = OwnPart;
+
+TEST_F(GrazedPart, TheHandlesDotsStayAndAreMarkedTheRoadUnderThemIsNot)
+{
+  Step step(boxEdgeAndHandle());
+  for (const auto & dots : handleDots()) {
+    expectSameBytes(step(cloudOf(together({dots, road()}))), together({marked(dots), road()}));
+  }
+}
+
+TEST_F(GrazedPart, TheEdgeAndTheHandleCarryTheSameMark)
+{
+  Step step(boxEdgeAndHandle());
+  const auto & far_dot = handleDots()[4];
+  expectSameBytes(
+    step(cloudOf(together({edgeDots(), roundTheEdge(), person(), far_dot}))),
+    together({marked(edgeDots()), roundTheEdge(), person(), marked(far_dot)}));
+  const auto & near_dot = handleDots()[0];  // 0.25 m from the person: may be the person
+  expectSameBytes(
+    step(cloudOf(together({edgeDots(), person(), near_dot}))),
+    together({marked(edgeDots()), person(), near_dot}));
+}
+
+// the handle's own returns are 0.28 m from its nearest false dots; the box takes them out first
+TEST_F(GrazedPart, TheHandleItselfIsNoThingBesideItsDots)
+{
+  Step step(boxEdgeAndHandle());
+  const auto & dot = handleDots()[0];
+  const Points handle{onBeam(2, -1.70f, 0.76f, 60), onBeam(3, -1.71f, 0.75f, 80)};
+  expectSameBytes(step(cloudOf(together({handle, dot}))), marked(dot));
+}
+
+TEST_F(GrazedPart, ARecordedThingRightBehindIsNotMarkedNorADotBesideIt)
+{
+  Step step(boxEdgeAndHandle());
+  expectSameBytes(step(cloudOf(darkThing())), darkThing());
+  const Points dot{handleDots()[3][1]};  // 0.13 m from the thing's nearest return
+  expectSameBytes(step(cloudOf(together({darkThing(), dot}))), together({darkThing(), dot}));
+}
+
+// as weak as the handle's dots, at every place across its beams
+TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
+{
+  struct Thing
+  {
+    const char * name;
+    float width, bottom, top;
+  };
+  const std::vector<Thing> things{
+    {"a person", 0.45f, 0.0f, 1.75f},    {"a child", 0.25f, 0.0f, 0.95f},
+    {"a leg", 0.12f, 0.0f, 0.85f},       {"a pole", 0.03f, 0.0f, 1.0f},
+    {"a bollard", 0.10f, 0.0f, 0.75f},   {"a cone", 0.15f, 0.0f, 0.70f},
+    {"a cat", 0.12f, 0.0f, 0.25f},       {"a kerb", 3.0f, 0.0f, 0.15f},
+    {"a box", 0.40f, 0.0f, 0.50f},       {"a wall", 6.0f, 0.0f, 2.0f},
+    {"a tailgate", 1.60f, 0.60f, 0.95f}, {"a bicycle's wheel", 0.05f, 0.0f, 0.70f}};
+  Step step(boxEdgeAndHandle());
+  for (const auto & thing : things) {
+    for (const float x : {-0.4f, -0.8f, -1.6f, -3.2f, -4.8f, -6.2f}) {
+      const float right = onBeam(4, -quarter_turn, 0.609f - x).y - thing.width / 2.0f;
+      const float left = onBeam(0, -quarter_turn, 0.609f - x).y + thing.width / 2.0f;
+      for (int i = 0; i <= 8; ++i) {
+        const float y = right + (left - right) * static_cast<float>(i) / 8.0f;
+        const auto returns =
+          board(x, y - thing.width / 2.0f, y + thing.width / 2.0f, thing.bottom, thing.top);
+        ASSERT_EQ(howManyMarked(step, returns), 0u) << thing.name << " at " << x << ", " << y;
+      }
+    }
+  }
+}
+
+TEST_F(GrazedPart, OnlyWeakPointsOnItsBeamsAndNotLowOnes)
+{
+  Step step(boxEdgeAndHandle());
+  EXPECT_TRUE(isMarked(step, onBeam(1, -1.60f, 2.4f)));
+  EXPECT_TRUE(isMarked(step, onBeam(3, -1.60f, 2.4f)));
+  EXPECT_FALSE(isMarked(step, onBeam(0, -1.60f, 2.4f)));
+  EXPECT_FALSE(isMarked(step, onBeam(4, -1.60f, 2.4f)));
+  EXPECT_FALSE(isMarked(step, onBeam(2, -1.76f, 1.2f)));
+  EXPECT_FALSE(isMarked(step, onBeam(2, -1.39f, 2.4f)));
+  EXPECT_TRUE(isMarked(step, onBeam(2, -1.41f, 2.4f)));
+  EXPECT_FALSE(isMarked(step, onBeam(2, -1.56f, 0.94f)));
+  EXPECT_TRUE(isMarked(step, onBeam(2, -1.56f, 6.99f)));
+  EXPECT_FALSE(isMarked(step, onBeam(2, -1.56f, 7.01f)));
+  EXPECT_TRUE(isMarked(step, onBeam(2, -1.60f, 2.4f, 20)));
+  EXPECT_FALSE(isMarked(step, onBeam(2, -1.60f, 2.4f, 21)));
+  auto low = onBeam(2, -1.70f, 2.8f);
+  low.z = 0.36f;
+  EXPECT_TRUE(isMarked(step, low));
+  low.z = 0.34f;
+  EXPECT_FALSE(isMarked(step, low));
+}
+
+TEST_F(GrazedPart, AGroupOfMoreThanEightIsAThing)
+{
+  Step step(boxEdgeAndHandle());
+  Points group;
+  for (int i = 0; i < 8; ++i) group.push_back(onBeam(2, -1.60f + 0.007f * i, 3.0f));
+  EXPECT_EQ(howManyMarked(step, group), 8u);
+  group.push_back(onBeam(2, -1.60f + 0.007f * 8, 3.0f));
+  EXPECT_EQ(howManyMarked(step, group), 0u);
+}
+
+// weak points in a row, the last of them beside something bright: all of it is one thing
+TEST_F(GrazedPart, AWeakPointThatHangsOnAThingByOthersBelongsToIt)
+{
+  Step step(boxEdgeAndHandle());
+  const Points row{
+    onBeam(2, -1.56f, 3.0f), onBeam(2, -1.56f, 3.25f), onBeam(2, -1.56f, 3.5f),
+    onBeam(2, -1.56f, 3.75f)};
+  EXPECT_EQ(howManyMarked(step, row), 4u);
+  EXPECT_EQ(howManyMarked(step, together({row, {onBeam(2, -1.56f, 4.0f, 90)}})), 0u);
+  EXPECT_EQ(howManyMarked(step, together({{onBeam(2, -1.56f, 4.0f, 90)}, row})), 0u);
+}
+
+// the handle hides a piece of what is behind it: what is seen on both sides, as far away, is one
+TEST_F(GrazedPart, WhatIsSeenOnBothSidesOfItsShadowIsOneThing)
+{
+  Step step(boxEdgeAndHandle());
+  const auto dot = onBeam(3, -1.70f, 2.5f);  // 0.9 m under the other
+  EXPECT_EQ(howManyMarked(step, {dot, onBeam(6, -1.36f, 2.6f, 60)}), 0u);
+  EXPECT_EQ(howManyMarked(step, {dot, onBeam(6, -1.36f, 2.9f, 60)}), 1u);  // farther away
+  EXPECT_EQ(howManyMarked(step, {dot, onBeam(8, -1.36f, 2.6f, 60)}), 1u);  // beside it
+}
+
+// on the car the cloud comes in the lidar's frame; the height is the vehicle's
+TEST_F(GrazedPart, ItIsFoundAlsoWhenTheCloudIsMoved)
+{
+  autoware::pointcloud_preprocessor::TransformInfo mounting;
+  mounting.need_transform = true;
+  mounting.eigen_transform(2, 3) = 0.717f;
+  auto sweep = together({handleDots()[4], road()});
+  for (auto & p : sweep) p.z -= 0.717f;
+  Step step(boxEdgeAndHandle());
+  const auto out = step(cloudOf(sweep), mounting);
+  ASSERT_EQ(out.size(), sweep.size());
+  for (size_t i = 0; i < out.size(); ++i) EXPECT_EQ(out[i].return_type == own, i == 0) << i;
+}
+
+TEST_F(GrazedPart, WithoutItTheHandlesDotsAreNotMarked)
+{
+  Step step(boxAndEdge());
+  for (const auto & dots : handleDots()) expectSameBytes(step(cloudOf(dots)), dots);
+}
+
+TEST_F(GrazedPart, HalfADescriptionOfItIsRefused)
+{
+  EXPECT_NO_THROW(Step{boxEdgeAndHandle()});
+  for (const auto * name :
+       {"channel", "azimuth", "distance", "max_intensity", "min_height", "max_points",
+        "neighbor_distance", "shadow_channels", "shadow_azimuth"}) {
+    EXPECT_THROW(Step{boxEdgeAndHandle(name)}, std::invalid_argument) << name;
+  }
+  auto too_bright = boxEdgeAndHandle("max_intensity");
+  too_bright.append_parameter_override("grazed_part.max_intensity", 256);
+  EXPECT_THROW(Step{too_bright}, std::invalid_argument);
 }
