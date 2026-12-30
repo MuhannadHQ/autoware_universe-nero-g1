@@ -503,7 +503,7 @@ rclcpp::NodeOptions boxEdgeAndHandle(const std::string & without = "")
   };
   set("channel", std::vector<int64_t>{1, 3});
   set("azimuth", std::vector<double>{4.5332, 4.8832});
-  set("distance", std::vector<double>{0.95, 7.0});
+  set("distance", std::vector<double>{0.90, 7.0});
   set("max_intensity", 20);
   set("min_height", 0.35);
   set("max_points", 8);
@@ -582,6 +582,16 @@ TEST_F(GrazedPart, TheHandleItselfIsNoThingBesideItsDots)
   expectSameBytes(step(cloudOf(together({handle, dot}))), marked(dot));
 }
 
+// what is marked already is the vehicle, not something real beside the dot
+TEST_F(GrazedPart, AnotherOwnPartIsNoThingBesideItsDots)
+{
+  Step step(boxEdgeAndHandle());
+  auto dot = handleDots()[0];
+  dot[0].z = 0.40f;  // 0.23 m from the edge's highest dot; recorded ones were never so near
+  expectSameBytes(
+    step(cloudOf(together({edgeDots(), dot}))), together({marked(edgeDots()), marked(dot)}));
+}
+
 TEST_F(GrazedPart, ARecordedThingRightBehindIsNotMarkedNorADotBesideIt)
 {
   Step step(boxEdgeAndHandle());
@@ -590,7 +600,9 @@ TEST_F(GrazedPart, ARecordedThingRightBehindIsNotMarkedNorADotBesideIt)
   expectSameBytes(step(cloudOf(together({darkThing(), dot}))), together({darkThing(), dot}));
 }
 
-// as weak as the handle's dots, at every place across its beams
+// as weak as the handle's dots, at every place across its beams. Every beam comes back here; of
+// something dark only about one in eight does: near the vehicle that is still enough. A narrow dark
+// thing 4 m behind and farther is not covered by this test
 TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
 {
   struct Thing
@@ -615,6 +627,13 @@ TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
         const auto returns =
           board(x, y - thing.width / 2.0f, y + thing.width / 2.0f, thing.bottom, thing.top);
         ASSERT_EQ(howManyMarked(step, returns), 0u) << thing.name << " at " << x << ", " << y;
+        if (x < -1.6f) continue;
+        for (size_t first = 0; first < 8; ++first) {
+          Points dark;
+          for (size_t k = first; k < returns.size(); k += 8) dark.push_back(returns[k]);
+          ASSERT_EQ(howManyMarked(step, dark), 0u)
+            << "dark, " << thing.name << " at " << x << ", " << y << ", from " << first;
+        }
       }
     }
   }
@@ -630,7 +649,7 @@ TEST_F(GrazedPart, OnlyWeakPointsOnItsBeamsAndNotLowOnes)
   EXPECT_FALSE(isMarked(step, onBeam(2, -1.76f, 1.2f)));
   EXPECT_FALSE(isMarked(step, onBeam(2, -1.39f, 2.4f)));
   EXPECT_TRUE(isMarked(step, onBeam(2, -1.41f, 2.4f)));
-  EXPECT_FALSE(isMarked(step, onBeam(2, -1.56f, 0.94f)));
+  EXPECT_TRUE(isMarked(step, onBeam(2, -1.56f, 0.92f)));  // 1 cm behind the box
   EXPECT_TRUE(isMarked(step, onBeam(2, -1.56f, 6.99f)));
   EXPECT_FALSE(isMarked(step, onBeam(2, -1.56f, 7.01f)));
   EXPECT_TRUE(isMarked(step, onBeam(2, -1.60f, 2.4f, 20)));
@@ -705,4 +724,7 @@ TEST_F(GrazedPart, HalfADescriptionOfItIsRefused)
   auto too_bright = boxEdgeAndHandle("max_intensity");
   too_bright.append_parameter_override("grazed_part.max_intensity", 256);
   EXPECT_THROW(Step{too_bright}, std::invalid_argument);
+  auto no_point = boxEdgeAndHandle("max_points");
+  no_point.append_parameter_override("grazed_part.max_points", 0);
+  EXPECT_THROW(Step{no_point}, std::invalid_argument);
 }

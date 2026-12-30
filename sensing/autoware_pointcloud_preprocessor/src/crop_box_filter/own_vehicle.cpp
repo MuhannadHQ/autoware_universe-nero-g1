@@ -114,6 +114,7 @@ std::vector<size_t> findGrazedPart(
   std::vector<Return> around;
   for (size_t i = 0; i < size; ++i) {
     const auto r = read(i);
+    if (r.point.return_type == own_vehicle_return_type) continue;  // no thing beside the part
     if (room.contains(positionOf(r.point)) || is_beside_the_shadow(r.point)) around.push_back(r);
   }
 

@@ -184,11 +184,12 @@ std::optional<GrazedPart> CropBoxFilterComponent::declareGrazedPart()
   const auto count = std::count(missing.begin(), missing.end(), true);
   if (count == static_cast<std::ptrdiff_t>(missing.size())) return std::nullopt;
   if (
-    count > 0 || max_intensity > std::numeric_limits<uint8_t>::max() ||
+    count > 0 || max_points == 0 || max_intensity > std::numeric_limits<uint8_t>::max() ||
     shadow_channels > std::numeric_limits<uint16_t>::max()) {
     throw std::invalid_argument(
       "grazed_part needs channel, azimuth, distance, max_intensity (up to 255), min_height, "
-      "max_points, neighbor_distance, shadow_channels and shadow_azimuth, none below 0");
+      "max_points (from 1 on), neighbor_distance, shadow_channels and shadow_azimuth, none below "
+      "0");
   }
   return GrazedPart{
     *window,
