@@ -16,6 +16,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <Eigen/Geometry>
+#include <autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_test_utils/autoware_test_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -38,6 +39,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using autoware::costmap_generator::CostmapGenerator;
@@ -701,6 +703,33 @@ public:
     return cloud;
   }
 
+  // both clouds in one, as the lidar steps send it: every point has a return type
+  static sensor_msgs::msg::PointCloud2 with_return_types(
+    const std::vector<std::pair<sensor_msgs::msg::PointCloud2, uint8_t>> & clouds)
+  {
+    using sensor_msgs::msg::PointField;
+    sensor_msgs::msg::PointCloud2 all;
+    all.header.frame_id = "base_link";
+    sensor_msgs::PointCloud2Modifier modifier(all);
+    modifier.setPointCloud2Fields(
+      4, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32, "z", 1, PointField::FLOAT32,
+      "return_type", 1, PointField::UINT8);
+    size_t size = 0;
+    for (const auto & [cloud, return_type] : clouds) size += cloud.width * cloud.height;
+    modifier.resize(size);
+    sensor_msgs::PointCloud2Iterator<float> to(all, "x");
+    sensor_msgs::PointCloud2Iterator<uint8_t> type(all, "return_type");
+    for (const auto & [cloud, return_type] : clouds) {
+      for (sensor_msgs::PointCloud2ConstIterator<float> p(cloud, "x"); p != p.end(); ++p) {
+        for (int k = 0; k < 3; ++k) to[k] = p[k];
+        *type = return_type;
+        ++to;
+        ++type;
+      }
+    }
+    return all;
+  }
+
   // the part of a cloud on one side of the vehicle, 1 = left, -1 = right, and 0.1 m of the other
   static void only_side(const int side, sensor_msgs::msg::PointCloud2 & cloud)
   {
@@ -852,6 +881,33 @@ TEST_F(TestGroundAhead, aKerbWhoseEdgeNoBeamHasMetIsNotKnown)
   EXPECT_GE(count(line, between_two_grounds), 1);  // the planner takes it out of what it has seen before
   EXPECT_EQ(std::count(line.begin(), line.begin() + 10, free_ground), 10);
   EXPECT_EQ(std::count(line.end() - 6, line.end(), free_ground), 6);  // the pavement itself is ground
+}
+
+// The lidar steps mark the returns that are the vehicle's own parts. As many of them in one cell as
+// a step has, 0.6 m over the street as the door handle's are.
+TEST_F(TestGroundAhead, itsOwnPartsAreNoStepWhatStandsThereIs)
+{
+  constexpr uint8_t own = autoware::pointcloud_preprocessor::own_vehicle_return_type;
+  constexpr uint8_t strongest = 3;  // what the lidar drivers write
+  std::vector<std::array<float, 3>> returns;
+  for (int n = -2; n <= 2; ++n) {
+    returns.push_back({3.18F + 0.01F * static_cast<float>(n), -0.04F, 0.6F});
+  }
+  const auto level = street(0.0F, 0.0);
+  const auto part = cloud_of(returns);
+
+  const auto post = ahead_after(with_return_types({{level, strongest}, {part, strongest}}));
+  ASSERT_EQ(post.size(), 26ul);
+  ASSERT_GE(count(post, closed), 1);
+
+  set_up_node();
+  const auto own_part = ahead_after(with_return_types({{level, strongest}, {part, own}}));
+  ASSERT_EQ(own_part.size(), 26ul);
+  EXPECT_EQ(count(own_part, free_ground), 26);
+
+  set_up_node();  // the post at the very place of the own part
+  EXPECT_EQ(
+    ahead_after(with_return_types({{level, strongest}, {part, own}, {part, strongest}})), post);
 }
 
 // a kerb stone with the same ground before and behind it: ground lies within 0.2 m of it on both sides

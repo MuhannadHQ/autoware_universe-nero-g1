@@ -67,6 +67,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -132,21 +133,38 @@ bool isInParkingLot(
 }
 
 // The lidar steps mark the points that are the vehicle's own parts. This map is for the parking
-// moves: the vehicle stands among them when they start and end, and it is no obstacle to itself. A
-// cloud without return types is used as it is.
+// moves: the vehicle stands among them when they start and end, and it is no obstacle to itself,
+// nor a step in the ground. No point of a cloud without return types is marked.
+class OwnVehicle
+{
+public:
+  explicit OwnVehicle(const sensor_msgs::msg::PointCloud2 & cloud) : cloud_(cloud)
+  {
+    const auto is_return_type = [](const auto & field) {
+      return field.name == "return_type" && field.datatype == sensor_msgs::msg::PointField::UINT8;
+    };
+    const auto it = std::find_if(cloud.fields.begin(), cloud.fields.end(), is_return_type);
+    if (it != cloud.fields.end()) return_type_ = it->offset;
+  }
+
+  [[nodiscard]] bool has(const size_t point) const
+  {
+    return return_type_ && cloud_.data[point * cloud_.point_step + *return_type_] ==
+                             autoware::pointcloud_preprocessor::own_vehicle_return_type;
+  }
+
+private:
+  const sensor_msgs::msg::PointCloud2 & cloud_;
+  std::optional<size_t> return_type_;  // [byte] in a point; none: the cloud has no such field
+};
+
 void eraseOwnVehicle(
   const sensor_msgs::msg::PointCloud2 & pointcloud_msg, pcl::PointCloud<pcl::PointXYZ> & points)
 {
-  const auto & fields = pointcloud_msg.fields;
-  const bool has_return_type = std::any_of(fields.begin(), fields.end(), [](const auto & field) {
-    return field.name == "return_type" && field.datatype == sensor_msgs::msg::PointField::UINT8;
-  });
-  if (!has_return_type) return;
-
-  sensor_msgs::PointCloud2ConstIterator<uint8_t> return_type(pointcloud_msg, "return_type");
+  const OwnVehicle own_vehicle(pointcloud_msg);
   size_t kept = 0;
-  for (size_t i = 0; i < points.size(); ++i, ++return_type) {
-    if (*return_type == autoware::pointcloud_preprocessor::own_vehicle_return_type) continue;
+  for (size_t i = 0; i < points.size(); ++i) {
+    if (own_vehicle.has(i)) continue;
     points[kept++] = points[i];
   }
   points.resize(kept);
@@ -605,7 +623,9 @@ bool CostmapGenerator::placeScans(const Moment & moment, std::vector<LidarScan> 
     sensor_msgs::PointCloud2ConstIterator<float> x(*cloud, "x");
     sensor_msgs::PointCloud2ConstIterator<float> y(*cloud, "y");
     sensor_msgs::PointCloud2ConstIterator<float> z(*cloud, "z");
-    for (; x != x.end(); ++x, ++y, ++z) {
+    const OwnVehicle own_vehicle(*cloud);
+    for (size_t point = 0; x != x.end(); ++x, ++y, ++z, ++point) {
+      if (own_vehicle.has(point)) continue;
       Eigen::Vector3f r(*x, *y, *z);
       if (!same_frame) r = cloud2vehicle * r;
       scan.returns.push_back({r.x(), r.y(), r.z()});
