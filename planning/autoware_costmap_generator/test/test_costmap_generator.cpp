@@ -714,6 +714,7 @@ public:
     modifier.setPointCloud2Fields(
       4, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32, "z", 1, PointField::FLOAT32,
       "return_type", 1, PointField::UINT8);
+    all.point_step = 16;  // [byte] as from the lidar drivers: the next x is aligned
     size_t size = 0;
     for (const auto & [cloud, return_type] : clouds) size += cloud.width * cloud.height;
     modifier.resize(size);
