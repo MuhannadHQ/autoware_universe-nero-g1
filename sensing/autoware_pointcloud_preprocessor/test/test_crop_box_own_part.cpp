@@ -619,10 +619,12 @@ TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
     {"a bollard", 0.10f, 0.0f, 0.75f},   {"a cone", 0.15f, 0.0f, 0.70f},
     {"a cat", 0.12f, 0.0f, 0.25f},       {"a kerb", 3.0f, 0.0f, 0.15f},
     {"a box", 0.40f, 0.0f, 0.50f},       {"a wall", 6.0f, 0.0f, 2.0f},
-    {"a tailgate", 1.60f, 0.60f, 0.95f}, {"a bicycle's wheel", 0.05f, 0.0f, 0.70f}};
+    {"a cart's side", 0.50f, 0.15f, 1.0f}, {"a bicycle's wheel", 0.05f, 0.0f, 0.70f},
+    {"a tailgate", 1.60f, 0.60f, 0.95f}};
   Step step(boxEdgeAndHandle());
   for (const auto & thing : things) {
-    for (const float x : {-0.4f, -0.8f, -1.2f, -1.6f, -3.2f, -4.8f}) {
+    for (const float x : {-0.4f, -0.8f, -1.2f, -1.6f, -3.2f, -4.8f, -5.4f, -6.0f}) {
+      if (x < -5.0f && thing.bottom > 0.5f) continue;  // the tailgate in the air: the limit named above
       const float right = onBeam(4, -quarter_turn, 0.609f - x).y - thing.width / 2.0f;
       const float left = onBeam(0, -quarter_turn, 0.609f - x).y + thing.width / 2.0f;
       for (int i = 0; i <= 8; ++i) {
@@ -640,6 +642,18 @@ TEST_F(GrazedPart, NoRealThingBehindTheVehicleIsMarked)
       }
     }
   }
+}
+
+// a dot nearer than 0.3 m to a wall can be the wall's; farther off it stands alone
+TEST_F(GrazedPart, ADotBeforeAWallIsMarkedOnlyWhenItStandsAlone)
+{
+  Step step(boxEdgeAndHandle());
+  const auto dot = onBeam(2, -1.60f, 2.4f);
+  const auto wall = [&dot](const float behind) {
+    return board(dot.x - behind, -3.0f, 3.0f, 0.0f, 2.0f);
+  };
+  EXPECT_EQ(howManyMarked(step, together({wall(0.2f), Points{dot}})), 0u);
+  EXPECT_EQ(howManyMarked(step, together({wall(0.6f), Points{dot}})), 1u);
 }
 
 TEST_F(GrazedPart, OnlyWeakPointsOnItsBeamsAndNotLowOnes)
