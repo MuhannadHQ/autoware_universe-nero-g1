@@ -30,6 +30,7 @@ A pull-in is let go when the route gets another goal, or when the vehicle is 16 
 | -------------------- | ---------------------------------- | ---------------------------------------------- |
 | `~output/scenario`   | tier4_planning_msgs::Scenario      | current scenario and scenarios to be activated |
 | `~output/trajectory` | autoware_planning_msgs::Trajectory | trajectory to be followed                      |
+| `~output/is_parking_move` | autoware_internal_debug_msgs::BoolStamped | with every scenario: it parks, pulls in or pulls out. True in the scenario Parking, and in LaneDriving while the vehicle stands and start_planner (`~input/start_planner_status`, not older than 1 s) looks for a way. False from the first movement on |
 
 ### Output TFs
 

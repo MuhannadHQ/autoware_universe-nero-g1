@@ -14,6 +14,8 @@
 
 #include "autoware/scenario_selector/node.hpp"
 
+#include "autoware/scenario_selector/parking_move.hpp"
+
 #include <autoware/freespace_planner/ends_with_pull_in.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
@@ -701,6 +703,26 @@ void ScenarioSelectorNode::updateData()
   }
 }
 
+void ScenarioSelectorNode::publishIsParkingMove()
+{
+  // [s] start_planner writes its status in every planning cycle (10 Hz); after this long it is silent
+  constexpr double start_planner_timeout_s = 1.0;
+
+  const auto now = this->now();
+  ParkingMoveInput input;
+  input.scenario = current_scenario_;
+  input.speed_mps = twist_->twist.linear.x;
+  if (const auto status = sub_start_planner_status_->take_data()) {
+    for (const auto & entry : status->statuses) {
+      input.pull_out_entries.push_back({(now - rclcpp::Time(entry.stamp)).seconds(), entry.safe});
+    }
+  }
+  autoware_internal_debug_msgs::msg::BoolStamped msg;
+  msg.stamp = now;
+  msg.data = is_parking_move(input, {th_stopped_velocity_mps_, start_planner_timeout_s});
+  pub_is_parking_move_->publish(msg);
+}
+
 void ScenarioSelectorNode::onTimer()
 {
   updateData();
@@ -727,6 +749,7 @@ void ScenarioSelectorNode::onTimer()
   }
 
   pub_scenario_->publish(scenario);
+  publishIsParkingMove();
 
   // Publish ProcessingTime
   autoware_internal_debug_msgs::msg::Float64Stamped processing_time_msg;
@@ -1025,6 +1048,11 @@ ScenarioSelectorNode::ScenarioSelectorNode(const rclcpp::NodeOptions & node_opti
       this, "input/operation_mode_state", rclcpp::QoS{1}.transient_local());
 
   // Output
+  sub_start_planner_status_ = decltype(sub_start_planner_status_)::element_type::create_subscription(
+    this, "input/start_planner_status", rclcpp::QoS{1});
+  pub_is_parking_move_ = this->create_publisher<autoware_internal_debug_msgs::msg::BoolStamped>(
+    "output/is_parking_move", rclcpp::QoS{1});
+
   pub_scenario_ = this->create_publisher<autoware_internal_planning_msgs::msg::Scenario>(
     "output/scenario", rclcpp::QoS{1});
   pub_trajectory_ = this->create_publisher<autoware_planning_msgs::msg::Trajectory>(

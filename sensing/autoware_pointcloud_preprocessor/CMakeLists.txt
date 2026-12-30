@@ -77,6 +77,7 @@ ament_auto_add_library(pointcloud_preprocessor_filter SHARED
   src/downsample_filter/voxel_grid_downsample_filter_node.cpp
   src/downsample_filter/random_downsample_filter_node.cpp
   src/downsample_filter/approximate_downsample_filter_node.cpp
+  src/downsample_filter/own_vehicle_mark.cpp
   src/downsample_filter/pickup_based_voxel_grid_downsample_filter_node.cpp
   src/outlier_filter/ring_outlier_filter_node.cpp
   src/outlier_filter/radius_search_2d_outlier_filter_node.cpp
@@ -263,6 +264,14 @@ if(BUILD_TESTING)
     test/test_crop_box_own_part.cpp
   )
 
+  ament_add_gtest(test_downsample_own_vehicle_mark
+    test/test_downsample_own_vehicle_mark.cpp
+  )
+
+  ament_add_gtest(test_downsample_own_vehicle_node
+    test/test_downsample_own_vehicle_node.cpp
+  )
+
   ament_add_gtest(test_distortion_corrector_node
     test/test_distortion_corrector_node.cpp
   )
@@ -273,6 +282,8 @@ if(BUILD_TESTING)
 
   target_link_libraries(test_utilities pointcloud_preprocessor_filter)
   target_link_libraries(test_crop_box_own_part pointcloud_preprocessor_filter)
+  target_link_libraries(test_downsample_own_vehicle_mark pointcloud_preprocessor_filter)
+  target_link_libraries(test_downsample_own_vehicle_node pointcloud_preprocessor_filter)
   target_link_libraries(test_distortion_corrector_node pointcloud_preprocessor_filter)
   target_link_libraries(test_concatenate_node_unit pointcloud_preprocessor_filter)
 

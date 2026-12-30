@@ -61,13 +61,23 @@ namespace autoware::pointcloud_preprocessor
 {
 ApproximateDownsampleFilterComponent::ApproximateDownsampleFilterComponent(
   const rclcpp::NodeOptions & options)
-: Filter("ApproximateDownsampleFilter", options)
+: Filter("ApproximateDownsampleFilter", options),
+  parking_word_(static_cast<int64_t>(
+    // [s] the word comes ten times a second; the longest silence that still counts as "it parks"
+    declare_parameter<double>("own_vehicle_word_timeout", 1.0) * 1e9))
 {
   {
     voxel_size_x_ = declare_parameter<float>("voxel_size_x");
     voxel_size_y_ = declare_parameter<float>("voxel_size_y");
     voxel_size_z_ = declare_parameter<float>("voxel_size_z");
   }
+
+  parking_word_sub_ = create_subscription<autoware_internal_debug_msgs::msg::BoolStamped>(
+    "~/input/is_parking_move", rclcpp::QoS{1},
+    [this](const autoware_internal_debug_msgs::msg::BoolStamped::ConstSharedPtr msg) {
+      std::scoped_lock lock(mutex_);
+      parking_word_.take(rclcpp::Time(msg->stamp).nanoseconds(), msg->data);
+    });
 
   using std::placeholders::_1;
   set_param_res_ = this->add_on_set_parameters_callback(
@@ -91,6 +101,9 @@ void ApproximateDownsampleFilterComponent::filter(
   filter.filter(*pcl_output);
 
   pcl::toROSMsg(*pcl_output, output);
+  if (parking_word_.parks(now().nanoseconds())) {
+    carry_own_vehicle_mark(*input, {voxel_size_x_, voxel_size_y_, voxel_size_z_}, output);
+  }
   output.header = input->header;
 }
 

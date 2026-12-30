@@ -6,6 +6,7 @@ autoware_package()
 
 ament_auto_add_library(${PROJECT_NAME} SHARED
   src/node.cpp
+  src/parking_move.cpp
 )
 
 rclcpp_components_register_node(${PROJECT_NAME}
@@ -31,6 +32,20 @@ if(BUILD_TESTING)
       NERO_SCSEL_EXIT_WAIT=20
   )
   target_link_libraries(test_pull_in_handover
+    ${PROJECT_NAME}
+  )
+
+  ament_add_ros_isolated_gtest(test_parking_move
+    test/test_parking_move.cpp
+  )
+  target_link_libraries(test_parking_move
+    ${PROJECT_NAME}
+  )
+
+  ament_add_ros_isolated_gtest(test_parking_move_node
+    test/test_parking_move_node.cpp
+  )
+  target_link_libraries(test_parking_move_node
     ${PROJECT_NAME}
   )
 endif()

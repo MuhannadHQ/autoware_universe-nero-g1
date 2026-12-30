@@ -15,6 +15,7 @@
 #include "autoware/known_object_point_remover/known_object_point_remover.hpp"
 
 #include <autoware/object_recognition_utils/object_recognition_utils.hpp>
+#include <autoware/shape_estimation/outline_without_own_vehicle.hpp>
 #include <autoware_utils_geometry/boost_geometry.hpp>
 #include <autoware_utils_geometry/boost_polygon_utils.hpp>
 
@@ -29,7 +30,6 @@
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <algorithm>
-#include <iterator>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -107,35 +107,44 @@ DetectedObjects KnownObjectPointRemover::remove(
       continue;
     }
 
+    // whole points are cut out, with all their fields: the mark of the vehicle's own parts goes on to the new clusters
+    const auto & cluster = feature_object.feature.cluster;
     PointCloud points;
-    pcl::fromROSMsg(feature_object.feature.cluster, points);
-    const auto rest = std::make_shared<PointCloud>();
-    std::copy_if(
-      points.begin(), points.end(), std::back_inserter(rest->points), [&](const auto & point) {
-        return std::none_of(areas.begin(), areas.end(), [&](const auto & area) {
-          return belongsTo(area, point, margin_);
-        });
-      });
-    if (rest->size() == points.size()) {
+    pcl::fromROSMsg(cluster, points);
+    const auto rest_msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
+    rest_msg->header = clusters.header;
+    rest_msg->fields = cluster.fields;
+    rest_msg->is_bigendian = cluster.is_bigendian;
+    rest_msg->is_dense = cluster.is_dense;
+    rest_msg->point_step = cluster.point_step;
+    rest_msg->height = 1;
+    for (size_t i = 0; i < points.size(); ++i) {
+      if (std::any_of(areas.begin(), areas.end(), [&](const auto & area) {
+            return belongsTo(area, points[i], margin_);
+          })) {
+        continue;
+      }
+      const auto point = cluster.data.begin() + i * cluster.point_step;
+      rest_msg->data.insert(rest_msg->data.end(), point, point + cluster.point_step);
+      ++rest_msg->width;
+    }
+    rest_msg->row_step = rest_msg->width * rest_msg->point_step;
+    if (rest_msg->width == points.size()) {
       output.objects.push_back(object);
       continue;
     }
-    if (rest->empty()) continue;
-    rest->width = rest->size();
-    rest->height = 1;
+    if (rest_msg->width == 0) continue;
 
-    const auto rest_msg = std::make_shared<sensor_msgs::msg::PointCloud2>();
-    pcl::toROSMsg(*rest, *rest_msg);
-    rest_msg->header = clusters.header;
     tier4_perception_msgs::msg::DetectedObjectsWithFeature rest_clusters;
     cluster_->cluster(rest_msg, rest_clusters);
     for (const auto & rest_cluster : rest_clusters.feature_objects) {
-      PointCloud rest_points;
-      pcl::fromROSMsg(rest_cluster.feature.cluster, rest_points);
       auto rest_object = object;
-      shape_estimator_->estimateShapeAndPose(
-        Label::UNKNOWN, rest_points, boost::none, boost::none, boost::none, rest_object.shape,
-        rest_object.kinematics.pose_with_covariance.pose);
+      shape_estimation::fit_without_own_vehicle(
+        shape_estimation::ClusterPoints(rest_cluster.feature.cluster), [&](const PointCloud & rest) {
+          return shape_estimator_->estimateShapeAndPose(
+            Label::UNKNOWN, rest, boost::none, boost::none, boost::none, rest_object.shape,
+            rest_object.kinematics.pose_with_covariance.pose);
+        });
       output.objects.push_back(std::move(rest_object));
     }
   }

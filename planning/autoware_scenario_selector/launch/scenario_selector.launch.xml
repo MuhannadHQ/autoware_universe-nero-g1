@@ -7,8 +7,11 @@
   <arg name="input_operation_mode_state"/>
   <arg name="input_parking_completed"/>
 
+  <arg name="input_start_planner_status" default="/planning/cooperate_status/start_planner"/>
+
   <arg name="output_scenario"/>
   <arg name="output_trajectory"/>
+  <arg name="output_is_parking_move" default="/planning/scenario_planning/is_parking_move"/>
   <!-- Parameter -->
   <arg name="config_file" default="$(find-pkg-share autoware_scenario_selector)/config/scenario_selector.param.yaml"/>
 
@@ -20,9 +23,11 @@
     <remap from="input/odometry" to="$(var input_odometry)"/>
     <remap from="input/operation_mode_state" to="$(var input_operation_mode_state)"/>
     <remap from="input/parking/completed" to="$(var input_parking_completed)"/>
+    <remap from="input/start_planner_status" to="$(var input_start_planner_status)"/>
 
     <remap from="output/scenario" to="$(var output_scenario)"/>
     <remap from="output/trajectory" to="$(var output_trajectory)"/>
+    <remap from="output/is_parking_move" to="$(var output_is_parking_move)"/>
     <!-- Parameter -->
     <param from="$(var config_file)"/>
   </node>

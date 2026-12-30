@@ -99,6 +99,45 @@ sensor_msgs::msg::PointCloud2 generateClusterWithinVoxelUniform(const int nb_poi
   return pointcloud;
 }
 
+// The clustering hands every point on whole: a thing of 10 points, 6 of them returned by the vehicle itself (field
+// "return_type" = 255), is a thing of 10 points, and the mark is still on the same 6. The outline is drawn behind it.
+TEST(VoxelGridBasedEuclideanClusterTest, TheVehiclesOwnPointsCountAndKeepTheirMark)
+{
+  auto cloud = std::make_shared<sensor_msgs::msg::PointCloud2>(generateClusterWithinVoxel(10));
+  cloud->fields[3].name = "return_type";
+  cloud->fields[3].datatype = sensor_msgs::msg::PointField::UINT8;
+  for (size_t i = 0; i < 10; ++i) cloud->data[i * cloud->point_step + 12] = i < 6 ? 255 : 0;
+
+  // the parameters of the car: 0.7 m tolerance, 0.3 m voxels, at least 10 points
+  autoware::euclidean_cluster::VoxelGridBasedEuclideanCluster clustering(
+    false, 10, 3000, 0.7F, 0.3F, 1, 65, 10, 800);
+  tier4_perception_msgs::msg::DetectedObjectsWithFeature output;
+  clustering.cluster(cloud, output);
+
+  ASSERT_EQ(output.feature_objects.size(), 1U);
+  const auto & cluster = output.feature_objects.front().feature.cluster;
+  ASSERT_EQ(cluster.width * cluster.height, 10U);
+  ASSERT_EQ(cluster.fields.size(), 4U);
+  EXPECT_EQ(cluster.fields[3].name, "return_type");
+  size_t own = 0;
+  for (size_t i = 0; i < 10; ++i) own += cluster.data[i * cluster.point_step + 12] == 255;
+  EXPECT_EQ(own, 6U);
+}
+
+// detection_by_tracker's dividing half asks for clusters of x, y, z only, where the mark of the vehicle's own points is lost.
+// This clustering says no to that, so that half never draws an outline. If this ever says yes, that half has to be told
+// about own points as well (autoware_shape_estimation, fit_without_own_vehicle).
+TEST(VoxelGridBasedEuclideanClusterTest, ClustersWithoutTheirFieldsAreNotMade)
+{
+  autoware::euclidean_cluster::VoxelGridBasedEuclideanCluster clustering(
+    false, 10, 3000, 0.7F, 0.3F, 1, 65, 10, 800);
+  auto points = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+  for (int i = 0; i < 20; ++i) points->emplace_back(0.05F * i, 0.0F, 0.5F);
+  std::vector<pcl::PointCloud<pcl::PointXYZ>> clusters;
+  EXPECT_FALSE(clustering.cluster(points, clusters));
+  EXPECT_TRUE(clusters.empty());
+}
+
 // Test case 1: Test case when the input pointcloud has only one cluster with points number equal to
 // max_cluster_size
 TEST(VoxelGridBasedEuclideanClusterTest, testcase1)
