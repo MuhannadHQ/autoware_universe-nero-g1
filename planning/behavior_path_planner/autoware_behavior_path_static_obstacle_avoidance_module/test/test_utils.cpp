@@ -25,6 +25,8 @@
 #include <autoware_perception_msgs/msg/object_classification.hpp>
 #include <autoware_perception_msgs/msg/shape.hpp>
 
+#include <boost/uuid/random_generator.hpp>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -3640,5 +3642,63 @@ TEST(TestUtils, calcErrorEclipseLongRadius)
        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0});
 
   EXPECT_DOUBLE_EQ(calcErrorEclipseLongRadius(pose_with_covariance), 3.0);
+}
+/// 28 Dec 2026, 16:45, driven again in the simulator: 0.9 m/s, just before the way round a wall; a piece of the wall on the other side was
+/// listed for 1.5 s, 15.7 m ahead. The robot gave up its way for it, "until it is gone", and stood before the wall for 6 s
+class WaitedForTest : public ::testing::Test
+{
+protected:
+  static CollisionCheckDebug who(const double speed, const bool is_front, const bool is_safe = false)
+  {
+    CollisionCheckDebug ret;
+    ret.current_twist.linear.x = speed;
+    ret.is_front = is_front;
+    ret.is_safe = is_safe;
+    return ret;
+  }
+  static CollisionCheckDebugMap list(const std::vector<CollisionCheckDebug> & all)
+  {
+    CollisionCheckDebugMap ret;
+    for (const auto & w : all) ret.emplace(boost::uuids::random_generator()(), w);
+    return ret;
+  }
+};
+
+TEST_F(WaitedForTest, notForWhoStands)
+{
+  EXPECT_FALSE(getWaitedFor(list({who(0.0, true)}), true, true).has_value());
+  EXPECT_FALSE(getWaitedFor(list({who(0.0, false)}), true, true).has_value());
+  EXPECT_FALSE(getWaitedFor(list({who(0.4, true)}), true, true).has_value());
+}
+
+TEST_F(WaitedForTest, forWhoComes)
+{
+  EXPECT_TRUE(getWaitedFor(list({who(3.0, true)}), true, false).has_value());
+  EXPECT_TRUE(getWaitedFor(list({who(3.0, false)}), false, true).has_value());
+  EXPECT_FALSE(getWaitedFor(list({who(3.0, true)}), false, true).has_value());
+  EXPECT_FALSE(getWaitedFor(list({who(3.0, true, true)}), true, true).has_value());
+  // in whatever order they are listed
+  for (int i = 0; i < 20; ++i) {
+    const auto waited = getWaitedFor(list({who(0.0, true), who(3.0, true), who(0.0, true)}), true, true);
+    ASSERT_TRUE(waited.has_value());
+    EXPECT_GT(waited->current_twist.linear.x, 1.0);
+  }
+}
+
+TEST_F(WaitedForTest, whoMovesIsAskedFirst)
+{
+  // the safety check ends at the first one who makes the way unsafe
+  const auto mover = [](const double speed) {
+    ExtendedPredictedObject ret;
+    ret.initial_twist.linear.y = speed;
+    return ret;
+  };
+  std::vector<ExtendedPredictedObject> all{mover(0.0), mover(0.1), mover(2.0), mover(0.0), mover(4.0)};
+  askWhoMovesFirst(all);
+  ASSERT_EQ(all.size(), 5u);
+  EXPECT_DOUBLE_EQ(all.at(0).initial_twist.linear.y, 2.0);
+  EXPECT_DOUBLE_EQ(all.at(1).initial_twist.linear.y, 4.0);
+  EXPECT_DOUBLE_EQ(all.at(2).initial_twist.linear.y, 0.0);
+  EXPECT_DOUBLE_EQ(all.at(3).initial_twist.linear.y, 0.1);
 }
 }  // namespace autoware::behavior_path_planner::utils::static_obstacle_avoidance

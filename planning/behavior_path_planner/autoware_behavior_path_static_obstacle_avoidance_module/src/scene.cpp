@@ -4012,20 +4012,15 @@ bool StaticObstacleAvoidanceModule::neroReturnAwayOnly(const AvoidancePlanningDa
 std::string StaticObstacleAvoidanceModule::neroStartYieldObject(const bool front, const bool rear) const
 {
   // this cycle's safety check (isSafePath stops at its first unsafe object)
-  for (const auto & [id, c] : debug_data_.collision_check) {
-    if (c.is_safe || (c.is_front && !front) || (!c.is_front && !rear)) {
-      continue;
-    }
-    const auto & q = c.current_obj_pose.position;
-    const auto & e = getEgoPosition();
-    char buf[96];
-    std::snprintf(
-      buf, sizeof(buf), "object %.1f m %s (%.1f m/s, %s)", std::hypot(q.x - e.x, q.y - e.y),
-      c.is_front ? "ahead" : "behind",
-      std::hypot(c.current_twist.linear.x, c.current_twist.linear.y), c.unsafe_reason.c_str());
-    return buf;
-  }
-  return "";
+  const auto who = utils::static_obstacle_avoidance::getWaitedFor(debug_data_.collision_check, front, rear);
+  if (!who) return "";
+  const auto & q = who->current_obj_pose.position;
+  const auto & e = getEgoPosition();
+  char buf[96];
+  std::snprintf(
+    buf, sizeof(buf), "object %.1f m %s (%.1f m/s, %s)", std::hypot(q.x - e.x, q.y - e.y), who->is_front ? "ahead" : "behind",
+    std::hypot(who->current_twist.linear.x, who->current_twist.linear.y), who->unsafe_reason.c_str());
+  return buf;
 }
 
 void StaticObstacleAvoidanceModule::neroOncomingDebugLog() const
@@ -7615,9 +7610,10 @@ bool StaticObstacleAvoidanceModule::isSafePath(
 
   const auto hysteresis_factor = safe_ ? 1.0 : parameters_->hysteresis_factor_expand_rate;
 
-  const auto safety_check_target_objects =
+  auto safety_check_target_objects =
     utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
       avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_, gone_round_);
+  utils::static_obstacle_avoidance::askWhoMovesFirst(safety_check_target_objects);
 
   const double nero_now = clock_->now().seconds();
   if (nero_side_on && !nero_plan_out && nero_now - nero_side_out_last_ > 1.0) {

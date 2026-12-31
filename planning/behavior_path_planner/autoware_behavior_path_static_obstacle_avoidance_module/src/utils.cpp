@@ -4367,6 +4367,23 @@ bool isRoomBetween(
   return true;
 }
 
+std::optional<CollisionCheckDebug> getWaitedFor(const CollisionCheckDebugMap & checked, const bool ahead, const bool behind)
+{
+  for (const auto & [id, who] : checked) {
+    if (who.is_safe || !(who.is_front ? ahead : behind)) continue;
+    if (std::hypot(who.current_twist.linear.x, who.current_twist.linear.y) < STANDING_SPEED) continue;
+    return who;
+  }
+  return std::nullopt;
+}
+
+void askWhoMovesFirst(std::vector<ExtendedPredictedObject> & objects)
+{
+  std::stable_partition(objects.begin(), objects.end(), [](const auto & o) {
+    return std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y) >= STANDING_SPEED;
+  });
+}
+
 Shortfall getShortfall(
   const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const std::vector<Flank> & flanks,
   const BehaviorPathPlannerParameters & vehicle)

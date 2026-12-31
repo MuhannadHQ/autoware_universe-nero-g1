@@ -30,6 +30,8 @@ namespace autoware::behavior_path_planner::utils::static_obstacle_avoidance
 {
 
 using autoware::behavior_path_planner::PlannerData;
+using autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebug;
+using autoware::behavior_path_planner::utils::path_safety_checker::CollisionCheckDebugMap;
 using autoware::behavior_path_planner::utils::path_safety_checker::ExtendedPredictedObject;
 using autoware::behavior_path_planner::utils::path_safety_checker::
   PoseWithVelocityAndPolygonStamped;
@@ -241,6 +243,22 @@ private:
  * off: the level may have been cut to the hard margin already.
  */
 bool meetsLevels(const AvoidLine & way, const AvoidLineArray & lines, const size_t first, const size_t end);
+
+constexpr double STANDING_SPEED = 0.5;  // [m/s] who is slower stands
+
+/**
+ * @brief for whom does the vehicle wait in its lane, when the way out turns out to be unsafe just before it begins? For who moves: a car
+ * that comes or overtakes has gone by soon. Who stands stays: the way has to be laid clear of them, and is not given up for them.
+ * @param checked this cycle's safety check.
+ * @param ahead, behind: who is asked for.
+ */
+std::optional<CollisionCheckDebug> getWaitedFor(const CollisionCheckDebugMap & checked, const bool ahead, const bool behind);
+
+/**
+ * @brief the safety check ends at the first one who makes the way unsafe: who moves comes first, else one who stands hides the car that
+ * comes.
+ */
+void askWhoMovesFirst(std::vector<ExtendedPredictedObject> & objects);
 
 /// a point of the outline of a thing that stands there, along the lane, and what the vehicle keeps to it [m]
 struct Flank
