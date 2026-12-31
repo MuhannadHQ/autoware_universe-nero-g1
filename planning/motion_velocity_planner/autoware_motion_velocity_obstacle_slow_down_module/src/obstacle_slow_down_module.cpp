@@ -427,7 +427,8 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
   const auto reach_of = [&](const PredictedObject & object) {
     if (object.classification.empty()) return p.max_lat_margin;
     const auto & twist = object.kinematics.initial_twist_with_covariance.twist.linear;
-    const bool moving = is_moving(autoware_utils::to_hex_string(object.object_id), std::hypot(twist.x, twist.y));
+    const auto uuid = autoware_utils::to_hex_string(object.object_id);
+    const bool moving = !has_stood(uuid) && is_moving(uuid, std::hypot(twist.x, twist.y));
     return slow_down_planning_param_.get_object_param_by_label(object.classification.at(0), moving).reach;
   };
 
@@ -463,6 +464,18 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
       slow_down_obstacles.push_back(*slow_down_obstacle);
       continue;
     }
+  }
+  // A person we are slow for because they stood and who is not taken this time (missing on the list, without a name, a step out of reach):
+  // that is one cycle out of reach, as for everybody on the list, and not gone at once. They hold their last place until then
+  // (31 Dec 2026, simulator: the list lost who stepped out for 0.1 to 0.3 s, and the limit was gone right before the stop)
+  for (const auto & known : prev_slow_down_object_obstacles_) {
+    const bool is_taken = std::any_of(
+      slow_down_obstacles.begin(), slow_down_obstacles.end(), [&](const auto & o) { return o.uuid == known.uuid; });
+    if (is_taken || !has_stood(known.uuid)) continue;
+    if (autoware::motion_utils::calcSignedArcLength(traj_points, current_pose.position, known.pose.position) < 0.0) continue;
+    slow_down_condition_counter_.add_current_uuid(known.uuid);
+    if (slow_down_condition_counter_.decrease_counter(known.uuid) <= -p.successive_num_to_exit_slow_down_condition) continue;
+    slow_down_obstacles.push_back(known);
   }
   slow_down_condition_counter_.remove_counter_unless_updated();
   prev_slow_down_object_obstacles_ = slow_down_obstacles;
@@ -571,6 +584,8 @@ ObstacleSlowDownModule::create_slow_down_obstacle_for_predicted_object(
           slow_down_condition_counter_.reset(obj_uuid_str);
           return false;
         }
+      } else if (has_stood(obj_uuid_str)) {
+        slow_down_condition_counter_.increase_counter(obj_uuid_str);  // seen again: the cycles to the exit begin anew
       }
       return true;
     }
@@ -1027,7 +1042,8 @@ std::vector<SlowdownInterval> ObstacleSlowDownModule::plan_slow_down(
     new_prev_slow_down_output.push_back(SlowDownOutput{
       obstacle.uuid, slow_down_traj_points, slow_down_start_idx, slow_down_end_idx,
       stable_slow_down_vel, feasible_slow_down_vel, obstacle.dist_to_traj_poly,
-      is_obstacle_moving});
+      is_obstacle_moving,
+      obstacle.classification.label == ObjectClassification::PEDESTRIAN && (!is_obstacle_moving || has_stood(obstacle.uuid))});
   }
 
   // update prev_slow_down_output_
@@ -1133,6 +1149,12 @@ bool ObstacleSlowDownModule::is_moving(const std::string & uuid, const double sp
     return speed > p.moving_object_speed_threshold - p.moving_object_hysteresis_range;
   }
   return speed > p.moving_object_speed_threshold + p.moving_object_hysteresis_range;
+}
+
+bool ObstacleSlowDownModule::has_stood(const std::string & uuid) const
+{
+  const auto prev_output = get_object_from_uuid(prev_slow_down_output_, uuid);
+  return prev_output && prev_output->has_stood;
 }
 
 std::optional<std::tuple<double, double, double>>
@@ -1411,8 +1433,6 @@ double ObstacleSlowDownModule::calculate_slow_down_velocity(
   const SlowDownObstacle & obstacle, const std::optional<SlowDownOutput> & prev_output,
   const bool is_obstacle_moving) const
 {
-  const auto & p = slow_down_planning_param_.get_object_param_by_label(
-    obstacle.classification, is_obstacle_moving);
   const double stable_dist_from_obj_poly_to_traj_poly = [&]() {
     if (prev_output) {
       return autoware::signal_processing::lowpassFilter(
@@ -1422,14 +1442,17 @@ double ObstacleSlowDownModule::calculate_slow_down_velocity(
     return obstacle.dist_to_traj_poly;
   }();
 
-  const double ratio = std::clamp(
-    (std::abs(stable_dist_from_obj_poly_to_traj_poly) - p.min_lat_margin) /
-      (p.max_lat_margin - p.min_lat_margin),
-    0.0, 1.0);
-  const double slow_down_vel =
-    p.min_ego_velocity + ratio * (p.max_ego_velocity - p.min_ego_velocity);
+  const auto speed_of_row = [&](const bool moving) {
+    const auto p = slow_down_planning_param_.get_object_param_by_label(obstacle.classification, moving);
+    const double ratio = std::clamp(
+      (std::abs(stable_dist_from_obj_poly_to_traj_poly) - p.min_lat_margin) /
+        (p.max_lat_margin - p.min_lat_margin),
+      0.0, 1.0);
+    return p.min_ego_velocity + ratio * (p.max_ego_velocity - p.min_ego_velocity);
+  };
+  const double slow_down_vel = speed_of_row(is_obstacle_moving);
 
-  return slow_down_vel;
+  return has_stood(obstacle.uuid) ? std::min(slow_down_vel, speed_of_row(false)) : slow_down_vel;
 }
 
 std::vector<Polygon2d> ObstacleSlowDownModule::get_decimated_traj_polys(

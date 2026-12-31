@@ -139,6 +139,8 @@ private:
   void publish_debug_info();
   bool is_slow_down_obstacle(const uint8_t label) const;
   bool is_moving(const std::string & uuid, const double speed) const;
+  /// are we slow for this person because they stood? They stay that person after their first step, until they are passed or out of reach
+  bool has_stood(const std::string & uuid) const;
   std::optional<std::tuple<double, double, double>>
   calculate_distance_to_slow_down_with_constraints(
     const std::shared_ptr<const PlannerData> planner_data,

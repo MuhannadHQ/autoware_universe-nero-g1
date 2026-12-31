@@ -171,6 +171,22 @@ protected:
     return module_->plan(way_, way_, data_).slowdown_intervals;
   }
 
+  // one planning cycle with nobody on the list
+  std::vector<SlowdownInterval> nobody()
+  {
+    autoware_perception_msgs::msg::PredictedObjects list;
+    list.header.stamp = node_->now();
+    data_->process_predicted_objects(list);
+    return module_->plan(way_, way_, data_).slowdown_intervals;
+  }
+
+  static double slowest(const std::vector<SlowdownInterval> & limits)
+  {
+    double v = 99.0;
+    for (const auto & l : limits) v = std::min(v, l.velocity);
+    return v;
+  }
+
   // [m/s] the limit after the thing has been on the list for a second; none: it is passed as if it were not there
   std::optional<double> limit(const Thing & thing, const double gap)
   {
@@ -246,6 +262,44 @@ TEST_F(ReachTest, atTheEdgeItIsOneSlowDownAndNotOnAndOff)
   for (int i = 0; i < 30; ++i) {
     EXPECT_TRUE(cycle(person, i % 2 == 0 ? 1.55 : 1.45).empty()) << "cycle " << i;
   }
+}
+
+TEST_F(ReachTest, theFirstStepOfWhoStoodLiftsNothing)
+{
+  const Thing steps_out{ObjectClassification::PEDESTRIAN, 0.6, 0.6, 1.0, -M_PI_2};
+  start(1.5);
+  for (int i = 0; i < 10; ++i) cycle(person, 1.3);
+  for (int i = 0; i < 12; ++i) {
+    EXPECT_LT(slowest(cycle(steps_out, 1.3 - 0.1 * i)), 0.85) << "cycle " << i << " after the first step";
+  }
+  // who has walked all the time is a walker, as before
+  start(1.5);
+  for (int i = 0; i < 12; ++i) EXPECT_TRUE(cycle(steps_out, 1.3).empty()) << "cycle " << i;
+}
+
+TEST_F(ReachTest, whoStoodIsNotGoneWithOneList)
+{
+  start(1.5);
+  for (int i = 0; i < 10; ++i) cycle(person, 1.3);
+  for (int i = 0; i < 4; ++i) EXPECT_LT(slowest(nobody()), 0.85) << "list " << i << " without them";
+  for (int i = 0; i < 5; ++i) cycle(person, 1.3);
+  const Thing without_a_name{ObjectClassification::UNKNOWN, 0.6, 0.6};
+  for (int i = 0; i < 4; ++i) EXPECT_LT(slowest(cycle(without_a_name, 1.3)), 0.85) << "list " << i << " without their name";
+  for (int i = 0; i < 6; ++i) nobody();
+  EXPECT_TRUE(nobody().empty());  // gone for the module's own five cycles
+}
+
+TEST_F(ReachTest, whoStoodIsLetGoWhenTheyAreAwayOrPassed)
+{
+  const Thing walks_off{ObjectClassification::PEDESTRIAN, 0.6, 0.6, 1.2, M_PI_2};
+  start(1.5);
+  for (int i = 0; i < 10; ++i) cycle(person, 1.3);
+  for (int i = 0; i < 5; ++i) cycle(walks_off, 2.0 + 0.12 * i);
+  EXPECT_TRUE(cycle(walks_off, 2.7).empty());
+  start(1.5);
+  for (int i = 0; i < 10; ++i) cycle(person, 1.3);
+  data_->current_odometry.pose.pose = pose(22.0, 0.0, 0.0);
+  EXPECT_TRUE(nobody().empty());
 }
 
 TEST_F(ReachTest, withoutAReachOfItsOwnARowHasTheCommonOne)
