@@ -3935,6 +3935,132 @@ TEST_F(LostWallTest, whoIsOppositeIsAskedByThePlaceToo)
   EXPECT_LT(next_list({piece}), 45.0 - 5.0);
 }
 
+/// 30 Nov 2026, driven again in the simulator (1231-184557): the way was registered on the right of a stone; then that side was closed
+class OtherSideTest : public CalledBackTest
+{
+protected:
+  void SetUp() override
+  {
+    CalledBackTest::SetUp();
+    parameters_->max_right_shift_length = 5.0;
+    parameters_->max_left_shift_length = 5.0;
+    parameters_->lateral_execution_threshold = 0.05;
+    parameters_->quantize_size = 0.1;
+    data_.reference_pose = data_.reference_path.points.at(data_.ego_closest_path_index).point.pose;
+    set_level(0.0);
+    stone_ = target({{22.0, 0.27}, {23.4, 0.27}, {23.4, 1.2}, {22.0, 1.2}}, Direction::LEFT);
+    lay_round(stone_, -1.04);
+  }
+
+  ObjectData target(const std::vector<std::pair<double, double>> & corners, const Direction side) const
+  {
+    auto ret = thing(corners, ObjectClassification::UNKNOWN, side);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 0.0), ret);
+    ret.avoid_margin = 0.9 + 0.41;
+    ret.avoid_required = true;
+    ret.to_road_shoulder_distance = 5.0;
+    return ret;
+  }
+
+  /// the way is registered as the module does it: made for the lines of a cycle in which `what` was passed so
+  void lay_round(const ObjectData & what, const double level)
+  {
+    data_.target_objects = {what};
+    data_.other_objects.clear();
+    generator_->setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 0.0)));
+    DebugData debug;
+    generator_->update(data_, debug);
+    AvoidLineArray plan{lay(4.0, 21.0, 0.0, level), lay(21.0, 25.0, level, level), lay(25.0, 42.0, level, 0.0)};
+    for (auto & l : plan) {
+      for (const auto & made : debug.step1_current_shift_line) l.parent_ids.push_back(made.id);
+    }
+    generator_->neroAnchorSetMemory(plan, data_, -1.0e9, plan.size());
+    for (const auto & l : generator_->getRawRegisteredShiftLine()) ASSERT_EQ(l.object.object.object_id, what.object.object_id);
+  }
+
+  /// {the least, the most} the remembered way is aside [m], one list later
+  std::pair<double, double> remembered(const ObjectDataArray & targets)
+  {
+    data_.target_objects = targets;
+    next_list({});
+    std::pair<double, double> ret{0.0, 0.0};
+    for (const auto & l : generator_->getRawRegisteredShiftLine()) {
+      ret.first = std::min({ret.first, l.start_shift_length, l.end_shift_length});
+      ret.second = std::max({ret.second, l.start_shift_length, l.end_shift_length});
+    }
+    return ret;
+  }
+
+  /// how far aside this cycle's way is at `s` [m]
+  double asked(const double s)
+  {
+    DebugData debug;
+    generator_->generate(data_, debug);
+    const auto after = std::lower_bound(data_.arclength_from_ego.begin(), data_.arclength_from_ego.end(), s);
+    return debug.total_shift.at(after - data_.arclength_from_ego.begin());
+  }
+
+  ObjectData stone_;
+};
+
+TEST_F(OtherSideTest, theTestItselfTheWayIsRemembered)
+{
+  EXPECT_NEAR(remembered({stone_}).first, -1.04, 0.05);
+  EXPECT_NEAR(asked(23.0), -1.04, 0.1);
+}
+
+TEST_F(OtherSideTest, passedOnTheLeftNowTheWayOnItsRightIsForgotten)
+{
+  auto before = stone_;  // remembered as it was on the list before, and on the side decided for both (decideTargets)
+  before.object.object_id = generate_uuid();
+  before.direction = Direction::RIGHT;
+  before.overhang_points = calcEnvelopeOverhangDistance(before, data_.reference_path);
+  auto now = target({{22.8, -1.3}, {23.9, -1.3}, {23.9, 0.95}, {22.8, 0.95}}, Direction::RIGHT);
+  now.object.object_id = stone_.object.object_id;
+  EXPECT_GT(remembered({before, now}).first, -0.1);
+  EXPECT_GT(asked(23.0), 1.2 + 0.41 + 0.3);  // clear of all of it
+}
+
+TEST_F(OtherSideTest, closedForAMomentItIsNot)
+{
+  auto closed = target({{22.0, -1.3}, {23.4, -1.3}, {23.4, 1.2}, {22.0, 1.2}}, Direction::RIGHT);
+  closed.object.object_id = stone_.object.object_id;
+  closed.avoid_margin = std::nullopt;  // no room on either side: the side is its middle's
+  EXPECT_NEAR(remembered({closed}).first, -1.04, 0.05);
+}
+
+TEST_F(OtherSideTest, whatStandsOppositeIsAnotherThing)
+{
+  const auto opposite = target({{22.0, -2.4}, {23.4, -2.4}, {23.4, -1.1}, {22.0, -1.1}}, Direction::RIGHT);
+  EXPECT_NEAR(remembered({stone_, opposite}).first, -1.04, 0.05);
+}
+
+TEST_F(OtherSideTest, whatIsOnlyFiledUnderItStays)
+{
+  // 23 Dec 2026, driven again in the simulator (1231-190933): the way back from a wall on the right, filed under the next one on the left
+  set_level(1.0);
+  data_.target_objects = {stone_};
+  generator_->setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 1.0)));
+  DebugData debug;
+  generator_->update(data_, debug);
+  AvoidLineArray plan{lay(0.0, 8.0, 1.0, 1.0), lay(8.0, 19.0, 1.0, 0.0)};
+  for (auto & l : plan) {
+    for (const auto & made : debug.step1_current_shift_line) l.parent_ids.push_back(made.id);
+  }
+  generator_->neroAnchorSetMemory(plan, data_, -1.0e9, plan.size());
+  EXPECT_NEAR(remembered({stone_}).second, 1.0, 0.05);
+}
+
+TEST_F(OtherSideTest, whatIsPassedKeepsItsWayBack)
+{
+  // the robot is past it, on the way back. What is next is passed on the left
+  drive_to(26.0);
+  set_level(-0.98);
+  auto next = target({{50.0, -1.3}, {51.0, -1.3}, {51.0, 0.95}, {50.0, 0.95}}, Direction::RIGHT);
+  fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(26.0, -1.0), next);
+  EXPECT_LT(remembered({next}).first, -0.9);
+}
+
 /// 28 Dec 2026, 16:45, driven again in the simulator (1231-164914): a piece of a wall closed the pass for a moment; a parked car 3 m from
 /// there, 2.8 m beside the way, kept it closed until the scene ended
 class WhoDrivesOffTest : public ::testing::Test

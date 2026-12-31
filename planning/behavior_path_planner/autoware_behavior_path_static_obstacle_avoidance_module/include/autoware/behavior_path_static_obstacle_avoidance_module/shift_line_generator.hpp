@@ -351,6 +351,13 @@ private:
   std::vector<Standing> updateSides(const AvoidancePlanningData & data);
 
   /**
+   * @brief a thing is passed on one side. Is it passed on the other one now, and on the first no more, the lines that were made to pass it
+   * there go out of the memory: with the need of this cycle they make a way in between, through the thing.
+   * @param outlines the ways round the things of this cycle. Not the side a thing is on: where it has no room, that is only its middle's.
+   */
+  void forgetOtherSide(const AvoidOutlines & outlines);
+
+  /**
    * @brief what of the remembered way holds now. What has to be passed is a need: it is remembered. What stands on the outer side is a
    * limit: it calls the way back only while it stands there; after that the way is as it was laid, if the robot has not begun the way
    * back.

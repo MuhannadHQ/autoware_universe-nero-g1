@@ -163,6 +163,11 @@ bool isOnList(
   const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & listed, LaneRuler & ruler,
   const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters);
 
+/// is what stood there one of `things` (as isOnList), and not behind the vehicle yet?
+bool isAheadAndOneOf(
+  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & things, LaneRuler & ruler,
+  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters);
+
 /**
  * @brief the least room the planner leaves between the vehicle and a thing's outline [m]: the hard margin it keeps to the thing's envelope
  * and what the envelope is wider than the outline (envelope_buffer_margin). On the car 0.4 m to an unrecognised thing, 1.0 m to a

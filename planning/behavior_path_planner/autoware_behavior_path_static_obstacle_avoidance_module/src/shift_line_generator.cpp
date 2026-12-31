@@ -493,6 +493,7 @@ void ShiftLineGenerator::update(AvoidancePlanningData & data, DebugData & debug)
    * Basically, avoid outlines are generated per target objects.
    */
   const auto outlines = generateAvoidOutline(data, debug);
+  forgetOtherSide(outlines);
   neroReplanRaw(outlines, data);  // NERO_SOA_REPLAN_HORIZON: a target's smaller need replaces its not-started registered lines
   if (nero_ra::cfg().on) {
     // NERO_SOA_REPLAN_ANCHOR: the memory of a smaller / vanished need is dropped, started or not. A target's memory is compared with
@@ -2735,6 +2736,42 @@ std::optional<utils::static_obstacle_avoidance::AlongPath> ShiftLineGenerator::g
     if (getHighestAt(lines, out, limit.s).first > allowed + tolerance) first = {limit.s, allowed};
   }
   return first;
+}
+
+void ShiftLineGenerator::forgetOtherSide(const AvoidOutlines & outlines)
+{
+  // (30 Nov 2026, driven again in the simulator, 1231-184557: a stone in the lane's middle, the way registered on its right, 1.04 m. Then
+  // there was no room on that side any more and it was passed on its left, 2.24 m; with the line in the memory the way was at 1.20 m, on the
+  // stone, for 2.3 s)
+  if (!ruler_) return;
+  std::vector<const ObjectData *> passed_left;
+  std::vector<const ObjectData *> passed_right;
+  for (const auto & outline : outlines) {
+    const double level = outline.avoid_line.end_shift_length;
+    if (std::abs(level) >= getStep()) (level > 0.0 ? passed_left : passed_right).push_back(&outline.avoid_line.object);
+  }
+  if (passed_left.empty() && passed_right.empty()) return;
+  const auto is_other_side = [&](const AvoidLine & l) {
+    const double level = std::abs(l.start_shift_length) > std::abs(l.end_shift_length) ? l.start_shift_length : l.end_shift_length;
+    if (nero_uuid_zero(l) || std::abs(level) < getStep()) return false;
+    const bool on_right = level > 0.0;
+    // a line that joins the way round one thing to the way round the next is filed under one of them: it was not made to pass that one here
+    if (utils::static_obstacle_avoidance::isOnRight(l.object) != on_right) return false;
+    const auto is_one_of = [&](const auto & passed) {
+      return utils::static_obstacle_avoidance::isAheadAndOneOf(
+        l.object, on_right, passed, *ruler_, data_->parameters.base_link2rear, parameters_);
+    };
+    return is_one_of(on_right ? passed_right : passed_left) && !is_one_of(on_right ? passed_left : passed_right);
+  };
+  for (auto * lines : {&raw_registered_, laid_ ? &laid_.value() : nullptr}) {
+    if (!lines) continue;
+    const auto stay = std::remove_if(lines->begin(), lines->end(), is_other_side);
+    if (stay == lines->end()) continue;
+    RCLCPP_INFO(
+      rclcpp::get_logger("static_obstacle_avoidance"), "[NERO_SOA_SIDES] %zu of %zu remembered lines pass a thing on the side it was on before: gone",
+      static_cast<size_t>(lines->end() - stay), lines->size());
+    lines->erase(stay, lines->end());
+  }
 }
 
 void ShiftLineGenerator::askRememberedWay(const std::vector<Standing> & standing, const AvoidancePlanningData & data)

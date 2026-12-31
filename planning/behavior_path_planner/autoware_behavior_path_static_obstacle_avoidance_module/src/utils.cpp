@@ -3797,29 +3797,34 @@ bool isUnnamed(const ObjectData & object)
   return utils::getHighestProbLabel(object.object.classification) == ObjectClassification::UNKNOWN;
 }
 
-bool isOnList(
-  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & listed, LaneRuler & ruler,
-  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters)
+namespace
 {
-  if (!isUnnamed(thing)) {
-    return std::any_of(
-      listed.begin(), listed.end(), [&thing](const auto * o) { return o->object.object_id == thing.object.object_id; });
-  }
+constexpr double PIECE = 0.5;  // [m] an outline has a point at least so often (LaneRuler::measure)
 
-  constexpr double PIECE = 0.5;  // [m] an outline has a point at least so often (LaneRuler::measure)
-  const double near = parameters->object_parameters.at(utils::getHighestProbLabel(thing.object.classification)).lateral_soft_margin;
+bool isNumberAmong(const ObjectData & thing, const std::vector<const ObjectData *> & things)
+{
+  return std::any_of(
+    things.begin(), things.end(), [&thing](const auto * o) { return o->object.object_id == thing.object.object_id; });
+}
 
-  // its side towards the way, piece by piece, as far as it is not passed
+/// its side towards the way, piece by piece, as far as it is not passed. Empty: passed, or the path says nothing about it
+std::map<int, AlongPath> getFlank(const ObjectData & thing, const bool on_right, const LaneRuler & ruler, const double base_link2rear)
+{
   std::map<int, AlongPath> flank;
   for (const auto & q : ruler.measure(thing.object)) {
     if (q.s < -base_link2rear) continue;
     const auto [it, is_first] = flank.try_emplace(static_cast<int>(std::floor(q.s / PIECE)), q);
     if (!is_first && (on_right ? q.l > it->second.l : q.l < it->second.l)) it->second = q;
   }
-  if (flank.empty()) return true;  // passed, or the path says nothing about it
+  return flank;
+}
 
+/// do `things` stand all along it, up to `near` to the right or left of it?
+bool isStoodOn(
+  const std::map<int, AlongPath> & flank, const double near, const std::vector<const ObjectData *> & things, LaneRuler & ruler)
+{
   std::vector<const std::vector<AlongPath> *> outlines;
-  for (const auto * o : listed) outlines.push_back(&ruler.outline(o->object));
+  for (const auto * o : things) outlines.push_back(&ruler.outline(o->object));
   return std::all_of(flank.begin(), flank.end(), [&](const auto & piece) {
     const auto & q = piece.second;
     return std::any_of(outlines.begin(), outlines.end(), [&](const auto * outline) {
@@ -3834,6 +3839,31 @@ bool isOnList(
       return right <= q.l + near && left >= q.l - near;
     });
   });
+}
+
+double getReach(const ObjectData & thing, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  return parameters->object_parameters.at(utils::getHighestProbLabel(thing.object.classification)).lateral_soft_margin;
+}
+}  // namespace
+
+bool isOnList(
+  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & listed, LaneRuler & ruler,
+  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  if (!isUnnamed(thing)) return isNumberAmong(thing, listed);
+  const auto flank = getFlank(thing, on_right, ruler, base_link2rear);
+  return flank.empty() || isStoodOn(flank, getReach(thing, parameters), listed, ruler);
+}
+
+bool isAheadAndOneOf(
+  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & things, LaneRuler & ruler,
+  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  if (things.empty()) return false;
+  const auto flank = getFlank(thing, on_right, ruler, base_link2rear);
+  if (flank.empty()) return false;
+  return isUnnamed(thing) ? isStoodOn(flank, getReach(thing, parameters), things, ruler) : isNumberAmong(thing, things);
 }
 
 std::vector<UUID> compensateLostTargetObjects(
