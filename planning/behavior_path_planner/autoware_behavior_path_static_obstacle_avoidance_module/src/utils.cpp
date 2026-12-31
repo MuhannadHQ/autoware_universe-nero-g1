@@ -5359,9 +5359,18 @@ std::pair<PredictedObjects, PredictedObjects> separateObjectsByPath(
     debug.detection_areas.push_back(toMsg(detection_area, data.reference_pose.position.z));
   });
 
+  // most things are nowhere near most pieces of the path: the box round it says so, without the outline
+  std::vector<autoware_utils::Box2d> detection_boxes;
+  detection_boxes.reserve(detection_areas.size());
+  for (const auto & detection_area : detection_areas) {
+    detection_boxes.push_back(boost::geometry::return_envelope<autoware_utils::Box2d>(detection_area));
+  }
+
   const auto within_detection_area = [&](const auto & obj_polygon) {
-    for (const auto & detection_area : detection_areas) {
-      if (!boost::geometry::disjoint(obj_polygon, detection_area)) {
+    const auto obj_box = boost::geometry::return_envelope<autoware_utils::Box2d>(obj_polygon);
+    for (size_t i = 0; i < detection_areas.size(); ++i) {
+      if (boost::geometry::disjoint(obj_box, detection_boxes.at(i))) continue;
+      if (!boost::geometry::disjoint(obj_polygon, detection_areas.at(i))) {
         return true;
       }
     }
@@ -5369,7 +5378,7 @@ std::pair<PredictedObjects, PredictedObjects> separateObjectsByPath(
     return false;
   };
 
-  const auto objects = planner_data->dynamic_object->objects;
+  const auto & objects = planner_data->dynamic_object->objects;
   std::for_each(objects.begin(), objects.end(), [&](const auto & object) {
     const auto obj_polygon = autoware_utils::to_polygon2d(object);
     if (!within_detection_area(obj_polygon)) {
