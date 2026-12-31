@@ -186,6 +186,15 @@ bool is2dOutlineWithin(
          all_corners_within(target_polygon, source_polygon);
 }
 
+double get2dCoveredShare(
+  const autoware_utils_geometry::Polygon2d & polygon,
+  const autoware_utils_geometry::Polygon2d & covering_polygon)
+{
+  const double area = boost::geometry::area(polygon);
+  if (area < MIN_AREA) return 0.0;
+  return std::min(1.0, getIntersectionArea(polygon, covering_polygon) / area);
+}
+
 bool get2dPrecisionRecallGIoU(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object,
   double & precision, double & recall, double & generalized_iou)

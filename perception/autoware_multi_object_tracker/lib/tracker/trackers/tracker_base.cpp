@@ -524,7 +524,7 @@ bool Tracker::isConfident(
   }
 
   // check the number of measurements. if the measurement is too small, definitely not confident
-  const int count = getTotalMeasurementCount();
+  const int count = getMatterMeasurementCount();
   if (count < 2) {
     return false;
   }

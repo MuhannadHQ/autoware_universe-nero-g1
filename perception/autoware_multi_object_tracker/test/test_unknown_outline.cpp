@@ -21,6 +21,7 @@
 #include "test_bench.hpp"
 
 #include <autoware_utils_geometry/boost_geometry.hpp>
+#include <autoware_utils_geometry/boost_polygon_utils.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <boost/geometry.hpp>
@@ -30,7 +31,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -443,4 +446,241 @@ TEST_F(UnknownOutlineTest, SomethingShortThatMovesKeepsItsNumber)
   for (int i = 0; i < 40; ++i) numbers.push_back(see({square(0.8 * i, 0.0, 0.5)}).front());
   EXPECT_EQ(different(numbers), 1U);
 }
+
+
+// What splits off an outline that is on the list is no new thing: its matter has been measured as often as the
+// outline it was a part of. With the car's setting: something nobody recognised is listed from its 5th measurement.
+class SplitOutlineTest : public UnknownOutlineTest
+{
+protected:
+  void SetUp() override
+  {
+    setenv("NERO_MOT_UNKNOWN_CONFIRM", "5", 1);
+    UnknownOutlineTest::SetUp();
+  }
+  void TearDown() override { unsetenv("NERO_MOT_UNKNOWN_CONFIRM"); }
+
+  static std::string hex(const unique_identifier_msgs::msg::UUID & id)
+  {
+    std::ostringstream text;
+    for (const int byte : id.uuid) text << std::hex << std::setw(2) << std::setfill('0') << byte;
+    return text.str();
+  }
+
+  // The entry of the list whose outline or box has this place in it: its number and whether it is a person
+  struct Entry
+  {
+    std::string number;
+    bool person;
+    double speed;
+  };
+  std::optional<Entry> listedAt(const double x, const double y) const
+  {
+    autoware_perception_msgs::msg::TrackedObjects objects;
+    processor_->getTrackedObjects(time_, objects);
+    std::optional<Entry> entry;
+    double smallest = std::numeric_limits<double>::max();
+    for (const auto & object : objects.objects) {
+      const auto outline = autoware_utils_geometry::to_polygon2d(
+        object.kinematics.pose_with_covariance.pose, object.shape);
+      const double area = boost::geometry::area(outline);
+      if (
+        area > smallest ||
+        !boost::geometry::covered_by(autoware_utils_geometry::Point2d(x, y), outline)) {
+        continue;
+      }
+      smallest = area;
+      const auto named = std::max_element(
+        object.classification.begin(), object.classification.end(),
+        [](const auto & a, const auto & b) { return a.probability < b.probability; });
+      const auto & v = object.kinematics.twist_with_covariance.twist.linear;
+      entry = Entry{
+        hex(object.object_id),
+        named->label == autoware_perception_msgs::msg::ObjectClassification::PEDESTRIAN,
+        std::hypot(v.x, v.y)};
+    }
+    return entry;
+  }
+
+  // A wall along x from 0 to 8 m with a block at its end, 0.1 m of gap between them
+  static Thing wall() { return cluster(4.0, 0.15, {{0.0, 0.0}, {8.0, 0.0}, {8.0, 0.3}, {0.0, 0.3}}); }
+  static Thing block() { return square(8.45, 0.15, 0.35); }
+  static Thing wallAndBlock()
+  {
+    return cluster(
+      4.4, 0.15,
+      {{0.0, 0.0}, {8.1, -0.2}, {8.8, -0.2}, {8.8, 0.5}, {8.1, 0.5}, {0.0, 0.3}});
+  }
+};
+
+// 28 Dec 2026, 16:45, the block at the end of the wall: one outline in one cloud, two in the next. It was off the list
+// for 0.3 to 0.7 s, 16 times in 9 of 17 drives, with the robot 2 to 11 m away
+TEST_F(SplitOutlineTest, WhatSplitsOffAListedOutlineIsListedAtOnce)
+{
+  for (int i = 0; i < 10; ++i) see({wallAndBlock()});
+  ASSERT_TRUE(listedAt(8.45, 0.15));
+  for (int i = 0; i < 8; ++i) {
+    see({wall(), block()});
+    EXPECT_TRUE(listedAt(8.45, 0.15)) << "the block, cloud " << i + 1 << " after the split";
+    EXPECT_TRUE(listedAt(2.0, 0.15)) << "the wall, cloud " << i + 1 << " after the split";
+  }
+  // one again for longer than a number lives that nothing measures, and two again
+  for (int i = 0; i < 15; ++i) {
+    see({wallAndBlock()});
+    EXPECT_TRUE(listedAt(8.45, 0.15)) << "joined, cloud " << i + 1;
+  }
+  see({wall(), block()});
+  EXPECT_TRUE(listedAt(8.45, 0.15)) << "the second split";
+}
+
+// A piece of a piece is the same matter still
+TEST_F(SplitOutlineTest, WhatSplitsOffAPieceIsListedAtOnce)
+{
+  for (int i = 0; i < 10; ++i) see({wallAndBlock()});
+  see({wall(), block()});
+  see({wall(), square(8.28, 0.15, 0.15), square(8.65, 0.15, 0.14)});
+  EXPECT_TRUE(listedAt(8.28, 0.15));
+  EXPECT_TRUE(listedAt(8.65, 0.15));
+}
+
+// It has a number of its own and nothing else of the wall's: no speed, not the wall's number
+TEST_F(SplitOutlineTest, WhatSplitsOffHasItsOwnNumberAndNoSpeed)
+{
+  std::string wall_number;
+  for (int i = 0; i < 10; ++i) wall_number = see({wallAndBlock()}).front();
+  see({wall(), block()});
+  const auto piece = listedAt(8.45, 0.15);
+  const auto rest = listedAt(2.0, 0.15);
+  ASSERT_TRUE(piece && rest);
+  EXPECT_NE(piece->number, rest->number);
+  EXPECT_EQ(rest->number, wall_number);
+  EXPECT_EQ(piece->speed, 0.0);
+}
+
+// What is really new waits for its 5th measurement as before: beside the wall, and also where only the smaller part
+// of it lies in the wall's outline
+TEST_F(SplitOutlineTest, WhatIsNewIsListedFromItsFifthMeasurement)
+{
+  for (const double y : {-2.0, -0.1}) {  // 2 m beside; 0.2 of its 0.5 m in the outline of the wall
+    SetUp();
+    for (int i = 0; i < 10; ++i) see({wall()});
+    for (int i = 1; i <= 5; ++i) {
+      see({wall(), square(3.0, y - 0.05, 0.25)});
+      EXPECT_EQ(listedAt(3.0, y - 0.25).has_value(), i >= 5) << "at " << y << ", measurement " << i;
+    }
+  }
+}
+
+// An outline that is not on the list itself has nothing to hand on
+TEST_F(SplitOutlineTest, WhatSplitsOffAnOutlineThatIsNotListedWaitsToo)
+{
+  for (int i = 0; i < 3; ++i) see({wallAndBlock()});
+  ASSERT_FALSE(listedAt(8.45, 0.15));
+  see({wall(), block()});
+  EXPECT_FALSE(listedAt(8.45, 0.15));
+}
+
+// A piece that nothing measures any more goes from the list as fast as a thing that was there from the beginning
+TEST_F(SplitOutlineTest, APieceThatIsGoneLeavesTheListLikeEverythingElse)
+{
+  const auto lists_after_the_last_measurement = [this](const bool piece) {
+    SetUp();
+    for (int i = 0; i < 10; ++i) {
+      piece ? see({wallAndBlock()}) : see({wall(), block()});
+    }
+    see({wall(), block()});
+    int lists = 0;
+    for (int i = 0; i < 12; ++i) {
+      see({wall()});
+      lists += listedAt(8.45, 0.15).has_value();
+    }
+    return lists;
+  };
+  EXPECT_LE(lists_after_the_last_measurement(true), lists_after_the_last_measurement(false));
+}
+
+// Somebody who steps out from beside the wall, named by the detector: listed with the name and a number of their own in
+// the same cloud as somebody who is alone, whether the wall's outline had them in it or not
+TEST_F(SplitOutlineTest, SomebodyNamedAtTheWallIsListedAsSoonAsSomebodyAlone)
+{
+  const auto cloud_in_which_named = [this](const bool at_a_wall) {
+    SetUp();
+    std::string wall_number;
+    for (int i = 0; i < 10; ++i) {
+      if (at_a_wall) wall_number = see({wallAndBlock()}).front();
+      else see({square(0.0, 10.0, 0.5)});
+    }
+    auto person = block();
+    for (int i = 1; i <= 10; ++i) {
+      person.y -= 0.12;
+      person.recognised = true;
+      at_a_wall ? see({wall(), person}) : see({square(0.0, 10.0, 0.5), person});
+      const auto entry = listedAt(person.x, person.y);
+      if (entry && entry->person) {
+        EXPECT_NE(entry->number, wall_number);
+        return i;
+      }
+    }
+    return 99;
+  };
+  EXPECT_LE(cloud_in_which_named(false), 10);
+  EXPECT_EQ(cloud_in_which_named(true), cloud_in_which_named(false));
+}
+
+// The same person, without a name in their first three clouds: listed at once, and with the name as soon as somebody
+// whom no outline had in it
+TEST_F(SplitOutlineTest, SomebodyNamedLateIsNotKeptWithoutTheName)
+{
+  const auto cloud_in_which_named = [this](const bool at_a_wall) {
+    SetUp();
+    for (int i = 0; i < 10; ++i) at_a_wall ? see({wallAndBlock()}) : see({square(0.0, 10.0, 0.5)});
+    auto person = block();
+    for (int i = 1; i <= 12; ++i) {
+      person.y -= 0.12;
+      person.recognised = i > 3;
+      at_a_wall ? see({wall(), person}) : see({square(0.0, 10.0, 0.5), person});
+      if (at_a_wall && i == 1) {
+        EXPECT_TRUE(listedAt(person.x, person.y));
+      }
+      const auto off = offFromThePerson(person.x, person.y);
+      if (off && *off < 0.5) return i;
+    }
+    return 99;
+  };
+  EXPECT_LE(cloud_in_which_named(false), 12);
+  EXPECT_EQ(cloud_in_which_named(true), cloud_in_which_named(false));
+}
+
+// Somebody stands at the wall and is a part of its outline in every second cloud in which the detector does not name
+// them: 12 clouds with the name, 8 without, again and again. Their track fades meanwhile and lives on the pieces at their
+// place that it takes in, so those have to stay theirs: 4 lists without the name in a row, as before a piece took over
+// the count of the wall. "Slower beside people" lets go after 5.
+TEST_F(SplitOutlineTest, SomebodyWhoseNamingBreaksOffAtTheWallKeepsTheNameAsLongAsBefore)
+{
+  const auto person = [](const bool recognised) {
+    auto thing = square(8.45, 0.15, 0.25);
+    thing.recognised = recognised;
+    return thing;
+  };
+  for (int i = 0; i < 10; ++i) see({wallAndBlock()});
+  bool named_before = false;
+  int without = 0;
+  int longest = 0;
+  for (int i = 0; i < 100; ++i) {
+    const bool recognised = i % 20 < 12;
+    if (!recognised && i % 2 == 1) {
+      see({wallAndBlock()});
+    } else {
+      see({wall(), person(recognised)});
+    }
+    const auto off = offFromThePerson(8.45, 0.15);
+    const bool named = off && *off < 0.8;
+    named_before = named_before || named;
+    without = named || !named_before ? 0 : without + 1;
+    longest = std::max(longest, without);
+  }
+  EXPECT_TRUE(named_before);
+  EXPECT_LE(longest, 4);
+}
+
 }  // namespace

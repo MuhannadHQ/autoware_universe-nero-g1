@@ -27,7 +27,6 @@ bool isRedundant(
 {
   constexpr float min_known_prob = 0.2;
   constexpr double min_valid_iou = 1e-6;
-  constexpr double recall_threshold = 0.5;
 
   const bool is_pedestrian =
     (source_label == classes::Label::PEDESTRIAN && target_label == classes::Label::PEDESTRIAN);
@@ -70,7 +69,7 @@ bool isRedundant(
     }
     // Only a target that the source covers for the most part is the same thing seen twice. An overlap alone is not:
     // a wall that a car or a pedestrian stands at overlaps their boxes, and absorbing it takes it away from the planner.
-    return recall > recall_threshold;
+    return recall > same_matter_covered_share;
   } else {
     // Both are unknown: generalized IoU, where a disjoint pair (GIoU <= 0, admitted by a
     // negative threshold) is redundant only within the boundary-gap bound.

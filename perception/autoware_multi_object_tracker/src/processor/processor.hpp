@@ -23,6 +23,7 @@
 #include "autoware/multi_object_tracker/types.hpp"
 
 #include <autoware_utils_debug/time_keeper.hpp>
+#include <autoware_utils_geometry/boost_geometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include "autoware_perception_msgs/msg/detected_objects.hpp"
@@ -101,6 +102,25 @@ private:
   void neroStillBoxBirth(
     const std::shared_ptr<Tracker> & tracker, const types::DynamicObject & object, const rclcpp::Time & time) const;
   void removeOldTracker(const rclcpp::Time & time);
+
+  // Whether this tracker's object is on the published list
+  bool isListed(const std::shared_ptr<Tracker> & tracker, const rclcpp::Time & time) const;
+  // What was known before the measurements of the message in work: the outlines on the list that nobody recognised, as
+  // they were measured, and everything that has a name
+  struct KnownThing
+  {
+    autoware_utils_geometry::Polygon2d polygon;
+    autoware_utils_geometry::Box2d bounds;
+    bool named;
+    int measurement_count;  // of its matter
+  };
+  std::vector<KnownThing> known_things_;  // written by update(), read by spawn()
+  std::vector<KnownThing> getKnownThings(const rclcpp::Time & time) const;
+  // How often the matter of this new, unrecognised measurement has been measured as a part of a listed outline. The
+  // clustering gives one outline in one cloud and two in the next: the second one gets a new number, but it is no new
+  // thing. 0 when no known thing had the most part of it. Also 0 when a named one had it: then it is a part of that
+  // one, and whether the two become one is the merger's to say.
+  int getMeasurementCountAsAPart(const types::DynamicObject & measurement) const;
   std::shared_ptr<Tracker> createNewTracker(
     const types::DynamicObject & object, const rclcpp::Time & time) const;
 
@@ -127,6 +147,7 @@ private:
     double max_pred_speed{1.0};
   };
   NeroRebirth nero_rebirth_;
+  int nero_unknown_confirm_{0};  // NERO_MOT_UNKNOWN_CONFIRM, see isListed()
   TrackerOverlapManagerConfig nero_overlap_config_;
   std::shared_ptr<Tracker> neroFindPredecessor(
     const types::DynamicObject & measurement, const types::InputChannel & channel,

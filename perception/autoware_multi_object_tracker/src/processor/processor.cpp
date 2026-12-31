@@ -16,6 +16,7 @@
 
 #include "autoware/multi_object_tracker/merger/detail/redundancy_check.hpp"
 #include "autoware/multi_object_tracker/object_model/object_model.hpp"
+#include "autoware/multi_object_tracker/object_model/shapes_iou.hpp"
 #include "autoware/multi_object_tracker/tracker/nero/nero_unknown_mover.hpp"
 #include "autoware/multi_object_tracker/tracker/tracker.hpp"
 #include "autoware/multi_object_tracker/tracker/nero/nero_still_box.hpp"
@@ -26,6 +27,7 @@
 #include "autoware/multi_object_tracker/tracker/trackers/static_tracker.hpp"
 #include "autoware/multi_object_tracker/types.hpp"
 
+#include <autoware_utils_geometry/boost_polygon_utils.hpp>
 #include <autoware_utils_geometry/msg/covariance.hpp>
 #include <autoware_utils_math/normalization.hpp>
 #include <tf2/LinearMath/Quaternion.hpp>
@@ -34,6 +36,8 @@
 
 #include <autoware_perception_msgs/msg/tracked_objects.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+
+#include <boost/geometry.hpp>
 
 #include <autoware_utils_math/normalization.hpp>
 #include <limits>
@@ -82,6 +86,7 @@ TrackerProcessor::TrackerProcessor(
   tracker_overlap_manager_ =
     std::make_unique<TrackerOverlapManager>(tracker_overlap_manager_config);
   nero_overlap_config_ = tracker_overlap_manager_config;
+  if (const char * env = std::getenv("NERO_MOT_UNKNOWN_CONFIRM")) nero_unknown_confirm_ = std::atoi(env);
 
   // [nero trkup] NERO_MOT_REBIRTH (unset = upstream)
   if (const char * env = std::getenv("NERO_MOT_REBIRTH"); env != nullptr && env[0] != '\0') {
@@ -145,6 +150,17 @@ void TrackerProcessor::update(const types::AssociatedObjects & associated_object
 
   int tracker_idx = 0;
   const auto & time = detected_objects.header.stamp;
+
+  // What is known before these measurements change it: spawn() asks what a new outline was a part of
+  const auto is_new_outline = [&](const types::DynamicObject & object) {
+    return classes::getHighestProbLabel(object.classification) == classes::Label::UNKNOWN &&
+           !association_result.measurement_to_tracker.count(object.uuid);
+  };
+  const bool may_spawn_an_outline =
+    channels_config_[detected_objects.channel_index].is_spawn_enabled &&
+    std::any_of(detected_objects.objects.begin(), detected_objects.objects.end(), is_new_outline);
+  known_things_ = may_spawn_an_outline ? getKnownThings(time) : std::vector<KnownThing>{};
+
   // [nero trkup] crossmover: the robot's position at this measurement time (the crossing mover's log line only)
   if (nero::unknownMoverParams().cross && ego_pose_) {
     nero::setEgo(ego_pose_->pose.position.x, ego_pose_->pose.position.y);
@@ -226,6 +242,7 @@ void TrackerProcessor::spawn(const types::AssociatedObjects & associated_objects
     std::shared_ptr<Tracker> tracker =
       createNewTracker(predecessor ? seeded_object : new_object, time);
     if (!tracker) continue;  // null combo: (shape, label) not accepted
+    tracker->inheritMeasurementCount(getMeasurementCountAsAPart(new_object));
     if (predecessor && nero_mover) {
       types::DynamicObject unknown;
       if (
@@ -1126,6 +1143,71 @@ void TrackerProcessor::removeOldTracker(const rclcpp::Time & time)
   }
 }
 
+bool TrackerProcessor::isListed(
+  const std::shared_ptr<Tracker> & tracker, const rclcpp::Time & time) const
+{
+  if (!tracker->isConfident(adaptive_threshold_cache_, getEgoPose(), std::nullopt)) return false;
+  // [nero trkup] NERO_MOT_UNKNOWN_CONFIRM=<n> (trkup-2 2026-11-10; unset = upstream): an UNKNOWN object is published only from
+  // the n-th measurement of its matter, the car's confident_count_threshold (5). Upstream confirms after ~2, so 1-4-measurement
+  // flat ground flickers in the robot's band were published (closed loop on the camera stack, 11-08 trips: obstacle_stop 33 -> 48 /
+  // 34 -> 51, every added stop a newborn UNKNOWN 0.01-0.09 m tall living 0.0-0.4 s). Vehicles keep upstream's confirmation (realize
+  // windows: = the car).
+  if (
+    nero_unknown_confirm_ > 0 && tracker->getHighestProbLabel() == classes::Label::UNKNOWN &&
+    tracker->getMatterMeasurementCount() < nero_unknown_confirm_) {
+    // ... unless NERO_MOT_UNKNOWN_MOVER already measured it as a mover (>= 4 points on a straight line, both outline ends moving:
+    // evidence no ground flicker has; w31 0b8b would otherwise be published moving one message later than the car)
+    const auto poly = std::dynamic_pointer_cast<PolygonTracker>(tracker);
+    double mvx = 0.0, mvy = 0.0;
+    if (!(poly && poly->neroOn() && poly->neroMover(time, mvx, mvy))) return false;
+  }
+  // [nero trkup] NERO_MOT_REBIRTH: the UNKNOWN track whose object its vehicle successor publishes
+  return !(nero_rebirth_.enabled && tracker->neroHidden());
+}
+
+std::vector<TrackerProcessor::KnownThing> TrackerProcessor::getKnownThings(
+  const rclcpp::Time & time) const
+{
+  std::vector<KnownThing> things;
+  types::DynamicObject object;
+  for (const auto & tracker : list_tracker_) {
+    const bool named = tracker->getHighestProbLabel() != classes::Label::UNKNOWN;
+    if (!named && !isListed(tracker, time)) continue;
+    if (!tracker->getTrackedObject(time, object)) continue;
+    // an outline is where it was measured, a named thing where the merger takes it to be
+    const auto pose = named ? std::make_optional(object.pose) : tracker->getOutlinePose(time);
+    if (!pose || (!named && object.shape.footprint.points.empty())) continue;
+    KnownThing thing;
+    thing.polygon = autoware_utils_geometry::to_polygon2d(*pose, object.shape);
+    boost::geometry::envelope(thing.polygon, thing.bounds);
+    thing.named = named;
+    thing.measurement_count = tracker->getMatterMeasurementCount();
+    things.push_back(std::move(thing));
+  }
+  return things;
+}
+
+int TrackerProcessor::getMeasurementCountAsAPart(const types::DynamicObject & measurement) const
+{
+  if (
+    known_things_.empty() || measurement.shape.footprint.points.empty() ||
+    classes::getHighestProbLabel(measurement.classification) != classes::Label::UNKNOWN) {
+    return 0;
+  }
+  const auto part = autoware_utils_geometry::to_polygon2d(measurement.pose, measurement.shape);
+  autoware_utils_geometry::Box2d bounds;
+  boost::geometry::envelope(part, bounds);
+  int count = 0;
+  for (const auto & thing : known_things_) {
+    if (boost::geometry::disjoint(thing.bounds, bounds)) continue;
+    if (!thing.named && thing.measurement_count <= count) continue;
+    if (shapes::get2dCoveredShare(part, thing.polygon) <= detail::same_matter_covered_share) continue;
+    if (thing.named) return 0;
+    count = thing.measurement_count;
+  }
+  return count;
+}
+
 void TrackerProcessor::getTrackedObjects(
   const rclcpp::Time & time, autoware_perception_msgs::msg::TrackedObjects & tracked_objects) const
 {
@@ -1137,28 +1219,7 @@ void TrackerProcessor::getTrackedObjects(
   const bool cam = nero_person_cam::anyCam();  // cam-1: any camera stage collects the objects first (unset: the car's loop exactly)
   std::vector<std::pair<std::shared_ptr<Tracker>, types::DynamicObject>> nero_objs;
   for (const auto & tracker : list_tracker_) {
-    if (!tracker->isConfident(adaptive_threshold_cache_, getEgoPose(), std::nullopt)) continue;
-    // [nero trkup] NERO_MOT_UNKNOWN_CONFIRM=<n> (trkup-2 2026-11-10; unset = upstream): an UNKNOWN track is published only from its n-th
-    // measurement, the car's confident_count_threshold (5). Upstream confirms after ~2, so 1-4-measurement flat ground flickers in the
-    // robot's band were published (closed loop on the camera stack, 11-08 trips: obstacle_stop 33 -> 48 / 34 -> 51, every added stop a
-    // newborn UNKNOWN 0.01-0.09 m tall living 0.0-0.4 s). Vehicles keep upstream's confirmation (realize windows: = the car).
-    {
-      static const int nero_unknown_confirm = [] {
-        const char * e = std::getenv("NERO_MOT_UNKNOWN_CONFIRM");
-        return e != nullptr ? std::atoi(e) : 0;
-      }();
-      if (
-        nero_unknown_confirm > 0 && tracker->getHighestProbLabel() == classes::Label::UNKNOWN &&
-        tracker->getTotalMeasurementCount() < nero_unknown_confirm) {
-        // ... unless NERO_MOT_UNKNOWN_MOVER already measured it as a mover (>= 4 points on a straight line, both outline ends moving:
-        // evidence no ground flicker has; w31 0b8b would otherwise be published moving one message later than the car)
-        const auto poly = std::dynamic_pointer_cast<PolygonTracker>(tracker);
-        double mvx = 0.0, mvy = 0.0;
-        if (!(poly && poly->neroOn() && poly->neroMover(time, mvx, mvy))) continue;
-      }
-    }
-    // [nero trkup] NERO_MOT_REBIRTH: the UNKNOWN track whose object its vehicle successor publishes
-    if (nero_rebirth_.enabled && tracker->neroHidden()) continue;
+    if (!isListed(tracker, time)) continue;
     constexpr bool to_publish = true;
     if (tracker->getTrackedObject(time, tracked_object, to_publish)) {
       if (neroStillBoxParams().enabled) neroStillBox(tracker, time, tracked_object);

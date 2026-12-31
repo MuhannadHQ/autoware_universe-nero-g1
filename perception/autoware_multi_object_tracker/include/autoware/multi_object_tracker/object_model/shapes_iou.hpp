@@ -51,6 +51,11 @@ bool is2dOutlineWithin(
   const autoware_utils_geometry::Polygon2d & source_polygon,
   const autoware_utils_geometry::Polygon2d & target_polygon, double max_offset);
 
+// The share of the first outline's area that lies in the second one; 0 for an outline without area
+double get2dCoveredShare(
+  const autoware_utils_geometry::Polygon2d & polygon,
+  const autoware_utils_geometry::Polygon2d & covering_polygon);
+
 bool get2dPrecisionRecallGIoU(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object,
   double & precision, double & recall, double & generalized_iou);

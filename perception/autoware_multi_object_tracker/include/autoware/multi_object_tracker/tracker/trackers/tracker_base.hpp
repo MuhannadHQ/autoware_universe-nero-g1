@@ -57,6 +57,7 @@ private:
   int no_measurement_count_;
   int total_no_measurement_count_;
   int total_measurement_count_;
+  int inherited_measurement_count_{0};  // of the listed outline this one split off from
   rclcpp::Time last_update_with_measurement_time_;
   // Time of the last measurement from a channel providing a trustworthy full box
   // (channel_info.trust_extension); partial observations (clusters/corners) leave it unchanged.
@@ -183,6 +184,13 @@ public:
   int getNoMeasurementCount() const { return no_measurement_count_; }
   int getTotalNoMeasurementCount() const { return total_no_measurement_count_; }
   int getTotalMeasurementCount() const { return total_measurement_count_; }
+  // How often the matter of this tracker has been measured: under its own number, and before that as a part of the
+  // listed outline it split off from. What decides whether something is on the list asks this one.
+  int getMatterMeasurementCount() const
+  {
+    return total_measurement_count_ + inherited_measurement_count_;
+  }
+  void inheritMeasurementCount(const int count) { inherited_measurement_count_ = count; }
   double getElapsedTimeFromLastUpdate(const rclcpp::Time & current_time) const
   {
     return (current_time - last_update_with_measurement_time_).seconds();

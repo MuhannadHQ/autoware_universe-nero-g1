@@ -21,6 +21,9 @@
 namespace autoware::multi_object_tracker::detail
 {
 
+/// Something of which another covers more than this share is a part of it: the same matter seen twice
+constexpr double same_matter_covered_share = 0.5;
+
 /// Returns true when source and target trackers are spatially redundant and should be merged.
 /// Handles four cases: pedestrian/pedestrian, known/known, known/unknown, unknown/unknown.
 bool isRedundant(
