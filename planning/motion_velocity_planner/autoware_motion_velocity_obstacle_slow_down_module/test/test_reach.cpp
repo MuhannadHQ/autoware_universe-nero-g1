@@ -64,7 +64,8 @@ protected:
   static void TearDownTestSuite() { rclcpp::shutdown(); }
 
   // the module with the car's table, and 0.8 m/s beside a person who stands; `reach` [m]: theirs, or none of their own
-  void start(const std::optional<double> reach)
+  // `unnamed_slowly`: with a row for things without a name, 0.8 m/s beside those that stand and nothing for those that move
+  void start(const std::optional<double> reach, const bool unnamed_slowly = false)
   {
     std::vector<rclcpp::Parameter> p;
     const std::vector<std::pair<std::string, double>> robot = {
@@ -81,7 +82,9 @@ protected:
       {"moving_object_hysteresis_range", 0.1}};
     for (const auto & [name, value] : planning) p.emplace_back(plan + name, value);
     const std::string table = plan + "object_type_specified_params.";
-    p.emplace_back(table + "types", std::vector<std::string>{"default", "car", "truck", "pedestrian", "bicycle"});
+    std::vector<std::string> types{"default", "car", "truck", "pedestrian", "bicycle"};
+    if (unnamed_slowly) types.push_back("unknown");
+    p.emplace_back(table + "types", types);
     const auto row = [&](const std::string & name, const double near, const double far, const double slow, const double fast) {
       p.emplace_back(table + name + ".min_lat_margin", near);
       p.emplace_back(table + name + ".max_lat_margin", far);
@@ -95,10 +98,15 @@ protected:
     row("bicycle.static", 0.5, 1.0, 0.6, 4.17);
     row("pedestrian.static", 0.5, 1.0, 0.6, 0.8);
     if (reach) p.emplace_back(table + "pedestrian.static.reach", *reach);
+    if (unnamed_slowly) {
+      for (const std::string name : {"unknown.moving", "unknown.static"}) row(name, 0.5, 1.0, 0.8, 0.8);
+      p.emplace_back(table + "unknown.moving.reach", 0.0);
+    }
     for (const std::string name : {"car", "truck", "bus", "trailer", "motorcycle", "bicycle", "pedestrian"}) {
       p.emplace_back(filter + "object_type." + name, true);
     }
-    for (const std::string name : {"unknown", "pointcloud"}) p.emplace_back(filter + "object_type." + name, false);
+    p.emplace_back(filter + "object_type.unknown", unnamed_slowly);
+    p.emplace_back(filter + "object_type.pointcloud", false);
     for (const std::string name : {"voxel_grid_x", "voxel_grid_y"}) p.emplace_back(filter + "pointcloud.pointcloud_" + name, 0.05);
     p.emplace_back(filter + "pointcloud.pointcloud_voxel_grid_z", 100000.0);
     p.emplace_back(filter + "pointcloud.pointcloud_cluster_tolerance", 1.0);
@@ -143,10 +151,10 @@ protected:
   }
 
   // one planning cycle with the thing 10 m ahead, `gap` [m] beside the robot's side
-  std::vector<SlowdownInterval> cycle(const Thing & thing, const double gap)
+  std::vector<SlowdownInterval> cycle(const Thing & thing, const double gap, const uint8_t number = 7)
   {
     PredictedObject o;
-    o.object_id.uuid.fill(7);
+    o.object_id.uuid.fill(number);
     o.classification.resize(1);
     o.classification.front().label = thing.label;
     o.classification.front().probability = 1.0;
@@ -308,6 +316,58 @@ TEST_F(ReachTest, withoutAReachOfItsOwnARowHasTheCommonOne)
   EXPECT_FALSE(limit(person, 1.3).has_value());
   start(std::nullopt);
   EXPECT_TRUE(limit(person, 0.9).has_value());
+}
+
+// The wall of 31 Dec 2026 (1231-034545): one long outline, on the list under five numbers one after the other while we come and pass.
+// It begins 7 m ahead of us, so that there is room to be slow 3 m before its near end, as the module wants it
+const Thing outline{ObjectClassification::UNKNOWN, 4.0, 8.0};
+
+TEST_F(ReachTest, whatHasNoNameAndStandsIsPassedSlowly)
+{
+  start(1.5, true);
+  const auto beside = limit(outline, 0.7);
+  ASSERT_TRUE(beside.has_value());
+  EXPECT_NEAR(*beside, 0.8, 0.05);
+  double end = 0.0;
+  for (const auto & l : cycle(outline, 0.7)) end = std::max(end, l.to.x);
+  EXPECT_GT(end, 22.0 + 0.35);  // slow until our rear is past its far end (x = 22 m), not only our bumper
+  start(1.5, true);
+  EXPECT_FALSE(limit(outline, 1.3).has_value());
+  start(1.5, true);
+  EXPECT_FALSE(limit({ObjectClassification::UNKNOWN, 0.6, 0.6, 1.2, M_PI}, 0.7).has_value());  // it moves
+  start(1.5);
+  EXPECT_FALSE(limit(outline, 0.7).has_value());  // no row: as before
+}
+
+TEST_F(ReachTest, anotherNumberForTheSameOutlineLiftsNothing)
+{
+  start(1.5, true);
+  for (int i = 0; i < 10; ++i) cycle(outline, 0.7, 1);
+  for (uint8_t number = 2; number < 7; ++number) {
+    for (int i = 0; i < 6; ++i) {
+      EXPECT_LT(slowest(cycle(outline, 0.7, number)), 0.85) << "number " << static_cast<int>(number) << ", cycle " << i;
+    }
+  }
+}
+
+TEST_F(ReachTest, aPersonWhoLosesTheirNameStaysThatPerson)
+{
+  const Thing without_a_name{ObjectClassification::UNKNOWN, 0.6, 0.6};
+  start(1.5, true);
+  for (int i = 0; i < 10; ++i) cycle(person, 1.3);
+  for (int i = 0; i < 12; ++i) EXPECT_LT(slowest(cycle(without_a_name, 1.3)), 0.85) << "list " << i << " without their name";
+}
+
+TEST_F(ReachTest, anOutlineThatIsGoneHoldsNobodyForEver)
+{
+  start(1.5, true);
+  for (int i = 0; i < 10; ++i) cycle(outline, 0.7);
+  for (int i = 0; i < 5; ++i) nobody();
+  EXPECT_TRUE(nobody().empty());
+  start(1.5, true);
+  for (int i = 0; i < 10; ++i) cycle(outline, 0.7);
+  data_->current_odometry.pose.pose = pose(32.0, 0.0, 0.0);
+  EXPECT_TRUE(nobody().empty());  // passed
 }
 }  // namespace
 }  // namespace autoware::motion_velocity_planner

@@ -429,7 +429,7 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
     const auto & twist = object.kinematics.initial_twist_with_covariance.twist.linear;
     const auto uuid = autoware_utils::to_hex_string(object.object_id);
     const bool moving = !has_stood(uuid) && is_moving(uuid, std::hypot(twist.x, twist.y));
-    return slow_down_planning_param_.get_object_param_by_label(object.classification.at(0), moving).reach;
+    return slow_down_planning_param_.get_object_param_by_label(class_of(object), moving).reach;
   };
 
   // slow down
@@ -465,7 +465,7 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
       continue;
     }
   }
-  // A person we are slow for because they stood and who is not taken this time (missing on the list, without a name, a step out of reach):
+  // A person, or a thing without a name (it may be one), we are slow for because they stood and who is not taken this time (missing on the list, without a name, a step out of reach):
   // that is one cycle out of reach, as for everybody on the list, and not gone at once. They hold their last place until then
   // (31 Dec 2026, simulator: the list lost who stepped out for 0.1 to 0.3 s, and the limit was gone right before the stop)
   for (const auto & known : prev_slow_down_object_obstacles_) {
@@ -681,7 +681,7 @@ ObstacleSlowDownModule::create_slow_down_obstacle_for_predicted_object(
   return SlowDownObstacle{
     obj_uuid_str,
     predicted_objects_stamp,
-    object->predicted_object.classification.at(0),
+    class_of(object->predicted_object),
     object->get_predicted_pose(clock_->now(), predicted_objects_stamp),
     object->get_lon_vel_relative_to_traj(traj_points),
     object->get_lat_vel_relative_to_traj(traj_points),
@@ -1043,7 +1043,9 @@ std::vector<SlowdownInterval> ObstacleSlowDownModule::plan_slow_down(
       obstacle.uuid, slow_down_traj_points, slow_down_start_idx, slow_down_end_idx,
       stable_slow_down_vel, feasible_slow_down_vel, obstacle.dist_to_traj_poly,
       is_obstacle_moving,
-      obstacle.classification.label == ObjectClassification::PEDESTRIAN && (!is_obstacle_moving || has_stood(obstacle.uuid))});
+      (obstacle.classification.label == ObjectClassification::PEDESTRIAN ||
+       obstacle.classification.label == ObjectClassification::UNKNOWN) &&
+        (!is_obstacle_moving || has_stood(obstacle.uuid))});
   }
 
   // update prev_slow_down_output_
@@ -1149,6 +1151,15 @@ bool ObstacleSlowDownModule::is_moving(const std::string & uuid, const double sp
     return speed > p.moving_object_speed_threshold - p.moving_object_hysteresis_range;
   }
   return speed > p.moving_object_speed_threshold + p.moving_object_hysteresis_range;
+}
+
+ObjectClassification ObstacleSlowDownModule::class_of(const PredictedObject & object) const
+{
+  const auto uuid = autoware_utils::to_hex_string(object.object_id);
+  const auto & now = object.classification.at(0);
+  if (now.label != ObjectClassification::UNKNOWN || !has_stood(uuid)) return now;
+  const auto known = utils::get_obstacle_from_uuid(prev_slow_down_object_obstacles_, uuid);
+  return known ? known->classification : now;
 }
 
 bool ObstacleSlowDownModule::has_stood(const std::string & uuid) const
@@ -1280,8 +1291,9 @@ ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
   const auto plbl = obstacle.classification.label;
   const bool nero_person_obj = nero_person_param().on && (plbl == ObjectClassification::PEDESTRIAN ||
                                                           plbl == ObjectClassification::BICYCLE);
+  // A thing without a name may be a person: slow until the rear has passed it, too
   const double nero_body_ext =
-    nero_person_obj ? abs_ego_offset + (planner_data->is_driving_forward
+    nero_person_obj || plbl == ObjectClassification::UNKNOWN ? abs_ego_offset + (planner_data->is_driving_forward
                                           ? std::abs(vehicle_info.min_longitudinal_offset_m)
                                           : std::abs(vehicle_info.max_longitudinal_offset_m))
                     : 0.0;
