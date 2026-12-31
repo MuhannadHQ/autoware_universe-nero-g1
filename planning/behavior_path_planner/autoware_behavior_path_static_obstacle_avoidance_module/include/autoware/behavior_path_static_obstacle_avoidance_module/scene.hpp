@@ -307,7 +307,7 @@ private:
    * @param avoidance data.
    * @param debug data.
    */
-  void fillAvoidanceTargetObjects(AvoidancePlanningData & data, DebugData & debug) const;
+  void fillAvoidanceTargetObjects(AvoidancePlanningData & data, DebugData & debug);
 
   /**
    * @brief fill additional data which are necessary to plan avoidance path/velocity.
@@ -793,6 +793,7 @@ private:
 
   // this cycle's avoidance targets that are so only for what they stand beside, as the list had them: still watched by the safety check
   mutable ObjectDataArray passed_along_;
+  std::vector<UUID> remembered_;  // targets of this cycle that are missing on its list (decideTargets)
 
   // the people the way goes round, until they are behind (getGoneRound): their numbers, and this cycle's objects
   mutable std::vector<UUID> gone_round_ids_;

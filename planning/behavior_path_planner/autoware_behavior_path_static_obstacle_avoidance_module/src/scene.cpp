@@ -2016,10 +2016,8 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   // Unset = the car (the stored objects refreshed here, before the necessity is filled).
   const bool fix_10669 = utils::static_obstacle_avoidance::nero_fix_10669();
   ObjectDataArray current_target_objects_snapshot;
-  if (fix_10669) {
-    current_target_objects_snapshot = data.target_objects;
-    utils::static_obstacle_avoidance::compensateLostTargetObjects(
-      data, registered_objects_, planner_data_, parameters_, ruler_);
+  if (fix_10669) {  // they are put back already, before the sides are decided (decideTargets)
+    current_target_objects_snapshot = utils::static_obstacle_avoidance::getListed(data.target_objects, remembered_);
   } else {
     utils::static_obstacle_avoidance::compensateLostTargetObjects(
       registered_objects_, data, clock_->now(), planner_data_, parameters_);
@@ -2328,7 +2326,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
 }
 
 void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
-  AvoidancePlanningData & data, DebugData & debug) const
+  AvoidancePlanningData & data, DebugData & debug)
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   using utils::static_obstacle_avoidance::filterTargetObjects;
@@ -2363,8 +2361,15 @@ void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
 
   // Filter out the objects to determine the ones to be avoided.
   filterTargetObjects(objects, data, forward_detection_range, planner_data_, parameters_);
-  passed_along_ = utils::static_obstacle_avoidance::passTogether(
-    data, *ruler_, getEgoPosition(), [this](const auto & p) { return helper_->getShift(p); }, planner_data_, parameters_);
+  const auto way_at = [this](const auto & p) { return helper_->getShift(p); };
+  if (utils::static_obstacle_avoidance::nero_fix_10669()) {
+    auto decided = utils::static_obstacle_avoidance::decideTargets(
+      data, registered_objects_, ruler_, getEgoPosition(), way_at, planner_data_, parameters_);
+    passed_along_ = std::move(decided.passed_along);
+    remembered_ = std::move(decided.remembered);
+  } else {
+    passed_along_ = utils::static_obstacle_avoidance::passTogether(data, *ruler_, getEgoPosition(), way_at, planner_data_, parameters_);
+  }
   gone_round_ = utils::static_obstacle_avoidance::getGoneRound(gone_round_ids_, passed_along_, data, *ruler_, planner_data_);
   updateRoadShoulderDistance(data, planner_data_, parameters_);
   utils::static_obstacle_avoidance::keepReserve(data.target_objects, gone_round_, planner_data_, parameters_);

@@ -208,6 +208,29 @@ ObjectDataArray passTogether(
   const std::shared_ptr<const PlannerData> & planner_data,
   const std::shared_ptr<AvoidanceParameters> & parameters);
 
+struct Targets
+{
+  ObjectDataArray passed_along;  // see passTogether
+  std::vector<UUID> remembered;  // the numbers of those that are missing on this cycle's list
+};
+
+/**
+ * @brief the targets of this cycle, each on its side. First what was a target and is missing on the list is put back
+ * (compensateLostTargetObjects), then it is asked what stands together (passTogether): what is remembered stands there as well. Put back
+ * after that it keeps the side it was on before.
+ * (30 Nov 2026, driven again in the simulator, 1231-183425: the outline of a stone in the lane's middle jumps by half a metre from one list
+ * to the next, and its middle with it. As it was 0.1 s before it was still passed on its right, 1.04 m, as it was on the list on its left,
+ * 2.26 m: the way registered was the sum, 1.20 m, too little for either, and the robot stood before it for good)
+ * @param stored_objects the targets of the lists before (updateStoredObjects).
+ */
+Targets decideTargets(
+  AvoidancePlanningData & data, ObjectDataArray & stored_objects, const std::shared_ptr<LaneRuler> & ruler, const Point & ego_pos,
+  const std::function<double(const Point &)> & way_at, const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters);
+
+/// those of the targets that are on this cycle's list
+ObjectDataArray getListed(const ObjectDataArray & targets, const std::vector<UUID> & remembered);
+
 /**
  * @brief the people (on foot or on a bicycle) the way goes round, as this cycle's list has them. Whom it has once gone round is
  * remembered by their number until they are behind the vehicle's rear: in the cycle in which they set off they are no avoidance target
@@ -584,8 +607,8 @@ void compensateLostTargetObjects(
 // only reads them (this overload). The old function above refreshed them from the targets before the necessity was
 // filled, so the avoid_required hysteresis read from the stored objects never held. Unset = the old function (the car).
 // With a ruler a stored thing without a name is asked for by its place (isOnList), and not by its number. Is it lost while its number is
-// on the list somewhere else, it gets one of its own.
-void compensateLostTargetObjects(
+// on the list somewhere else, it gets one of its own. Returns the numbers of those put back.
+std::vector<UUID> compensateLostTargetObjects(
   AvoidancePlanningData & data, ObjectDataArray & stored_objects,
   const std::shared_ptr<const PlannerData> & planner_data, const std::shared_ptr<AvoidanceParameters> & parameters,
   const std::shared_ptr<LaneRuler> & ruler = nullptr);

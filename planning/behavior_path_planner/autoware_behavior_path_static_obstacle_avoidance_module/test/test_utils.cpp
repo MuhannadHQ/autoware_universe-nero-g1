@@ -3840,8 +3840,9 @@ protected:
     data_.target_objects = targets;
     data_.other_objects = others;
     ruler_of_this_list();
-    compensateLostTargetObjects(data_, stored_, planner_data_, parameters_, ruler_);
-    updateStoredObjects(stored_, targets, now(), parameters_);
+    const auto decided =
+      decideTargets(data_, stored_, ruler_, at(0.0, 1.0), [](const auto &) { return 0.0; }, planner_data_, parameters_);
+    updateStoredObjects(stored_, getListed(data_.target_objects, decided.remembered), now(), parameters_);
     return data_.target_objects;
   }
 
@@ -3881,6 +3882,28 @@ TEST_F(LostWallTest, onceOnlyIfItIsBackUnderAnotherNumber)
   const auto again = target({{8.0, -0.35}, {20.0, -0.35}, {20.0, -0.9}, {8.0, -0.9}});
   EXPECT_EQ(targets_with({again, piece}, {}).size(), 2u);
   EXPECT_EQ(targets_with({piece}, {again}).size(), 1u);  // on the list as no target: the list speaks
+}
+
+TEST_F(LostWallTest, oneStoneIsPassedOnOneSide)
+{
+  // 30 Nov 2026, driven again in the simulator (1231-183425), a stone in the lane's middle: 0.27 to 1.2 m left of it on one list, on the
+  // next one 0.8 m further on and from 1.3 m right of it to 0.95 m left. The numbers in the lane's frame
+  stored_.clear();
+  auto before = target({{18.0, 0.27}, {19.4, 0.27}, {19.4, 1.2}, {18.0, 1.2}});
+  before.direction = Direction::LEFT;
+  before.overhang_points = calcEnvelopeOverhangDistance(before, data_.reference_path);
+  updateStoredObjects(stored_, {before}, now(), parameters_);
+  auto stone = target({{18.8, -1.3}, {19.9, -1.3}, {19.9, 0.95}, {18.8, 0.95}});
+  stone.object.object_id = before.object.object_id;
+  const auto all = targets_with({stone}, {});
+  ASSERT_EQ(all.size(), 2u);  // the end of it that is missing on this list is remembered
+  for (const auto & o : all) {
+    EXPECT_EQ(o.direction, Direction::RIGHT);  // at the edge of the road there is no room on its right
+    EXPECT_GT(calcShiftLength(isOnRight(o), o.overhang_points.front().first, 1.0), 0.0);
+  }
+  targets_with({stone}, {}, 1.0);  // and it is not on the list for being remembered
+  targets_with({stone}, {}, 1.2);
+  EXPECT_EQ(targets_with({stone}, {}).size(), 1u);
 }
 
 TEST_F(LostWallTest, forgottenAfterTwoSeconds)

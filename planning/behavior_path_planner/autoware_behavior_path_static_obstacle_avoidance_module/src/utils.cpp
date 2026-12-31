@@ -3836,11 +3836,12 @@ bool isOnList(
   });
 }
 
-void compensateLostTargetObjects(
+std::vector<UUID> compensateLostTargetObjects(
   AvoidancePlanningData & data, ObjectDataArray & stored_objects,
   const std::shared_ptr<const PlannerData> & planner_data, const std::shared_ptr<AvoidanceParameters> & parameters,
   const std::shared_ptr<LaneRuler> & ruler)
 {
+  std::vector<UUID> put_back;
   // Check if object is currently detected
   const auto is_detected = [&](const auto & object_id) {
     return std::any_of(
@@ -3877,7 +3878,9 @@ void compensateLostTargetObjects(
       data.reference_path_rough, ego_pos, object_copy);
 
     data.target_objects.push_back(object_copy);
+    put_back.push_back(object_copy.object.object_id);
   }
+  return put_back;
 }
 
 void updateStoredObjects(
@@ -4772,6 +4775,26 @@ ObjectDataArray passTogether(
     }
   }
   return passed_along;
+}
+
+Targets decideTargets(
+  AvoidancePlanningData & data, ObjectDataArray & stored_objects, const std::shared_ptr<LaneRuler> & ruler, const Point & ego_pos,
+  const std::function<double(const Point &)> & way_at, const std::shared_ptr<const PlannerData> & planner_data,
+  const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  Targets ret;
+  ret.remembered = compensateLostTargetObjects(data, stored_objects, planner_data, parameters, ruler);
+  ret.passed_along = passTogether(data, *ruler, ego_pos, way_at, planner_data, parameters);
+  return ret;
+}
+
+ObjectDataArray getListed(const ObjectDataArray & targets, const std::vector<UUID> & remembered)
+{
+  ObjectDataArray ret;
+  std::copy_if(targets.begin(), targets.end(), std::back_inserter(ret), [&](const auto & o) {
+    return std::find(remembered.begin(), remembered.end(), o.object.object_id) == remembered.end();
+  });
+  return ret;
 }
 
 namespace
