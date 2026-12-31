@@ -2661,16 +2661,20 @@ std::vector<ShiftLineGenerator::Standing> ShiftLineGenerator::updateSides(const 
   // Who called the way back and does not stand on this list is still there, for as long as a lost target is (compensateLostTargetObjects):
   // the list has lost them, or they set off just now. Do they stand on it somewhere, the list speaks
   const auto now = rclcpp::Time(data_->self_odometry->header.stamp).seconds();
+  std::vector<const ObjectData *> listed;
+  for (const auto & s : standing) listed.push_back(s.thing);
   callers_.erase(
     std::remove_if(
       callers_.begin(), callers_.end(),
       [&](const auto & c) {
-        const bool stands = std::any_of(standing.begin(), standing.end(), [&c](const auto & s) {
-          return s.thing->object.object_id == c.thing.object.object_id;
-        });
-        return stands || c.last_seen > now || now - c.last_seen > parameters_->object_last_seen_threshold;
+        return c.last_seen > now || now - c.last_seen > parameters_->object_last_seen_threshold ||
+               utils::static_obstacle_avoidance::isOnList(
+                 c.thing, c.on_right, listed, *ruler_, data_->parameters.base_link2rear, parameters_);
       }),
     callers_.end());
+  for (auto & c : callers_) {  // its number may be on the list somewhere else
+    if (known.count(to_hex_string(c.thing.object.object_id)) > 0) c.thing.object.object_id = generate_uuid();
+  }
   for (const auto & c : callers_) addToSide(c.thing, c.on_right, c.on_right ? on_right_ : on_left_);
   for (const auto & l : raw_registered_) {
     if (nero_uuid_zero(l) || !known.insert(to_hex_string(l.object.object.object_id)).second) continue;

@@ -318,7 +318,8 @@ void AvoidanceByLaneChange::updateSpecialData()
   if (fix_10669) {
     auto current_target_objects = avoidance_data_.target_objects;
     utils::static_obstacle_avoidance::compensateLostTargetObjects(
-      avoidance_data_, registered_objects_, planner_data_);
+      avoidance_data_, registered_objects_, planner_data_, p,
+      std::make_shared<utils::static_obstacle_avoidance::LaneRuler>(avoidance_data_.reference_path, getEgoPosition()));
     utils::static_obstacle_avoidance::updateStoredObjects(
       registered_objects_, current_target_objects, clock_.now(), p);
   } else {

@@ -2124,7 +2124,8 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   ObjectDataArray current_target_objects_snapshot;
   if (fix_10669) {
     current_target_objects_snapshot = data.target_objects;
-    utils::static_obstacle_avoidance::compensateLostTargetObjects(data, registered_objects_, planner_data_);
+    utils::static_obstacle_avoidance::compensateLostTargetObjects(
+      data, registered_objects_, planner_data_, parameters_, ruler_);
   } else {
     utils::static_obstacle_avoidance::compensateLostTargetObjects(
       registered_objects_, data, clock_->now(), planner_data_, parameters_);

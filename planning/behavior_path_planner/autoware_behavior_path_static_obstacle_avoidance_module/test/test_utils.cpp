@@ -3805,6 +3805,113 @@ TEST_F(CalledBackBeforeAFarThingTest, theLaneIsBetweenThem)
   EXPECT_GT(aside(FAR), 0.5 - 0.05);  // and the way round it stays
 }
 
+/// 28 Dec 2026, driven again in the simulator (1231-180041): a wall 15 m long, gone round, was missing on one list: its number had gone to a
+/// piece of it further on, and one list later it was back under another number. The way led through the wall in between
+class LostWallTest : public CalledBackTest
+{
+protected:
+  void SetUp() override
+  {
+    CalledBackTest::SetUp();
+    parameters_->object_last_seen_threshold = 2.0;
+    wall_ = target({{8.0, -0.3}, {20.0, -0.3}, {20.0, -0.9}, {8.0, -0.9}});
+    ruler_of_this_list();
+    updateStoredObjects(stored_, {wall_}, now(), parameters_);
+  }
+
+  ObjectData target(const std::vector<std::pair<double, double>> & corners) const
+  {
+    auto ret = thing(corners, ObjectClassification::UNKNOWN, Direction::RIGHT);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 1.0), ret);
+    ret.avoid_margin = 0.6 + 0.41;
+    ret.avoid_required = true;
+    ret.last_seen = now();
+    return ret;
+  }
+
+  rclcpp::Time now() const { return rclcpp::Time(planner_data_->self_odometry->header.stamp); }
+  void ruler_of_this_list() { ruler_ = std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 1.0)); }
+
+  /// the targets after the memory has spoken, `dt` s after the list before
+  ObjectDataArray targets_with(const ObjectDataArray & targets, const ObjectDataArray & others, const double dt = 0.1)
+  {
+    auto & stamp = std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry)->header.stamp;
+    stamp = rclcpp::Time(stamp) + rclcpp::Duration::from_seconds(dt);
+    data_.target_objects = targets;
+    data_.other_objects = others;
+    ruler_of_this_list();
+    compensateLostTargetObjects(data_, stored_, planner_data_, parameters_, ruler_);
+    updateStoredObjects(stored_, targets, now(), parameters_);
+    return data_.target_objects;
+  }
+
+  /// does a target reach as far to the left as the wall there?
+  bool is_round(const ObjectDataArray & targets, const double s)
+  {
+    return std::any_of(targets.begin(), targets.end(), [&](const auto & o) {
+      const auto outline = ruler_->measure(o.object);
+      return std::any_of(outline.begin(), outline.end(), [&](const auto & q) { return std::abs(q.s - s) < 0.3 && q.l > -0.3 - 0.05; });
+    });
+  }
+
+  ObjectData wall_;
+  ObjectDataArray stored_;
+  std::shared_ptr<LaneRuler> ruler_;
+};
+
+TEST_F(LostWallTest, itsNumberLivesOnInAPieceOfIt)
+{
+  auto piece = target({{19.0, -0.5}, {20.0, -0.5}, {20.0, -0.9}, {19.0, -0.9}});
+  piece.object.object_id = wall_.object.object_id;
+  for (const auto & [targets, others] :
+       std::vector<std::pair<ObjectDataArray, ObjectDataArray>>{{{piece}, {}}, {{}, {piece}}}) {
+    const auto all = targets_with(targets, others);
+    for (const double s : {8.2, 12.0, 16.0}) EXPECT_TRUE(is_round(all, s)) << s;
+    for (size_t i = 0; i < all.size(); ++i) {  // every thing has a number of its own
+      for (size_t j = i + 1; j < all.size(); ++j) EXPECT_NE(all.at(i).object.object_id, all.at(j).object.object_id);
+    }
+  }
+}
+
+TEST_F(LostWallTest, onceOnlyIfItIsBackUnderAnotherNumber)
+{
+  auto piece = target({{19.0, -0.5}, {20.0, -0.5}, {20.0, -0.9}, {19.0, -0.9}});
+  piece.object.object_id = wall_.object.object_id;
+  targets_with({piece}, {});
+  const auto again = target({{8.0, -0.35}, {20.0, -0.35}, {20.0, -0.9}, {8.0, -0.9}});
+  EXPECT_EQ(targets_with({again, piece}, {}).size(), 2u);
+  EXPECT_EQ(targets_with({piece}, {again}).size(), 1u);  // on the list as no target: the list speaks
+}
+
+TEST_F(LostWallTest, forgottenAfterTwoSeconds)
+{
+  EXPECT_TRUE(is_round(targets_with({}, {}, 1.0), 12.0));
+  EXPECT_TRUE(is_round(targets_with({}, {}, 0.9), 12.0));
+  targets_with({}, {}, 0.3);
+  EXPECT_FALSE(is_round(targets_with({}, {}), 12.0));
+}
+
+TEST_F(LostWallTest, aCarThatDrivesOffLeavesNothing)
+{
+  auto car = wall_;
+  car.object.shape.type = autoware_perception_msgs::msg::Shape::BOUNDING_BOX;
+  car.object.classification.front().label = ObjectClassification::CAR;
+  stored_.clear();
+  updateStoredObjects(stored_, {car}, now(), parameters_);
+  car.object.kinematics.initial_pose_with_covariance.pose.position = at(40.0, 3.0);
+  EXPECT_TRUE(targets_with({}, {car}).empty());
+}
+
+TEST_F(LostWallTest, whoIsOppositeIsAskedByThePlaceToo)
+{
+  // a wall on the outer side calls the way back; its number goes to a piece further on, the wall is missing for one list
+  auto outer = thing({{20.0, 1.6}, {30.0, 1.6}, {30.0, 2.2}, {20.0, 2.2}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+  EXPECT_LT(next_list({outer}), 45.0 - 5.0);
+  auto piece = thing({{40.0, 5.0}, {41.0, 5.0}, {41.0, 5.5}, {40.0, 5.5}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+  piece.object.object_id = outer.object.object_id;
+  EXPECT_LT(next_list({piece}), 45.0 - 5.0);
+}
+
 /// 28 Dec 2026, 16:45, driven again in the simulator (1231-164914): a piece of a wall closed the pass for a moment; a parked car 3 m from
 /// there, 2.8 m beside the way, kept it closed until the scene ended
 class WhoDrivesOffTest : public ::testing::Test

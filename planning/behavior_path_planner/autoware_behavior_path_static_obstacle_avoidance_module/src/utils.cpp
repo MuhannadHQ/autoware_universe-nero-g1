@@ -3792,9 +3792,54 @@ bool nero_fix_10669()
   return fix;
 }
 
+bool isUnnamed(const ObjectData & object)
+{
+  return utils::getHighestProbLabel(object.object.classification) == ObjectClassification::UNKNOWN;
+}
+
+bool isOnList(
+  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & listed, LaneRuler & ruler,
+  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters)
+{
+  if (!isUnnamed(thing)) {
+    return std::any_of(
+      listed.begin(), listed.end(), [&thing](const auto * o) { return o->object.object_id == thing.object.object_id; });
+  }
+
+  constexpr double PIECE = 0.5;  // [m] an outline has a point at least so often (LaneRuler::measure)
+  const double near = parameters->object_parameters.at(utils::getHighestProbLabel(thing.object.classification)).lateral_soft_margin;
+
+  // its side towards the way, piece by piece, as far as it is not passed
+  std::map<int, AlongPath> flank;
+  for (const auto & q : ruler.measure(thing.object)) {
+    if (q.s < -base_link2rear) continue;
+    const auto [it, is_first] = flank.try_emplace(static_cast<int>(std::floor(q.s / PIECE)), q);
+    if (!is_first && (on_right ? q.l > it->second.l : q.l < it->second.l)) it->second = q;
+  }
+  if (flank.empty()) return true;  // passed, or the path says nothing about it
+
+  std::vector<const std::vector<AlongPath> *> outlines;
+  for (const auto * o : listed) outlines.push_back(&ruler.outline(o->object));
+  return std::all_of(flank.begin(), flank.end(), [&](const auto & piece) {
+    const auto & q = piece.second;
+    return std::any_of(outlines.begin(), outlines.end(), [&](const auto * outline) {
+      // from where to where across the way does it reach there?
+      double right = std::numeric_limits<double>::infinity();
+      double left = -std::numeric_limits<double>::infinity();
+      for (const auto & o : *outline) {
+        if (std::abs(o.s - q.s) > PIECE) continue;
+        right = std::min(right, o.l);
+        left = std::max(left, o.l);
+      }
+      return right <= q.l + near && left >= q.l - near;
+    });
+  });
+}
+
 void compensateLostTargetObjects(
-  AvoidancePlanningData & data, const ObjectDataArray & stored_objects,
-  const std::shared_ptr<const PlannerData> & planner_data)
+  AvoidancePlanningData & data, ObjectDataArray & stored_objects,
+  const std::shared_ptr<const PlannerData> & planner_data, const std::shared_ptr<AvoidanceParameters> & parameters,
+  const std::shared_ptr<LaneRuler> & ruler)
 {
   // Check if object is currently detected
   const auto is_detected = [&](const auto & object_id) {
@@ -3811,11 +3856,18 @@ void compensateLostTargetObjects(
   };
 
   // Add stored objects that are not currently detected or ignored
-  for (const auto & stored_object : stored_objects) {
-    if (is_detected(stored_object.object.object_id)) {
-      continue;
-    }
-    if (is_ignored(stored_object.object.object_id)) {
+  for (auto & stored_object : stored_objects) {
+    const bool is_number_listed = is_detected(stored_object.object.object_id) || is_ignored(stored_object.object.object_id);
+    if (ruler && isUnnamed(stored_object)) {
+      std::vector<const ObjectData *> listed;
+      for (const auto * things : {&data.target_objects, &data.other_objects}) {
+        for (const auto & o : *things) listed.push_back(&o);
+      }
+      if (isOnList(stored_object, isOnRight(stored_object), listed, *ruler, planner_data->parameters.base_link2rear, parameters)) continue;
+      // (28 Dec 2026, driven again in the simulator, 1231-180041: a wall 15 m long was missing on one list, its number had gone to a piece
+      // of it. The way round it was given up in that cycle and led through the wall; 0.1 s later it was too near to be gone round)
+      if (is_number_listed) stored_object.object.object_id = generate_uuid();
+    } else if (is_number_listed) {
       continue;
     }
 
@@ -3843,6 +3895,8 @@ void updateStoredObjects(
       object = *same_id_object;
       return true;
     }
+
+    if (isUnnamed(object)) return false;  // the middle of an outline says nothing about where it reaches: see isOnList
 
     const auto similar_pos_obj =
       std::find_if(current_objects.begin(), current_objects.end(), [&object](const auto & o) {

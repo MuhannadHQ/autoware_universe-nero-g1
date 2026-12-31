@@ -150,6 +150,19 @@ private:
   std::unordered_map<std::string, std::vector<AlongPath>> outlines_;
 };
 
+/// something not recognised: a wall, a barrier, a block
+bool isUnnamed(const ObjectData & object);
+
+/**
+ * @brief is what stood there on this cycle's list? What has a name (a car, a person) is asked for by its number. What has none has a
+ * number too, but the number is not the matter: a wall is one thing in one list and a piece of another one in the next, and its number
+ * goes on elsewhere. It is on the list if something listed is where its side towards the way was, all along it. By up to the soft margin
+ * it may lie elsewhere: so much less does not bring the way nearer than the hard margin.
+ */
+bool isOnList(
+  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & listed, LaneRuler & ruler,
+  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters);
+
 /**
  * @brief the least room the planner leaves between the vehicle and a thing's outline [m]: the hard margin it keeps to the thing's envelope
  * and what the envelope is wider than the outline (envelope_buffer_margin). On the car 0.4 m to an unrecognised thing, 1.0 m to a
@@ -570,9 +583,12 @@ void compensateLostTargetObjects(
 // detected targets AFTER their avoidance necessity is filled (updateStoredObjects), and the lost-target compensation
 // only reads them (this overload). The old function above refreshed them from the targets before the necessity was
 // filled, so the avoid_required hysteresis read from the stored objects never held. Unset = the old function (the car).
+// With a ruler a stored thing without a name is asked for by its place (isOnList), and not by its number. Is it lost while its number is
+// on the list somewhere else, it gets one of its own.
 void compensateLostTargetObjects(
-  AvoidancePlanningData & data, const ObjectDataArray & stored_objects,
-  const std::shared_ptr<const PlannerData> & planner_data);
+  AvoidancePlanningData & data, ObjectDataArray & stored_objects,
+  const std::shared_ptr<const PlannerData> & planner_data, const std::shared_ptr<AvoidanceParameters> & parameters,
+  const std::shared_ptr<LaneRuler> & ruler = nullptr);
 
 void updateStoredObjects(
   ObjectDataArray & stored_objects, const ObjectDataArray & current_objects,
