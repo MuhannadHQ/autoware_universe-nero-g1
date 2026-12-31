@@ -1072,6 +1072,9 @@ inline bool sideClear(const ObjectData & object, const double body, std::string 
 }
 // the cap `capped` (< stock) leaves the body under gap_m to the box: release it (true -> the caller returns stock) when the side
 // has been clear for clear_s; a busy side keeps / brings back the cap at once
+// (31 Dec 2026: gap_m is the gap from which obstacle_slow_down goes at full speed past a car, 0.5 m. Past a thing without a name it does so
+// from its whole margin on: there the cap is for a busy side only. 1231-182413, 173524: 10 s at 1.0 m/s, 0.55 m beside a wall, the other
+// side free)
 inline bool release(
   const ObjectData & object, const std::string & nkey, const double capped, const double stock, const double half_w,
   const char * what)
@@ -1079,6 +1082,7 @@ inline bool release(
   const auto & c = cfg();
   if (!c.on || capped >= stock) return false;
   const double gap = capped - half_w;
+  const double enough = utils::static_obstacle_avoidance::isUnnamed(object) ? stock - half_w : c.gap_m;
   auto & S = st();
   const auto now = std::chrono::steady_clock::now();
   for (auto it = S.out.begin(); it != S.out.end();) {  // forget objects not seen for 5 s
@@ -1098,13 +1102,13 @@ inline bool release(
   const double line_stock = std::abs(calcShiftLength(left, ovh, stock));
   const double body = line_stock + half_w;
   const bool moved_out = (left ? S.ego_l : -S.ego_l) > line_cap + 0.05;  // the robot is out past the capped line
-  if (gap >= c.gap_m) {
+  if (gap >= enough) {
     if (o.released) {
       o.revoked = o.revoked || moved_out;
       RCLCPP_INFO(
         rclcpp::get_logger("static_obstacle_avoidance"),
         "[NERO_SOA_INLANE_OUT] %02x%02x: the %s margin %.2f leaves %.2f m to the box (>= %.2f): the in-lane cap is kept", u[0], u[1],
-        what, capped, gap, c.gap_m);
+        what, capped, gap, enough);
     }
     o.released = false;
     o.clear = false;
@@ -1126,7 +1130,7 @@ inline bool release(
       RCLCPP_INFO_THROTTLE(
         rclcpp::get_logger("static_obstacle_avoidance"), busy_clock, 1000,
         "[NERO_SOA_INLANE_OUT] %02x%02x: cap kept (%s margin %.2f, %.2f m to the box < %.2f): the %s side is busy: %s", u[0], u[1],
-        what, capped, gap, c.gap_m, left ? "left" : "right", why.c_str());
+        what, capped, gap, enough, left ? "left" : "right", why.c_str());
     }
     o.released = false;
     o.clear = false;
@@ -1143,7 +1147,7 @@ inline bool release(
       rclcpp::get_logger("static_obstacle_avoidance"),
       "[NERO_SOA_INLANE_OUT] %02x%02x: in-lane cap released: the %s margin %.2f leaves %.2f m to the box (< %.2f); the %s side "
       "clear for %.1f s up to %.2f m -> stock %.2f (line %.2f -> %.2f)",
-      u[0], u[1], what, capped, gap, c.gap_m, left ? "left" : "right", clear_for, body, stock, line_cap, line_stock);
+      u[0], u[1], what, capped, gap, enough, left ? "left" : "right", clear_for, body, stock, line_cap, line_stock);
   }
   return o.released;
 }

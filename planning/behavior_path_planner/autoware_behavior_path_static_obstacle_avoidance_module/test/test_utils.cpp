@@ -4061,6 +4061,73 @@ TEST_F(OtherSideTest, whatIsPassedKeepsItsWayBack)
   EXPECT_LT(remembered({next}).first, -0.9);
 }
 
+/// 28 Dec 2026, driven again in the simulator (1231-182413, 1231-173524): 10 s at 1.0 m/s, 0.55 m beside a wall, the other side free. The room
+/// to a thing in the lane is cut to what the lane leaves; past a car that is no loss from 0.5 m on, past a thing without a name it is
+class LaneCapTest : public PassTogetherTest
+{
+protected:
+  /// the margin to a thing of this class that reaches 0.3 m over the lane's middle from the right; `is_free`: nobody drives on the other side
+  double margin(const uint8_t type, const bool is_free)
+  {
+    setenv("NERO_SOA_INLANE_SOFT", "-0.1,0.15", 1);
+    setenv("NERO_SOA_INLANE_HOLD", "1.0", 1);
+    setenv("NERO_SOA_INLANE_OUT", "0.5,60,30,1,6,1.5,8,0.0", 1);  // as on the vehicle, but the side need not be free for 1.0 s first
+    set_road(-1.5, 8.0);
+    for (auto & [label, p] : parameters_->object_parameters) p.lateral_soft_margin = 0.5;
+    data_.reference_path_rough = data_.reference_path;
+    auto o = thing({{20.0, -1.0}, {24.0, -1.0}, {24.0, 0.3}, {20.0, 0.3}}, type, Direction::RIGHT);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 0.0), o);
+    o.to_road_shoulder_distance = 7.0;
+    o.distance_factor = 1.0;  // near enough for the whole hard margin
+    auto car = thing({{-2.0, -0.9}, {2.0, -0.9}, {2.0, 0.9}, {-2.0, 0.9}}, ObjectClassification::CAR, Direction::LEFT).object;
+    car.kinematics.initial_pose_with_covariance.pose.position = at(40.0, 2.5);
+    car.kinematics.initial_pose_with_covariance.pose.orientation = create_quaternion_from_rpy(0.0, 0.0, tf2::getYaw(ego_.orientation) + M_PI);
+    car.kinematics.initial_twist_with_covariance.twist.linear.x = 5.0;
+    auto list = std::make_shared<PredictedObjects>();
+    if (!is_free) list->objects.push_back(car);
+    planner_data_->dynamic_object = list;
+    auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+    odometry.pose.pose = ego_;
+    odometry.twist.twist.linear.x = 2.0;
+    ObjectDataArray none;
+    filterTargetObjects(none, data_, 100.0, planner_data_, parameters_);  // it looks who drives where
+    return filtering_utils::getAvoidMargin(o, planner_data_, parameters_).value_or(-1.0);
+  }
+
+  /// the switches are read once in a process: each question in its own
+  template <class Ask>
+  void on_the_vehicle(const Ask & ask)
+  {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(std::exit(ask() ? 0 : 1), ::testing::ExitedWithCode(0), "");
+  }
+
+  static constexpr double WHOLE = 0.3 + 0.5 + 0.41;
+};
+
+TEST_F(LaneCapTest, theWholeMarginToAWallWhereTheOtherSideIsFree)
+{
+  on_the_vehicle([&] { return std::abs(margin(ObjectClassification::UNKNOWN, true) - WHOLE) < 0.02; });
+}
+
+TEST_F(LaneCapTest, insideTheLaneWhileSomebodyComes)
+{
+  on_the_vehicle([&] {
+    const double m = margin(ObjectClassification::UNKNOWN, false);
+    std::cerr << "margin " << m << std::endl;
+    return m > 0.5 + 0.41 && m < WHOLE - 0.1;
+  });
+}
+
+TEST_F(LaneCapTest, aCarIsPassedInsideTheLaneAsBefore)
+{
+  on_the_vehicle([&] {
+    const double m = margin(ObjectClassification::CAR, true);
+    std::cerr << "margin " << m << std::endl;
+    return m > 0.5 + 0.41 && m < WHOLE - 0.1;
+  });
+}
+
 /// 28 Dec 2026, 16:45, driven again in the simulator (1231-164914): a piece of a wall closed the pass for a moment; a parked car 3 m from
 /// there, 2.8 m beside the way, kept it closed until the scene ended
 class WhoDrivesOffTest : public ::testing::Test
