@@ -364,6 +364,14 @@ bool canBeRepaired(
   const std::function<double(const double)> & sharpest);
 
 /**
+ * @brief a plan can be joined to the vehicle's motion in several ways (1: from a line it is on, 2: from rest, 3: in one curve to the first
+ * level it needs, 4: the sideways motion stops first). They are asked in this order. One that is nearer to something than the way the vehicle
+ * is on makes room for the next one, not for that way.
+ * @param join lays the first of them from this number on that fits; gives back its number if it was refused as nearer.
+ */
+void askJoins(const std::function<std::optional<int>(const int)> & join);
+
+/**
  * @brief is a new way worse than the one the vehicle is on? One that clears everything never is, also when it is nearer than the old
  * one. Else the nearest place counts at which one of them is shorter by more than the tolerance, of the hard margin first, and where that
  * is the same, of the whole one. What can still be repaired counts after all that cannot: the way is laid anew before the vehicle is there.

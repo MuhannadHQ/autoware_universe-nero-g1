@@ -831,6 +831,12 @@ private:
   mutable double nero_ab_frag_t_{-1.0};  // ... the last cycle NERO_SOA_FRAG put its stop in (a6: the rule acts only while it holds the robot)
   mutable UUID nero_ab_frag_id_{};  // ... its target (a9: the cut must pass it and keep its hard margin)
   void neroAnchorResolve(AvoidancePlanningData & data) const;
+  /**
+   * @brief joins this cycle's plan to the vehicle's place and sideways motion.
+   * @param first the first of the joins (1 to 4, NeroAnchor::mode) that is asked.
+   * @return the join that was laid and refused because it is nearer to something than the registered way; none if one is taken or none fits.
+   */
+  std::optional<int> joinPlan(AvoidancePlanningData & data, const int first) const;
   bool neroAnchorApply(PathShifter & path_shifter, const AvoidLineArray & lines) const;
   void neroAnchorConfigure(PathShifter & path_shifter) const;
   void neroAnchorSetBase(PathShifter & path_shifter, const double base) const;

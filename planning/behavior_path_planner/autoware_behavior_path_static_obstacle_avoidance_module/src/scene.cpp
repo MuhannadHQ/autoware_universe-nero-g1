@@ -8664,6 +8664,18 @@ bool StaticObstacleAvoidanceModule::neroAnchorApply(PathShifter & path_shifter, 
 
 void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & data) const
 {
+  // (24 Dec 2026, real clouds, 0101-014645, 33.1 to 34.4 s: the plan had the whole margin to the wall's end, the registered way lacked 0.38 m
+  // of it. The one curve to the plan's next level cut the corner and was refused, cycle after cycle: 0.37 m there. The sideways motion
+  // stopped first and then the plan had the room)
+  const auto plan = data.new_shift_line;
+  utils::static_obstacle_avoidance::askJoins([&](const int first) {
+    data.new_shift_line = plan;
+    return joinPlan(data, first);
+  });
+}
+
+std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData & data, const int first) const
+{
   using utils::static_obstacle_avoidance::findPathIndexFromArclength;
   constexpr double RATE_EPS = 0.004;  // [m/m] lateral rate of the path at ego below which the robot is not moving sideways
   constexpr double PIN_MIN = 1.5;     // [m] a fresh line end nearer than this is not a place the plan can still be changed for
@@ -8697,7 +8709,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
     RCLCPP_INFO(
       getLogger(), "[NERO_SOA_ANCHOR] ego shift %.2f rate %.3f/m (%.2f m/s) lat %.2f | reg %zu line(s) base %.2f | plan kept", y, r,
       r * getEgoSpeed(), ego_lat, reg.size(), path_shifter_.getBaseOffset());
-    return;
+    return std::nullopt;
   }
   // the registered plan on this cycle's reference path: the state at ego
   ShiftedPath cur;
@@ -8715,7 +8727,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
   };
   if (!path_shifter_.generate(&cur, true, SHIFT_TYPE::SPLINE) || cur.shift_length.size() != N) {
     fail("the registered path cannot be drawn", 0.0, 0.0);
-    return;
+    return std::nullopt;
   }
   const double y0 = cur.shift_length.at(i0);
   const double y1 = cur.shift_length.at(i1);
@@ -8827,7 +8839,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
 
   // 1 keep: the registered lines before the first place the plans differ (one after the other, nothing stacked on them) that still
   // end on this cycle's needs stay as they are, started or not; the fresh lines beyond the last of them replace the rest
-  {
+  if (first <= 1) {
     const double diff_lon = generator_.neroAnchorDiffLon();
     std::vector<ShiftLine> kept;
     for (const auto & k : reg) {  // (in the order of their starts)
@@ -8909,7 +8921,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
   // within the 0.03 m of the proof below.
   const bool standing = helper_->isVehicleStopped() && std::abs(rate) <= 0.09;
   const bool at_rest = std::abs(rate) < RATE_EPS || standing;
-  if (nero_ra_.mode == 0 && at_rest) {
+  if (nero_ra_.mode == 0 && at_rest && first <= 2) {
     bool altered = false;  // the fresh plan's lines were changed for the join (else they are registered as the generator made them)
     for (const auto & l : plan) {
       if (l.end_longitudinal > 1.0) {
@@ -8945,7 +8957,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
             "room or from a stand",
             f.start_longitudinal, f.end_longitudinal, y0, f.end_shift_length, getEgoSpeed());
           fail(std::string(b), y0, rate);
-          return;
+          return std::nullopt;
         }
       }
       if (f.end_longitudinal >= arc.at(idx_p) + 1.0 && f.end_idx >= idx_p + 3) {
@@ -8998,12 +9010,12 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
   if (nero_ra_.mode == 0 && !at_rest) {
     if (i0 < 4) {
       fail("no path behind the robot for a carrier", y0, rate);
-      return;
+      return std::nullopt;
     }
     // the first place ahead where the fresh plan needs a level (the end of the fill from ego is none: the linear plan holds ego's
     // linear level for the prepare distance there, which a robot in motion is not at)
     size_t pin = plan.size();
-    for (size_t k = 0; k < plan.size(); ++k) {
+    for (size_t k = 0; first <= 3 && k < plan.size(); ++k) {
       if (plan.at(k).end_longitudinal >= PIN_MIN && plan.at(k).end_idx > i1 + 3 && generator_.neroAnchorIsNeed(plan.at(k))) {
         pin = k;
         break;
@@ -9164,7 +9176,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
   }
   if (nero_ra_.mode == 0 || lines.empty()) {
     fail("no join through the robot's shift and rate", y0, rate);
-    return;
+    return std::nullopt;
   }
   // the lines in sequence: each starts where the one before ends, at its level
   for (size_t k = 1; k < lines.size();) {
@@ -9243,7 +9255,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
   for (const auto & l : lines) {
     if (l.end_idx < l.start_idx + 3 || l.end_idx >= N) {
       fail("a line of the joined plan is too short for the path shifter", y0, rate);
-      return;
+      return std::nullopt;
     }
   }
   // which lines the re-plan made or changed: the anchor's own and everything from the first place the plans differ. The lines
@@ -9479,7 +9491,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
       std::snprintf(
         b, sizeof(b), "the joined plan (%s) is %.3f / %.3f m off the registered path at ego", how.c_str(), e0, e1);
       fail(drawn ? std::string(b) : std::string("the joined plan cannot be drawn"), y0, rate);
-      return;
+      return std::nullopt;
     }
     // the last question, asked of the finished path: is there a place where it is nearer to something than allowed? If neither it nor the
     // registered path clears everything, the one that is short later or less is driven. (Asked before at the place the plan was made for
@@ -9498,6 +9510,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
           [&](const double across) { return helper_->getSharpAvoidanceDistance(across) * 1.05 + 0.3; });
       };
       if (utils::static_obstacle_avoidance::isWorseWay(planned, registered, 0.5 * parameters_->quantize_size, can_be_repaired)) {
+        const int refused = nero_ra_.mode;
         const auto most = [&arc](const std::vector<double> & v) {
           const auto it = std::max_element(v.begin(), v.end());
           return std::make_pair(it == v.end() ? 0.0 : *it, it == v.end() ? 0.0 : arc.at(it - v.begin()));
@@ -9509,7 +9522,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
           b, sizeof(b), "the joined plan (%s) is nearer: up to %.2f m short of the hard margin (at %.1f m), the registered path %.2f m (at %.1f m)",
           how.c_str(), p, p_at, r, r_at);
         fail(std::string(b), y0, rate);
-        return;
+        return refused;
       }
     }
     if (bound_cut > 0) {
@@ -9524,7 +9537,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
             getLogger(), *clock_, 1000,
             "[NERO_SOA_ANCHOR_BOUND] the plan cut before the drivable bound is the registered plan (%.3f m): plan kept", dmax);
         }
-        return;
+        return std::nullopt;
       }
     }
     nero_ra_ = keep;
@@ -9539,6 +9552,7 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
       line_str(plan, 3).c_str());
   }
   data.new_shift_line = lines;
+  return std::nullopt;
 }
 
 bool StaticObstacleAvoidanceModule::isValidShiftLine(

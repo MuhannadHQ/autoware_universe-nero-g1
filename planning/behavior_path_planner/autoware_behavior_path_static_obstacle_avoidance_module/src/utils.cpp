@@ -4576,6 +4576,16 @@ bool canBeRepaired(
   return ahead > prepare + sharpest(across);
 }
 
+void askJoins(const std::function<std::optional<int>(const int)> & join)
+{
+  constexpr int LAST = 4;
+  for (int next = 1; next <= LAST;) {
+    const auto refused = join(next);
+    if (!refused) return;
+    next = refused.value() + 1;
+  }
+}
+
 bool isWorseWay(
   const Shortfall & planned, const Shortfall & registered, const double tolerance,
   const std::function<bool(const size_t, const double)> & can_be_repaired)

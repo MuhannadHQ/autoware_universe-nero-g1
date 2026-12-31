@@ -1648,6 +1648,52 @@ TEST(TestUtils, isWorseWay)
   EXPECT_TRUE(isWorseWay(way({0, 0, 0, 0.5}, {0, 0.1, 0, 1.0}), way({0, 0, 0, 0}, {0, 0.1, 0, 0.4}), 0.05, far));
 }
 
+/// 24 Dec 2026, real clouds (0101-014645, 31.08 s): the wall on the right ends 7 m ahead, the robot goes back past it, 0.08 m further in every metre.
+/// One curve to the plan's next level (0.70 m) is nearer to the wall than the way it is on, for as long as it asked: 0.37 m at the wall's end. With the
+/// sideways motion stopped first the plan has more room than that way
+TEST(TestUtils, askJoins)
+{
+  const std::vector<std::pair<double, double>> wall{{-1.5, 0.05}, {-0.5, -0.01}, {0.5, 0.01}, {1.5, 0.03}, {2.0, -0.03}, {3.0, -0.02}, {4.0, -0.31}, {4.5, -0.43},
+                                                    {5.0, -0.49}, {5.5, -0.82}, {6.0, -1.11}, {6.5, -1.15}, {7.0, -1.29}, {7.5, -1.40}, {8.0, -1.67}, {8.5, -2.05}};
+  std::vector<Flank> flanks;
+  for (const auto & [s, l] : wall) flanks.push_back({s, l, true, 0.4, 0.9});
+  // every 0.9 m, as they were laid
+  const std::vector<double> registered{1.55, 1.45, 1.35, 1.17, 0.96, 0.73, 0.49, 0.25, 0.05, -0.15, -0.29};
+  const std::vector<double> one_curve{1.55, 1.43, 1.20, 0.94, 0.75, 0.70, 0.70, 0.58, 0.26, -0.10, -0.28};
+  const std::vector<double> stops_first{1.55, 1.49, 1.47, 1.41, 1.01, 0.71, 0.70, 0.58, 0.26, -0.10, -0.28};
+  BehaviorPathPlannerParameters vehicle = get_small_vehicle_data()->parameters;
+  std::vector<double> arc;
+  for (int i = 0; i < 30; ++i) arc.push_back(0.3 * i);
+  const auto shortfall = [&](const std::vector<double> & way) {
+    std::vector<double> levels;
+    for (int i = 0; i < 30; ++i) levels.push_back(way.at(i / 3) + (i % 3) / 3.0 * (way.at(i / 3 + 1) - way.at(i / 3)));
+    return getShortfall(levels, arc, 0, flanks, vehicle);
+  };
+  const auto is_nearer = [&](const std::vector<double> & way) {
+    return isWorseWay(shortfall(way), shortfall(registered), 0.05, [&](const size_t i, const double) { return arc.at(i) > 5.0; });
+  };
+  ASSERT_TRUE(is_nearer(one_curve)) << "the test itself";
+  std::vector<int> asked;
+  std::optional<int> taken;
+  askJoins([&](const int first) -> std::optional<int> {
+    asked.push_back(first);
+    const int join = std::max(first, 3);  // no line it is on ends before the change, and it does not stand
+    if (is_nearer(join == 3 ? one_curve : stops_first)) return join;
+    taken = join;
+    return std::nullopt;
+  });
+  EXPECT_EQ(asked, (std::vector<int>{1, 4}));
+  ASSERT_TRUE(taken);
+  EXPECT_EQ(taken.value(), 4);
+  // each is asked once, and when all are nearer the way the robot is on stays
+  asked.clear();
+  askJoins([&](const int first) -> std::optional<int> {
+    asked.push_back(first);
+    return first;
+  });
+  EXPECT_EQ(asked, (std::vector<int>{1, 2, 3, 4}));
+}
+
 TEST(TestUtils, meetsLevels)
 {
   AvoidLine way;
