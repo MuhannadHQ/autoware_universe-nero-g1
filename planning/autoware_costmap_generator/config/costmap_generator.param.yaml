@@ -21,5 +21,8 @@
     expand_polygon_size: 0.5
     expand_person_size: 0.4  # [m] kept free around a person, on all sides, on top of the planner's own margin (0.2 m a side): 0.5 m to a person + 0.1 m for how far the vehicle leaves its path
     lidar_topics: ["/sensing/lidar/top/pointcloud", "/sensing/lidar/front/pointcloud", "/sensing/lidar/left/pointcloud", "/sensing/lidar/right/pointcloud"]  # each lidar's own cloud, the ground in it: heights of the ground are only compared inside one scan
+    lidar_frames: ["fairy", "e1r", "airy_left", "airy_right"]
+    lidar_heights: [0.045, 0.0, 0.04532, 0.04532]  # [m] along z of its frame, where its beams start: kRZ of the drivers of the Fairy and the Airy
+    lidar_beams: [4.8e-5, 1.0e-4, 1.18e-4, 1.18e-4]  # [sr] one beam of each of them: Fairy 0.229 x 0.69 deg, E1R 0.57 x 0.57 deg, Airy 0.40 x 0.97 deg (measured in scans of 2026-12-31)
     self_crop_box: [-0.3, 1.6, -0.55, 0.55]  # [m] min x, max x, min y, max y in the vehicle_frame: here the lidars' driver takes out the vehicle's own returns (crop_box_filter_self.param.yaml), and with them the ground's
     size_of_expansion_kernel: 9

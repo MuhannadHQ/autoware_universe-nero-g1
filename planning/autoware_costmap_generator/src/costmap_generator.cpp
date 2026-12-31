@@ -44,6 +44,7 @@
 
 #include "autoware/costmap_generator/costmap_generator.hpp"
 
+#include "autoware/costmap_generator/utils/false_echoes.hpp"
 #include "autoware/costmap_generator/utils/object_map_utils.hpp"
 #include "autoware/pointcloud_preprocessor/crop_box_filter/own_vehicle.hpp"
 
@@ -158,13 +159,51 @@ private:
   std::optional<size_t> return_type_;  // [byte] in a point; none: the cloud has no such field
 };
 
-void eraseOwnVehicle(
-  const sensor_msgs::msg::PointCloud2 & pointcloud_msg, pcl::PointCloud<pcl::PointXYZ> & points)
+// How strong each return is, when the cloud says so the way the lidar drivers write it
+class Intensity
 {
+public:
+  explicit Intensity(const sensor_msgs::msg::PointCloud2 & cloud) : cloud_(cloud)
+  {
+    const auto it = std::find_if(cloud.fields.begin(), cloud.fields.end(), [](const auto & field) {
+      return field.name == "intensity" && field.datatype == sensor_msgs::msg::PointField::UINT8;
+    });
+    if (it != cloud.fields.end()) {
+      known_ = true;
+      offset_ = it->offset;
+    }
+  }
+
+  [[nodiscard]] bool known() const { return known_; }
+  [[nodiscard]] uint8_t of(const size_t point) const
+  {
+    return cloud_.data[point * cloud_.point_step + offset_];
+  }
+
+private:
+  const sensor_msgs::msg::PointCloud2 & cloud_;
+  bool known_{false};
+  size_t offset_{0};  // [byte] in a point
+};
+
+// \param[in] false_echoes: in the frame of the cloud
+void eraseWhatIsNoObstacle(
+  const sensor_msgs::msg::PointCloud2 & pointcloud_msg,
+  const std::vector<autoware::costmap_generator::LidarScan::Return> & false_echoes,
+  pcl::PointCloud<pcl::PointXYZ> & points)
+{
+  // the same return, moved to the time of the cloud; no other one is as near to a false echo
+  constexpr float same = 0.1F;  // [m]
   const OwnVehicle own_vehicle(pointcloud_msg);
+  sensor_msgs::PointCloud2ConstIterator<float> xyz(pointcloud_msg, "x");
   size_t kept = 0;
-  for (size_t i = 0; i < points.size(); ++i) {
+  for (size_t i = 0; i < points.size(); ++i, ++xyz) {
     if (own_vehicle.has(i)) continue;
+    const bool false_echo =
+      std::any_of(false_echoes.begin(), false_echoes.end(), [&](const auto & r) {
+        return std::hypot(xyz[0] - r.x, xyz[1] - r.y, xyz[2] - r.z) < same;
+      });
+    if (false_echo) continue;
     points[kept++] = points[i];
   }
   points.resize(kept);
@@ -172,6 +211,7 @@ void eraseOwnVehicle(
 
 pcl::PointCloud<pcl::PointXYZ> getTransformedPointCloud(
   const sensor_msgs::msg::PointCloud2 & pointcloud_msg,
+  const std::vector<autoware::costmap_generator::LidarScan::Return> & false_echoes,
   const geometry_msgs::msg::Transform & transform)
 {
   const Eigen::Matrix4f transform_matrix = tf2::transformToEigen(transform).matrix().cast<float>();
@@ -181,7 +221,7 @@ pcl::PointCloud<pcl::PointXYZ> getTransformedPointCloud(
 
   pcl::PointCloud<pcl::PointXYZ> transformed_pointcloud;
   pcl::fromROSMsg(transformed_msg, transformed_pointcloud);
-  eraseOwnVehicle(pointcloud_msg, transformed_pointcloud);
+  eraseWhatIsNoObstacle(pointcloud_msg, false_echoes, transformed_pointcloud);
 
   return transformed_pointcloud;
 }
@@ -399,16 +439,17 @@ void CostmapGenerator::onTimer()
     costmap_[LayerName::objects] = generateObjectsCostmap(objects_);
   }
 
-  if (param_->use_points && points_) {
-    autoware_utils::ScopedTimeTrack st("generatePointsCostmap()", *time_keeper_);
-    placePoints(points_);
-    costmap_[LayerName::points] = generatePointsCostmap(tf.transform.translation.z);
-  }
-
+  // the scans first: what is nothing in them is no obstacle in the points either
   {
     autoware_utils::ScopedTimeTrack st("updateMeasuredGround()", *time_keeper_);
     updateMeasuredGround();
     costmap_[LayerName::steps] = generateStepsCostmap();
+  }
+
+  if (param_->use_points && points_) {
+    autoware_utils::ScopedTimeTrack st("generatePointsCostmap()", *time_keeper_);
+    placePoints(points_);
+    costmap_[LayerName::points] = generatePointsCostmap(tf.transform.translation.z);
   }
 
   {
@@ -479,7 +520,8 @@ void CostmapGenerator::placePoints(
     try {
       const auto points2costmap = tf_buffer_.lookupTransform(
         param_->costmap_frame, points.header.frame_id, tf2_ros::fromMsg(points.header.stamp));
-      placed_points_ = getTransformedPointCloud(points, points2costmap.transform);
+      placed_points_ =
+        getTransformedPointCloud(points, falseEchoesOf(points), points2costmap.transform);
       return true;
     } catch (const tf2::TransformException & ex) {
       why = ex.what();
@@ -497,6 +539,18 @@ void CostmapGenerator::placePoints(
       get_logger(), *get_clock(), 1000, "no position for the obstacle points, those before them stay: %s", why.c_str());
   }
   points_waiting_ = in_points;
+}
+
+std::vector<LidarScan::Return> CostmapGenerator::falseEchoesOf(
+  const sensor_msgs::msg::PointCloud2 & points) const
+{
+  if (points.header.frame_id != param_->vehicle_frame) return {};
+  const double stamp = rclcpp::Time(points.header.stamp).seconds();
+  const auto of_this_time = std::find_if(
+    false_echoes_.begin(), false_echoes_.end(),
+    [&](const auto & e) { return std::abs(e.stamp - stamp) < MeasuredGround::period / 2.0; });
+  return of_this_time == false_echoes_.end() ? std::vector<LidarScan::Return>{}
+                                             : of_this_time->returns;
 }
 
 grid_map::Matrix CostmapGenerator::generatePointsCostmap(const double vehicle_to_map_z)
@@ -559,18 +613,28 @@ void CostmapGenerator::updateMeasuredGround()
       ++n;
       continue;
     }
+    if (scans.size() == sub_lidars_.size()) {  // else the one that sees it can be missing
+      autoware_utils::ScopedTimeTrack st("take_out_false_echoes()", *time_keeper_);
+      false_echoes_.push_back({moment.stamp, take_out_false_echoes(scans, scans_before_)});
+      if (false_echoes_.size() > MeasuredGround::moments) false_echoes_.pop_front();
+    }
     {
       autoware_utils::ScopedTimeTrack st("MeasuredGround::add()", *time_keeper_);
       measured_ground_->add(scans, moment.stamp);
     }
+    const auto measured_by = scans.size();
+    if (measured_by == sub_lidars_.size()) {
+      scans_before_.push_back(std::move(scans));
+      if (scans_before_.size() >= MeasuredGround::moments) scans_before_.pop_front();
+    }
     taken_in_ = now;
     ++moments_taken_;
-    if (scans.size() < moment.clouds.size()) {
+    if (measured_by < moment.clouds.size()) {
       ++moments_incomplete_;
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 5000,
         "ground measured with %zu of %zu lidars (%zu of %zu moments so far were incomplete)",
-        scans.size(), moment.clouds.size(), moments_incomplete_, moments_taken_);
+        measured_by, moment.clouds.size(), moments_incomplete_, moments_taken_);
     }
     last_moment_ = moment.stamp;
     // those before it will never have a position: the positions come in the order of their time
@@ -582,16 +646,38 @@ void CostmapGenerator::updateMeasuredGround()
   if (std::abs(now - taken_in_) > memory) measured_ground_->silence();
 }
 
+std::optional<LidarScan::Return> CostmapGenerator::lidarPlace(const size_t lidar)
+{
+  if (lidar >= param_->lidar_frames.size() || lidar >= param_->lidar_heights.size()) {
+    return std::nullopt;
+  }
+  try {
+    const Eigen::Vector3f place =
+      (tf2::transformToEigen(tf_buffer_.lookupTransform(
+         param_->vehicle_frame, param_->lidar_frames[lidar], tf2::TimePointZero)) *
+       Eigen::Vector3d(0.0, 0.0, param_->lidar_heights[lidar]))
+        .cast<float>();
+    return LidarScan::Return{place.x(), place.y(), place.z()};
+  } catch (const tf2::TransformException & ex) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000,
+      "where a lidar sits is not known, false echoes stay obstacles: %s", ex.what());
+    return std::nullopt;
+  }
+}
+
 bool CostmapGenerator::placeScans(const Moment & moment, std::vector<LidarScan> & scans)
 {
   autoware_utils::ScopedTimeTrack st("placeScans()", *time_keeper_);
-  for (const auto & cloud : moment.clouds) {
+  for (size_t lidar = 0; lidar < moment.clouds.size(); ++lidar) {
+    const auto & cloud = moment.clouds[lidar];
     if (!cloud) continue;
     const auto stamp = tf2_ros::fromMsg(cloud->header.stamp);
     LidarScan scan;
     try {
       const auto place =
         tf_buffer_.lookupTransform(param_->costmap_frame, param_->vehicle_frame, stamp).transform;
+      scan.stamp = moment.stamp;
       scan.x = place.translation.x;
       scan.y = place.translation.y;
       scan.yaw = tf2::getYaw(place.rotation);
@@ -619,7 +705,11 @@ bool CostmapGenerator::placeScans(const Moment & moment, std::vector<LidarScan> 
       continue;
     }
     const bool same_frame = cloud->header.frame_id == param_->vehicle_frame;
+    scan.lidar = lidarPlace(lidar);
+    if (lidar < param_->lidar_beams.size()) scan.beam = param_->lidar_beams[lidar];
+    const Intensity intensity(*cloud);
     scan.returns.reserve(static_cast<size_t>(cloud->width) * cloud->height);
+    if (intensity.known()) scan.intensity.reserve(scan.returns.capacity());
     sensor_msgs::PointCloud2ConstIterator<float> x(*cloud, "x");
     sensor_msgs::PointCloud2ConstIterator<float> y(*cloud, "y");
     sensor_msgs::PointCloud2ConstIterator<float> z(*cloud, "z");
@@ -629,6 +719,7 @@ bool CostmapGenerator::placeScans(const Moment & moment, std::vector<LidarScan> 
       Eigen::Vector3f r(*x, *y, *z);
       if (!same_frame) r = cloud2vehicle * r;
       scan.returns.push_back({r.x(), r.y(), r.z()});
+      if (intensity.known()) scan.intensity.push_back(intensity.of(point));
     }
     scans.push_back(std::move(scan));
   }
