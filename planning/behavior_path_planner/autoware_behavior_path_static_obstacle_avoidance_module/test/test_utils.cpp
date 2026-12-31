@@ -4477,6 +4477,19 @@ TEST_F(WayBackBesideAWallTest, theLeastRoomIsKeptAlsoWhenSomebodyComes)
   EXPECT_FALSE(is_free({{12.0, 0.2, true, 0.4, 0.9}}, true));  // all of the way counts, not only going across
 }
 
+/// 23 Dec 2026, real clouds (0101-014935, 28.37 s): a piece of the wall 10.7 m ahead was a car for 2.3 s, with a car parked opposite. The robot was
+/// 3.11 m aside, on its way back to 1.3 m: that way was thrown away, it stood 3.1 m aside before the parked car until the scene ended
+TEST(TestUtils, aPausedPassStaysOnTheWayBackItIsOn)
+{
+  EXPECT_FALSE(getPausedAt(3.11, 3.10, 0.05));
+  EXPECT_FALSE(getPausedAt(2.4, 2.4, 0.05));
+  // on the way out it goes no further
+  ASSERT_TRUE(getPausedAt(1.63, 3.10, 0.05));
+  EXPECT_NEAR(getPausedAt(1.63, 3.10, 0.05).value(), 1.63, epsilon);
+  ASSERT_TRUE(getPausedAt(-0.1, 1.0, 0.05));
+  EXPECT_NEAR(getPausedAt(-0.1, 1.0, 0.05).value(), 0.0, epsilon);
+}
+
 /// the same drive (1231-225526), from 24.16 s on: the "car" 17.4 m ahead was none any more in the next cycle, and the pause stopped for the
 /// nearest thing instead: 12.3 m, 12.0 m, and 0.5 s later the wall beside the robot, 0 m ahead at 3.3 m/s
 TEST(TestUtils, aPausedPassStopsForWhatItWasBegunFor)

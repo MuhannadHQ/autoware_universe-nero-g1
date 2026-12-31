@@ -4637,6 +4637,12 @@ bool isWayBackFree(
   return true;
 }
 
+std::optional<double> getPausedAt(const double now, const double planned, const double tolerance)
+{
+  if (planned <= now + tolerance) return std::nullopt;
+  return std::max(0.0, now);
+}
+
 double getPausedFor(
   const std::vector<PathPointWithLaneId> & path, const Point & ego, const std::optional<double> & in_lane,
   const std::optional<Point> & begun_for, const double nearest)

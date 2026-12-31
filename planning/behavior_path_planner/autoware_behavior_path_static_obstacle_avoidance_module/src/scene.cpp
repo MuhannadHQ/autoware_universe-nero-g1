@@ -4216,14 +4216,19 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
     hold = h;
     break;
   }
+  bool is_way_kept = false;
   if (!hold && nero_lane_block_ && !nero_onc_ && room > planner_data_->parameters.base_link2front) {
-    // NERO_SOA_LANE_BLOCKED: no way back before the vehicle: hold the shift ego has (never further out), stop before it
-    hold = std::max(0.0, actual);
+    // NERO_SOA_LANE_BLOCKED: no way back before the vehicle: never further out than now, stop before it. (23 Dec 2026, real clouds, 0101-014935:
+    // a piece of the wall was a car for 2.3 s. The way back between it and a car parked opposite was thrown away for a hold 3.1 m aside; from
+    // there the robot came no more past the parked one)
+    const auto stays_at = utils::static_obstacle_avoidance::getPausedAt(actual, sign * desired, 0.5 * parameters_->quantize_size);
+    is_way_kept = !stays_at;
+    hold = stays_at.value_or(std::max(0.0, actual));
     back = nero_ovl::MIN_EASE_DISTANCE;
     RCLCPP_WARN_THROTTLE(
       getLogger(), *clock_, 500,
-      "[NERO_SOA_LANE] %s: no way back into the lane before it (needs %.1f m, has %.1f m): holding %.2f m", why.c_str(),
-      needed, room, hold.value());
+      "[NERO_SOA_LANE] %s: no way back into the lane before it (needs %.1f m, has %.1f m): %s %.2f m", why.c_str(),
+      needed, room, is_way_kept ? "its way leads back and stays, from" : "holding", hold.value());
   }
   if (!hold) {
     RCLCPP_WARN_THROTTLE(
@@ -4249,7 +4254,7 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
   nero_pause_desired_ = desired;
   nero_paused_for_ =
     autoware::motion_utils::calcLongitudinalOffsetPoint(data.reference_path.points, getEgoPosition(), room);
-  nero_pause_start_ = true;
+  nero_pause_start_ = !is_way_kept;
   nero_paused_ = true;
   nero_pause_clear_since_ = -1.0;
   RCLCPP_WARN(

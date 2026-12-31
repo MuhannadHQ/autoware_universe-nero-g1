@@ -386,6 +386,17 @@ bool isWayBackFree(
   const size_t first, const std::vector<Flank> & flanks, const BehaviorPathPlannerParameters & vehicle, const double tolerance);
 
 /**
+ * @brief a pass is paused for somebody who waits in the vehicle's own lane, and there is no way back into the lane before them: how far
+ * aside does the vehicle wait?
+ * @param now how far aside it is [m], out from the lane's middle.
+ * @param planned the furthest the way it is on leads aside from here [m].
+ * @param tolerance [m].
+ * @return where it stays [m]; none if its way leads no further aside than it is: that one leads back past what stands on both sides, and is
+ * driven as far as the vehicle comes.
+ */
+std::optional<double> getPausedAt(const double now, const double planned, const double tolerance);
+
+/**
  * @brief a pass is paused: how far ahead is what the vehicle stops for [m]? What that is, is fixed when the pause begins. Looked up again it
  * would be the nearest thing: beside a wall the wall itself, which the vehicle is just passing.
  * @param in_lane the vehicle that waits in the vehicle's own lane, while there is one [m].
