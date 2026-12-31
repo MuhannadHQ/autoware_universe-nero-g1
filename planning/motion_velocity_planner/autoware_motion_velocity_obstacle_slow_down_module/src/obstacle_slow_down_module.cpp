@@ -592,6 +592,7 @@ ObstacleSlowDownModule::create_slow_down_obstacle_for_predicted_object(
     }
     // check if entering slow down
     if (is_slow_down_condition_met) {
+      if (takes_the_place_of_known(object->predicted_object, traj_points)) return true;
       const int count = slow_down_condition_counter_.increase_counter(obj_uuid_str);
       // NERO_OSD_PERSON 4th field <entry_n> (sidegap): a pedestrian / bicycle enters after entry_n cycles instead of
       // successive_num_to_entry_slow_down_condition (5 = 0.5 s: a walker first tracked 1.3 m before the bumper is beside
@@ -1152,6 +1153,27 @@ bool ObstacleSlowDownModule::is_moving(const std::string & uuid, const double sp
     return speed > p.moving_object_speed_threshold - p.moving_object_hysteresis_range;
   }
   return speed > p.moving_object_speed_threshold + p.moving_object_hysteresis_range;
+}
+
+bool ObstacleSlowDownModule::takes_the_place_of_known(
+  const PredictedObject & object, const std::vector<TrajectoryPoint> & traj_points) const
+{
+  const auto is_unnamed = [](const auto & c) { return c.label == ObjectClassification::UNKNOWN; };
+  if (!is_unnamed(object.classification.at(0))) return false;
+  const auto along = [&](const auto & p) { return autoware::motion_utils::calcSignedArcLength(traj_points, 0, p); };
+  double begin = std::numeric_limits<double>::max();
+  double end = std::numeric_limits<double>::lowest();
+  const auto outline = autoware_utils::to_polygon2d(object.kinematics.initial_pose_with_covariance.pose, object.shape);
+  for (const auto & p : outline.outer()) {
+    const double s = along(to_geom_point(p));
+    begin = std::min(begin, s);
+    end = std::max(end, s);
+  }
+  return std::any_of(
+    prev_slow_down_object_obstacles_.begin(), prev_slow_down_object_obstacles_.end(), [&](const auto & known) {
+      return is_unnamed(known.classification) && has_stood(known.uuid) && begin <= along(known.back_collision_point) &&
+             along(known.front_collision_point) <= end;
+    });
 }
 
 double ObstacleSlowDownModule::dist_until_passed(

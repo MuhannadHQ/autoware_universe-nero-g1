@@ -350,6 +350,23 @@ TEST_F(ReachTest, anotherNumberForTheSameOutlineLiftsNothing)
   }
 }
 
+// 1231-033945 and 1231-035321: numbers that live for two or three lists, one after the other
+TEST_F(ReachTest, numbersThatLiveShortlyLiftNothing)
+{
+  start(1.5, true);
+  for (int i = 0; i < 10; ++i) cycle(outline, 0.7, 1);
+  for (uint8_t number = 2; number < 14; ++number) {
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_LT(slowest(cycle(outline, 0.7, number)), 0.85) << "number " << static_cast<int>(number) << ", cycle " << i;
+    }
+  }
+  // elsewhere on our way it is another thing: it has to show itself for the five cycles
+  start(1.5, true);
+  for (int i = 0; i < 10; ++i) cycle(outline, 0.7, 1);
+  for (int i = 0; i < 5; ++i) nobody();
+  for (int i = 0; i < 4; ++i) EXPECT_TRUE(cycle(outline, 0.7, 2, 40.0).empty()) << "cycle " << i;
+}
+
 // The block stands at the far end of the outline: beside it, the middle of the outline is long behind us (repair-7: in 55 of 86 lists
 // before the block of 1231-033945 no outline had its middle still ahead of us)
 TEST_F(ReachTest, anOutlineIsPassedWhenItsFarEndIsBehindUs)
