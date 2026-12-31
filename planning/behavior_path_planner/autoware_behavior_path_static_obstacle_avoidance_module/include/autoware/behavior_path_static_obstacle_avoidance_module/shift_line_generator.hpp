@@ -21,6 +21,7 @@
 #include "autoware/behavior_path_static_obstacle_avoidance_module/type_alias.hpp"
 #include "autoware/behavior_path_static_obstacle_avoidance_module/utils.hpp"
 
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -151,7 +152,8 @@ public:
    * @param shift it goes back from [m], + left.
    * @param nominal_end [m from the robot].
    */
-  double getReturnEnd(const double from, const double shift, const double nominal_end) const;
+  double getReturnEnd(
+    const double from, const double shift, const double nominal_end, const double to_shift = 0.0) const;
   // this cycle's merged shift (the max of the raw lines, before the trim simplifies it to few lines) at a path point
   double neroAnchorEnvelope(const size_t idx, const double fallback) const
   {
@@ -322,15 +324,22 @@ private:
   void updateRegisteredRawShiftLines(const AvoidancePlanningData & data);
 
   /// what stands on one side of the robot this cycle, in the lane's frame
+  struct Need  // of `thing`
+  {
+    double s;
+    double l;
+    const ObjectData * thing;  // of this cycle's list or in callers_
+    double soft;               // [m] so much of `l` is not the hard margin
+  };
   struct Side
   {
     // not further aside than `l` when the robot is at `s`, with the hard margin and with the whole one
     std::vector<utils::static_obstacle_avoidance::AlongPath> hard;
     std::vector<utils::static_obstacle_avoidance::AlongPath> whole;
     // to pass it the robot has to be `l` aside, with the whole margin, until it is at `s`
-    std::vector<utils::static_obstacle_avoidance::AlongPath> passed;
+    std::vector<Need> passed;
     // the same with the hard margin, of what the robot is beside now
-    std::vector<utils::static_obstacle_avoidance::AlongPath> beside;
+    std::vector<Need> beside;
   };
   /// something on this cycle's list that stands, and on which side of the robot
   struct Standing
@@ -361,6 +370,8 @@ private:
    * something that needs it aside: its way back is laid anew, from the first place from which it clears what is passed (what stands
    * there now and what the memory's lines were made for) to before what stands there. A way back is no need: what the memory holds
    * of it goes, with the levels past the end of what they were made for.
+   * It leads as far back as what is still to be passed lets it, and into the lane when that is passed. How far aside the robot is now is
+   * asked of the robot: the memory's lines may just have been cut, for the smaller need of something else.
    */
   void renewReturns(AvoidLineArray & lines, const AvoidancePlanningData & data, const bool ask_limits) const;
 
@@ -392,7 +403,7 @@ private:
     bool on_right;
     double last_seen;
   };
-  std::vector<Caller> callers_;
+  std::deque<Caller> callers_;  // a deque: who is in it stays where they are when somebody is added
 
   std::optional<ShiftLine> nero_furthest_{std::nullopt};  // NERO_SOA_FLOOR_SPAN
 

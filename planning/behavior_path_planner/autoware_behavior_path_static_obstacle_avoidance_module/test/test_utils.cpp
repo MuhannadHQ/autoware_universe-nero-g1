@@ -2825,6 +2825,224 @@ TEST_F(PassTogetherTest, aRememberedWayBackWaitsUntilWhatWeAreBesideIsPassed)
   EXPECT_LT(level_at(false, 6.8), 0.8);
 }
 
+/// 23 Dec 2026, 19:25: 1.8 m aside, a long wall beside the robot on the right; the way was filed under a thing further on. That needed
+/// little, so its lines were cut, and the way led back through the wall. The wall is the one of the test before this
+class CutBesideAWallTest : public PassTogetherTest
+{
+protected:
+  enum class Wall { NONE, NO_TARGET, NO_ROOM, LOST_AT_THE_CUT, LOST_AFTER_THE_CUT };
+
+  /// the least the way is aside beside the wall [m], after the cut: {the memory, the level the fresh plan asks for}
+  std::pair<double, double> least_beside(const Wall wall, const double robot = 1.0)
+  {
+    constexpr int CUT = 11;  // the cycle in which the small need has lasted for 1.0 s
+    auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+    odometry.pose.pose = ego_;
+    odometry.pose.pose.position = at(0.0, robot);
+    odometry.twist.twist.linear.x = 1.0;
+    parameters_->max_right_shift_length = 5.0;
+    parameters_->max_left_shift_length = 5.0;
+    parameters_->lateral_execution_threshold = 0.05;
+    parameters_->quantize_size = 0.1;
+    data_.reference_path_rough = data_.reference_path;
+    const auto & points = data_.reference_path.points;
+    data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, at(0.0, robot));
+    data_.reference_pose = points.at(data_.ego_closest_path_index).point.pose;
+    for (size_t i = 0; i < points.size(); ++i) {
+      data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, at(0.0, robot), i));
+    }
+    auto further_on = thing({{24.0, -1.6}, {26.0, -1.6}, {26.0, -0.6}, {24.0, -0.6}}, ObjectClassification::CAR, Direction::RIGHT);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, robot), further_on);
+    further_on.avoid_margin = 0.5 + 0.41;  // 0.3 m left of the lane's middle
+    further_on.avoid_required = true;
+    auto beside = thing(
+      {{-10.0, -0.3}, {4.5, -0.2}, {5.5, 0.2}, {6.5, 0.2}, {7.5, -0.3}, {7.5, -0.9}, {-10.0, -0.9}}, ObjectClassification::UNKNOWN,
+      Direction::RIGHT);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, robot), beside);
+    const auto drawn = [](const AvoidLineArray & lines, const double s) {
+      double level = 0.0;
+      for (const auto & l : lines) {
+        if (s < l.start_longitudinal || s >= l.end_longitudinal) continue;
+        const double part = getPartAcross((s - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal));
+        level = std::max(level, l.start_shift_length + part * (l.end_shift_length - l.start_shift_length));
+      }
+      return level;
+    };
+    auto helper = std::make_shared<AvoidanceHelper>(parameters_);
+    helper->setData(planner_data_);
+    helper->setPreviousReferencePath(data_.reference_path);
+    ShiftedPath way;
+    way.path = data_.reference_path;
+    way.shift_length.assign(points.size(), robot);
+    helper->setPreviousSplineShiftPath(way);
+    helper->setPreviousLinearShiftPath(way);
+    ShiftLineGenerator generator(parameters_);
+    generator.setData(planner_data_);
+    generator.setHelper(helper);
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    generator.setPathShifter(shifter);
+    if (robot > 0.0) {  // the way was laid when the thing further on needed all of it, and is filed under it
+      further_on.avoid_margin = 0.6 + robot;
+      data_.target_objects = {further_on};
+      generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, robot)));
+      DebugData debug;
+      generator.update(data_, debug);
+      AvoidLine out;  // on its level from the robot on until it is passed, then back: both made for its lines of this cycle
+      for (const auto & l : debug.step1_current_shift_line) out.parent_ids.push_back(l.id);
+      out.start_longitudinal = -2.0;
+      out.end_longitudinal = 27.0;
+      out.start_shift_length = robot;
+      out.end_shift_length = robot;
+      out.id = generate_uuid();
+      auto back = out;
+      back.id = generate_uuid();
+      back.start_longitudinal = 27.0;
+      back.end_longitudinal = 44.0;
+      back.end_shift_length = 0.0;
+      AvoidLineArray plan{out, back};
+      fillAdditionalInfoFromLongitudinal(data_, plan);
+      generator.neroAnchorSetMemory(plan, data_, -1.0e9, plan.size());
+      std::cout << "laid: plan " << plan.size() << " memory";
+      for (const auto & l : generator.getRawRegisteredShiftLine()) {
+        std::cout << " [" << l.start_longitudinal << ">" << l.end_longitudinal << " " << l.start_shift_length << ">" << l.end_shift_length
+                  << (l.object.object.object_id == further_on.object.object_id ? " further on]" : " other]");
+      }
+      std::cout << std::endl;
+      if (drawn(generator.getRawRegisteredShiftLine(), 3.0) < robot - 0.05) return {-1.0, -1.0};  // the test itself: no way is laid
+      further_on.avoid_margin = 0.5 + 0.41;
+    }
+
+    std::pair<double, double> least{9.0, 9.0};
+    for (int cycle = 0; cycle < CUT + 4; ++cycle) {
+      odometry.header.stamp = rclcpp::Time(odometry.header.stamp) + rclcpp::Duration::from_seconds(0.1);
+      const bool is_lost = (wall == Wall::LOST_AT_THE_CUT && cycle == CUT - 1) || (wall == Wall::LOST_AFTER_THE_CUT && cycle == CUT);
+      data_.target_objects = {further_on};
+      data_.other_objects.clear();
+      if (wall == Wall::NO_ROOM) {
+        auto target = beside;
+        target.info = ObjectInfo::INSUFFICIENT_DRIVABLE_SPACE;
+        data_.target_objects.push_back(target);
+      } else if (wall != Wall::NONE && !is_lost) {
+        data_.other_objects.push_back(beside);
+      }
+      generator.setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, robot)));
+      DebugData debug;
+      generator.update(data_, debug);
+      generator.generate(data_, debug);
+      const auto asked = [&](const double s) {
+        const auto after = std::lower_bound(data_.arclength_from_ego.begin(), data_.arclength_from_ego.end(), s);
+        return debug.total_shift.at(after - data_.arclength_from_ego.begin());
+      };
+      const auto memory = generator.getRawRegisteredShiftLine();
+      std::cout << "cycle " << cycle << (is_lost ? " (lost)" : "") << " memory";
+      for (const double s : {1.0, 3.0, 5.0, 6.8}) {
+        std::cout << " " << drawn(memory, s) << "/" << asked(s);
+        least.first = std::min(least.first, drawn(memory, s));
+        least.second = std::min(least.second, asked(s));
+      }
+      std::cout << " lines " << memory.size() << std::endl;
+    }
+    return least;
+  }
+
+  /// the memory is cut only with the switch the vehicle has, and that is read once in a process: each question in its own
+  template <class Ask>
+  void on_the_vehicle(const Ask & ask)
+  {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    setenv("NERO_SOA_REPLAN_ANCHOR", "0.2,1.0", 1);
+    EXPECT_EXIT(std::exit(ask() ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    unsetenv("NERO_SOA_REPLAN_ANCHOR");
+  }
+
+  static constexpr double NEED = 0.91 - 0.02;  // 0.2 m of the wall, 0.41 m of the vehicle and at least 0.3 m between them
+  bool stays(const Wall wall)
+  {
+    const auto [memory, plan] = least_beside(wall);
+    return memory > NEED && plan > NEED;
+  }
+};
+
+TEST_F(CutBesideAWallTest, theTestItselfItIsCut)
+{
+  on_the_vehicle([&] {
+    const double memory = least_beside(Wall::NONE).first;
+    return memory >= 0.0 && memory < 0.4;
+  });
+}
+
+TEST_F(CutBesideAWallTest, theWayStaysAsideOfWhatIsNoTarget)
+{
+  on_the_vehicle([&] { return stays(Wall::NO_TARGET); });
+}
+
+TEST_F(CutBesideAWallTest, theWayStaysAsideOfATargetWithoutRoom)
+{
+  on_the_vehicle([&] { return stays(Wall::NO_ROOM); });
+}
+
+TEST_F(CutBesideAWallTest, alsoIfTheListLosesItAtTheCut)
+{
+  on_the_vehicle([&] { return stays(Wall::LOST_AT_THE_CUT); });
+}
+
+TEST_F(CutBesideAWallTest, alsoIfTheListLosesItAfterTheCut)
+{
+  on_the_vehicle([&] { return stays(Wall::LOST_AFTER_THE_CUT); });
+}
+
+/// 23 Dec 2026, 19:25: a wall on the right goes on for 20 m; 8 m ahead a person stands on the left and calls the way back. Between them the
+/// way may be `allowed` aside
+class CalledBackBesideAWallTest : public CalledBackTest
+{
+protected:
+  double asked(const double s, const double allowed)
+  {
+    const auto wall = thing({{-10.0, 0.1}, {20.0, 0.1}, {20.0, -0.9}, {-10.0, -0.9}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+    auto person = somebody_;
+    person.object.kinematics.initial_pose_with_covariance.pose.position = at(8.0, allowed + 0.41 + 0.5 + 0.3);
+    next_list({wall, person});
+    const auto & lines = generator_->getRawRegisteredShiftLine();
+    double level = 0.0;
+    double before = -100.0;  // between two lines the level of the one before holds
+    for (const auto & l : lines) {
+      if (s >= l.start_longitudinal && s < l.end_longitudinal) {
+        const double part = getPartAcross((s - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal));
+        return l.start_shift_length + part * (l.end_shift_length - l.start_shift_length);
+      }
+      if (l.end_longitudinal <= s && l.end_longitudinal > before) {
+        before = l.end_longitudinal;
+        level = l.end_shift_length;
+      }
+    }
+    return level;
+  }
+};
+
+TEST_F(CalledBackBesideAWallTest, notThroughTheWall)
+{
+  // 0.1 m of the wall, 0.41 m of the vehicle and at least 0.3 m: 0.81 m aside until its rear is past the wall's end
+  for (const double s : {1.0, 4.0, 8.0, 12.0, 16.0, 20.0}) EXPECT_GT(asked(s, 0.9), 0.81 - 0.02) << s;
+  EXPECT_LT(asked(7.0, 0.9), 0.9 + 0.03);  // and not nearer to the person than the hard margin
+  EXPECT_LT(asked(40.0, 0.9), 0.1);        // into the lane after it
+}
+
+TEST_F(CalledBackBesideAWallTest, whereThereIsNoRoomForBothNotNearerToTheWall)
+{
+  // the way is nearer than the hard margin to the person: obstacle_stop stops before them. It does not lead into the wall before that
+  for (const double s : {1.0, 3.0, 5.0}) EXPECT_GT(asked(s, 0.5), 0.81 - 0.02) << s;
+}
+
+TEST_F(CutBesideAWallTest, notAsideInTheLane)
+{
+  // the robot is in its lane beside the wall: nothing leads it out
+  on_the_vehicle([&] {
+    const auto [memory, plan] = least_beside(Wall::NO_TARGET, 0.0);
+    return memory < 0.05 && plan < 0.05;
+  });
+}
+
 TEST(TestUtils, fillObjectEnvelopePolygon)
 {
   const auto path = autoware::test_utils::generateTrajectory<PathWithLaneId>(

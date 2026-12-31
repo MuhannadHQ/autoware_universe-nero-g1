@@ -485,7 +485,7 @@ void ShiftLineGenerator::update(AvoidancePlanningData & data, DebugData & debug)
    * STEP1: Update registered shift line.
    */
   updateRegisteredRawShiftLines(data);
-  askRememberedWay(updateSides(data), data);  // laid before what stands there now was in sight
+  const auto standing = updateSides(data);
   neroReplanUpdate(data);  // NERO_SOA_REPLAN_HORIZON: split the registered lines into committed / re-plannable
 
   /**
@@ -501,6 +501,8 @@ void ShiftLineGenerator::update(AvoidancePlanningData & data, DebugData & debug)
     DebugData scratch;
     neroAnchorMemory(toArray(applyFillGapProcess(applyMergeProcess(outlines, data, scratch), data, scratch)), data);
   }
+  // laid before what stands there now was in sight, and cut for the need its own things have now: asked when it is what the plan is made of
+  askRememberedWay(standing, data);
 
   /**
    * STEP3: Create rough shift lines.
@@ -522,25 +524,28 @@ void ShiftLineGenerator::addToSide(
     return q.s >= -p.base_link2rear && q.s <= p.base_link2front;
   });
   for (const auto & q : outline) {
-    if (is_beside && q.s >= -p.base_link2rear) side.beside.push_back({q.s + p.base_link2rear, q.l + out * hard});
+    if (is_beside && q.s >= -p.base_link2rear) side.beside.push_back({q.s + p.base_link2rear, q.l + out * hard, &thing, 0.0});
     if (q.s >= p.base_link2front) {
       side.hard.push_back({q.s - p.base_link2front, q.l + out * hard});
       side.whole.push_back({q.s - p.base_link2front, q.l + out * whole});
     }
-    if (q.s >= -p.base_link2rear) side.passed.push_back({q.s + p.base_link2rear, q.l + out * whole});
+    if (q.s >= -p.base_link2rear) side.passed.push_back({q.s + p.base_link2rear, q.l + out * whole, &thing, whole - hard});
   }
 }
 
 double ShiftLineGenerator::getReturnEnd(
-  const double from, const double shift, const double nominal_end) const
+  const double from, const double shift, const double nominal_end, const double to_shift) const
 {
   // the sharpest way back that is still comfortable (as the join makes it, neroAnchorResolve)
-  const double sharpest = helper_->getSharpAvoidanceDistance(std::abs(shift)) * 1.05 + 0.3;
+  const double sharpest = helper_->getSharpAvoidanceDistance(std::abs(shift - to_shift)) * 1.05 + 0.3;
   const auto & side = shift > 0.0 ? on_left_ : on_right_;
-  const double end =
-    utils::static_obstacle_avoidance::getReturnEnd(from, shift, nominal_end, sharpest, side.whole);
+  const auto end_before = [&](auto limits) {
+    for (auto & limit : limits) limit.l -= to_shift;
+    return utils::static_obstacle_avoidance::getReturnEnd(from, shift - to_shift, nominal_end, sharpest, limits);
+  };
+  const double end = end_before(side.whole);
   if (end > from + sharpest) return end;
-  return utils::static_obstacle_avoidance::getReturnEnd(from, shift, nominal_end, sharpest, side.hard);
+  return end_before(side.hard);
 }
 
 AvoidLineArray ShiftLineGenerator::generate(
@@ -2733,11 +2738,21 @@ void ShiftLineGenerator::askRememberedWay(const std::vector<Standing> & standing
   // as long as it is there, and is asked of every list; who called and is missing on a list, for as long as a lost target is remembered.
   // (22 Dec 2026, 17:35:48: a person on the list for 0.4 s called the way back 11 m early; they were gone in the next list, the way back
   // stayed, into the lane where another person walked)
+  const double now = rclcpp::Time(data_->self_odometry->header.stamp).seconds();
+  for (const auto & s : standing) {  // nor is what the robot is beside, and aside for, gone with one list
+    Side alone;
+    addToSide(*s.thing, s.on_right, alone);
+    const double out = s.on_right ? 1.0 : -1.0;
+    if (
+      out * helper_->getEgoShift() > ROUNDING &&
+      std::any_of(alone.beside.begin(), alone.beside.end(), [&](const auto & q) { return q.s > 0.0 && out * q.l > 0.0; })) {
+      callers_.push_back({*s.thing, s.on_right, now});
+    }
+  }
   const bool was_called_back = laid_.has_value();
   if (!laid_) laid_ = raw_registered_;
   renewReturns(*laid_, data, false);
   if (getFirstTooFar(*laid_, 1.0, on_left_) || getFirstTooFar(*laid_, -1.0, on_right_)) {
-    const double now = rclcpp::Time(data_->self_odometry->header.stamp).seconds();
     for (const auto & s : standing) {
       Side alone;
       addToSide(*s.thing, s.on_right, alone);
@@ -2773,7 +2788,7 @@ void ShiftLineGenerator::renewReturns(
     const double allowed = limit ? limit->l : std::numeric_limits<double>::infinity();
     // or where it is back too soon: not 0.1 m more than the hard margin to what the robot is still beside, and lower than it is now. The
     // new way has the whole margin there, so it is not laid anew for the next centimetre
-    const double now = highest_at(0.0).first;
+    const double now = std::max(0.0, out * helper_->getEgoShift());
     double beside_until = 0.0;
     bool is_too_soon = false;
     for (const auto & q : out > 0.0 ? on_right_.beside : on_left_.beside) {
@@ -2784,6 +2799,7 @@ void ShiftLineGenerator::renewReturns(
     }
     if (!std::isfinite(too_far) && !is_too_soon) continue;
     const double before = std::isfinite(too_far) ? too_far : beside_until + SAME;
+    const bool is_too_soon_only = !std::isfinite(too_far);
 
     // what is passed before that: what stands there now, and what the lines were made for, also if it is not on the list just now
     Side inner = out > 0.0 ? on_right_ : on_left_;
@@ -2797,39 +2813,71 @@ void ShiftLineGenerator::renewReturns(
         const double whole = 0.5 * data_->parameters.vehicle_width + utils::static_obstacle_avoidance::getLeastRoom(l.object, parameters_) +
                              object_parameter.lateral_soft_margin;
         if (utils::static_obstacle_avoidance::isOnRight(l.object) != (out > 0.0) || q.s < -data_->parameters.base_link2rear) continue;
-        inner.passed.push_back({q.s + data_->parameters.base_link2rear, q.l + out * whole});
+        inner.passed.push_back({q.s + data_->parameters.base_link2rear, q.l + out * whole, &l.object, object_parameter.lateral_soft_margin});
         if (out * q.l + whole > SAME) until = std::max(until, q.s + data_->parameters.base_link2rear);
       }
       needed_until[nero_uuid_key(l)] = until;
     }
-    std::vector<AlongPath> passed;
+    // How far back does it lead? What is passed after that place too, beside us still or further on: the way as it is remembered was aside
+    // for it. (23 Dec 2026, 19:25: a person on the other side called the way back into the lane, through the wall it was beside)
+    Need least{0.0, 0.0, nullptr, 0.0};  // sets how far aside it stays
     for (const auto & q : inner.passed) {
-      if (q.s < before && out * q.l > 0.0) passed.push_back({q.s, out * q.l});
+      const bool is_before = q.s < before;
+      if (q.s <= 0.0 || is_before != is_too_soon_only) continue;
+      const double need = std::min(out * q.l, is_before ? now : highest_at(q.s).first);
+      if (need > least.l) least = {q.s, need, q.thing, 0.0};
+    }
+    for (const auto & q : out > 0.0 ? on_left_.hard : on_right_.hard) {  // what stands on the other side lets it be no further aside
+      if (ask_limits && q.s > 0.0 && q.s < least.s + SAME) least.l = std::min(least.l, std::max(0.0, out * q.l));
+    }
+    const double stay = least.l < SAME ? 0.0 : least.l;
+    std::vector<AlongPath> passed;
+    std::vector<AlongPath> passed_hard;
+    std::vector<AlongPath> passed_later;
+    double last = before;
+    for (const auto & q : inner.passed) {
+      if (out * q.l <= 0.0) continue;
+      if (q.s < before) passed.push_back({q.s, out * q.l - stay});
+      if (q.s < before) passed_hard.push_back({q.s, out * q.l - q.soft - stay});
+      const double need = std::min({out * q.l, stay, is_too_soon_only ? now : highest_at(q.s).first});
+      if (stay > 0.0 && need > 0.0 && (q.s < before || !is_too_soon_only)) {
+        passed_later.push_back({q.s, need});
+        last = std::max(last, q.s + SAME);
+      }
     }
 
-    double highest = highest_at(0.0).first;
+    double highest = is_too_soon ? std::max(highest_at(0.0).first, now) : highest_at(0.0).first;
     for (const auto & l : lines) {
       if (l.start_longitudinal < before && out * l.end_shift_length > out * l.start_shift_length - SAME) {
         highest = std::max(highest, out * l.end_shift_length);
       }
     }
     const auto end_of = [&](const double from) {
-      return getReturnEnd(from, out * highest, from + helper_->getMaxAvoidanceDistance(highest));
+      return getReturnEnd(from, out * highest, from + helper_->getMaxAvoidanceDistance(std::max(highest - stay, SAME)), out * stay);
     };
-    const double from =
-      utils::static_obstacle_avoidance::getReturnStart(0.0, before, highest, passed, end_of);
+    const auto start_after = [&](const auto & needs) {
+      return utils::static_obstacle_avoidance::getReturnStart(0.0, before, std::max(highest - stay, SAME), needs, end_of);
+    };
+    double from = start_after(passed);
+    // between two: is it not down in time so, the soft margin gives way on this side, before the hard one does on the other
+    if (stay > 0.0 && !is_too_soon_only) {
+      const double part = utils::static_obstacle_avoidance::getPartAcross(std::clamp((before - from) / std::max(end_of(from) - from, 1.0e-3), 0.0, 1.0));
+      if (highest - part * (highest - stay) > allowed + ROUNDING) from = start_after(passed_hard);
+    }
     const auto [here, owner] = highest_at(from);
     // it is not lower there than the robot is now and what it passes needs
     const double start_level = is_too_soon ? std::max(here, now) : here;
-    if (start_level < SAME || owner == nullptr) continue;
+    if (start_level < SAME || (owner == nullptr && least.thing == nullptr)) continue;
 
-    AvoidLine back = *owner;
+    AvoidLine back = owner != nullptr ? *owner : AvoidLine{};
+    if (stay > 0.0) back.object = *least.thing;  // made for it, and as long as it is needed
     back.id = generate_uuid();
     back.parent_ids.clear();
     back.start_longitudinal = from;
     back.start_shift_length = out * start_level;
-    back.end_longitudinal = getReturnEnd(from, back.start_shift_length, from + helper_->getMaxAvoidanceDistance(start_level));
-    back.end_shift_length = 0.0;
+    back.end_shift_length = out * std::min(stay, start_level);
+    back.end_longitudinal = getReturnEnd(
+      from, back.start_shift_length, from + helper_->getMaxAvoidanceDistance(std::max(start_level - stay, SAME)), back.end_shift_length);
     utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, back);
 
     AvoidLineArray kept;
@@ -2858,7 +2906,28 @@ void ShiftLineGenerator::renewReturns(
       utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, hold);
       kept.push_back(hold);
     }
-    kept.push_back(back);
+    if (stay > 0.0) {  // as far aside until the last of it is passed, then into the lane
+      const double level = back.end_shift_length;
+      const bool is_step = out * (back.start_shift_length - level) > SAME;
+      if (!is_step) back.end_longitudinal = back.start_longitudinal;
+      const auto home_of = [&](const double home_from) {
+        return getReturnEnd(home_from, level, home_from + helper_->getMaxAvoidanceDistance(std::abs(level)));
+      };
+      auto home = back;
+      home.id = generate_uuid();
+      home.start_longitudinal = utils::static_obstacle_avoidance::getReturnStart(
+        back.end_longitudinal, std::max(last, back.end_longitudinal), std::abs(level), passed_later, home_of);
+      home.end_longitudinal = home_of(home.start_longitudinal);
+      home.start_shift_length = level;
+      home.end_shift_length = 0.0;
+      utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, home);
+      if (!is_step) back.end_longitudinal = home.start_longitudinal;  // else the level of the line before holds until this one begins
+      utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, back);
+      if (back.end_longitudinal > back.start_longitudinal) kept.push_back(back);
+      kept.push_back(home);
+    } else {
+      kept.push_back(back);
+    }
 
     // of the lines made for one thing only those stay that make its way somewhere ahead, and the last one behind the robot: laid anew
     // every cycle, the memory still holds one way round each thing
@@ -2887,14 +2956,15 @@ void ShiftLineGenerator::renewReturns(
     }
     AlongPath most;
     for (const auto & q : passed) {
-      if (q.l > most.l) most = q;
+      if (q.l + stay > most.l) most = {q.s, q.l + stay};
     }
     RCLCPP_INFO(
       rclcpp::get_logger("static_obstacle_avoidance"),
       "[NERO_SOA_RETURN] the remembered way is %s (%.1f m): back from %.2f at %.1f m to the lane at %.1f m; to pass until then: %.2f m "
-      "aside until %.1f m; %zu of %zu lines stay",
+      "aside until %.1f m; %zu of %zu lines stay; %.2f m aside from %.1f m on, robot %.2f",
       std::isfinite(too_far) ? "too far aside for what stands there" : "back before what the robot is beside is passed", before,
-      back.start_shift_length, from, back.end_longitudinal, most.l, most.s, kept.size(), lines.size());
+      back.start_shift_length, from, kept.back().end_longitudinal, most.l, most.s, kept.size(), lines.size(), stay, back.end_longitudinal,
+      now);
     lines = kept;
   }
 }
