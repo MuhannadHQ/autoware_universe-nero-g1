@@ -55,6 +55,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -947,13 +948,23 @@ struct Mover
 };
 struct Out
 {
-  std::chrono::steady_clock::time_point clear_since{}, seen{};
-  bool clear{false}, released{false}, revoked{false};  // revoked: the cap came back once -> no second release (no weave)
+  std::chrono::steady_clock::time_point seen{};
+  bool released{false}, revoked{false};  // revoked: the cap came back once -> no second release (no weave)
 };
+struct Road  // who moved on it at one list (filterTargetObjects)
+{
+  std::chrono::steady_clock::time_point at{};
+  std::vector<Mover> movers;
+  geometry_msgs::msg::Point ego;
+  double ego_l{0.0}, ego_v{0.0};
+};
+// (31 Dec 2026: whether a side has been clear for clear_s is a matter of the road, not of what is passed. It was counted per number: a wall
+// gets a new one every second or so, and beside it the count began again each time: 1.1 m aside instead of 1.5 m, 0.57 m beside the wall
+// at 1.0 m/s with 4 m free. 23 Dec, driven again in the simulator, 1231-202746)
 struct State
 {
-  std::vector<Mover> movers;  // this cycle (filterTargetObjects)
-  double ego_l{0.0}, ego_v{0.0};
+  std::deque<Road> roads;  // of the last clear_s, the newest last, never empty while asked
+  std::chrono::steady_clock::time_point watched_since{};
   std::map<std::string, Out> out;  // per target (uuid bytes)
 };
 inline State & st()
@@ -972,10 +983,16 @@ inline std::string id8(const unique_identifier_msgs::msg::UUID & u)
 inline void collect(const PathWithLaneId & path, const std::shared_ptr<const PlannerData> & planner_data)
 {
   using autoware_perception_msgs::msg::ObjectClassification;
-  auto & S = st();
-  S.movers.clear();
-  if (!cfg().on || path.points.size() < 2 || !planner_data->dynamic_object) return;
+  if (!cfg().on) return;
+  auto & roads = st().roads;
+  const auto now = std::chrono::steady_clock::now();
+  while (!roads.empty() && std::chrono::duration<double>(now - roads.front().at).count() > cfg().clear_s) roads.pop_front();
+  if (roads.empty()) st().watched_since = now;
+  auto & S = roads.emplace_back();
+  S.at = now;
   const auto & ego = planner_data->self_odometry->pose.pose;
+  S.ego = ego.position;
+  if (path.points.size() < 2 || !planner_data->dynamic_object) return;
   const auto & pts = path.points;
   const nero_proj::Proj<std::vector<PathPointWithLaneId>> proj(pts);
   const auto * pj = &proj;
@@ -1025,14 +1042,14 @@ inline void collect(const PathWithLaneId & path, const std::shared_ptr<const Pla
     S.movers.push_back(m);
   }
 }
-// is the side the shift for `object` goes to clear up to the deeper line's body side `body` (from the path centre, toward the
-// shift)? (why = the first object that makes it busy)
-inline bool sideClear(const ObjectData & object, const double body, std::string * why)
+// was the side the shift for `object` goes to clear on this list, up to the deeper line's body side `body` (from the path centre, toward
+// the shift)? (why = the first object that made it busy)
+inline bool sideClear(const Road & S, const ObjectData & object, const double body, std::string * why)
 {
   const auto & c = cfg();
-  const auto & S = st();
   const bool left = utils::static_obstacle_avoidance::isOnRight(object);  // an object on the right is passed on the left
-  const double far = object.longitudinal + std::max(object.length, 0.0);
+  const auto & ego = st().roads.back().ego;
+  const double far = object.longitudinal + std::max(object.length, 0.0) + std::hypot(ego.x - S.ego.x, ego.y - S.ego.y);
   const double ego_side = left ? S.ego_l : -S.ego_l;
   const std::string me = id8(object.object.object_id);
   for (const auto & m : S.movers) {
@@ -1070,6 +1087,12 @@ inline bool sideClear(const ObjectData & object, const double body, std::string 
   }
   return true;
 }
+// and on every one of the last clear_s?
+inline bool sideStaysClear(const ObjectData & object, const double body, std::string * why)
+{
+  const auto & roads = st().roads;
+  return std::all_of(roads.rbegin(), roads.rend(), [&](const auto & road) { return sideClear(road, object, body, why); });
+}
 // the cap `capped` (< stock) leaves the body under gap_m to the box: release it (true -> the caller returns stock) when the side
 // has been clear for clear_s; a busy side keeps / brings back the cap at once
 // (31 Dec 2026: gap_m is the gap from which obstacle_slow_down goes at full speed past a car, 0.5 m. Past a thing without a name it does so
@@ -1080,7 +1103,7 @@ inline bool release(
   const char * what)
 {
   const auto & c = cfg();
-  if (!c.on || capped >= stock) return false;
+  if (!c.on || capped >= stock || st().roads.empty()) return false;
   const double gap = capped - half_w;
   const double enough = utils::static_obstacle_avoidance::isUnnamed(object) ? stock - half_w : c.gap_m;
   auto & S = st();
@@ -1101,7 +1124,8 @@ inline bool release(
   const double line_cap = std::abs(calcShiftLength(left, ovh, capped));
   const double line_stock = std::abs(calcShiftLength(left, ovh, stock));
   const double body = line_stock + half_w;
-  const bool moved_out = (left ? S.ego_l : -S.ego_l) > line_cap + 0.05;  // the robot is out past the capped line
+  const double ego_side = left ? S.roads.back().ego_l : -S.roads.back().ego_l;
+  const bool moved_out = ego_side > line_cap + 0.05;  // the robot is out past the capped line
   if (gap >= enough) {
     if (o.released) {
       o.revoked = o.revoked || moved_out;
@@ -1111,12 +1135,10 @@ inline bool release(
         what, capped, gap, enough);
     }
     o.released = false;
-    o.clear = false;
     return false;
   }
   std::string why;
-  const bool clear = sideClear(object, body, &why);
-  if (!clear) {
+  if (!sideStaysClear(object, body, &why)) {
     static rclcpp::Clock busy_clock(RCL_STEADY_TIME);
     if (o.released) {
       o.revoked = o.revoked || moved_out;
@@ -1124,7 +1146,7 @@ inline bool release(
         rclcpp::get_logger("static_obstacle_avoidance"),
         "[NERO_SOA_INLANE_OUT] %02x%02x: cap back (%s margin %.2f, %.2f m to the box; line %.2f -> %.2f, ego %.2f): the %s side is "
         "busy: %s%s",
-        u[0], u[1], what, capped, gap, line_stock, line_cap, left ? S.ego_l : -S.ego_l, left ? "left" : "right", why.c_str(),
+        u[0], u[1], what, capped, gap, line_stock, line_cap, ego_side, left ? "left" : "right", why.c_str(),
         moved_out ? " (the robot had moved out: no second release for this object)" : "");
     } else {
       RCLCPP_INFO_THROTTLE(
@@ -1133,21 +1155,16 @@ inline bool release(
         what, capped, gap, enough, left ? "left" : "right", why.c_str());
     }
     o.released = false;
-    o.clear = false;
     return false;
   }
-  if (!o.clear) {
-    o.clear = true;
-    o.clear_since = now;
-  }
-  const double clear_for = std::chrono::duration<double>(now - o.clear_since).count();
+  const double clear_for = std::chrono::duration<double>(now - S.watched_since).count();
   if (!o.released && !o.revoked && clear_for >= c.clear_s) {
     o.released = true;
     RCLCPP_INFO(
       rclcpp::get_logger("static_obstacle_avoidance"),
       "[NERO_SOA_INLANE_OUT] %02x%02x: in-lane cap released: the %s margin %.2f leaves %.2f m to the box (< %.2f); the %s side "
-      "clear for %.1f s up to %.2f m -> stock %.2f (line %.2f -> %.2f)",
-      u[0], u[1], what, capped, gap, enough, left ? "left" : "right", clear_for, body, stock, line_cap, line_stock);
+      "clear for %.1f s or more up to %.2f m -> stock %.2f (line %.2f -> %.2f)",
+      u[0], u[1], what, capped, gap, enough, left ? "left" : "right", c.clear_s, body, stock, line_cap, line_stock);
   }
   return o.released;
 }

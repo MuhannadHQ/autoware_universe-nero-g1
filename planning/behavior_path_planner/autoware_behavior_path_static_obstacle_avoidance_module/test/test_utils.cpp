@@ -30,8 +30,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <memory>
+#include <string>
+#include <thread>
 
 namespace autoware::behavior_path_planner::utils::static_obstacle_avoidance
 {
@@ -4239,12 +4242,13 @@ TEST_F(OtherSideTest, whatIsPassedKeepsItsWayBack)
 class LaneCapTest : public PassTogetherTest
 {
 protected:
-  /// the margin to a thing of this class that reaches 0.3 m over the lane's middle from the right; `is_free`: nobody drives on the other side
-  double margin(const uint8_t type, const bool is_free)
+  /// the margin to a thing of this class that reaches 0.3 m over the lane's middle from the right; `is_free`: nobody drives on the other
+  /// side, `clear_s`: and so long nobody has. Every call is one list; the thing has another number on each
+  double margin(const uint8_t type, const bool is_free, const std::string & clear_s = "0.0")
   {
     setenv("NERO_SOA_INLANE_SOFT", "-0.1,0.15", 1);
     setenv("NERO_SOA_INLANE_HOLD", "1.0", 1);
-    setenv("NERO_SOA_INLANE_OUT", "0.5,60,30,1,6,1.5,8,0.0", 1);  // as on the vehicle, but the side need not be free for 1.0 s first
+    setenv("NERO_SOA_INLANE_OUT", ("0.5,60,30,1,6,1.5,8," + clear_s).c_str(), 1);  // as on the vehicle, where the side has to be free for 1.0 s
     set_road(-1.5, 8.0);
     for (auto & [label, p] : parameters_->object_parameters) p.lateral_soft_margin = 0.5;
     data_.reference_path_rough = data_.reference_path;
@@ -4281,6 +4285,33 @@ protected:
 TEST_F(LaneCapTest, theWholeMarginToAWallWhereTheOtherSideIsFree)
 {
   on_the_vehicle([&] { return std::abs(margin(ObjectClassification::UNKNOWN, true) - WHOLE) < 0.02; });
+}
+
+TEST_F(LaneCapTest, theOtherSideStaysFreeWhenTheWallGetsANewNumber)
+{
+  // 23 Dec 2026, driven again in the simulator (1231-202746): the wall got 11 numbers in 14 s, and with each the count began again
+  on_the_vehicle([&] {
+    const double before = margin(ObjectClassification::UNKNOWN, true, "0.3");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    margin(ObjectClassification::UNKNOWN, true, "0.3");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const double after = margin(ObjectClassification::UNKNOWN, true, "0.3");
+    std::cerr << "margin " << before << ", 0.4 s later " << after << std::endl;
+    return before < WHOLE - 0.1 && std::abs(after - WHOLE) < 0.02;
+  });
+}
+
+TEST_F(LaneCapTest, whoWasThereAMomentAgoCounts)
+{
+  on_the_vehicle([&] {
+    margin(ObjectClassification::UNKNOWN, true, "0.3");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    margin(ObjectClassification::UNKNOWN, false, "0.3");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const double m = margin(ObjectClassification::UNKNOWN, true, "0.3");
+    std::cerr << "margin " << m << std::endl;
+    return m > 0.5 + 0.41 && m < WHOLE - 0.1;
+  });
 }
 
 TEST_F(LaneCapTest, insideTheLaneWhileSomebodyComes)
