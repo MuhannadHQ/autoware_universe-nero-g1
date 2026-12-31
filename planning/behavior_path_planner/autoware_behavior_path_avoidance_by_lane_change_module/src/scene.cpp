@@ -329,7 +329,7 @@ void AvoidanceByLaneChange::updateSpecialData()
 
   std::sort(
     avoidance_data_.target_objects.begin(), avoidance_data_.target_objects.end(),
-    [](auto a, auto b) { return a.longitudinal < b.longitudinal; });
+    [](const auto & a, const auto & b) { return a.longitudinal < b.longitudinal; });
   // NERO_ABLC_LANES (mainlane): the direction from the nearest object that needs avoiding and is still ahead (upstream: the
   // first target in perception's order, before sorting: with barrier pieces on both sides of the 80325 work zone it flipped
   // left / right between cycles; field logsim w1108_1910). None ahead: as upstream.

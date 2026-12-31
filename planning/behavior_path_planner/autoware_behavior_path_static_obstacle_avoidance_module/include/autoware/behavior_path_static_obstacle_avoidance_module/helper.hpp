@@ -247,7 +247,7 @@ public:
       return;
     }
 
-    std::sort(lines.begin(), lines.end(), [](auto a, auto b) {
+    std::sort(lines.begin(), lines.end(), [](const auto & a, const auto & b) {
       return a.end_longitudinal < b.end_longitudinal;
     });
 

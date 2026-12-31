@@ -2374,7 +2374,7 @@ void ShiftLineGenerator::setRawRegisteredShiftLine(
   utils::static_obstacle_avoidance::fillAdditionalInfoFromPoint(data, future_with_info);
 
   // sort by longitudinal
-  std::sort(future_with_info.begin(), future_with_info.end(), [](auto a, auto b) {
+  std::sort(future_with_info.begin(), future_with_info.end(), [](const auto & a, const auto & b) {
     return a.end_longitudinal < b.end_longitudinal;
   });
 

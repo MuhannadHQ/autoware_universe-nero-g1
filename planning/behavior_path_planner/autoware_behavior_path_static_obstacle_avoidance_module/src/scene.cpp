@@ -2317,7 +2317,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   }
 
   // sort object order by longitudinal distance
-  std::sort(data.target_objects.begin(), data.target_objects.end(), [](auto a, auto b) {
+  std::sort(data.target_objects.begin(), data.target_objects.end(), [](const auto & a, const auto & b) {
     return a.longitudinal < b.longitudinal;
   });
 
