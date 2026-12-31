@@ -610,13 +610,6 @@ private:
   mutable bool nero_stop_now_{false};
   mutable std::string nero_corridor_blocker_;  // NERO_SOA_ONCOMING_CORRIDOR: this cycle's blocker ("" = free)
 
-  // ---- nero (2026-10-26, narrowweave job, QUEUE RSB): NERO_SOA_RETURN_CLEAR. Out of its lane, a planned line back
-  // toward the lane that brings the body within obstacle_stop's lateral margin of a standing object which holding ego's
-  // shift clears (a car parked facing ego in its lane, a stopped car the module waits and sees): the shift is held past
-  // those objects and ego returns over a way back clear of every standing object, before the next stop line or
-  // junction; when no such way fits, the module's own plan stays (the stops' business)
-  void neroReturnClear(AvoidancePlanningData & data);
-  mutable bool nero_rcl_holding_{false};
   // arc lengths from ego along the reference path of the stop lines (stop signs' ref lines, stop-line markings) and the
   // junction lanelets' starts on the route ahead
   std::vector<double> neroStopsAhead(const AvoidancePlanningData & data) const;
