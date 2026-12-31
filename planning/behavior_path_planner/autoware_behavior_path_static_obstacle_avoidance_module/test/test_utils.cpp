@@ -2908,7 +2908,7 @@ protected:
       std::cout << "laid: plan " << plan.size() << " memory";
       for (const auto & l : generator.getRawRegisteredShiftLine()) {
         std::cout << " [" << l.start_longitudinal << ">" << l.end_longitudinal << " " << l.start_shift_length << ">" << l.end_shift_length
-                  << (l.object.object.object_id == further_on.object.object_id ? " further on]" : " other]");
+                  << (l.object->object.object_id == further_on.object.object_id ? " further on]" : " other]");
       }
       std::cout << std::endl;
       if (drawn(generator.getRawRegisteredShiftLine(), 3.0) < robot - 0.05) return {-1.0, -1.0};  // the test itself: no way is laid
@@ -3975,7 +3975,7 @@ protected:
       for (const auto & made : debug.step1_current_shift_line) l.parent_ids.push_back(made.id);
     }
     generator_->neroAnchorSetMemory(plan, data_, -1.0e9, plan.size());
-    for (const auto & l : generator_->getRawRegisteredShiftLine()) ASSERT_EQ(l.object.object.object_id, what.object.object_id);
+    for (const auto & l : generator_->getRawRegisteredShiftLine()) ASSERT_EQ(l.object->object.object_id, what.object.object_id);
   }
 
   /// {the least, the most} the remembered way is aside [m], one list later

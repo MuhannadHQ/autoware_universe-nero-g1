@@ -2123,7 +2123,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
       ObjectDataArray kept;
       for (auto & o : data.target_objects) {
         const bool shifting_for_it = std::any_of(registered.begin(), registered.end(), [&](const auto & al) {
-          return al.object.object.object_id == o.object.object_id;
+          return al.object->object.object_id == o.object.object_id;
         });
         lanelet::ConstLanelet lane;
         const bool has_lane =
@@ -2223,7 +2223,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
     for (auto & o : data.target_objects) {
       const auto id = to_hex_string(o.object.object_id);
       const bool shifting_for_it = approved && std::any_of(registered.begin(), registered.end(), [&](const auto & al) {
-        return al.object.object.object_id == o.object.object_id;
+        return al.object->object.object_id == o.object.object_id;
       });
       if (!shifting_for_it && utils::static_obstacle_avoidance::nero_ablc_claimed(id, now)) {
         o.info = ObjectInfo::IS_NOT_TARGET_OBJECT;

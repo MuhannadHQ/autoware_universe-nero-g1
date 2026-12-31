@@ -76,7 +76,7 @@ std::string lines(const AvoidLineArray & a)
   std::ostringstream ss;
   ss << std::fixed << std::setprecision(2);
   for (const auto & l : a) {
-    const auto & u = l.object.object.object_id.uuid;
+    const auto & u = l.object->object.object_id.uuid;
     ss << " [" << l.start_longitudinal << ">" << l.end_longitudinal << " " << l.start_shift_length << ">" << l.end_shift_length
        << " " << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(u[0]) << std::setw(2)
        << static_cast<int>(u[1]) << std::dec << std::setfill(' ') << "]";
@@ -812,7 +812,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
       // only a target whose avoidance is under way (a registered raw line of it starts within the horizon): the robot is at its level
       // and can leave it only along its return. A target ahead whose lines have not started floors nothing (mk_great sim 1125-204105:
       // pedestrian 70c7's outline floored 0fc8 at 1.65 m before anything for 70c7 had started -> out to 1.68 m)
-      const auto & u = a.object.object.object_id.uuid;
+      const auto & u = a.object->object.object_id.uuid;
       const std::string key(u.begin(), u.end());
       // NERO_SOA_REPLAN_ANCHOR: every nearer target's current outline counts (a level that is not needed any more is re-planned,
       // started or not, so nothing sticks)
@@ -1095,7 +1095,7 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
 
       // misc
       al_return.id = generate_uuid();
-      al_return.object = o;
+      al_return.object = al_avoid.object;
     }
 
     const bool skip_return_shift = [&]() {
@@ -1680,7 +1680,7 @@ AvoidLineArray ShiftLineGenerator::applyCombineProcess(
     for (const auto & added : shift_lines) {
       bool skip = false;
       for (const auto & base : registered_lines) {
-        if (added.object.object.object_id == base.object.object.object_id && similar(added, base)) {
+        if (added.object->object.object_id == base.object->object.object_id && similar(added, base)) {
           const bool larger = added.end_shift_length * base.end_shift_length >= 0.0 &&
                               std::abs(added.end_shift_length) >= std::abs(base.end_shift_length) + more - 1.0e-3;
           if (!larger) {
@@ -2439,12 +2439,12 @@ double nero_replan_hyst()
 }
 std::string nero_uuid_key(const AvoidLine & al)
 {
-  const auto & u = al.object.object.object_id.uuid;
+  const auto & u = al.object->object.object_id.uuid;
   return std::string(u.begin(), u.end());
 }
 bool nero_uuid_zero(const AvoidLine & al)
 {
-  const auto & u = al.object.object.object_id.uuid;
+  const auto & u = al.object->object.object_id.uuid;
   return std::all_of(u.begin(), u.end(), [](const auto c) { return c == 0; });
 }
 }  // namespace
@@ -2471,7 +2471,7 @@ void ShiftLineGenerator::neroReplanUpdate(const AvoidancePlanningData & data)
   nero_rh_horizon_ = helper_->getNominalPrepareDistance();
   nero_rh_started_.clear();
   for (const auto & al : raw_registered_) {
-    const auto & u = al.object.object.object_id.uuid;
+    const auto & u = al.object->object.object_id.uuid;
     if (std::all_of(u.begin(), u.end(), [](const auto c) { return c == 0; })) continue;
     if (al.start_longitudinal <= nero_rh_horizon_) {
       const std::string key(u.begin(), u.end());
@@ -2678,8 +2678,8 @@ std::vector<ShiftLineGenerator::Standing> ShiftLineGenerator::updateSides(const 
   }
   for (const auto & c : callers_) addToSide(c.thing, c.on_right, c.on_right ? on_right_ : on_left_);
   for (const auto & l : raw_registered_) {
-    if (nero_uuid_zero(l) || !known.insert(to_hex_string(l.object.object.object_id)).second) continue;
-    add_flanks(l.object, utils::static_obstacle_avoidance::isOnRight(l.object), ruler_->measure(l.object.object));
+    if (nero_uuid_zero(l) || !known.insert(to_hex_string(l.object->object.object_id)).second) continue;
+    add_flanks(l.object, utils::static_obstacle_avoidance::isOnRight(l.object), ruler_->measure(l.object->object));
   }
   return standing;
 }
@@ -2748,7 +2748,7 @@ void ShiftLineGenerator::forgetOtherSide(const AvoidOutlines & outlines)
   std::vector<const ObjectData *> passed_right;
   for (const auto & outline : outlines) {
     const double level = outline.avoid_line.end_shift_length;
-    if (std::abs(level) >= getStep()) (level > 0.0 ? passed_left : passed_right).push_back(&outline.avoid_line.object);
+    if (std::abs(level) >= getStep()) (level > 0.0 ? passed_left : passed_right).push_back(&*outline.avoid_line.object);
   }
   if (passed_left.empty() && passed_right.empty()) return;
   const auto is_other_side = [&](const AvoidLine & l) {
@@ -2867,13 +2867,13 @@ bool ShiftLineGenerator::renewReturns(
     for (const auto & l : lines) {
       if (nero_uuid_zero(l) || needed_until.count(nero_uuid_key(l)) != 0) continue;
       double until = -std::numeric_limits<double>::infinity();
-      for (const auto & q : ruler_->measure(l.object.object)) {  // as it was when the line was made
+      for (const auto & q : ruler_->measure(l.object->object)) {  // as it was when the line was made
         const auto & object_parameter =
-          parameters_->object_parameters.at(utils::getHighestProbLabel(l.object.object.classification));
+          parameters_->object_parameters.at(utils::getHighestProbLabel(l.object->object.classification));
         const double whole = 0.5 * data_->parameters.vehicle_width + utils::static_obstacle_avoidance::getLeastRoom(l.object, parameters_) +
                              object_parameter.lateral_soft_margin;
         if (utils::static_obstacle_avoidance::isOnRight(l.object) != (out > 0.0) || q.s < -data_->parameters.base_link2rear) continue;
-        inner.passed.push_back({q.s + data_->parameters.base_link2rear, q.l + out * whole, &l.object, object_parameter.lateral_soft_margin});
+        inner.passed.push_back({q.s + data_->parameters.base_link2rear, q.l + out * whole, &*l.object, object_parameter.lateral_soft_margin});
         if (out * q.l + whole > SAME) until = std::max(until, q.s + data_->parameters.base_link2rear);
       }
       needed_until[nero_uuid_key(l)] = until;
@@ -3090,13 +3090,13 @@ void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const 
       if (nero_uuid_zero(al)) continue;
       auto & r = reg[nero_uuid_key(al)];
       r.level = std::max(r.level, level_of(al));
-      r.pedestrian = utils::getHighestProbLabel(al.object.object.classification) == ObjectClassification::PEDESTRIAN;
+      r.pedestrian = utils::getHighestProbLabel(al.object->object.classification) == ObjectClassification::PEDESTRIAN;
       // where the object stood when the line was made: still ahead = the robot's front has not reached its near end. Along the
       // robot's heading (fb18: no projection on the path per memory line; the question is asked of objects a few metres to a few
       // tens of metres ahead, where the path is straight enough for "ahead of the front or not")
-      const auto op = al.object.getPosition();
+      const auto op = al.object->getPosition();
       const double centre = ego_cos * (op.x - ego.x) + ego_sin * (op.y - ego.y);
-      r.lon = centre - 0.5 * al.object.length;
+      r.lon = centre - 0.5 * al.object->length;
       r.ahead = r.lon > data_->parameters.base_link2front;
     }
   }
@@ -3558,7 +3558,7 @@ void ShiftLineGenerator::neroAnchorSetMemory(
     AvoidLine chord = plan.at(k);
     chord.id = generate_uuid();
     chord.parent_ids.clear();
-    chord.object = ObjectData{};
+    chord.object = LineObject{};
     double best = -1.0;
     for (const auto & id : plan.at(k).parent_ids) {
       const auto * p = raw_of(id);

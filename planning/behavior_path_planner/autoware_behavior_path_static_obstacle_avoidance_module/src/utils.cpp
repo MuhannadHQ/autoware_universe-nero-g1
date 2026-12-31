@@ -5022,7 +5022,7 @@ AvoidLineArray combineRawShiftLinesWithUniqueCheck(
     return true;
   };
   const auto hasSameObjectId = [](const auto & a, const auto & b) {
-    return a.object.object.object_id == b.object.object.object_id;
+    return a.object->object.object_id == b.object->object.object_id;
   };
 
   auto combined = base_lines;  // initialized
