@@ -7282,9 +7282,11 @@ std::optional<std::string> StaticObstacleAvoidanceModule::neroBlockerClosesLane(
     const double a = -(d_other - hw);      // ego's centre: furthest to the other side, body inside the lane
     const double b = d_pass + be.over - hw;  // ... furthest to the pass side, body at most `over` past the line
     if (a <= lo - hw - m || b >= hi + hw + m) return std::nullopt;  // a way past it on one side or the other
-    nero_bp_place_ = c;  // the latch: neroBlockedPassLatch keeps the wait while a vehicle is still here
-    nero_bp_place_t_ = clock_->now().seconds();
-    nero_bp_clear_since_ = -1.0;
+    if (utils::static_obstacle_avoidance::isDriven(o)) {
+      nero_bp_place_ = c;  // the latch: neroBlockedPassLatch keeps the wait while it drives off
+      nero_bp_place_t_ = clock_->now().seconds();
+      nero_bp_clear_since_ = -1.0;
+    }
     // the stop before it (neroInsertBlockerStop): its corner nearest along the path
     if (!nero_bp_stop_pt_) {
       RCLCPP_WARN(getLogger(), "[NERO_SOA_BLOCKED_PASS] %s closes the lane: the stop goes before it", nero_corridor_blocker_.c_str());
@@ -7306,8 +7308,10 @@ void StaticObstacleAvoidanceModule::neroBlockedPassLatch(const AvoidancePlanning
 {
   // izparked-3 (A1 sim 1122-031459 t 19-24): the robot set off the moment the car that closed the lane started to pull out
   // (a moving car is no corridor blocker); that car came toward it, the oncoming pause cut the shift and obstacle_stop
-  // braked on the nose-in target's corner (-1.66, 1 s -1.06). The wait now holds while a vehicle is still within PLACE_M of
-  // the place of the blocker that closed the lane (at most LATCH_S after it last did), if the pass still needs the line.
+  // braked on the nose-in target's corner (-1.66, 1 s -1.06). The wait now holds while a vehicle drives within PLACE_M of
+  // the place of the vehicle that closed the lane (at most LATCH_S after it last did), if the pass still needs the line.
+  // (28 Dec 2026, 16:45, driven again: a piece of a wall closed the lane for a moment, and a car parked 2.8 m beside the way kept the pass
+  // closed for 14 s. Who stands is asked where they stand, neroCorridorBlocker)
   constexpr double LATCH_S = 30.0;
   constexpr double PLACE_M = 6.0;
   nero_bp_latched_ = false;
@@ -7335,26 +7339,18 @@ void StaticObstacleAvoidanceModule::neroBlockedPassLatch(const AvoidancePlanning
   }
   const auto room = neroInLaneShiftLimit(data, max_shift > 0.0, 0.0);
   if (!room || std::abs(max_shift) <= room.value()) return;
-  const auto & pl = nero_bp_place_.value();
-  for (const auto & o : planner_data_->dynamic_object->objects) {
-    const auto label = utils::getHighestProbLabel(o.classification);
-    if (
-      label != ObjectClassification::CAR && label != ObjectClassification::TRUCK && label != ObjectClassification::BUS &&
-      label != ObjectClassification::TRAILER && label != ObjectClassification::MOTORCYCLE) {
-      continue;
-    }
-    const auto & p = o.kinematics.initial_pose_with_covariance.pose.position;
-    if (std::hypot(p.x - pl.x, p.y - pl.y) > PLACE_M) continue;
+  const auto * who = utils::static_obstacle_avoidance::getWhoDrivesOff(*planner_data_->dynamic_object, nero_bp_place_.value(), PLACE_M);
+  if (who != nullptr) {
     char buf[48];
-    std::snprintf(buf, sizeof(buf), "vehicle %02x%02x", o.object_id.uuid[0], o.object_id.uuid[1]);
+    std::snprintf(buf, sizeof(buf), "vehicle %02x%02x", who->object_id.uuid[0], who->object_id.uuid[1]);
     nero_corridor_blocker_ = buf;
     nero_bp_latched_ = true;
     nero_bp_clear_since_ = -1.0;
-    const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
+    const auto & tw = who->kinematics.initial_twist_with_covariance.twist.linear;
     RCLCPP_WARN_THROTTLE(
       getLogger(), *clock_, 1000,
-      "[NERO_SOA_BLOCKED_PASS] %s (v %.1f) is still at the place of the blocker that closed the lane %.1f s ago: wait",
-      buf, std::hypot(tw.x, tw.y), now - nero_bp_place_t_);
+      "[NERO_SOA_BLOCKED_PASS] %s (v %.1f) drives at the place of the vehicle that closed the lane %.1f s ago: wait", buf,
+      std::hypot(tw.x, tw.y), now - nero_bp_place_t_);
     return;
   }
   // released once the place has been clear for CLEAR_S (a track id switch leaves the place empty for up to 1.2 s: capture A1

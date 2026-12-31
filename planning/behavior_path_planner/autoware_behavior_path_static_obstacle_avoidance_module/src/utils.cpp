@@ -4384,6 +4384,24 @@ void askWhoMovesFirst(std::vector<ExtendedPredictedObject> & objects)
   });
 }
 
+bool isDriven(const PredictedObject & object)
+{
+  const auto label = utils::getHighestProbLabel(object.classification);
+  return label == ObjectClassification::CAR || label == ObjectClassification::TRUCK || label == ObjectClassification::BUS ||
+         label == ObjectClassification::TRAILER || label == ObjectClassification::MOTORCYCLE;
+}
+
+const PredictedObject * getWhoDrivesOff(const PredictedObjects & objects, const Point & place, const double reach)
+{
+  for (const auto & o : objects.objects) {
+    const auto & at = o.kinematics.initial_pose_with_covariance.pose.position;
+    const auto & twist = o.kinematics.initial_twist_with_covariance.twist.linear;
+    if (!isDriven(o) || std::hypot(at.x - place.x, at.y - place.y) > reach) continue;
+    if (std::hypot(twist.x, twist.y) >= STANDING_SPEED) return &o;
+  }
+  return nullptr;
+}
+
 Shortfall getShortfall(
   const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const std::vector<Flank> & flanks,
   const BehaviorPathPlannerParameters & vehicle)

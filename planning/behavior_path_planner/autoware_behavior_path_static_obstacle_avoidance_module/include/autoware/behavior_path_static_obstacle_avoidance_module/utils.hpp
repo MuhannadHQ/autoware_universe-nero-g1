@@ -260,6 +260,16 @@ std::optional<CollisionCheckDebug> getWaitedFor(const CollisionCheckDebugMap & c
  */
 void askWhoMovesFirst(std::vector<ExtendedPredictedObject> & objects);
 
+/// can it drive off by itself?
+bool isDriven(const PredictedObject & object);
+
+/**
+ * @brief a vehicle stood in the way of the pass and is about to drive off: who comes out of its place now? Who stands near it is asked
+ * where they stand, like everybody else.
+ * @return the first vehicle within `reach` of the place that moves; nullptr if there is none.
+ */
+const PredictedObject * getWhoDrivesOff(const PredictedObjects & objects, const Point & place, const double reach);
+
 /// a point of the outline of a thing that stands there, along the lane, and what the vehicle keeps to it [m]
 struct Flank
 {

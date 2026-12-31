@@ -3769,4 +3769,46 @@ TEST_F(RoomToGainTest, asLaidWhenItIsGone)
   EXPECT_NEAR(next_list({}, 2.5), 45.0, 1.0);
   EXPECT_NEAR(aside(28.0), 1.0, 1.0e-3);
 }
+/// 28 Dec 2026, 16:45, driven again in the simulator (1231-164914): a piece of a wall closed the pass for a moment; a parked car 3 m from
+/// there, 2.8 m beside the way, kept it closed until the scene ended
+class WhoDrivesOffTest : public ::testing::Test
+{
+protected:
+  static PredictedObject one(const uint8_t type, const double x, const double speed)
+  {
+    PredictedObject ret;
+    ret.classification.resize(1);
+    ret.classification.front().label = type;
+    ret.classification.front().probability = 1.0;
+    ret.kinematics.initial_pose_with_covariance.pose.position = create_point(x, 0.0, 0.0);
+    ret.kinematics.initial_twist_with_covariance.twist.linear.x = speed;
+    return ret;
+  }
+  static bool is_there(const std::vector<PredictedObject> & all)
+  {
+    PredictedObjects objects;
+    objects.objects = all;
+    return getWhoDrivesOff(objects, create_point(0.0, 0.0, 0.0), 6.0) != nullptr;
+  }
+};
+
+TEST_F(WhoDrivesOffTest, notWhoIsParkedThere)
+{
+  EXPECT_FALSE(is_there({one(ObjectClassification::CAR, 3.0, 0.0)}));
+  EXPECT_FALSE(is_there({one(ObjectClassification::CAR, 3.0, 0.3), one(ObjectClassification::UNKNOWN, 1.0, 2.0)}));
+}
+
+TEST_F(WhoDrivesOffTest, whoPullsOut)
+{
+  EXPECT_TRUE(is_there({one(ObjectClassification::CAR, 3.0, 0.0), one(ObjectClassification::CAR, 4.0, 1.5)}));
+  EXPECT_FALSE(is_there({one(ObjectClassification::CAR, 7.0, 1.5)}));
+  EXPECT_FALSE(is_there({}));
+}
+
+TEST_F(WhoDrivesOffTest, aWallDoesNotDriveOff)
+{
+  EXPECT_FALSE(isDriven(one(ObjectClassification::UNKNOWN, 0.0, 0.0)));
+  EXPECT_FALSE(isDriven(one(ObjectClassification::PEDESTRIAN, 0.0, 0.0)));
+  EXPECT_TRUE(isDriven(one(ObjectClassification::CAR, 0.0, 0.0)));
+}
 }  // namespace autoware::behavior_path_planner::utils::static_obstacle_avoidance
