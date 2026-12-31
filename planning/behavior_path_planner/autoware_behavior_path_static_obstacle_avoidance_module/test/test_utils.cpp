@@ -3637,6 +3637,25 @@ TEST(OwnSafeCyclesTest, whoIsThereAndSafeIsAskedForLongEnough)
   EXPECT_TRUE(way.judge(Cycle::SAFE, needed));
 }
 
+TEST(OwnSafeCyclesTest, theRoadHasBeenClearForLonger)
+{
+  // 31 Dec 2026, driven again in the simulator (1231-210810): a stop 0.3 m ahead at 4.2 m/s, because the count began with the way
+  using Cycle = OwnSafeCycles::Cycle;
+  constexpr size_t needed = 3;
+  OwnSafeCycles way;
+  EXPECT_TRUE(way.judge(Cycle::SAFE, needed, true));
+  EXPECT_TRUE(way.judge(Cycle::SAFE, needed));
+  // but not after somebody was in danger, until it is asked for anew
+  EXPECT_FALSE(way.judge(Cycle::UNSAFE, needed, true));
+  EXPECT_FALSE(way.judge(Cycle::SAFE, needed, true));
+  way.forget();
+  EXPECT_TRUE(way.judge(Cycle::SAFE, needed, true));
+  // and who moved there a moment ago makes it wait
+  way.forget();
+  EXPECT_FALSE(way.judge(Cycle::SAFE, needed, false));
+  EXPECT_FALSE(way.judge(Cycle::SAFE, needed, true));
+}
+
 TEST(OwnSafeCyclesTest, whoIsInDangerIsAlwaysHeard)
 {
   using Cycle = OwnSafeCycles::Cycle;
@@ -4311,6 +4330,30 @@ TEST_F(LaneCapTest, whoWasThereAMomentAgoCounts)
     const double m = margin(ObjectClassification::UNKNOWN, true, "0.3");
     std::cerr << "margin " << m << std::endl;
     return m > 0.5 + 0.41 && m < WHOLE - 0.1;
+  });
+}
+
+TEST_F(LaneCapTest, whereAWayGoesAsideTo)
+{
+  on_the_vehicle([&] {
+    const std::vector<double> arc{0.0, 10.0, 20.0, 30.0, 40.0};
+    const std::vector<double> to_the_left{0.0, 0.8, 1.5, 0.8, 0.0};
+    const std::vector<double> to_the_right{0.0, -0.8, -1.5, -0.8, 0.0};
+    const auto clear = [&](const auto & way) { return wasSideClear(way, arc, 0, 0.82, 0.3); };
+    const bool before = clear(to_the_left);  // no list yet
+    margin(ObjectClassification::UNKNOWN, true, "0.3");
+    const bool one_list = clear(to_the_left);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    margin(ObjectClassification::UNKNOWN, true, "0.3");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    margin(ObjectClassification::UNKNOWN, true, "0.3");
+    const bool free = clear(to_the_left);
+    margin(ObjectClassification::UNKNOWN, false, "0.3");  // somebody comes on the left
+    margin(ObjectClassification::UNKNOWN, true, "0.3");
+    const bool left = clear(to_the_left);
+    const bool right = clear(to_the_right);
+    std::cerr << before << one_list << free << left << right << std::endl;
+    return !before && !one_list && free && !left && right;
   });
 }
 

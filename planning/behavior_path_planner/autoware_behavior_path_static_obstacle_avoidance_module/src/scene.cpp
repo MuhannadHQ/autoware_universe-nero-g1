@@ -7259,8 +7259,14 @@ bool StaticObstacleAvoidanceModule::isSafePath(
   safe_count_++;
 
   // NERO_SOA_SIDE_LANE: an out-of-lane plan needs its own safe cycles (in-lane "safe" cycles must not carry it)
-  if (nero_plan_out && !nero_side_out_.judge(Cycle::SAFE, parameters_->hysteresis_factor_safe_count)) {
-    return false;
+  // (31 Dec 2026, driven again in the simulator, 1231-210810: a wall was seen 19 m ahead, the first way round it left the lane. Nobody had
+  // moved there, but its cycles were counted from then on: it waited for one, at the last place where it can, 0.3 m ahead at 4.2 m/s)
+  if (nero_plan_out) {
+    const bool was_clear =
+      nero_side_out_.isNew() && utils::static_obstacle_avoidance::wasSideClear(
+                                  shifted_path.shift_length, avoid_data_.arclength_from_ego, ego_idx, p.vehicle_width,
+                                  parameters_->lateral_execution_threshold);
+    if (!nero_side_out_.judge(Cycle::SAFE, parameters_->hysteresis_factor_safe_count, was_clear)) return false;
   }
 
   // NERO_SOA_START_SAFE_CYCLES: from (nearly) standstill the move starts only after N safe cycles in a row (one cycle

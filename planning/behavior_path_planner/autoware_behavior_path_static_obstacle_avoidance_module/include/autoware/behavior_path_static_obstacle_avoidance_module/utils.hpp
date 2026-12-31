@@ -249,8 +249,19 @@ ObjectDataArray getGoneRound(
   const std::shared_ptr<const PlannerData> & planner_data);
 
 /**
+ * @brief has nobody moved in the last second where this way goes aside to? Asked of the lists themselves (NERO_SOA_INLANE_OUT). As long as
+ * they do not reach so far back: no.
+ * @param levels, arc of the way: how far aside [m] and how far from the vehicle [m] at each of its points; first: the one at the vehicle.
+ * @param threshold [m] by less it does not go aside.
+ */
+bool wasSideClear(
+  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const double vehicle_width,
+  const double threshold);
+
+/**
  * @brief a way that leaves the lane needs safe cycles of its own: those of a way inside the lane do not count for it. After somebody on it
  * was in danger it has to be safe for more than `needed` cycles in a row. A cycle in which nobody is there to be asked for is a safe one.
+ * The first time it is asked for, the road may have been clear for longer than that already (`was_clear`, wasSideClear): then it is safe.
  */
 class OwnSafeCycles
 {
@@ -258,23 +269,26 @@ public:
   enum class Cycle { NOBODY, SAFE, UNSAFE };
 
   /// @return may the way be driven in this cycle
-  bool judge(const Cycle cycle, const size_t needed)
+  bool judge(const Cycle cycle, const size_t needed, const bool was_clear = false)
   {
+    const bool is_first = is_new_;
+    is_new_ = false;
     if (cycle == Cycle::UNSAFE) {
-      forget();
+      is_safe_ = false;
+      count_ = 0;
       return false;
     }
-    is_safe_ = is_safe_ || ++count_ > needed;
+    is_safe_ = is_safe_ || (is_first && was_clear) || ++count_ > needed;
     return is_safe_ || cycle == Cycle::NOBODY;
   }
 
-  void forget()
-  {
-    is_safe_ = false;
-    count_ = 0;
-  }
+  void forget() { *this = OwnSafeCycles(); }
+
+  /// not asked for yet
+  bool isNew() const { return is_new_; }
 
 private:
+  bool is_new_{true};
   bool is_safe_{false};
   size_t count_{0};
 };

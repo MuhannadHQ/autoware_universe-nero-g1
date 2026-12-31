@@ -1042,16 +1042,22 @@ inline void collect(const PathWithLaneId & path, const std::shared_ptr<const Pla
     S.movers.push_back(m);
   }
 }
-// was the side the shift for `object` goes to clear on this list, up to the deeper line's body side `body` (from the path centre, toward
-// the shift)? (why = the first object that made it busy)
-inline bool sideClear(const Road & S, const ObjectData & object, const double body, std::string * why)
+// where a move goes to: the side, to where along the way (from the vehicle), and how far out its body reaches (from the path centre)
+struct Room
+{
+  bool left;
+  double until;
+  double body;
+  std::string who;  // it goes round: it does not make the side busy itself
+};
+// was it clear on this list? (why = the first object that made it busy)
+inline bool sideClear(const Road & S, const Room & room, std::string * why)
 {
   const auto & c = cfg();
-  const bool left = utils::static_obstacle_avoidance::isOnRight(object);  // an object on the right is passed on the left
+  const auto & [left, until, body, me] = room;
   const auto & ego = st().roads.back().ego;
-  const double far = object.longitudinal + std::max(object.length, 0.0) + std::hypot(ego.x - S.ego.x, ego.y - S.ego.y);
+  const double far = until + std::hypot(ego.x - S.ego.x, ego.y - S.ego.y);
   const double ego_side = left ? S.ego_l : -S.ego_l;
-  const std::string me = id8(object.object.object_id);
   for (const auto & m : S.movers) {
     if (m.id == me) continue;
     const double side = left ? m.l : -m.l;
@@ -1088,10 +1094,15 @@ inline bool sideClear(const Road & S, const ObjectData & object, const double bo
   return true;
 }
 // and on every one of the last clear_s?
-inline bool sideStaysClear(const ObjectData & object, const double body, std::string * why)
+inline bool sideStaysClear(const Room & room, std::string * why)
 {
   const auto & roads = st().roads;
-  return std::all_of(roads.rbegin(), roads.rend(), [&](const auto & road) { return sideClear(road, object, body, why); });
+  return std::all_of(roads.rbegin(), roads.rend(), [&](const auto & road) { return sideClear(road, room, why); });
+}
+inline bool isWatched()  // are there lists of all of the last clear_s?
+{
+  return !st().roads.empty() &&
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - st().watched_since).count() >= cfg().clear_s;
 }
 // the cap `capped` (< stock) leaves the body under gap_m to the box: release it (true -> the caller returns stock) when the side
 // has been clear for clear_s; a busy side keeps / brings back the cap at once
@@ -1138,7 +1149,7 @@ inline bool release(
     return false;
   }
   std::string why;
-  if (!sideStaysClear(object, body, &why)) {
+  if (!sideStaysClear({left, object.longitudinal + std::max(object.length, 0.0), body, id8(object.object.object_id)}, &why)) {
     static rclcpp::Clock busy_clock(RCL_STEADY_TIME);
     if (o.released) {
       o.revoked = o.revoked || moved_out;
@@ -1157,8 +1168,7 @@ inline bool release(
     o.released = false;
     return false;
   }
-  const double clear_for = std::chrono::duration<double>(now - S.watched_since).count();
-  if (!o.released && !o.revoked && clear_for >= c.clear_s) {
+  if (!o.released && !o.revoked && isWatched()) {
     o.released = true;
     RCLCPP_INFO(
       rclcpp::get_logger("static_obstacle_avoidance"),
@@ -4537,6 +4547,25 @@ Shortfall getShortfall(
     }
   }
   return ret;
+}
+
+bool wasSideClear(
+  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const double vehicle_width,
+  const double threshold)
+{
+  if (!nero_inlane_out::isWatched()) return false;
+  for (const bool left : {true, false}) {
+    double most = 0.0;
+    double until = 0.0;
+    for (size_t i = first; i < std::min(levels.size(), arc.size()); ++i) {
+      const double aside = left ? levels.at(i) : -levels.at(i);
+      if (aside <= threshold) continue;
+      most = std::max(most, aside);
+      until = arc.at(i);
+    }
+    if (most > 0.0 && !nero_inlane_out::sideStaysClear({left, until, most + 0.5 * vehicle_width, ""}, nullptr)) return false;
+  }
+  return true;
 }
 
 bool isWorseWay(
