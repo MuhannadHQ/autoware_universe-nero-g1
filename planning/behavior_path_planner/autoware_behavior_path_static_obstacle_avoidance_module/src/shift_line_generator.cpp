@@ -2762,29 +2762,39 @@ void ShiftLineGenerator::beginWaysOutInTime(AvoidLineArray & lines, const Avoida
     };
     std::vector<size_t> ways;
     double furthest = 0.0;
+    double highest = 0.0;
     for (size_t i = 0; i < lines.size(); ++i) {
       const auto & l = lines.at(i);
       if (l.end_longitudinal <= STEP || out * l.start_shift_length < -ROUNDING) continue;
       if (out * l.end_shift_length < level_at_begin(l) + getStep()) continue;
       ways.push_back(i);
       furthest = std::max(furthest, l.end_longitudinal);
+      highest = std::max(highest, out * l.end_shift_length);
     }
     if (ways.empty()) continue;
     const auto other_at = [&](const double s) { return getHighestAt(lines, -out, s).first; };
     std::vector<Asked> free;
     for (const auto & q : (out > 0.0 ? on_left_ : on_right_).passed) {
-      if (q.s > 0.0) free.push_back({q.s, std::max(0.0, out * q.l + (q.s < furthest ? other_at(q.s) : 0.0)), q.thing});
+      if (q.s <= 0.0 || out * q.l >= highest) continue;  // it lets all of them be, whatever the other side's lines do
+      free.push_back({q.s, std::max(0.0, out * q.l + (q.s < furthest ? other_at(q.s) : 0.0)), q.thing});
     }
-    // what the ways are made for needs them aside before their end too, from its first point at the robot's front to its last at its rear
-    std::vector<Asked> needed;
-    const auto & inner = out > 0.0 ? on_right_ : on_left_;
-    const auto add_need = [&](const auto & q) {
-      if (q.s <= 0.0 || q.s >= furthest) return;
-      const double level = out * q.l + other_at(q.s);
-      if (level > ROUNDING) needed.push_back({q.s, level, nullptr});
+    if (free.empty()) continue;
+    // what the ways are made for needs them aside before their end too, from its first point at the robot's front to its last at its rear;
+    // asked when one of them has to begin later
+    std::optional<std::vector<Asked>> needed;
+    const auto get_needed = [&]() -> const std::vector<Asked> & {
+      if (needed) return needed.value();
+      needed.emplace();
+      const auto & inner = out > 0.0 ? on_right_ : on_left_;
+      const auto add_need = [&](const auto & q) {
+        if (q.s <= 0.0 || q.s >= furthest) return;
+        const double level = out * q.l + other_at(q.s);
+        if (level > ROUNDING) needed->push_back({q.s, level, nullptr});
+      };
+      std::for_each(inner.whole.begin(), inner.whole.end(), add_need);
+      std::for_each(inner.passed.begin(), inner.passed.end(), add_need);
+      return needed.value();
     };
-    std::for_each(inner.whole.begin(), inner.whole.end(), add_need);
-    std::for_each(inner.passed.begin(), inner.passed.end(), add_need);
     AvoidLineArray holds;
     for (const size_t i : ways) {
       auto & way = lines.at(i);
@@ -2806,7 +2816,8 @@ void ShiftLineGenerator::beginWaysOutInTime(AvoidLineArray & lines, const Avoida
         });
       };
       const auto keeps_what_is_needed = [&](const double from) {
-        return std::all_of(needed.begin(), needed.end(), [&](const auto & q) {
+        const auto & all = get_needed();
+        return std::all_of(all.begin(), all.end(), [&](const auto & q) {
           return q.s >= end || level_from(from, q.s) >= std::min(q.level, level_from(earliest, q.s)) - ROUNDING;
         });
       };
