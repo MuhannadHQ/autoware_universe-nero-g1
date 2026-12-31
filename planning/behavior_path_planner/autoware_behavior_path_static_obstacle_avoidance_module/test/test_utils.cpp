@@ -3769,6 +3769,150 @@ TEST_F(RoomToGainTest, asLaidWhenItIsGone)
   EXPECT_NEAR(next_list({}, 2.5), 45.0, 1.0);
   EXPECT_NEAR(aside(28.0), 1.0, 1.0e-3);
 }
+/// 24 Dec 2026, driven again in the simulator (1231-192421): a wall on the right ends where the next one on the left begins
+class FromWallToWallTest : public RoomToGainTest
+{
+protected:
+  static constexpr double END = 14.0;    // [m] so far the first one goes
+  static constexpr double BEGIN = 21.0;  // [m] from here on the next one stands
+  void SetUp() override
+  {
+    RoomToGainTest::SetUp();
+    first_ = thing({{-10.0, 0.0}, {END, 0.0}, {END, -0.6}, {-10.0, -0.6}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+    next_ = thing({{BEGIN, 0.0}, {45.0, 0.0}, {45.0, 0.6}, {BEGIN, 0.6}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+    whole_ = 0.5 * planner_data_->parameters.vehicle_width + getLeastRoom(first_, parameters_) +
+             parameters_->object_parameters.at(ObjectClassification::UNKNOWN).lateral_soft_margin;
+    first_.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, 1.0 - whole_);  // passed 1.0 m aside
+    next_.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, whole_ - 0.6);   // passed 0.6 m to the other side
+  }
+
+  /// the way as it is laid: the sum of both sides' lines
+  double way(const double s) const
+  {
+    double left = 0.0;
+    double right = 0.0;
+    for (const auto & l : generator_->getRawRegisteredShiftLine()) {
+      if (s < l.start_longitudinal || s >= l.end_longitudinal) continue;
+      const double part = getPartAcross((s - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal));
+      const double level = l.start_shift_length + part * (l.end_shift_length - l.start_shift_length);
+      left = std::max(left, level);
+      right = std::min(right, level);
+    }
+    return left + right;
+  }
+
+  ObjectData first_;
+  ObjectData next_;
+  double whole_{0.0};
+};
+
+TEST_F(FromWallToWallTest, theWayOutForTheNextIsAskedForToo)
+{
+  // the way back from the first one and the way out for the next one, as they are laid 17 m before it
+  auto back = lay(14.0, 28.0, 1.0, 0.0);
+  auto out = lay(4.0, 19.0, 0.0, -0.6);
+  generator_->neroAnchorSetMemory({lay(0.0, 14.0, 1.0, 1.0), back, out, lay(19.0, 45.0, -0.6, -0.6)}, data_, -1.0e9, 4);
+  for (int i = 0; i < 3; ++i) next_list({first_, next_});
+  const double soft = parameters_->object_parameters.at(ObjectClassification::UNKNOWN).lateral_soft_margin;
+  for (const double s : {6.0, 9.0, 11.0, 13.0}) EXPECT_GT(way(s), 1.0 - 0.05) << s;  // clear of the first one until its end
+  for (const double s : {20.0, 24.0, 30.0}) EXPECT_LT(way(s), -0.6 + soft + 0.05) << s;  // and of the next one
+}
+
+TEST_F(FromWallToWallTest, bothWallsAsRecorded)
+{
+  // the two walls at the bend from above, every metre, in the lane's frame, and the way as it was remembered 10 m before it. With 0.9 m to
+  // both a way leads through: the left one asks for nothing before the right one is passed
+  const std::vector<std::pair<double, double>> right{{-6.0, 0.14}, {-3.0, 0.13}, {0.0, 0.05}, {3.0, 0.03}, {5.0, -0.02}, {7.0, 0.02}, {8.0, -0.08},
+                                                     {9.0, -0.23}, {10.0, -0.37}, {11.0, -0.70}, {12.0, -1.07}, {13.0, -1.37}, {14.0, -1.78}};
+  const std::vector<std::pair<double, double>> left{{15.0, 1.55}, {16.0, 0.75}, {17.0, 0.67}, {18.0, 0.82}, {19.0, 1.11}, {20.0, 1.65}, {21.0, 2.26}};
+  const double shift = whole_ - 1.31;  // [m] recorded with 0.41 m of half a width and 0.9 m of room
+  const auto wall = [&](auto edge, const double side, const Direction direction) {
+    for (auto & q : edge) q.second -= side * shift;
+    const auto first = edge.front();
+    const auto last = edge.back();
+    edge.push_back({last.first, last.second - side * 3.0});
+    edge.push_back({first.first, last.second - side * 3.0});
+    auto w = thing(edge, ObjectClassification::UNKNOWN, direction);
+    w.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, 0.0);
+    return w;
+  };
+  set_level(1.28);
+  generator_->neroAnchorSetMemory(
+    {lay(0.6, 6.6, 1.33, 1.33), lay(6.6, 14.7, 1.33, 0.0), lay(0.6, 15.3, 0.0, -0.64), lay(15.3, 18.0, -0.64, -0.64), lay(18.6, 33.0, -0.64, 0.0)},
+    data_, -1.0e9, 5);
+  for (int i = 0; i < 3; ++i) next_list({wall(right, 1.0, Direction::RIGHT), wall(left, -1.0, Direction::LEFT)});
+  // 0.65 m of room on the planned way: 0.5 m is asked of the drive, and it leaves its way by up to 0.15 m in a bend
+  constexpr double SHORT = 0.25;
+  const auto & p = planner_data_->parameters;
+  for (const auto & [s, l] : right) {
+    const double rear = s + p.base_link2rear;
+    if (rear > 1.0) {
+      EXPECT_GT(way(rear), l + 1.31 - SHORT) << "right wall, " << rear;
+    }
+  }
+  for (const auto & [s, l] : left) EXPECT_LT(way(s - p.base_link2front), l - 1.31 + SHORT) << "left wall, " << s - p.base_link2front;
+}
+
+/// 28 Dec 2026, 14:52, driven again in the simulator (1231-193824): the robot is on the way out for a wall 17 m ahead, 3.4 m over 23 m. It
+/// led past a block on that side, 5 to 7.5 m ahead: 0.41 m beside it, with 3 m free on the other side. (A line begins and ends at the path's
+/// next point, one a metre)
+class PastABlockOnTheWayOutTest : public FromWallToWallTest
+{
+protected:
+  static constexpr double LETS = 1.5;    // [m] with the whole margin to the block the way may be so far aside
+  static constexpr double NEEDS = 3.4;   // [m] and has to be so far aside for the wall
+  void SetUp() override
+  {
+    FromWallToWallTest::SetUp();
+    set_level(0.9);
+    generator_->neroAnchorSetMemory({lay(-6.5, 16.5, 0.06, NEEDS), lay(16.5, 19.5, NEEDS, NEEDS), lay(19.5, 45.0, NEEDS, 0.0)}, data_, -1.0e9, 3);
+  }
+
+  void see(const double block_until, const double lets = LETS)
+  {
+    auto block = thing({{5.2, 0.0}, {block_until, 0.0}, {block_until, 2.0}, {5.2, 2.0}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+    block.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, lets + whole_);
+    auto wall = thing({{18.5, 0.0}, {19.0, 0.0}, {19.0, -3.0}, {18.5, -3.0}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+    wall.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, NEEDS - whole_);
+    for (int i = 0; i < 3; ++i) next_list({block, wall});
+  }
+};
+
+TEST_F(PastABlockOnTheWayOutTest, itStaysUntilTheBlockIsPassed)
+{
+  see(7.5);
+  for (const double s : {1.0, 4.0, 6.0, 7.5}) EXPECT_LT(way(s), LETS + 0.1) << s;
+  for (const double s : {17.5, 18.5}) EXPECT_GT(way(s), NEEDS - 0.1) << s;
+  EXPECT_GT(way(1.0), 0.8);  // it does not go back for it
+}
+
+TEST_F(PastABlockOnTheWayOutTest, notAtTheCostOfWhatItIsMadeFor)
+{
+  // the wall comes across the lane from 8 m on: it needs the way aside before its end, and has what it had (0.2 m: a line begins at the
+  // path's next point, here up to a metre later)
+  auto wall = thing({{8.0, -2.4}, {13.0, -0.9}, {18.5, 0.0}, {19.0, 0.0}, {19.0, -3.0}, {8.0, -3.0}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+  wall.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, NEEDS - whole_);
+  auto block = thing({{5.2, 0.0}, {7.5, 0.0}, {7.5, 2.0}, {5.2, 2.0}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+  block.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, LETS + whole_);
+  const auto & p = planner_data_->parameters;
+  const std::vector<std::pair<double, double>> corners{{8.0, NEEDS - 2.4}, {13.0, NEEDS - 0.9}};
+  std::vector<double> before;
+  for (const auto & q : corners) before.push_back(way(q.first - p.base_link2front));
+  for (int i = 0; i < 3; ++i) next_list({block, wall});
+  for (size_t i = 0; i < corners.size(); ++i) {
+    EXPECT_GT(way(corners.at(i).first - p.base_link2front), std::min(before.at(i), corners.at(i).second) - 0.2) << corners.at(i).first;
+  }
+}
+
+TEST_F(PastABlockOnTheWayOutTest, notForWhatGoesOnBesideIt)
+{
+  // it is not passed before the wall, and 0.08 m of the soft margin to it are missing at the full level (less than calls a way back): to
+  // begin later helps nothing
+  const double before = way(10.0);
+  see(30.0, NEEDS - 0.08);
+  EXPECT_NEAR(way(10.0), before, 0.1);
+}
+
 /// 28 Dec 2026, 16:45, driven again in the simulator (1231-170515): the way was to be back in the lane after 19 m, a car 130 m ahead needed
 /// 0.1 m. What stood on the outer side called the way back, and it stayed 0.1 m aside for 110 m, until the car was passed
 class CalledBackBeforeAFarThingTest : public RoomToGainTest

@@ -151,9 +151,11 @@ public:
    * @param from where it begins [m from the robot].
    * @param shift it goes back from [m], + left.
    * @param nominal_end [m from the robot].
+   * @param pulled how far the lines of the other side take the way back at a place already [m].
    */
   double getReturnEnd(
-    const double from, const double shift, const double nominal_end, const double to_shift = 0.0) const;
+    const double from, const double shift, const double nominal_end, const double to_shift = 0.0,
+    const std::function<double(const double)> & pulled = nullptr) const;
   // this cycle's merged shift (the max of the raw lines, before the trim simplifies it to few lines) at a path point
   double neroAnchorEnvelope(const size_t idx, const double fallback) const
   {
@@ -375,6 +377,16 @@ private:
   std::optional<utils::static_obstacle_avoidance::AlongPath> getFirstTooFar(
     const AvoidLineArray & lines, const double out, const std::vector<utils::static_obstacle_avoidance::AlongPath> & limits,
     const double tolerance) const;
+
+  /**
+   * @brief a way that leads further out to one side begins when what is passed on that side lets it, and stays at its level until then: the
+   * way is the sum of the lines of both sides, and what the robot is still aside for needs all of it. The counterpart of getReturnEnd. It
+   * is at its full level where it was, so it begins at the latest where the whole way across, from where the lines of the other side are
+   * there, is still comfortable, and never so late that what it is made for has less room before that. What stands on that side also where
+   * the way is at its full level is not passed before it: that is a question of the level, not of the way to it.
+   * @param lines of both sides. A way the robot is on already is laid anew from the robot on.
+   */
+  void beginWaysOutInTime(AvoidLineArray & lines, const AvoidancePlanningData & data) const;
 
   /**
    * @brief a remembered way that is further aside than what stands there now lets it, or that comes back while the robot is still beside
