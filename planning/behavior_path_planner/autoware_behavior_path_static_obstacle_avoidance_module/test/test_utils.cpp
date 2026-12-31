@@ -1605,6 +1605,20 @@ TEST(TestUtils, betweenTwoWallsOnOppositeSides)
   EXPECT_TRUE(isWorseWay(too_far, got, 0.05, never));
 }
 
+TEST(TestUtils, canBeRepaired)
+{
+  const auto at = [](const double speed) {
+    return [speed](const double across) { return speed * 4.0 * std::cbrt(across / (2.0 * 0.6)) * 1.05 + 0.3; };
+  };
+  // 23 Dec 2026, driven again in the simulator (1231-213934): 0.16 m short of the hard margin to the next wall 6.7 m ahead, 1.3 m/s. The way
+  // came back by 1.3 m until there as sharply as it may: there is no later way that comes back by more. The robot stood before that wall
+  // for 6 s, every way that had the room was refused for less beside the first one
+  EXPECT_FALSE(canBeRepaired(6.7, 1.34, -0.6, 0.01, 0.16, 1.0, at(1.3)));
+  EXPECT_FALSE(canBeRepaired(4.7, 0.84, -0.5, 0.0, 0.22, 1.0, at(1.0)));  // and while it stood
+  // (1231-203041) 0.06 m short 25 m ahead, at 2.0 m/s: any later way can have that
+  EXPECT_TRUE(canBeRepaired(24.6, 2.0, -0.6, -0.6, 0.56, 1.0, at(2.0)));
+}
+
 TEST(TestUtils, isWorseWay)
 {
   const auto way = [](const std::vector<double> & hard, const std::vector<double> & whole) { return Shortfall{hard, whole}; };

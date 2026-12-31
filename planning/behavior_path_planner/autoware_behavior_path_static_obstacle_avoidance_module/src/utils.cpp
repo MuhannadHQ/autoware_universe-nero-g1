@@ -4568,6 +4568,14 @@ bool wasSideClear(
   return true;
 }
 
+bool canBeRepaired(
+  const double ahead, const double now, const double planned, const double registered, const double missing, const double prepare,
+  const std::function<double(const double)> & sharpest)
+{
+  const double across = std::max(std::abs(planned - now), std::abs(registered - now)) + missing;
+  return ahead > prepare + sharpest(across);
+}
+
 bool isWorseWay(
   const Shortfall & planned, const Shortfall & registered, const double tolerance,
   const std::function<bool(const size_t, const double)> & can_be_repaired)

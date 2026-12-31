@@ -353,10 +353,21 @@ Shortfall getShortfall(
   const BehaviorPathPlannerParameters & vehicle);
 
 /**
+ * @brief a way lacks room at a place ahead: is that so far off that the vehicle can still be led clear of it by a way laid later? Asked from
+ * where the vehicle is now: all of the move across has to fit in, not only the part that is missing at the end of it.
+ * @param ahead [m] of the vehicle; now: how far aside it is; planned, registered: how far aside the two ways are at that place.
+ * @param missing [m] there.
+ * @param prepare [m] a way begins so far ahead at the earliest; sharpest: length [m] of the sharpest comfortable move across by as much [m].
+ */
+bool canBeRepaired(
+  const double ahead, const double now, const double planned, const double registered, const double missing, const double prepare,
+  const std::function<double(const double)> & sharpest);
+
+/**
  * @brief is a new way worse than the one the vehicle is on? One that clears everything never is, also when it is nearer than the old
  * one. Else the nearest place counts at which one of them is shorter by more than the tolerance, of the hard margin first, and where that
  * is the same, of the whole one. What can still be repaired counts after all that cannot: the way is laid anew before the vehicle is there.
- * @param can_be_repaired at this point of the way, by so much [m]: is it so far ahead that the way can still be moved aside by as much?
+ * @param can_be_repaired at this point of the way, by so much [m] (canBeRepaired).
  */
 bool isWorseWay(
   const Shortfall & planned, const Shortfall & registered, const double tolerance,
