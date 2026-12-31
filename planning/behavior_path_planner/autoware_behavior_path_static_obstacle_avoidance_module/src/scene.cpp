@@ -9484,7 +9484,12 @@ void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & da
       const auto & flanks = generator_.getFlanks();
       const auto planned = getShortfall(sp.shift_length, arc, i0, flanks, planner_data_->parameters);
       const auto registered = getShortfall(cur.shift_length, arc, i0, flanks, planner_data_->parameters);
-      if (utils::static_obstacle_avoidance::isWorseWay(planned, registered, 0.5 * parameters_->quantize_size)) {
+      // (23 Dec 2026, driven again in the simulator, 1231-203041: a plan with 0.35 m less room beside the wall 4 m ahead replaced the registered
+      // one, which was 0.06 m short of the hard margin 25 m ahead; for as much the better ones after it were refused: 0.39 m at the wall)
+      const auto can_be_repaired = [&](const size_t i, const double missing) {
+        return arc.at(i) > helper_->getNominalPrepareDistance() + helper_->getSharpAvoidanceDistance(missing) * 1.05 + 0.3;
+      };
+      if (utils::static_obstacle_avoidance::isWorseWay(planned, registered, 0.5 * parameters_->quantize_size, can_be_repaired)) {
         const auto most = [&arc](const std::vector<double> & v) {
           const auto it = std::max_element(v.begin(), v.end());
           return std::make_pair(it == v.end() ? 0.0 : *it, it == v.end() ? 0.0 : arc.at(it - v.begin()));

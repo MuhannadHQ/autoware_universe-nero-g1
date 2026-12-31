@@ -4522,13 +4522,18 @@ Shortfall getShortfall(
   return ret;
 }
 
-bool isWorseWay(const Shortfall & planned, const Shortfall & registered, const double tolerance)
+bool isWorseWay(
+  const Shortfall & planned, const Shortfall & registered, const double tolerance,
+  const std::function<bool(const size_t, const double)> & can_be_repaired)
 {
-  for (const auto margin : {&Shortfall::hard, &Shortfall::whole}) {
-    const auto & a = planned.*margin;
-    const auto & b = registered.*margin;
-    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
-      if (std::abs(a.at(i) - b.at(i)) > tolerance) return a.at(i) > b.at(i);
+  for (const bool is_far : {false, true}) {
+    for (const auto margin : {&Shortfall::hard, &Shortfall::whole}) {
+      const auto & a = planned.*margin;
+      const auto & b = registered.*margin;
+      for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        if (std::abs(a.at(i) - b.at(i)) <= tolerance || can_be_repaired(i, std::max(a.at(i), b.at(i))) != is_far) continue;
+        return a.at(i) > b.at(i);
+      }
     }
   }
   return false;

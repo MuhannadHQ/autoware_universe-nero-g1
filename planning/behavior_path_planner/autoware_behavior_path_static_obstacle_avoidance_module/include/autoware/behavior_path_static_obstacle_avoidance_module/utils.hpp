@@ -340,10 +340,13 @@ Shortfall getShortfall(
 
 /**
  * @brief is a new way worse than the one the vehicle is on? One that clears everything never is, also when it is nearer than the old
- * one. Else the nearest place counts at which one of them is shorter by more than the tolerance (what lies beyond is laid anew on the
- * way there), of the hard margin first, and where that is the same, of the whole one.
+ * one. Else the nearest place counts at which one of them is shorter by more than the tolerance, of the hard margin first, and where that
+ * is the same, of the whole one. What can still be repaired counts after all that cannot: the way is laid anew before the vehicle is there.
+ * @param can_be_repaired at this point of the way, by so much [m]: is it so far ahead that the way can still be moved aside by as much?
  */
-bool isWorseWay(const Shortfall & planned, const Shortfall & registered, const double tolerance);
+bool isWorseWay(
+  const Shortfall & planned, const Shortfall & registered, const double tolerance,
+  const std::function<bool(const size_t, const double)> & can_be_repaired);
 
 /**
  * @brief what the way round somebody who stands is laid further out than the least room (getLeastRoom) [m]: it is laid on levels rounded

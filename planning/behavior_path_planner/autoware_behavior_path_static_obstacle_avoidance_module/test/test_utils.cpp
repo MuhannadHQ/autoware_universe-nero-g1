@@ -1597,25 +1597,38 @@ TEST(TestUtils, betweenTwoWallsOnOppositeSides)
   // the way that stays out is short at the second one, by what the drives had there (0.59 m in 1230-234246)
   const auto too_far = getShortfall(stays, arc, 0, flanks, vehicle);
   EXPECT_GT(*std::max_element(too_far.hard.begin(), too_far.hard.end()), 0.5);
-  EXPECT_FALSE(isWorseWay(got, too_far, 0.05));
-  EXPECT_TRUE(isWorseWay(too_far, got, 0.05));
+  const auto never = [](const size_t, const double) { return false; };
+  EXPECT_FALSE(isWorseWay(got, too_far, 0.05, never));
+  EXPECT_TRUE(isWorseWay(too_far, got, 0.05, never));
 }
 
 TEST(TestUtils, isWorseWay)
 {
   const auto way = [](const std::vector<double> & hard, const std::vector<double> & whole) { return Shortfall{hard, whole}; };
+  const auto never = [](const size_t, const double) { return false; };
   const auto clear = way({0, 0, 0, 0}, {0, 0, 0, 0});
   // what clears everything is good, whatever it replaces: the way comes back into the lane
-  EXPECT_FALSE(isWorseWay(clear, clear, 0.05));
-  EXPECT_FALSE(isWorseWay(clear, way({0, 0.6, 0, 0}, {0, 0.8, 0, 0}), 0.05));
-  EXPECT_TRUE(isWorseWay(way({0, 0.6, 0, 0}, {0, 0.8, 0, 0}), clear, 0.05));
+  EXPECT_FALSE(isWorseWay(clear, clear, 0.05, never));
+  EXPECT_FALSE(isWorseWay(clear, way({0, 0.6, 0, 0}, {0, 0.8, 0, 0}), 0.05, never));
+  EXPECT_TRUE(isWorseWay(way({0, 0.6, 0, 0}, {0, 0.8, 0, 0}), clear, 0.05, never));
   // sim 1230-235448, 13.45 s: the registered way 0.35 m short at the wall ahead, the new one clears it and is short at the thing after it
-  EXPECT_FALSE(isWorseWay(way({0, 0, 0, 0.2}, {0, 0, 0, 0.4}), way({0, 0.35, 0, 0}, {0, 0.55, 0, 0}), 0.05));
+  EXPECT_FALSE(isWorseWay(way({0, 0, 0, 0.2}, {0, 0, 0, 0.4}), way({0, 0.35, 0, 0}, {0, 0.55, 0, 0}), 0.05, never));
   // and 0.5 s before: the new one had less room at the wall than the one it replaced
-  EXPECT_TRUE(isWorseWay(way({0, 0.35, 0, 0}, {0, 0.55, 0, 0}), way({0, 0.02, 0, 0.2}, {0, 0.2, 0, 0.4}), 0.05));
+  EXPECT_TRUE(isWorseWay(way({0, 0.35, 0, 0}, {0, 0.55, 0, 0}), way({0, 0.02, 0, 0.2}, {0, 0.2, 0, 0.4}), 0.05, never));
   // the hard margin is there on both: the whole one counts
-  EXPECT_TRUE(isWorseWay(way({0, 0, 0, 0}, {0, 0.15, 0, 0}), way({0, 0, 0, 0}, {0, 0, 0.2, 0}), 0.05));
-  EXPECT_FALSE(isWorseWay(way({0, 0, 0, 0}, {0, 0.04, 0, 0}), clear, 0.05));
+  EXPECT_TRUE(isWorseWay(way({0, 0, 0, 0}, {0, 0.15, 0, 0}), way({0, 0, 0, 0}, {0, 0, 0.2, 0}), 0.05, never));
+  EXPECT_FALSE(isWorseWay(way({0, 0, 0, 0}, {0, 0.04, 0, 0}), clear, 0.05, never));
+
+  // 23 Dec 2026, driven again in the simulator (1231-203041): the new way has 0.35 m less room at the wall beside the robot, the one it
+  // replaces is 0.06 m short of the hard margin 25 m ahead. That is laid anew before the robot is there
+  const auto far = [](const size_t i, const double) { return i == 3; };
+  const auto short_beside = way({0, 0, 0, 0}, {0, 0.4, 0, 0});
+  const auto short_ahead = way({0, 0, 0, 0.06}, {0, 0.05, 0, 0.56});
+  EXPECT_TRUE(isWorseWay(short_beside, short_ahead, 0.05, far));
+  EXPECT_FALSE(isWorseWay(short_ahead, short_beside, 0.05, far));
+  // the hard margin beside the robot counts before all, and what is far ahead where nothing else differs
+  EXPECT_TRUE(isWorseWay(way({0, 0.1, 0, 0}, {0, 0.6, 0, 0}), way({0, 0, 0, 0.5}, {0, 0.5, 0, 1.0}), 0.05, far));
+  EXPECT_TRUE(isWorseWay(way({0, 0, 0, 0.5}, {0, 0.1, 0, 1.0}), way({0, 0, 0, 0}, {0, 0.1, 0, 0.4}), 0.05, far));
 }
 
 TEST(TestUtils, meetsLevels)
