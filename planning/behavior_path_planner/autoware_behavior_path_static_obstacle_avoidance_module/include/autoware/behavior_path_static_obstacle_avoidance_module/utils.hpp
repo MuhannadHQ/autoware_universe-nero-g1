@@ -291,6 +291,34 @@ void keepReserve(
   ObjectDataArray & targets, const ObjectDataArray & gone_round, const std::shared_ptr<const PlannerData> & planner_data,
   const std::shared_ptr<AvoidanceParameters> & parameters);
 
+/// a place where something stands (map frame)
+struct PlaceOutline
+{
+  Polygon2d hull;   // the convex hull of everything seen there
+  Polygon2d first;  // of what was held there first: it stays, so the place does not wander along a kerb
+};
+
+/**
+ * @brief is what is seen now (an outline) at a remembered place, and which part of it? Asked of the outline, never of its middle: a wall
+ * of 20 m has its middle 10 m from its end.
+ * @param first the first outline seen at the place: it does not move, so the place does not wander along a kerb.
+ * @param reach how far from it belongs to the place [m].
+ * @return the convex hull of `hull` and the part of the outline within reach of `first`; nothing if the outline does not come that near.
+ */
+std::optional<Polygon2d> joinPlace(const Polygon2d & hull, const Polygon2d & first, const Polygon2d & outline, const double reach);
+
+/**
+ * @brief the outline is seen at every place it comes to, not only at the first: a long wall is at the place of the wall and at that of the
+ * block at its end. The hulls of these places are joined.
+ * @return which places they are.
+ */
+std::vector<size_t> seeAtPlaces(const std::vector<PlaceOutline *> & places, const Polygon2d & outline, const double reach);
+
+/**
+ * @brief is all of the outline within reach of the first one seen at the place? What goes on further is a place of its own.
+ */
+bool isWithinPlace(const Polygon2d & first, const Polygon2d & outline, const double reach);
+
 /**
  * @brief does the finished way keep the least room (getLeastRoom) to everybody it goes round and who stands? isWorseWay only compares two
  * ways; this is asked of the one that is driven, in every cycle. On which side they are is read off the way itself.

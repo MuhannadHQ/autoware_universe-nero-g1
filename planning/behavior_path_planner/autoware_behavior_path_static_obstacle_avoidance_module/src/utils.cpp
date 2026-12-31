@@ -40,6 +40,7 @@
 #include <boost/geometry/algorithms/convex_hull.hpp>
 #include <boost/geometry/algorithms/correct.hpp>
 #include <boost/geometry/algorithms/distance.hpp>
+#include <boost/geometry/algorithms/envelope.hpp>
 #include <boost/geometry/algorithms/intersection.hpp>  // NERO_SOA_ENVELOPE_CAP
 #include <boost/geometry/algorithms/union.hpp>
 #include <boost/geometry/algorithms/within.hpp>  // NERO_SOA_INLANE_SOFT
@@ -4682,6 +4683,59 @@ ObjectDataArray passTogether(
     }
   }
   return passed_along;
+}
+
+namespace
+{
+autoware_utils::MultiPolygon2d getPlaceArea(const Polygon2d & first, const double reach)
+{
+  namespace strategy = boost::geometry::strategy::buffer;
+  autoware_utils::MultiPolygon2d area;
+  boost::geometry::buffer(
+    first, area, strategy::distance_symmetric<double>(reach), strategy::side_straight(), strategy::join_round(16),
+    strategy::end_round(16), strategy::point_circle(16));
+  return area;
+}
+}  // namespace
+
+std::optional<Polygon2d> joinPlace(const Polygon2d & hull, const Polygon2d & first, const Polygon2d & outline, const double reach)
+{
+  if (outline.outer().empty()) return std::nullopt;
+  // the boxes first: they are never further apart than what is in them, and most things are far from every place
+  const auto box = boost::geometry::return_envelope<autoware_utils::Box2d>(outline);
+  const auto first_box = boost::geometry::return_envelope<autoware_utils::Box2d>(first);
+  if (boost::geometry::distance(box, first_box) > reach || boost::geometry::distance(outline, first) > reach) return std::nullopt;
+  // edge by edge: the outline of a cluster may cross itself, and a line can be cut also then
+  const autoware_utils::LineString2d edge(outline.outer().begin(), outline.outer().end());
+  autoware_utils::MultiLineString2d near;
+  boost::geometry::intersection(edge, getPlaceArea(first, reach), near);
+  autoware_utils::MultiPoint2d all;
+  for (const auto & p : hull.outer()) all.push_back(p);
+  for (const auto & line : near) {
+    for (const auto & p : line) all.push_back(p);
+  }
+  Polygon2d joined;
+  boost::geometry::convex_hull(all, joined);
+  return joined;
+}
+
+std::vector<size_t> seeAtPlaces(const std::vector<PlaceOutline *> & places, const Polygon2d & outline, const double reach)
+{
+  std::vector<size_t> seen;
+  for (size_t i = 0; i < places.size(); ++i) {
+    const auto joined = joinPlace(places.at(i)->hull, places.at(i)->first, outline, reach);
+    if (!joined) continue;
+    places.at(i)->hull = joined.value();
+    seen.push_back(i);
+  }
+  return seen;
+}
+
+bool isWithinPlace(const Polygon2d & first, const Polygon2d & outline, const double reach)
+{
+  return std::all_of(outline.outer().begin(), outline.outer().end(), [&](const auto & p) {
+    return boost::geometry::distance(p, first) <= reach;
+  });
 }
 
 bool keepsRoomToWhoStands(

@@ -1331,8 +1331,8 @@ bool debug()
 // the hold found it "clear"; back in the lane it no longer looked. The fragment's polygon flickered 0.2-0.45 m toward the
 // path, the line passed it at 0.32 m and obstacle_stop stopped the robot at once at 18.6 km/h (operator took over).
 // With the switch, every standing object the hold runs into is remembered as a PLACE: the convex hull of everything
-// seen there (any id, any reported speed below merge_v, within match_m of the hull and PLACE_CENTRE_M of the first
-// centre). A place stays while something is seen there (gone for unseen_s: dropped) until ego's rear is LON_MARGIN past
+// seen there (any id, any reported speed below merge_v, whose outline comes within match_m of the first one; the part
+// of it that near joins). A place stays while something is seen there (gone for unseen_s: dropped) until ego's rear is LON_MARGIN past
 // it, and counts as a standing object every cycle, also with the body back in its lane: any plan point within
 // obstacle_stop's margin + LAT_EXTRA of its hull is held, and a return toward the lane stops grow_m further from it (a
 // fragment's polygon can still grow toward the path as ego nears: field 0.45 m of flicker, the S3 growth 0.4 m). With
@@ -1370,7 +1370,6 @@ const PlaceCfg & place_cfg()
   }();
   return c;
 }
-constexpr double PLACE_CENTRE_M = 3.0;  // a place never wanders along a kerb: its objects stay this near its first centre
 constexpr double STEP_OUT_MAX = 0.3;    // a place that grew toward the shift held: at most this much further out
 constexpr double SIDE_LAT_M = 3.0;      // ... and only with no moving vehicle this near the body on that side
 constexpr double SIDE_BACK_M = 15.0;    //     from this far behind ego
@@ -1378,10 +1377,8 @@ constexpr double SIDE_FRONT_M = 40.0;   //     to this far ahead (an oncoming ca
 constexpr double SIDE_MIN_V = 1.0;      //     moving = from this speed
 constexpr double PARTIAL_BUFFER = 0.05; // the eased shift keeps this much more than the module's own margin
 constexpr double PARTIAL_STEP = 0.3;    // ... else once more this much further out, else the full hold
-struct Place
+struct Place : utils::static_obstacle_avoidance::PlaceOutline
 {
-  autoware_utils::Polygon2d hull;  // the convex hull of everything seen there (map frame)
-  geometry_msgs::msg::Point c0;    // the centre of the object first held there
   double margin{0.0};              // obstacle_stop's lateral margin for the class + LAT_EXTRA (UNKNOWN wins)
   double keep{0.0};                // the module's own lateral margin for the class (largest seen)
   double last_seen{0.0};
@@ -5562,17 +5559,11 @@ void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data
       if (places.empty()) break;
       const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
       if (std::hypot(tw.x, tw.y) >= pc.merge_v) continue;  // a passing car never joins a place
-      const auto & c = o.kinematics.initial_pose_with_covariance.pose.position;
-      std::optional<autoware_utils::Polygon2d> poly;
-      for (auto & pl : places) {
-        if (std::hypot(c.x - pl.c0.x, c.y - pl.c0.y) > nero_rcl::PLACE_CENTRE_M) continue;
-        if (!poly) poly = autoware_utils::to_polygon2d(o.kinematics.initial_pose_with_covariance.pose, o.shape);
-        if (boost::geometry::distance(poly.value(), pl.hull) > pc.match_m) continue;
-        autoware_utils::Polygon2d all = pl.hull;
-        for (const auto & q : poly->outer()) all.outer().push_back(q);
-        autoware_utils::Polygon2d hull;
-        boost::geometry::convex_hull(all, hull);
-        pl.hull = hull;
+      const auto poly = autoware_utils::to_polygon2d(o.kinematics.initial_pose_with_covariance.pose, o.shape);
+      std::vector<utils::static_obstacle_avoidance::PlaceOutline *> outlines;
+      for (auto & pl : places) outlines.push_back(&pl);
+      for (const auto k : utils::static_obstacle_avoidance::seeAtPlaces(outlines, poly, pc.match_m)) {
+        auto & pl = places.at(k);
         pl.last_seen = now;
         const auto label = utils::getHighestProbLabel(o.classification);
         pl.margin = std::max(pl.margin, stop_margin(label));
@@ -5584,7 +5575,6 @@ void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data
             getLogger(), "[NERO_SOA_RCL] place %s: %s seen there now (v %.2f): the hold carries on with the place",
             pl.ids.c_str(), id.c_str(), std::hypot(tw.x, tw.y));
         }
-        break;
       }
     }
     for (size_t k = 0; k < places.size();) {
@@ -5629,7 +5619,6 @@ void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data
     int place{-1};        // ... a remembered place (index into places), not an object of this cycle
     double l_lo{0.0}, l_hi{0.0};
     bool l_ok{false};
-    geometry_msgs::msg::Point c;
   };
   // standing objects near enough to matter: along the next HORIZON m, laterally between the lane centre and ego's
   // shift (plus the body and the margin)
@@ -5660,7 +5649,6 @@ void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data
       nero_rcl::LAT_EXTRA;
     if (pc.on) {
       st.keep = keep_margin(utils::getHighestProbLabel(o.classification));
-      st.c = c;
     }
     st.s_near = s_c - r;
     st.s_far = s_c + r;
@@ -5688,7 +5676,6 @@ void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data
     st.l_lo = at.l_lo;
     st.l_hi = at.l_hi;
     st.l_ok = true;
-    st.c = pl.c0;
     objs.push_back(st);
   }
   const bool any_place = objs.size() > n_cur;
@@ -5980,9 +5967,7 @@ void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data
               if (o.place >= 0) continue;
               bool known = false;
               for (const auto & pl : places) {
-                if (
-                  std::hypot(o.c.x - pl.c0.x, o.c.y - pl.c0.y) <= nero_rcl::PLACE_CENTRE_M &&
-                  boost::geometry::distance(o.poly, pl.hull) <= pc.match_m) {
+                if (utils::static_obstacle_avoidance::isWithinPlace(pl.first, o.poly, pc.match_m)) {
                   known = true;
                   break;
                 }
@@ -5990,7 +5975,7 @@ void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data
               if (known) continue;
               nero_rcl::Place pl;
               boost::geometry::convex_hull(o.poly, pl.hull);
-              pl.c0 = o.c;
+              pl.first = pl.hull;
               pl.margin = o.margin;
               pl.keep = std::max(o.keep, o.margin);
               pl.last_seen = now;
