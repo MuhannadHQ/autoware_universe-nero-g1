@@ -3453,6 +3453,46 @@ void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const 
   (void)current;
 }
 
+AvoidLineArray ShiftLineGenerator::comeBackInTime(const AvoidLineArray & trimmed, const AvoidancePlanningData & data) const
+{
+  constexpr double SHORTEST = 1.0;  // [m] of a line, as for the trim
+  const double step = getStep();
+  AvoidLineArray ret;
+  for (auto rest : trimmed) {
+    // each round lays one line, to a lower level than the one before
+    while (rest.end_longitudinal - rest.start_longitudinal > 2.0 * SHORTEST) {
+      const double from = rest.start_shift_length;
+      const double out = from > 0.0 ? 1.0 : -1.0;
+      const double to = std::max(0.0, out * rest.end_shift_length);
+      if (out * from - to < step) break;
+      double level = to;
+      double end = getReturnEnd(rest.start_longitudinal, from, rest.end_longitudinal, out * level);
+      for (bool is_higher = true; is_higher && rest.end_longitudinal - end > SHORTEST;) {  // where it ends earlier, more may be needed
+        const auto idx = utils::static_obstacle_avoidance::findPathIndexFromArclength(data.arclength_from_ego, end);
+        const double needed = std::ceil(out * neroAnchorEnvelope(idx, out * level) / step - 0.5) * step;
+        is_higher = needed > level + 0.5 * step;
+        if (!is_higher) break;
+        level = std::min(needed, out * from);
+        end = getReturnEnd(rest.start_longitudinal, from, rest.end_longitudinal, out * level);
+      }
+      if (rest.end_longitudinal - end <= SHORTEST || out * from - level < step) break;
+      auto back = rest;
+      back.id = generate_uuid();
+      back.end_shift_length = out * level;
+      back.end_longitudinal = end;
+      utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, back);
+      ret.push_back(back);
+      rest.start_shift_length = out * level;
+      rest.start_longitudinal = back.end_longitudinal;
+      utils::static_obstacle_avoidance::fillAdditionalInfoFromLongitudinal(data, rest);
+    }
+    const bool is_done = !ret.empty() && rest.start_longitudinal == ret.back().end_longitudinal &&
+                         std::abs(rest.end_shift_length - rest.start_shift_length) < 0.5 * step;
+    if (!is_done) ret.push_back(rest);  // else as far aside as it is there until the next line begins
+  }
+  return ret;
+}
+
 AvoidLineArray ShiftLineGenerator::neroAnchorCandidates(
   const AvoidLineArray & merged, const AvoidancePlanningData & data, DebugData & debug) const
 {
@@ -3465,7 +3505,7 @@ AvoidLineArray ShiftLineGenerator::neroAnchorCandidates(
   if (nero_pipe::on() && nero_pipe::due("trimmed")) {
     nero_pipe::log("trimmed", nero_pipe::lines(trimmed));
   }
-  const auto plan = neroAnchorCover(trimmed, data);  // fb18: never under the merged needs
+  const auto plan = neroAnchorCover(comeBackInTime(trimmed, data), data);  // fb18: never under the merged needs
   if (plan.empty()) {
     return {};
   }

@@ -4490,6 +4490,130 @@ TEST(TestUtils, aPausedPassStaysOnTheWayBackItIsOn)
   EXPECT_NEAR(getPausedAt(-0.1, 1.0, 0.05).value(), 0.0, epsilon);
 }
 
+/// the same drive (0101-014935), 33.4 s: the robot stands 3.1 m aside, on the left a car is parked that lets it be 2.1 m aside from 5.0 m
+/// on, on the right the wall needs 1.5 m and something behind it 1.8 m until 9.5 m. The way back was one line of 14.7 m, 0.7 m too far aside at
+/// the car; no way was ever registered. (The first piece of what is needed, 1.3 m within 0.9 m, is too short for a line and is left out)
+class BackFromAStandTest : public CalledBackTest
+{
+protected:
+  static constexpr double NOW = 3.1;
+  static constexpr double LETS = 2.1;
+  static constexpr double WALL = 1.5;
+  void SetUp() override
+  {
+    CalledBackTest::SetUp();
+    parameters_->quantize_size = 0.1;  // [m] as on the vehicle
+    parameters_->lateral_execution_threshold = 0.05;
+    parameters_->max_left_shift_length = parameters_->max_right_shift_length = 5.0;
+    parameters_->min_prepare_distance = 1.0;
+    parameters_->max_prepare_time = 1.0;
+    parameters_->nominal_avoidance_speed = 5.56;
+    parameters_->velocity_map = {1.0, 2.78, 4.17};
+    parameters_->lateral_min_jerk_map = {0.4, 0.8, 1.2};
+    parameters_->lateral_max_jerk_map = {0.6, 1.5, 2.0};
+    // the path as the planner has it, a point every 0.3 m: the first 0.9 m are too short for a line
+    auto & path = data_.reference_path.points;
+    const auto coarse = path;
+    path.clear();
+    for (double s = 0.0; s < static_cast<double>(coarse.size() - 1); s += 0.3) {
+      const auto i = static_cast<size_t>(s);
+      const auto & a = coarse.at(i).point.pose.position;
+      const auto & b = coarse.at(i + 1).point.pose.position;
+      const double part = s - static_cast<double>(i);
+      path.push_back(coarse.at(i));
+      path.back().point.pose.position = create_point(a.x + part * (b.x - a.x), a.y + part * (b.y - a.y), a.z);
+    }
+    data_.reference_path_rough = data_.reference_path;
+    drive_to(0.0);
+    data_.reference_pose = path.at(data_.ego_closest_path_index).point.pose;
+    helper_->setPreviousReferencePath(data_.reference_path);
+    std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry)->twist.twist.linear.x = 0.0;
+    set_level(NOW);
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    ShiftLine passed;  // as neroAnchorSetBase makes the base offset
+    const auto & points = data_.reference_path.points;
+    passed.start = points.at(0).point.pose;
+    passed.end = points.at(1).point.pose;
+    passed.start_shift_length = passed.end_shift_length = NOW;
+    shifter.setShiftLines({passed});
+    shifter.removeBehindShiftLineAndSetBaseOffset(points.size() - 1);
+    generator_->setPathShifter(shifter);
+  }
+
+  template <class Ask>
+  void on_the_vehicle(const Ask & ask)  // the switch is read once in a process
+  {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    setenv("NERO_SOA_REPLAN_ANCHOR", "0.2,1.0", 1);
+    EXPECT_EXIT(std::exit(ask() ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    unsetenv("NERO_SOA_REPLAN_ANCHOR");
+  }
+
+  AvoidLineArray plan(const bool is_parked_opposite)
+  {
+    const auto & p = planner_data_->parameters;
+    const double front = p.base_link2front;
+    auto car = thing({{5.0 + front, 0.0}, {9.2 + front, 0.0}, {9.2 + front, 1.8}, {5.0 + front, 1.8}}, ObjectClassification::CAR, Direction::LEFT);
+    const double whole = 0.5 * p.vehicle_width + getLeastRoom(car, parameters_) +
+                         parameters_->object_parameters.at(ObjectClassification::CAR).lateral_soft_margin;
+    car.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, LETS + whole);
+    auto wall = thing({{5.9, -0.2}, {15.2, -0.2}, {15.2, -2.0}, {5.9, -2.0}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 0.0), wall);
+    wall.avoid_required = true;
+    wall.to_road_shoulder_distance = 5.0;
+    generator_->neroAnchorSetMemory({lay(0.0, 9.5, 1.8, 1.8), lay(9.5, 29.9, 1.8, 0.0)}, data_, -1.0e9, 2);
+    wall.avoid_margin = WALL + 0.2;
+    data_.target_objects = {wall};
+    next_list(is_parked_opposite ? ObjectDataArray{car} : ObjectDataArray{});
+    DebugData debug;
+    return generator_->generate(data_, debug);
+  }
+
+  static double aside(const AvoidLineArray & lines, const double s)
+  {
+    double level = NOW;
+    for (const auto & l : lines) {
+      if (s <= l.start_longitudinal) return level;
+      if (s < l.end_longitudinal) {
+        return level + getPartAcross((s - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal)) * (l.end_shift_length - level);
+      }
+      level = l.end_shift_length;
+    }
+    return level;
+  }
+
+  static void tell(const AvoidLineArray & lines)
+  {
+    for (const auto & l : lines) {
+      std::cerr << "[" << l.start_longitudinal << ">" << l.end_longitudinal << " " << l.start_shift_length << ">" << l.end_shift_length << "] ";
+    }
+    std::cerr << std::endl;
+  }
+};
+
+TEST_F(BackFromAStandTest, beforeTheCarParkedOpposite)
+{
+  on_the_vehicle([&] {
+    const auto lines = plan(true);
+    tell(lines);
+    bool is_free = !lines.empty();
+    for (double s = 5.0; s < 9.0; s += 0.5) is_free = is_free && aside(lines, s) < LETS + 0.05;
+    for (double s = 1.0; s < 9.0; s += 0.5) is_free = is_free && aside(lines, s) > 1.8 - 0.1;
+    for (double s = 9.0; s < 15.0; s += 0.5) is_free = is_free && aside(lines, s) > WALL - 0.1;
+    return is_free;
+  });
+}
+
+TEST_F(BackFromAStandTest, nothingNewWithNobodyThere)
+{
+  on_the_vehicle([&] {
+    const auto lines = plan(false);
+    tell(lines);
+    return lines.empty();
+  });
+}
+
 /// the same drive (1231-225526), from 24.16 s on: the "car" 17.4 m ahead was none any more in the next cycle, and the pause stopped for the
 /// nearest thing instead: 12.3 m, 12.0 m, and 0.5 s later the wall beside the robot, 0 m ahead at 3.3 m/s
 TEST(TestUtils, aPausedPassStopsForWhatItWasBegunFor)

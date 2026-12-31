@@ -467,6 +467,13 @@ private:
   // points in a row: where the trim (similar-gradient combine, short-line drop, the extraction's missed level step) cut under
   // them, the line is split on the needs there. The path indices of the knots it put in (they are needs for the carrier's pin).
   AvoidLineArray neroAnchorCover(const AvoidLineArray & trimmed, const AvoidancePlanningData & data) const;
+  /**
+   * @brief the trim draws one line from where the vehicle is to a lower level further on, however far that is. Every line that leads back
+   * ends before what stands on the side it comes from (getReturnEnd), at what is needed there; from there on another one leads further back.
+   * @param trimmed lines.
+   * @return the lines, none of them longer than before.
+   */
+  AvoidLineArray comeBackInTime(const AvoidLineArray & trimmed, const AvoidancePlanningData & data) const;
   mutable std::vector<size_t> nero_ra_cover_;
   std::unordered_map<std::string, double> nero_ra_seen_;  // target uuid -> the last time [s] it was a target
   std::unordered_map<std::string, double> nero_ra_low_;  // target uuid -> since when [s] its need is smaller than its memory
