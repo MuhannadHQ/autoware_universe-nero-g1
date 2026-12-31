@@ -438,8 +438,7 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
   for (const auto & object : objects) {
     // 1. rough filtering
     // 1.1. Check if the obstacle is in front of the ego.
-    const double lon_dist_from_ego_to_obj =
-      object->get_dist_from_ego_longitudinal(traj_points, current_pose.position);
+    const double lon_dist_from_ego_to_obj = dist_until_passed(object, traj_points, current_pose.position);
     if (lon_dist_from_ego_to_obj < 0.0) {
       continue;
     }
@@ -472,7 +471,9 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
     const bool is_taken = std::any_of(
       slow_down_obstacles.begin(), slow_down_obstacles.end(), [&](const auto & o) { return o.uuid == known.uuid; });
     if (is_taken || !has_stood(known.uuid)) continue;
-    if (autoware::motion_utils::calcSignedArcLength(traj_points, current_pose.position, known.pose.position) < 0.0) continue;
+    const auto & last_of_it =
+      known.classification.label == ObjectClassification::UNKNOWN ? known.back_collision_point : known.pose.position;
+    if (autoware::motion_utils::calcSignedArcLength(traj_points, current_pose.position, last_of_it) < 0.0) continue;
     slow_down_condition_counter_.add_current_uuid(known.uuid);
     if (slow_down_condition_counter_.decrease_counter(known.uuid) <= -p.successive_num_to_exit_slow_down_condition) continue;
     slow_down_obstacles.push_back(known);
@@ -1151,6 +1152,22 @@ bool ObstacleSlowDownModule::is_moving(const std::string & uuid, const double sp
     return speed > p.moving_object_speed_threshold - p.moving_object_hysteresis_range;
   }
   return speed > p.moving_object_speed_threshold + p.moving_object_hysteresis_range;
+}
+
+double ObstacleSlowDownModule::dist_until_passed(
+  const std::shared_ptr<PlannerData::Object> & object, const std::vector<TrajectoryPoint> & traj_points,
+  const geometry_msgs::msg::Point & ego) const
+{
+  const double to_middle = object->get_dist_from_ego_longitudinal(traj_points, ego);
+  const auto & o = object->predicted_object;
+  if (to_middle >= 0.0 || o.classification.empty() || o.classification.at(0).label != ObjectClassification::UNKNOWN) {
+    return to_middle;
+  }
+  double to_far_end = to_middle;
+  for (const auto & p : autoware_utils::to_polygon2d(o.kinematics.initial_pose_with_covariance.pose, o.shape).outer()) {
+    to_far_end = std::max(to_far_end, autoware::motion_utils::calcSignedArcLength(traj_points, ego, to_geom_point(p)));
+  }
+  return to_far_end;
 }
 
 ObjectClassification ObstacleSlowDownModule::class_of(const PredictedObject & object) const

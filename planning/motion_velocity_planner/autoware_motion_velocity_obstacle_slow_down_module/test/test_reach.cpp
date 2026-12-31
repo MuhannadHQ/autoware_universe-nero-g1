@@ -151,7 +151,7 @@ protected:
   }
 
   // one planning cycle with the thing 10 m ahead, `gap` [m] beside the robot's side
-  std::vector<SlowdownInterval> cycle(const Thing & thing, const double gap, const uint8_t number = 7)
+  std::vector<SlowdownInterval> cycle(const Thing & thing, const double gap, const uint8_t number = 7, const double x = 20.0)
   {
     PredictedObject o;
     o.object_id.uuid.fill(number);
@@ -159,7 +159,7 @@ protected:
     o.classification.front().label = thing.label;
     o.classification.front().probability = 1.0;
     const double y = half_robot + gap + 0.5 * thing.width;
-    o.kinematics.initial_pose_with_covariance.pose = pose(20.0, thing.on_left ? y : -y, thing.yaw);
+    o.kinematics.initial_pose_with_covariance.pose = pose(x, thing.on_left ? y : -y, thing.yaw);
     o.kinematics.initial_twist_with_covariance.twist.linear.x = thing.speed;
     o.shape.type = autoware_perception_msgs::msg::Shape::BOUNDING_BOX;
     o.shape.dimensions.x = thing.length;
@@ -348,6 +348,21 @@ TEST_F(ReachTest, anotherNumberForTheSameOutlineLiftsNothing)
       EXPECT_LT(slowest(cycle(outline, 0.7, number)), 0.85) << "number " << static_cast<int>(number) << ", cycle " << i;
     }
   }
+}
+
+// The block stands at the far end of the outline: beside it, the middle of the outline is long behind us (repair-7: in 55 of 86 lists
+// before the block of 1231-033945 no outline had its middle still ahead of us)
+TEST_F(ReachTest, anOutlineIsPassedWhenItsFarEndIsBehindUs)
+{
+  const Thing wall{ObjectClassification::UNKNOWN, 12.0, 8.0};  // from 8 m behind to 4 m ahead of us, middle 2 m behind
+  start(1.5, true);
+  data_->current_odometry.twist.twist.linear.x = 0.8;
+  for (int i = 0; i < 10; ++i) cycle(wall, 0.7, 1, 8.0);
+  EXPECT_LT(slowest(cycle(wall, 0.7, 1, 8.0)), 0.85);
+  for (int i = 0; i < 8; ++i) EXPECT_LT(slowest(cycle(wall, 0.7, 2, 8.0)), 0.85) << "with a new number, cycle " << i;
+  for (int i = 0; i < 4; ++i) EXPECT_LT(slowest(nobody()), 0.85) << "list " << i << " without it";
+  data_->current_odometry.pose.pose = pose(15.0, 0.0, 0.0);
+  EXPECT_TRUE(cycle(wall, 0.7, 2, 8.0).empty());  // its far end at x = 14 m is behind us
 }
 
 TEST_F(ReachTest, aPersonWhoLosesTheirNameStaysThatPerson)
