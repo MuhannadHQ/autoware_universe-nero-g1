@@ -532,6 +532,7 @@ private:
   mutable double nero_pause_ease_{0.0};
   mutable double nero_pause_desired_{0.0};  // signed shift ego was heading for when the pause began
   mutable double nero_pause_clear_since_{-1.0};
+  mutable std::optional<Point> nero_paused_for_;  // where the thing begins that the pause was begun for (getPausedFor)
   // ---- nero (soa-2, 2026-11-16, Area 2 B8): NERO_SOA_SIDE_LANE. The shift-side check sized by where the planned body
   // goes (A: x_out for cars behind / alongside when the plan leaves the lane; B: an in-lane plan judged without RSS's
   // longitudinal terms), and a pause at the in-lane limit once the move out has begun (C). Unset = the car.

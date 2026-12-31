@@ -4637,6 +4637,14 @@ bool isWayBackFree(
   return true;
 }
 
+double getPausedFor(
+  const std::vector<PathPointWithLaneId> & path, const Point & ego, const std::optional<double> & in_lane,
+  const std::optional<Point> & begun_for, const double nearest)
+{
+  if (in_lane) return in_lane.value();
+  return begun_for ? autoware::motion_utils::calcSignedArcLength(path, ego, begun_for.value()) : nearest;
+}
+
 double getReturnStart(
   const double earliest, const double latest, const double shift, const std::vector<AlongPath> & passed,
   const std::function<double(const double)> & end_of)

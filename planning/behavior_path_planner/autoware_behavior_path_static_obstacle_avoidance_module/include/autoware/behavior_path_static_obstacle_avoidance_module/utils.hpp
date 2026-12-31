@@ -386,6 +386,17 @@ bool isWayBackFree(
   const size_t first, const std::vector<Flank> & flanks, const BehaviorPathPlannerParameters & vehicle, const double tolerance);
 
 /**
+ * @brief a pass is paused: how far ahead is what the vehicle stops for [m]? What that is, is fixed when the pause begins. Looked up again it
+ * would be the nearest thing: beside a wall the wall itself, which the vehicle is just passing.
+ * @param in_lane the vehicle that waits in the vehicle's own lane, while there is one [m].
+ * @param begun_for where the thing begins that the pause was begun for (map frame); nothing before that.
+ * @param nearest target ahead [m].
+ */
+double getPausedFor(
+  const std::vector<PathPointWithLaneId> & path, const Point & ego, const std::optional<double> & in_lane,
+  const std::optional<Point> & begun_for, const double nearest);
+
+/**
  * @brief what the way round somebody who stands is laid further out than the least room (getLeastRoom) [m]: it is laid on levels rounded
  * to quantize_size, and their edge moves from list to list. So the finished way still has the least room, which keepsRoomToWhoStands
  * asks for without any allowance.

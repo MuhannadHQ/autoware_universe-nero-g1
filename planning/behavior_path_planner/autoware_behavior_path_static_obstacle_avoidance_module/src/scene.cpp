@@ -4143,6 +4143,10 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
       nero_paused_ = false;
       return false;
     }
+    if (nero_lane_block_) {  // it may roll on
+      nero_paused_for_ = autoware::motion_utils::calcLongitudinalOffsetPoint(
+        data.reference_path.points, getEgoPosition(), nero_lane_block_->second);
+    }
     if (nero_onc_ || nero_lane_block_) {
       nero_pause_clear_since_ = -1.0;
       return true;
@@ -4243,6 +4247,8 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
   nero_pause_shift_ = sign * inside(hold.value());
   nero_pause_ease_ = back;
   nero_pause_desired_ = desired;
+  nero_paused_for_ =
+    autoware::motion_utils::calcLongitudinalOffsetPoint(data.reference_path.points, getEgoPosition(), room);
   nero_pause_start_ = true;
   nero_paused_ = true;
   nero_pause_clear_since_ = -1.0;
@@ -6919,8 +6925,11 @@ void StaticObstacleAvoidanceModule::neroInsertPauseStop(ShiftedPath & shifted_pa
       getEgoPosition(), std::max(0.0, std::min(d_pt, d_max)), 0.0, shifted_path.path, stop_pose_);
     return;
   }
+  const double paused_for = utils::static_obstacle_avoidance::getPausedFor(
+    data.reference_path.points, getEgoPosition(),
+    nero_lane_block_ ? std::make_optional(nero_lane_block_->second) : std::nullopt, nero_paused_for_, target_distance.value());
   const auto stop_distance =
-    std::max(0.0, target_distance.value() - planner_data_->parameters.base_link2front - nero_ovl::BESIDE_MARGIN);
+    std::max(0.0, paused_for - planner_data_->parameters.base_link2front - nero_ovl::BESIDE_MARGIN);
   utils::static_obstacle_avoidance::insertDecelPoint(
     getEgoPosition(), stop_distance, 0.0, shifted_path.path, stop_pose_);
 }

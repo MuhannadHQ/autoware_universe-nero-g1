@@ -4476,4 +4476,21 @@ TEST_F(WayBackBesideAWallTest, theLeastRoomIsKeptAlsoWhenSomebodyComes)
   EXPECT_FALSE(is_free({{5.0, 0.4, true, 0.4, 0.9}}, true));
   EXPECT_FALSE(is_free({{12.0, 0.2, true, 0.4, 0.9}}, true));  // all of the way counts, not only going across
 }
+
+/// the same drive (1231-225526), from 24.16 s on: the "car" 17.4 m ahead was none any more in the next cycle, and the pause stopped for the
+/// nearest thing instead: 12.3 m, 12.0 m, and 0.5 s later the wall beside the robot, 0 m ahead at 3.3 m/s
+TEST(TestUtils, aPausedPassStopsForWhatItWasBegunFor)
+{
+  std::vector<PathPointWithLaneId> path(200);
+  for (size_t i = 0; i < path.size(); ++i) path.at(i).point.pose.position = create_point(0.3 * i, 0.0, 0.0);
+  const auto at = [](const double x) { return create_point(x, 1.63, 0.0); };
+  // it begins: nothing is fixed yet, the vehicle in the lane or the nearest target is it
+  EXPECT_NEAR(getPausedFor(path, at(5.0), 17.4, std::nullopt, 12.3), 17.4, epsilon);
+  EXPECT_NEAR(getPausedFor(path, at(5.0), std::nullopt, std::nullopt, 12.3), 12.3, epsilon);
+  // the vehicle is none any more: the place stays, whatever is nearer
+  EXPECT_NEAR(getPausedFor(path, at(5.3), std::nullopt, at(22.4), 12.3), 17.1, 1.0e-3);
+  EXPECT_NEAR(getPausedFor(path, at(6.6), std::nullopt, at(22.4), 0.4), 15.8, 1.0e-3);
+  // it is still there and has rolled on
+  EXPECT_NEAR(getPausedFor(path, at(6.6), 18.0, at(22.4), 0.4), 18.0, epsilon);
+}
 }  // namespace autoware::behavior_path_planner::utils::static_obstacle_avoidance
