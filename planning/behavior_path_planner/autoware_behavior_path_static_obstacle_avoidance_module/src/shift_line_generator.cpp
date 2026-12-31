@@ -540,14 +540,12 @@ double ShiftLineGenerator::getReturnEnd(
 {
   // the sharpest way back that is still comfortable (as the join makes it, neroAnchorResolve)
   const double sharpest = helper_->getSharpAvoidanceDistance(std::abs(shift - to_shift)) * 1.05 + 0.3;
-  const auto & side = shift > 0.0 ? on_left_ : on_right_;
-  const auto end_before = [&](auto limits) {
-    for (auto & limit : limits) limit.l += (pulled ? (shift > 0.0 ? 1.0 : -1.0) * pulled(limit.s) : 0.0) - to_shift;
-    return utils::static_obstacle_avoidance::getReturnEnd(from, shift - to_shift, nominal_end, sharpest, limits);
-  };
-  const double end = end_before(side.whole);
-  if (end > from + sharpest) return end;
-  return end_before(side.hard);
+  // The whole margin to what stands there; is there no comfortable way that keeps it, the one that comes nearest to it: the sharpest.
+  // (23 Dec 2026, driven again in the simulator, 1231-201622: instead it was as long as the hard margin let it be, 16 m for 10 m, and the
+  // robot stood before the corner it leads round)
+  auto limits = (shift > 0.0 ? on_left_ : on_right_).whole;
+  for (auto & limit : limits) limit.l += (pulled ? (shift > 0.0 ? 1.0 : -1.0) * pulled(limit.s) : 0.0) - to_shift;
+  return utils::static_obstacle_avoidance::getReturnEnd(from, shift - to_shift, nominal_end, sharpest, limits);
 }
 
 AvoidLineArray ShiftLineGenerator::generate(

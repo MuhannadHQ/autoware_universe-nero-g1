@@ -3818,6 +3818,22 @@ TEST_F(FromWallToWallTest, theWayOutForTheNextIsAskedForToo)
   for (const double s : {20.0, 24.0, 30.0}) EXPECT_LT(way(s), -0.6 + soft + 0.05) << s;  // and of the next one
 }
 
+TEST_F(FromWallToWallTest, theWayBackIsOverWhereTheNextOneBegins)
+{
+  // 23 Dec 2026, driven again in the simulator (1231-201622): there is no comfortable way that keeps the whole margin to both. The way back
+  // from the first one was as long as the hard margin to the next one let it be: 0.3 m beside its beginning
+  const double corner = 6.0;  // [m] the first one ends here, the next one begins where it did
+  auto first = thing({{-10.0, 0.0}, {corner, 0.0}, {corner, -0.6}, {-10.0, -0.6}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+  auto next = thing({{14.0, 0.0}, {45.0, 0.0}, {45.0, 0.6}, {14.0, 0.6}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+  first.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, 1.0 - whole_);
+  next.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, whole_ - 0.6);
+  generator_->neroAnchorSetMemory(
+    {lay(0.0, 6.0, 1.0, 1.0), lay(6.0, 24.0, 1.0, 0.0), lay(2.0, 12.0, 0.0, -0.6), lay(12.0, 45.0, -0.6, -0.6)}, data_, -1.0e9, 4);
+  for (int i = 0; i < 3; ++i) next_list({first, next});
+  const double sharpest = helper_->getSharpAvoidanceDistance(1.0) * 1.05 + 0.3;
+  for (const double s : {corner + sharpest + 1.0, 18.0, 22.0}) EXPECT_LT(way(s), -0.6 + 0.1) << s;
+}
+
 TEST_F(FromWallToWallTest, bothWallsAsRecorded)
 {
   // the two walls at the bend from above, every metre, in the lane's frame, and the way as it was remembered 10 m before it. With 0.9 m to
