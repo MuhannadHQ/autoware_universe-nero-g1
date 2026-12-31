@@ -2721,13 +2721,14 @@ std::pair<double, const AvoidLine *> getHighestAt(const AvoidLineArray & lines, 
 }  // namespace
 
 std::optional<utils::static_obstacle_avoidance::AlongPath> ShiftLineGenerator::getFirstTooFar(
-  const AvoidLineArray & lines, const double out, const Side & outer) const
+  const AvoidLineArray & lines, const double out, const std::vector<utils::static_obstacle_avoidance::AlongPath> & limits,
+  const double tolerance) const
 {
   std::optional<utils::static_obstacle_avoidance::AlongPath> first;
-  for (const auto & limit : outer.hard) {
+  for (const auto & limit : limits) {
     if (limit.s <= 0.0 || (first && limit.s >= first->s)) continue;
     const double allowed = std::max(0.0, out * limit.l);
-    if (getHighestAt(lines, out, limit.s).first > allowed + ROUNDING) first = {limit.s, allowed};
+    if (getHighestAt(lines, out, limit.s).first > allowed + tolerance) first = {limit.s, allowed};
   }
   return first;
 }
@@ -2752,11 +2753,15 @@ void ShiftLineGenerator::askRememberedWay(const std::vector<Standing> & standing
   const bool was_called_back = laid_.has_value();
   if (!laid_) laid_ = raw_registered_;
   renewReturns(*laid_, data, false);
-  if (getFirstTooFar(*laid_, 1.0, on_left_) || getFirstTooFar(*laid_, -1.0, on_right_)) {
+  const bool is_too_far = getFirstTooFar(*laid_, 1.0, on_left_.hard, ROUNDING) || getFirstTooFar(*laid_, -1.0, on_right_.hard, ROUNDING);
+  if (is_too_far || hasRoomToGain(*laid_, data)) {
     for (const auto & s : standing) {
       Side alone;
       addToSide(*s.thing, s.on_right, alone);
-      if (getFirstTooFar(*laid_, s.on_right ? -1.0 : 1.0, alone)) callers_.push_back({*s.thing, s.on_right, now});
+      const double out = s.on_right ? -1.0 : 1.0;
+      if (is_too_far ? getFirstTooFar(*laid_, out, alone.hard, ROUNDING) : getFirstTooFar(*laid_, out, alone.whole, getStep())) {
+        callers_.push_back({*s.thing, s.on_right, now});
+      }
     }
     renewReturns(raw_registered_, data, true);
     return;
@@ -2771,22 +2776,26 @@ void ShiftLineGenerator::askRememberedWay(const std::vector<Standing> & standing
   laid_.reset();
 }
 
-void ShiftLineGenerator::renewReturns(
+bool ShiftLineGenerator::hasRoomToGain(const AvoidLineArray & lines, const AvoidancePlanningData & data) const
+{
+  if (!getFirstTooFar(lines, 1.0, on_left_.whole, getStep()) && !getFirstTooFar(lines, -1.0, on_right_.whole, getStep())) return false;
+  auto renewed = lines;
+  return renewReturns(renewed, data, true);
+}
+
+bool ShiftLineGenerator::renewReturns(
   AvoidLineArray & lines, const AvoidancePlanningData & data, const bool ask_limits) const
 {
   using utils::static_obstacle_avoidance::AlongPath;
   using utils::static_obstacle_avoidance::lerpShiftLengthOnArc;
-  const double SAME = std::max(parameters_->quantize_size, 1.0e-3);  // [m] levels are rounded to it, less is no difference
+  const double SAME = getStep();
+  bool is_renewed = false;
 
   for (const double out : {1.0, -1.0}) {
     const auto level_of = [&](const AvoidLine & l, const double s) { return getLevelOf(l, out, s); };
     const auto highest_at = [&](const double s) { return getHighestAt(lines, out, s); };
 
-    // the first place where it is too far aside: nearer than the hard margin, at which obstacle_stop stops
-    const auto limit = ask_limits ? getFirstTooFar(lines, out, out > 0.0 ? on_left_ : on_right_) : std::nullopt;
-    const double too_far = limit ? limit->s : std::numeric_limits<double>::infinity();
-    const double allowed = limit ? limit->l : std::numeric_limits<double>::infinity();
-    // or where it is back too soon: not 0.1 m more than the hard margin to what the robot is still beside, and lower than it is now. The
+    // where it is back too soon: not 0.1 m more than the hard margin to what the robot is still beside, and lower than it is now. The
     // new way has the whole margin there, so it is not laid anew for the next centimetre
     const double now = std::max(0.0, out * helper_->getEgoShift());
     double beside_until = 0.0;
@@ -2797,6 +2806,15 @@ void ShiftLineGenerator::renewReturns(
       beside_until = std::max(beside_until, q.s);
       is_too_soon = is_too_soon || highest_at(q.s).first < need - ROUNDING;
     }
+    // or the first place where it is too far aside: nearer than the hard margin, at which obstacle_stop stops; else where it is nearer than
+    // the whole one, and need not be. (28 Dec 2026, 14:52, driven again: the way back filed under a car 114 m ahead, 0.48 m beside a wall
+    // with 1.2 m free on the other side)
+    const auto & outer = out > 0.0 ? on_left_ : on_right_;
+    auto limit = ask_limits ? getFirstTooFar(lines, out, outer.hard, ROUNDING) : std::nullopt;
+    const bool is_for_room = ask_limits && !limit && !is_too_soon;
+    if (is_for_room) limit = getFirstTooFar(lines, out, outer.whole, SAME);
+    const double too_far = limit ? limit->s : std::numeric_limits<double>::infinity();
+    const double allowed = limit ? limit->l : std::numeric_limits<double>::infinity();
     if (!std::isfinite(too_far) && !is_too_soon) continue;
     const double before = std::isfinite(too_far) ? too_far : beside_until + SAME;
     const bool is_too_soon_only = !std::isfinite(too_far);
@@ -2860,7 +2878,7 @@ void ShiftLineGenerator::renewReturns(
     };
     double from = start_after(passed);
     // between two: is it not down in time so, the soft margin gives way on this side, before the hard one does on the other
-    if (stay > 0.0 && !is_too_soon_only) {
+    if (stay > 0.0 && !is_too_soon_only && !is_for_room) {
       const double part = utils::static_obstacle_avoidance::getPartAcross(std::clamp((before - from) / std::max(end_of(from) - from, 1.0e-3), 0.0, 1.0));
       if (highest - part * (highest - stay) > allowed + ROUNDING) from = start_after(passed_hard);
     }
@@ -2929,6 +2947,13 @@ void ShiftLineGenerator::renewReturns(
       kept.push_back(back);
     }
 
+    if (is_for_room && std::none_of(outer.whole.begin(), outer.whole.end(), [&](const auto & q) {
+          const double before_it = highest_at(q.s).first;
+          return q.s > 0.0 && before_it > std::max(0.0, out * q.l) + SAME && getHighestAt(kept, out, q.s).first < before_it - SAME;
+        })) {
+      continue;
+    }
+
     // of the lines made for one thing only those stay that make its way somewhere ahead, and the last one behind the robot: laid anew
     // every cycle, the memory still holds one way round each thing
     for (size_t i = 0; i < kept.size();) {
@@ -2962,11 +2987,16 @@ void ShiftLineGenerator::renewReturns(
       rclcpp::get_logger("static_obstacle_avoidance"),
       "[NERO_SOA_RETURN] the remembered way is %s (%.1f m): back from %.2f at %.1f m to the lane at %.1f m; to pass until then: %.2f m "
       "aside until %.1f m; %zu of %zu lines stay; %.2f m aside from %.1f m on, robot %.2f",
-      std::isfinite(too_far) ? "too far aside for what stands there" : "back before what the robot is beside is passed", before,
+      is_for_room              ? "nearer than it has to be to what stands there"
+      : std::isfinite(too_far) ? "too far aside for what stands there"
+                               : "back before what the robot is beside is passed",
+      before,
       back.start_shift_length, from, kept.back().end_longitudinal, most.l, most.s, kept.size(), lines.size(), stay, back.end_longitudinal,
       now);
     lines = kept;
+    is_renewed = true;
   }
+  return is_renewed;
 }
 
 void ShiftLineGenerator::neroAnchorMemory(const AvoidLineArray & current, const AvoidancePlanningData & data)
@@ -3391,7 +3421,7 @@ AvoidLineArray ShiftLineGenerator::neroAnchorCandidates(
       double driven;
     };
     std::unordered_map<size_t, Registered> registered;  // at a path point
-    for (const auto & limit : left ? on_left_.hard : on_right_.hard) {
+    for (const auto & limit : left ? on_left_.whole : on_right_.whole) {
       if (sign * limit.l > furthest + OVERSHOOT) continue;
       if (limit.s <= near_lon || limit.s >= arc.back() || (differs && limit.s >= nero_ra_diff_lon_)) continue;
       const size_t idx = utils::static_obstacle_avoidance::findPathIndexFromArclength(arc, limit.s);
@@ -3402,7 +3432,7 @@ AvoidLineArray ShiftLineGenerator::neroAnchorCandidates(
       }
       const auto [reg, driven] = it->second;
       const double fresh = sign * neroAnchorEnvelope(idx, level_at(arc.at(idx)));
-      if (driven <= sign * limit.l + 0.02 || fresh >= reg - th_reg) continue;
+      if (driven <= sign * limit.l + th_reg || fresh >= reg - th_reg) continue;
       differs = true;
       nero_ra_diff_lon_ = limit.s;
       why.str("");

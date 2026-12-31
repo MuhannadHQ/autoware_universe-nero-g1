@@ -3701,4 +3701,72 @@ TEST_F(WaitedForTest, whoMovesIsAskedFirst)
   EXPECT_DOUBLE_EQ(all.at(2).initial_twist.linear.y, 0.0);
   EXPECT_DOUBLE_EQ(all.at(3).initial_twist.linear.y, 0.1);
 }
+/// 28 Dec 2026, 14:52, driven again in the simulator: the wall on the inner side was passed, the way back was filed under a car 114 m ahead,
+/// and the robot drove 0.48 m beside the wall on the outer side, with 1.2 m free on the other
+class RoomToGainTest : public CalledBackTest
+{
+protected:
+  void SetUp() override
+  {
+    CalledBackTest::SetUp();
+    parameters_->quantize_size = 0.1;  // [m] as on the vehicle
+  }
+
+  /// along the outer side, 10 to 40 m ahead; with the whole margin to it the way may be `allowed` aside
+  ObjectData outer_wall(const double allowed) const
+  {
+    auto wall = thing({{10.0, 0.0}, {40.0, 0.0}, {40.0, 0.5}, {10.0, 0.5}}, ObjectClassification::UNKNOWN, Direction::LEFT);
+    const double whole = 0.5 * planner_data_->parameters.vehicle_width + getLeastRoom(wall, parameters_) +
+                         parameters_->object_parameters.at(ObjectClassification::UNKNOWN).lateral_soft_margin;
+    wall.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, allowed + whole);
+    return wall;
+  }
+
+  double aside(const double s) const
+  {
+    double level = 0.0;
+    double before = -100.0;  // between two lines the level of the one before holds
+    for (const auto & l : generator_->getRawRegisteredShiftLine()) {
+      if (s >= l.start_longitudinal && s < l.end_longitudinal) {
+        const double part = getPartAcross((s - l.start_longitudinal) / (l.end_longitudinal - l.start_longitudinal));
+        return l.start_shift_length + part * (l.end_shift_length - l.start_shift_length);
+      }
+      if (l.end_longitudinal <= s && l.end_longitudinal > before) {
+        before = l.end_longitudinal;
+        level = l.end_shift_length;
+      }
+    }
+    return level;
+  }
+};
+
+TEST_F(RoomToGainTest, theWholeMarginWhereNobodyNeedsTheWay)
+{
+  next_list({outer_wall(0.8)});
+  for (const double s : {15.0, 20.0, 28.0}) EXPECT_LT(aside(s), 0.8 + 0.03) << s;
+}
+
+TEST_F(RoomToGainTest, notWhereItIsNeeded)
+{
+  // a post on the inner side needs all of it, 28 m ahead
+  auto post = thing({{-0.2, -0.2}, {0.2, -0.2}, {0.2, 0.2}, {-0.2, 0.2}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+  const double whole = 0.5 * planner_data_->parameters.vehicle_width + getLeastRoom(post, parameters_) +
+                       parameters_->object_parameters.at(ObjectClassification::UNKNOWN).lateral_soft_margin;
+  post.object.kinematics.initial_pose_with_covariance.pose.position = at(28.0, 1.0 - 0.2 - whole);
+  next_list({outer_wall(0.8), post});
+  EXPECT_GT(aside(28.0), 1.0 - 0.03);
+}
+
+TEST_F(RoomToGainTest, notForLessThanTheLevelsAreRoundedTo)
+{
+  EXPECT_NEAR(next_list({outer_wall(0.95)}), 45.0, 1.0);
+  EXPECT_NEAR(aside(28.0), 1.0, 1.0e-3);
+}
+
+TEST_F(RoomToGainTest, asLaidWhenItIsGone)
+{
+  next_list({outer_wall(0.8)});
+  EXPECT_NEAR(next_list({}, 2.5), 45.0, 1.0);
+  EXPECT_NEAR(aside(28.0), 1.0, 1.0e-3);
+}
 }  // namespace autoware::behavior_path_planner::utils::static_obstacle_avoidance

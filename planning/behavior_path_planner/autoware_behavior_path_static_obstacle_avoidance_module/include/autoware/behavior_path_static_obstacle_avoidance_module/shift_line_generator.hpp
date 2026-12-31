@@ -357,13 +357,17 @@ private:
    */
   void askRememberedWay(const std::vector<Standing> & standing, const AvoidancePlanningData & data);
 
+  /// [m] levels are rounded to it: less is no difference
+  double getStep() const { return std::max(parameters_->quantize_size, 1.0e-3); }
+
   /// is the robot on this way? Not if it is more than 0.1 m beside it
   bool isOnWay(const AvoidLineArray & lines) const;
 
-  /// the first place where a way to the side `out` (+1 left, -1 right) is nearer than the hard margin to what stands on its `outer`
-  /// side, and how far aside it may be there (l, >= 0)
+  /// the first place where a way to the side `out` (+1 left, -1 right) is further aside than `limits` let it, by more than `tolerance`, and
+  /// how far aside it may be there (l, >= 0)
   std::optional<utils::static_obstacle_avoidance::AlongPath> getFirstTooFar(
-    const AvoidLineArray & lines, const double out, const Side & outer) const;
+    const AvoidLineArray & lines, const double out, const std::vector<utils::static_obstacle_avoidance::AlongPath> & limits,
+    const double tolerance) const;
 
   /**
    * @brief a remembered way that is further aside than what stands there now lets it, or that comes back while the robot is still beside
@@ -372,8 +376,14 @@ private:
    * of it goes, with the levels past the end of what they were made for.
    * It leads as far back as what is still to be passed lets it, and into the lane when that is passed. How far aside the robot is now is
    * asked of the robot: the memory's lines may just have been cut, for the smaller need of something else.
+   * Too far aside is nearer than the hard margin to what stands on the outer side. Nearer than the whole margin is too far aside where
+   * nothing that is passed needs it, by the step the levels are rounded to: if a way back laid anew has more room there.
+   * @return is a way back laid anew?
    */
-  void renewReturns(AvoidLineArray & lines, const AvoidancePlanningData & data, const bool ask_limits) const;
+  bool renewReturns(AvoidLineArray & lines, const AvoidancePlanningData & data, const bool ask_limits) const;
+
+  /// has a way back laid anew more room to who stands on the outer side?
+  bool hasRoomToGain(const AvoidLineArray & lines, const AvoidancePlanningData & data) const;
 
   Side on_left_;
   Side on_right_;
