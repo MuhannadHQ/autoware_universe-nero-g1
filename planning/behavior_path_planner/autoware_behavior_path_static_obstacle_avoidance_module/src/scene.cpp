@@ -1255,11 +1255,12 @@ namespace nero_bp
 // holds the smallest shift that keeps the hard margin + extra_m of every target on that side within range_m, if that shift
 // stays within the line + over_m, and passes at v_pass instead of stopping; otherwise the stock pause. No margin cut, no object
 // dropped; obstacle_stop / the blocker ahead are untouched. Unset = the car.
+// Now only for the start (not moving sideways yet): a standing thing no longer pauses a swing under way, so there is no slow pass
+// in the pause any more. The second value (v_pass) is read over.
 struct Env
 {
   bool on{false};
   double over{0.2};
-  double v_pass{1.4};
   double extra{0.1};
   double range{30.0};
 };
@@ -1268,7 +1269,7 @@ const Env & env()
   static const Env e = [] {
     Env r;
     if (const char * v = std::getenv("NERO_SOA_BLOCKED_PASS")) {
-      r.on = std::sscanf(v, "%lf,%lf,%lf,%lf", &r.over, &r.v_pass, &r.extra, &r.range) >= 1;
+      r.on = std::sscanf(v, "%lf,%*f,%lf,%lf", &r.over, &r.extra, &r.range) >= 1;
     }
     return r;
   }();
@@ -3155,7 +3156,6 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
   if (nero_cgw::env().on && neroCorridorGiveway(data)) {
     if (nero_cgw_start_) {
       nero_paused_ = false;  // the give-way plan replaces overtake v6's pause
-      nero_pause_pass_ = false;
     }
     // the module keeps running while it gives way (else, with nothing left to avoid, it hands back the lane centre and
     // exits: the keep-right line and the wait were dropped once the robot had passed its last target)
@@ -3167,6 +3167,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
 
   // NERO_SOA_ONCOMING_PAUSE / _COMMITTED: an oncoming car while the shift is under way (stock: the unsafe verdict is
   // overwritten with safe below once ego has started to move sideways)
+  bool plan_safe = data.safe;  // the verdict on the plan before a standing thing in the oncoming lane overwrites data.safe
   if (nero_ovl::active()) {
     if (nero_ovl::env().sight_m > 0.0) {
       const auto need = neroPassSightNeeded(data);
@@ -3179,13 +3180,14 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
         nero_forced_unsafe_ = true;  // NERO_SOA_HOLD_CROSSING: not the safety check's verdict
       }
     }
+    plan_safe = data.safe;
     nero_corridor_blocker_ = nero_ovl::env().corridor ? neroCorridorBlocker(data) : "";
     if (nero_ovl::env().corridor) neroBlockedPassLatch(data);  // NERO_SOA_BLOCKED_PASS: no-op unless it closed the lane
     nero_lane_block_.reset();
     if (nero_ovl::lane_blocked()) {
       neroUpdateLaneLatch(data);
     }
-    if (nero_ovl::lane_blocked() && nero_corridor_blocker_.empty()) {
+    if (nero_ovl::lane_blocked()) {  // asked always, and first: the vehicle in ego's own lane is the one that pauses
       nero_lane_block_ = neroLaneBlocker(data);
       if (nero_lane_block_) {
         nero_corridor_blocker_ = "own lane " + nero_lane_block_->first;
@@ -3271,7 +3273,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
   // NERO_SOA_SIDE_LANE (C): the move out has begun, the body is still in its lane, and a car behind / alongside makes the
   // out-of-lane plan unsafe: hold at the in-lane limit (stock: overwritten with "safe" below, the body leaves the lane in
   // front of the car; NERO_SOA_HOLD_IN_LANE only when a stop before the line is reachable at <= 1 m/s2)
-  if (nero_side::cfg().on && nero_side::cfg().pause && neroSidePause(data)) {
+  if (nero_side::cfg().on && nero_side::cfg().pause && neroSidePause(data, plan_safe)) {
     data.yield_required = false;
     data.safe_shift_line.clear();
     return;
@@ -4240,20 +4242,13 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
     return false;  // NERO_SOA_SIDE_LANE's pause (same machinery): neroSidePause keeps / ends it
   }
   const double now = clock_->now().seconds();
-  if (nero_paused_ && nero_pause_pass_ && nero_onc_) {
-    // NERO_SOA_BLOCKED_PASS: a real oncoming car ends the slow pass; the stock pause decides again below
-    RCLCPP_WARN(getLogger(), "[NERO_SOA_BLOCKED_PASS] oncoming %s: the slow pass ends, stock pause", nero_onc_->id.c_str());
-    nero_paused_ = false;
-    nero_pause_pass_ = false;
-  }
   if (nero_paused_) {
     if (!neroPauseTargetDistance(data)) {
       RCLCPP_WARN(getLogger(), "[NERO_SOA_OVL] pause ends: no target ahead");
       nero_paused_ = false;
-      nero_pause_pass_ = false;
       return false;
     }
-    if (nero_onc_ || !nero_corridor_blocker_.empty()) {
+    if (nero_onc_ || nero_lane_block_) {
       nero_pause_clear_since_ = -1.0;
       return true;
     }
@@ -4263,11 +4258,13 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
       getLogger(), "[NERO_SOA_OVL] no oncoming car and a free pass for %.1f s: the pass goes on",
       nero_ovl::RESUME_SAFE_S);
     nero_paused_ = false;
-    nero_pause_pass_ = false;
     return false;
   }
   const auto target_distance = neroPauseTargetDistance(data);
-  if ((!nero_onc_ && nero_corridor_blocker_.empty()) || !helper_->isShifted() || !target_distance) {
+  // a car that comes, or the vehicle standing in ego's own lane, pauses the swing. A thing standing in the oncoming lane does
+  // not: a pause throws the registered way away, and with its targets seen for a moment only, no way out is laid again. It is
+  // passed by a way laid anew round it, and obstacle_stop stops before it
+  if ((!nero_onc_ && !nero_lane_block_) || !helper_->isShifted() || !target_distance) {
     return false;
   }
   const std::string why = nero_onc_ ? "oncoming " + nero_onc_->id : "pass blocked by " + nero_corridor_blocker_;
@@ -4290,48 +4287,6 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
     sign * nero_mu::calcLateralOffset(data.reference_path.points, getEgoPosition());
   const double v = getEgoSpeed();
   const double room = target_distance.value();
-  // NERO_SOA_BLOCKED_PASS: a corridor blocker (no oncoming car): pass on the hard margins when that fits within line + over
-  nero_pause_pass_ = false;
-  const auto nero_closes =
-    nero_bp::env().on && !nero_onc_ && !nero_corridor_blocker_.empty() && nero_corridor_blocker_.rfind("own lane", 0) != 0
-      ? neroBlockerClosesLane(data, left)
-      : std::nullopt;
-  if (nero_closes) {
-    RCLCPP_WARN_THROTTLE(
-      getLogger(), *clock_, 1000, "[NERO_SOA_BLOCKED_PASS] %s: the targets are passed, the stop is before it",
-      nero_closes->c_str());
-  }
-  if (
-    nero_bp::env().on && !nero_onc_ && !nero_corridor_blocker_.empty() &&
-    nero_corridor_blocker_.rfind("own lane", 0) != 0) {
-    const auto & be = nero_bp::env();
-    int n = 0;
-    const auto fit = neroBlockedPassShift(data, left, &n);
-    const double need = fit ? fit.value() : -1.0;
-    const auto lim = neroInLaneShiftLimit(data, left, -be.over);
-    if (fit && lim) {
-      const double hold = std::max(need, std::min(actual, lim.value()));
-      nero_pause_shift_ = sign * hold;
-      // ease to the hold at the module's sharpest lateral jerk at ego's speed (never a sideways step)
-      nero_pause_ease_ = std::max(
-        nero_ovl::MIN_EASE_DISTANCE, autoware::motion_utils::calc_longitudinal_dist_from_jerk(
-                                       std::abs(hold - actual), parameters_->lateral_max_jerk_map.back(), std::max(v, 1.0)));
-      nero_pause_desired_ = desired;
-      nero_pause_start_ = true;
-      nero_paused_ = true;
-      nero_pause_pass_ = true;
-      nero_pause_clear_since_ = -1.0;
-      RCLCPP_WARN(
-        getLogger(),
-        "[NERO_SOA_BLOCKED_PASS] %s: %d target(s) passed on the hard margin (+%.2f): holding %.2f m (ego %.2f, line + %.2f "
-        "= %.2f m), at <= %.2f m/s, no stop",
-        why.c_str(), n, be.extra, nero_pause_shift_, sign * actual, be.over, lim.value(), be.v_pass);
-      return true;
-    }
-    RCLCPP_WARN_THROTTLE(
-      getLogger(), *clock_, 1000, "[NERO_SOA_BLOCKED_PASS] %s: hard-margin shift %.2f m > line + %.2f = %.2f m: stock pause",
-      why.c_str(), need, be.over, lim ? lim.value() : -1.0);
-  }
   // the hold e.pause_margin inside the lane if the way back to it fits before the target, else 0.1 m inside
   // (the RC1 study's over_line_margin); the way back at ego's own speed and the module's sharpest lateral jerk
   std::optional<double> hold;
@@ -5038,7 +4993,7 @@ double StaticObstacleAvoidanceModule::neroSideNeedHard(const AvoidancePlanningDa
   return need;
 }
 
-bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data) const
+bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data, const bool plan_safe) const
 {
   const auto & c = nero_side::cfg();
   if (!c.on || !c.pause) return false;
@@ -5073,7 +5028,6 @@ bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data) 
       if (now - nero_side_notgt_since_ < 1.0) return true;
       RCLCPP_WARN(getLogger(), "[NERO_SOA_SIDE] pause ends: no target ahead for 1 s");
       nero_paused_ = false;
-    nero_pause_pass_ = false;
       nero_side_pause_ = false;
       nero_side_stop_.reset();
       return false;
@@ -5107,14 +5061,14 @@ bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data) 
     // the pause ends after 1 s in which no car behind / alongside made the plan unsafe: an out-of-lane candidate must be
     // safe on those cycles, an in-lane one (the target reads e.g. BICYCLE now) needs nothing more (B judges it once the
     // module has the path back); the plan may flick between the two from cycle to cycle (label rows)
-    const bool free_now = !nero_side_unsafe_ && !nero_onc_ && nero_corridor_blocker_.empty() && (!nero_side_plan_out_ || data.safe);
+    const bool free_now = !nero_side_unsafe_ && !nero_onc_ && !nero_lane_block_ && (!nero_side_plan_out_ || plan_safe);
     if (!free_now) {
       nero_side_clear_since_ = -1.0;
       if (c.debug >= 1) {
         RCLCPP_INFO_THROTTLE(
           getLogger(), *clock_, 1000, "[NERO_SOA_SIDE] paused: hold %.2f m, %s, target %.1f m, need %.2f, %s",
           nero_pause_shift_, nero_side_pass_ ? "pass at the hold" : "stop before it", td.value(), need,
-          nero_side_unsafe_ ? nero_side_who_.c_str() : (nero_onc_ ? "oncoming" : (!nero_corridor_blocker_.empty() ? "corridor" : "out-of-lane plan not safe yet")));
+          nero_side_unsafe_ ? nero_side_who_.c_str() : (nero_onc_ ? "oncoming" : (nero_lane_block_ ? "own lane" : "out-of-lane plan not safe yet")));
       }
       return true;
     }
@@ -5124,7 +5078,6 @@ bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data) 
       getLogger(), "[NERO_SOA_SIDE] no car behind / alongside makes the plan unsafe for %.1f s (plan %s): the pause ends (ego shift %.2f, v %.2f)",
       nero_ovl::RESUME_SAFE_S, nero_side_plan_out_ ? "out of the lane" : "in the lane", helper_->getEgoShift(), v);
     nero_paused_ = false;
-    nero_pause_pass_ = false;
     nero_side_pause_ = false;
     nero_side_stop_.reset();
     return false;
@@ -7568,19 +7521,6 @@ void StaticObstacleAvoidanceModule::neroInsertPauseStop(ShiftedPath & shifted_pa
   const auto & data = avoid_data_;
   const auto target_distance = neroPauseTargetDistance(data);
   if (!target_distance) {
-    return;
-  }
-  if (nero_pause_pass_ && !nero_side_pause_) {  // NERO_SOA_BLOCKED_PASS: no stop, v_pass from where the stop would have been
-    // izparked-3: never sooner than a 0.8 m/s2 slow-down from ego's speed (route 1122-025244 t 31.1: the pass decided with the
-    // target beside ego put v_pass at the robot: 3.6 -> 1.4 m/s at -2.5 m/s2)
-    const double v = getEgoSpeed();
-    const double vp = nero_bp::env().v_pass;
-    const double d_soft = v > vp ? (v * v - vp * vp) / (2.0 * 0.8) : 0.0;
-    const double d_slow = std::max(
-      d_soft,
-      std::max(0.0, target_distance.value() - planner_data_->parameters.base_link2front - nero_ovl::BESIDE_MARGIN));
-    utils::static_obstacle_avoidance::insertDecelPoint(
-      getEgoPosition(), d_slow, nero_bp::env().v_pass, shifted_path.path, stop_pose_);
     return;
   }
   if (nero_side_pause_) {  // NERO_SOA_SIDE_LANE: no stop while the hold keeps the hard margin, else at its stop point
@@ -10725,7 +10665,6 @@ void StaticObstacleAvoidanceModule::initVariables()
   arrived_path_end_ = false;
   ignore_signal_ids_.clear();
   nero_paused_ = false;
-    nero_pause_pass_ = false;
   nero_pause_start_ = false;
   nero_side_pause_ = false;  // NERO_SOA_SIDE_LANE
   nero_side_pass_ = false;

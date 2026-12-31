@@ -541,14 +541,13 @@ private:
   // does the candidate path's body leave the lane (any point from ego beyond the in-lane limit at margin 0)
   bool neroPlanLeavesLane(const ShiftedPath & shifted_path, bool update = false) const;
   // C: start / keep / end the side pause; true while paused (shares nero_paused_ with overtake v6's pause)
-  bool neroSidePause(AvoidancePlanningData & data) const;
+  bool neroSidePause(AvoidancePlanningData & data, const bool plan_safe) const;
   // C: the largest hard-margin shift of the targets ahead on `left`, max over t_hard s per target
   double neroSideNeedHard(const AvoidancePlanningData & data, bool left) const;
   mutable bool nero_side_unsafe_{false};   // this cycle's first unsafe object was checked with x_out (A)
   mutable std::string nero_side_who_;      // that object (debug)
   mutable bool nero_side_pause_{false};    // the current pause is a side pause (C)
   mutable bool nero_side_pass_{false};     // the hold keeps every target's hard margin: no stop
-  mutable bool nero_pause_pass_{false};
   // NERO_SOA_BLOCKED_PASS: the shift that keeps every target's hard margin (+extra) on that side, if it fits within line + over
   std::optional<double> neroBlockedPassShift(const AvoidancePlanningData & data, const bool left, int * n_out) const;    // NERO_SOA_BLOCKED_PASS: the corridor pause holds a hard-margin shift and passes slowly
   // NERO_SOA_BLOCKED_PASS (izparked-3): the corridor blocker itself leaves no way past it inside the lane (body at most `over`
