@@ -3173,6 +3173,47 @@ TEST(TestUtils, compensateLostTargetObjects)
   }
 }
 
+// 31 Dec 2026, a stand in front of a wall (1231-030324): a block 24 m ahead was on one list in six, safe on most of them. Its cycles did
+// not follow each other, so the way that was safe all the time lost its approval each time the block came up.
+TEST(OwnSafeCyclesTest, aCycleWithNobodyThereIsASafeOne)
+{
+  using Cycle = OwnSafeCycles::Cycle;
+  constexpr size_t needed = 3;
+  OwnSafeCycles way;
+  EXPECT_FALSE(way.judge(Cycle::UNSAFE, needed));
+  for (size_t i = 0; i < 8; ++i) EXPECT_TRUE(way.judge(Cycle::NOBODY, needed));
+  EXPECT_TRUE(way.judge(Cycle::SAFE, needed));
+}
+
+TEST(OwnSafeCyclesTest, aShortHoleInTheListIsNotEnough)
+{
+  using Cycle = OwnSafeCycles::Cycle;
+  constexpr size_t needed = 3;
+  OwnSafeCycles way;
+  EXPECT_FALSE(way.judge(Cycle::UNSAFE, needed));
+  for (size_t i = 0; i < 2; ++i) EXPECT_TRUE(way.judge(Cycle::NOBODY, needed));
+  EXPECT_FALSE(way.judge(Cycle::SAFE, needed));
+}
+
+TEST(OwnSafeCyclesTest, whoIsThereAndSafeIsAskedForLongEnough)
+{
+  using Cycle = OwnSafeCycles::Cycle;
+  constexpr size_t needed = 3;
+  OwnSafeCycles way;
+  for (size_t i = 0; i < needed; ++i) EXPECT_FALSE(way.judge(Cycle::SAFE, needed));
+  EXPECT_TRUE(way.judge(Cycle::SAFE, needed));
+}
+
+TEST(OwnSafeCyclesTest, whoIsInDangerIsAlwaysHeard)
+{
+  using Cycle = OwnSafeCycles::Cycle;
+  constexpr size_t needed = 3;
+  OwnSafeCycles way;
+  for (size_t i = 0; i < 100; ++i) way.judge(Cycle::NOBODY, needed);
+  EXPECT_FALSE(way.judge(Cycle::UNSAFE, needed));
+  EXPECT_FALSE(way.judge(Cycle::SAFE, needed));  // and the cycles begin again
+}
+
 TEST(TestUtils, calcErrorEclipseLongRadius)
 {
   const auto pose = geometry_msgs::build<geometry_msgs::msg::Pose>()

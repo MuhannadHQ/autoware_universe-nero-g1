@@ -206,6 +206,37 @@ ObjectDataArray getGoneRound(
   const std::shared_ptr<const PlannerData> & planner_data);
 
 /**
+ * @brief a way that leaves the lane needs safe cycles of its own: those of a way inside the lane do not count for it. After somebody on it
+ * was in danger it has to be safe for more than `needed` cycles in a row. A cycle in which nobody is there to be asked for is a safe one.
+ */
+class OwnSafeCycles
+{
+public:
+  enum class Cycle { NOBODY, SAFE, UNSAFE };
+
+  /// @return may the way be driven in this cycle
+  bool judge(const Cycle cycle, const size_t needed)
+  {
+    if (cycle == Cycle::UNSAFE) {
+      forget();
+      return false;
+    }
+    is_safe_ = is_safe_ || ++count_ > needed;
+    return is_safe_ || cycle == Cycle::NOBODY;
+  }
+
+  void forget()
+  {
+    is_safe_ = false;
+    count_ = 0;
+  }
+
+private:
+  bool is_safe_{false};
+  size_t count_{0};
+};
+
+/**
  * @brief does one way out, on its curve, have at the end of each of the lines [first, end) at least that line's level? Nothing is let
  * off: the level may have been cut to the hard margin already.
  */

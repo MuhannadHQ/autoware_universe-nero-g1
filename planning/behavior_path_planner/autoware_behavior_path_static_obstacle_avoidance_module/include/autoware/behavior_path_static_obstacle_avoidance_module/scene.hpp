@@ -587,8 +587,7 @@ private:
   mutable double nero_side_wait_log_{-1.0};
   mutable double nero_side_noshift_since_{-1.0};  // NERO_SOA_SIDE_RELEASE: the latched target needs no shift since
   mutable bool nero_side_plan_out_{false};     // this cycle's candidate leaves the lane (isSafePath, reused by the gap timing)
-  mutable bool nero_side_out_safe_{false};     // out-of-lane plans: own safe state / count (not shared with in-lane plans)
-  mutable size_t nero_side_out_count_{0};
+  mutable utils::static_obstacle_avoidance::OwnSafeCycles nero_side_out_;  // out-of-lane plans: not shared with in-lane plans
   mutable double nero_side_out_last_{-1.0};    // last cycle with an out-of-lane candidate
   mutable double nero_side_notgt_since_{-1.0};  // side pause: no target ahead since
   mutable double nero_side_inlane_since_{-1.0};  // side pause: the module's plan stays in the lane since

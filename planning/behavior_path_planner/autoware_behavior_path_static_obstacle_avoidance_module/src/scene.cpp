@@ -7694,7 +7694,15 @@ bool StaticObstacleAvoidanceModule::isSafePath(
     utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
       avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_, gone_round_);
 
+  const double nero_now = clock_->now().seconds();
+  if (nero_side_on && !nero_plan_out && nero_now - nero_side_out_last_ > 1.0) {
+    nero_side_out_.forget();  // no out-of-lane candidate for 1 s: its safe state is stale
+  }
+  if (nero_plan_out) nero_side_out_last_ = nero_now;
+
+  using Cycle = utils::static_obstacle_avoidance::OwnSafeCycles::Cycle;
   if (safety_check_target_objects.empty()) {
+    if (nero_plan_out) nero_side_out_.judge(Cycle::NOBODY, parameters_->hysteresis_factor_safe_count);
     return true;
   }
 
@@ -7725,12 +7733,6 @@ bool StaticObstacleAvoidanceModule::isSafePath(
     parameters_->object_parameters.at(ObjectClassification::UNKNOWN).lateral_hard_margin);
   std::vector<autoware_utils::Polygon2d> nero_sq_fps;
 
-  const double nero_now = clock_->now().seconds();
-  if (nero_side_on && !nero_plan_out && nero_now - nero_side_out_last_ > 1.0) {
-    nero_side_out_safe_ = false;  // no out-of-lane candidate for 1 s: its safe state is stale
-    nero_side_out_count_ = 0;
-  }
-  if (nero_plan_out) nero_side_out_last_ = nero_now;
   // A's objects after the first unsafe one (isSafePath stops there): is any of them unsafe too (the side pause's trigger)
   const auto nero_scan_rest = [&](const size_t from) {
     for (size_t k = from; k < safety_check_target_objects.size() && !nero_side_unsafe_; ++k) {
@@ -7909,8 +7911,7 @@ bool StaticObstacleAvoidanceModule::isSafePath(
         }
         if (nero_plan_out) {
           nero_scan_rest(nero_idx);
-          nero_side_out_safe_ = false;
-          nero_side_out_count_ = 0;
+          nero_side_out_.judge(Cycle::UNSAFE, parameters_->hysteresis_factor_safe_count);
         }
         nero_note_unsafe(object, current_debug_data.second);  // NERO_SOA_HOLD_CROSSING
 
@@ -7934,11 +7935,8 @@ bool StaticObstacleAvoidanceModule::isSafePath(
   safe_count_++;
 
   // NERO_SOA_SIDE_LANE: an out-of-lane plan needs its own safe cycles (in-lane "safe" cycles must not carry it)
-  if (nero_plan_out && !nero_side_out_safe_) {
-    if (++nero_side_out_count_ <= parameters_->hysteresis_factor_safe_count) {
-      return false;
-    }
-    nero_side_out_safe_ = true;
+  if (nero_plan_out && !nero_side_out_.judge(Cycle::SAFE, parameters_->hysteresis_factor_safe_count)) {
+    return false;
   }
 
   // NERO_SOA_START_SAFE_CYCLES: from (nearly) standstill the move starts only after N safe cycles in a row (one cycle
