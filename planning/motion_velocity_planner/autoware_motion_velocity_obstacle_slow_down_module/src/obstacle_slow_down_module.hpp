@@ -150,7 +150,7 @@ private:
     const geometry_msgs::msg::Point & ego) const;
   /// the class a thing is passed by: a person we are slow for because they stood stays a person when they lose their name
   ObjectClassification class_of(const PredictedObject & object) const;
-  std::optional<std::tuple<double, double, double>>
+  std::optional<std::tuple<double, double, double, double>>
   calculate_distance_to_slow_down_with_constraints(
     const std::shared_ptr<const PlannerData> planner_data,
     const std::vector<TrajectoryPoint> & traj_points, const SlowDownObstacle & obstacle,

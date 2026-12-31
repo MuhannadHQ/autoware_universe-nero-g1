@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -400,6 +401,104 @@ TEST_F(ReachTest, anOutlineThatIsGoneHoldsNobodyForEver)
   for (int i = 0; i < 10; ++i) cycle(outline, 0.7);
   data_->current_odometry.pose.pose = pose(32.0, 0.0, 0.0);
   EXPECT_TRUE(nobody().empty());  // passed
+}
+
+// 1231-225245 and 1231-201920, 31 Dec 2026: a request to slow down became a stop. The speed and the place of a request belong together
+struct Drive
+{
+  double hardest = 0.0;      // [m/s2] the hardest braking a request needs beyond a step of `lead` below the robot's speed
+  double slowest = 99.0;     // [m/s] the lowest speed asked for from where the robot is or before
+  std::vector<double> asked;  // [m/s] the lowest speed asked for in each cycle
+  std::vector<double> driven;  // [m/s] the robot's speed in that cycle
+};
+constexpr double lead = 0.3;     // [m/s] NERO_OSD_CLOSE_LEAD and NERO_OSD_PERSON
+constexpr double prepare = 3.0;  // [m] the limit begins this far before the thing
+constexpr double front = 0.85 + 0.4;
+
+// the robot drives on at `speed`, or brakes at 1 m/s2 for what it is asked; `begins(i)` [m]: where the limit begins in list i, before the
+// robot's front, as the thing lies in that list
+Drive drive(
+  PlannerData & data, const double speed, const int cycles, const std::function<double(int)> & begins,
+  const std::function<std::vector<SlowdownInterval>(int, double)> & list)
+{
+  Drive d;
+  double x = 10.0, v = speed, a = 0.0;
+  for (int i = 0; i < cycles; ++i) {
+    data.current_odometry.pose.pose.position.x = x;
+    data.current_odometry.twist.twist.linear.x = v;
+    data.current_acceleration.accel.accel.linear.x = a;
+    double asked = 99.0, now = 99.0;
+    for (const auto & l : list(i, x + front + begins(i) + prepare)) {
+      const double ahead = std::max(0.0, l.from.x - x);
+      asked = std::min(asked, l.velocity);
+      if (ahead < 0.5 * v * v) now = std::min(now, std::sqrt(l.velocity * l.velocity + 2.0 * ahead));
+      if (ahead < 0.1) d.slowest = std::min(d.slowest, l.velocity);
+      if (l.velocity < v - lead - 0.02) d.hardest = std::max(d.hardest, 0.5 * (v * v - l.velocity * l.velocity) / std::max(0.05, ahead));
+    }
+    d.asked.push_back(asked);
+    d.driven.push_back(v);
+    const double next = std::max(0.0, std::min(v, std::max(v - 0.1, now)));
+    a = (next - v) / 0.1;
+    x += 0.05 * (v + next);
+    v = next;
+  }
+  return d;
+}
+
+// The outline of a wall whose near end lies 9.6 m ahead, and one list later 7 m nearer (225245: 6.6 m, then 3.3, 0.9, -0.8 m)
+TEST_F(ReachTest, whenAnOutlineGrowsTowardsUsTheSpeedIsReckonedAnew)
+{
+  start(1.5, true);
+  double far_end = 0.0;
+  const auto wall = [&](int, const double near_end) {
+    if (far_end == 0.0) far_end = near_end + 8.0;
+    return cycle({ObjectClassification::UNKNOWN, far_end - near_end, 1.0}, 0.7, 1, 0.5 * (near_end + far_end));
+  };
+  double x0 = 0.0;
+  const auto d = drive(*data_, 2.5, 45, [&](const int i) {
+    const double x = data_->current_odometry.pose.pose.position.x;
+    if (i == 0) x0 = x + 7.9;
+    return (i < 8 ? x0 : x0 - 10.4) - x;
+  }, wall);
+  EXPECT_LT(d.hardest, 1.3);  // gentle: 1 m/s2, and the time to build it up
+  EXPECT_LT(d.slowest, 0.85);  // and it does come down to the speed beside it
+}
+
+// Two outlines at one place, one after the other: the limit has begun behind us, then it begins 8 m ahead (201920)
+TEST_F(ReachTest, whenThePlaceIsStillBehindUsTheSpeedIsNotTheOneForFarAhead)
+{
+  start(1.5, true);
+  const auto wall = [&](const int, const double near_end) {
+    return cycle({ObjectClassification::UNKNOWN, 6.0, 1.0}, 0.7, 1, near_end + 3.0);
+  };
+  const auto d = drive(*data_, 3.56, 14, [](const int i) { return i < 7 ? -3.7 : 8.0; }, wall);
+  EXPECT_LT(d.hardest, 1.3);
+}
+
+// Nobody who is close by gets less slowing than before: from the first list on at least the step below the robot's speed
+TEST_F(ReachTest, whoIsBesideUsIsSlowedForAtOnce)
+{
+  for (const auto & thing : {person, parked_car}) {
+    start(1.5, true);
+    // they come beside our way 4 m before the robot's front, and 3 m nearer from one list to the next
+    const auto d = drive(*data_, robot_speed, 30, [](const int i) { return i < 6 ? 2.0 : -1.0; }, [&](int, const double near_end) {
+      return cycle(thing, 0.2, 1, near_end + 0.5 * thing.length);
+    });
+    for (size_t i = 6; i < d.asked.size(); ++i) {
+      EXPECT_LT(d.asked[i], std::max(d.driven[i] - lead, 1.0) + 0.05) << "list " << i << ", class " << static_cast<int>(thing.label);
+    }
+    EXPECT_LT(d.asked.back(), 1.05);
+  }
+}
+
+// A thing that stays where it is: one place, one speed, as it always was
+TEST_F(ReachTest, theUsualApproachIsAsItWas)
+{
+  start(1.5, true);
+  const auto d = drive(*data_, robot_speed, 60, [&](int) { return 25.0 - data_->current_odometry.pose.pose.position.x; }, [&](int, const double near_end) {
+    return cycle(person, 0.7, 1, near_end + 0.3);
+  });
+  for (size_t i = 5; i < d.asked.size(); ++i) EXPECT_NEAR(d.asked[i], 0.68, 0.02) << "list " << i;
 }
 }  // namespace
 }  // namespace autoware::motion_velocity_planner

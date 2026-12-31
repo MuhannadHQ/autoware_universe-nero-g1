@@ -948,6 +948,7 @@ std::vector<SlowdownInterval> ObstacleSlowDownModule::plan_slow_down(
     const auto dist_to_slow_down_start = std::get<0>(*dist_vec_to_slow_down);
     const auto dist_to_slow_down_end = std::get<1>(*dist_vec_to_slow_down);
     const auto feasible_slow_down_vel = std::get<2>(*dist_vec_to_slow_down);
+    const auto kept_target_vel = std::get<3>(*dist_vec_to_slow_down);
 
     // calculate slow down end distance, and insert slow down velocity
     // NOTE: slow_down_start_idx will not be wrong since inserted back point is after inserted
@@ -979,8 +980,9 @@ std::vector<SlowdownInterval> ObstacleSlowDownModule::plan_slow_down(
           dist_to_slow_down_start <= dist_to_ego) {
           return feasible_slow_down_vel;
         }
+        // the filter smooths the speed; it does not hold a speed that was asked for a place farther ahead
         return autoware::signal_processing::lowpassFilter(
-          feasible_slow_down_vel, prev_output->target_vel,
+          feasible_slow_down_vel, std::max(prev_output->target_vel, std::min(feasible_slow_down_vel, kept_target_vel)),
           slow_down_planning_param_.lpf_gain_slow_down_vel);
       }
       return feasible_slow_down_vel;
@@ -1207,7 +1209,7 @@ bool ObstacleSlowDownModule::has_stood(const std::string & uuid) const
   return prev_output && prev_output->has_stood;
 }
 
-std::optional<std::tuple<double, double, double>>
+std::optional<std::tuple<double, double, double, double>>
 ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
   const std::shared_ptr<const PlannerData> planner_data,
   const std::vector<TrajectoryPoint> & traj_points, const SlowDownObstacle & obstacle,
@@ -1389,12 +1391,39 @@ ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
     slow_down_vel = 0.0;
   }
 
+  // THE SPEED BELONGS TO THE PLACE THAT GOES OUT WITH IT (planner-13, 31 Dec 2026). That place is the smoothed one, and it moves: the
+  // outline of a wall grows by 7 m towards us from one list to the next. A speed that was gentle for 7 m ahead and is then asked for from
+  // beside us is a stop for the smoother (1231-225245: 1.0 m/s at 2.4 m/s; 1231-201920: 1.0 m/s, reckoned for 8 m ahead, asked for from
+  // 0.6 m behind us at 3.6 m/s). So the braking distance is the one to the place that goes out, and a speed kept from the last cycle is
+  // moved along its own gentle braking curve by the metres which that place has lost or won since. A place behind us has no metres.
+  const double braking_dist = filtered_dist_to_slow_down_start - dist_to_ego;
+  const double prev_braking_dist = [&]() {
+    if (!prev_output || !prev_output->start_point) return 0.0;
+    const auto & p = prev_output->start_point->position;
+    const size_t seg_idx = autoware::motion_utils::findNearestSegmentIndex(traj_points, p);
+    return std::max(0.0, autoware::motion_utils::calcSignedArcLength(traj_points, 0, p, seg_idx) - dist_to_ego);
+  }();
+  const auto moved_with_the_place = [&](const double vel) {
+    const double lost = prev_braking_dist > 0.0 ? prev_braking_dist - std::max(0.0, braking_dist) : 0.0;
+    return std::sqrt(std::max(0.0, vel * vel + 2.0 * std::abs(slow_down_planning_param_.slow_down_min_acc) * lost));
+  };
+  // what was asked for last, at the place of now; it need not rise above the robot's own speed
+  const double kept_target_vel =
+    prev_output ? std::max(prev_output->target_vel, std::min(v_ego, moved_with_the_place(prev_output->target_vel))) : v_ego;
+
+  // NERO_OSD_CLOSE_LEAD=<lead_mps>: see below
+  static const double nero_close_lead = [] {
+    const char * e = std::getenv("NERO_OSD_CLOSE_LEAD");
+    double l = 0.0;
+    return (e && std::sscanf(e, "%lf", &l) == 1 && l > 0.0) ? l : 0.0;
+  }();
+
   // calculate velocity considering constraints
   const double feasible_slow_down_vel = [&]() {
-    if (deceleration_dist < 0) {
+    if (braking_dist < 0) {
       if (npp.on && is_person) {
         // beside / too close to plan a slow-down: never above the robot's speed, at most lead below it, down to the table
-        const double cap = prev_output ? std::min(prev_output->target_vel, v_ego) : v_ego;
+        const double cap = std::min(kept_target_vel, v_ego);
         if (slow_down_vel >= cap) {
           return slow_down_vel;
         }
@@ -1406,13 +1435,8 @@ ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
       // its nose came to 0.21 m 1 m before the robot, table 1.50, kept 4.17). Here, when the table falls below the kept
       // target and the robot's speed, the target follows it down, at most lead_mps below the robot's speed (the smoother
       // brakes at its own comfort limit); a table above the kept target lets it rise again (low-passed). Unset = stock.
-      static const double nero_close_lead = [] {
-        const char * e = std::getenv("NERO_OSD_CLOSE_LEAD");
-        double l = 0.0;
-        return (e && std::sscanf(e, "%lf", &l) == 1 && l > 0.0) ? l : 0.0;
-      }();
       if (nero_close_lead > 0.0 && !is_person) {
-        const double kept = prev_output ? prev_output->target_vel : std::max(v_ego, slow_down_vel);
+        const double kept = prev_output ? kept_target_vel : std::max(v_ego, slow_down_vel);
         const double cap = std::min(kept, v_ego);
         if (slow_down_vel < cap) {
           return std::min(kept, std::max(slow_down_vel, v_ego - nero_close_lead));
@@ -1425,7 +1449,7 @@ ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
         }
       }
       if (prev_output) {
-        return prev_output->target_vel;
+        return kept_target_vel;
       }
       return std::max(planner_data->current_odometry.twist.twist.linear.x, slow_down_vel);
     }
@@ -1437,7 +1461,7 @@ ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
       if (planner_data->current_acceleration.accel.accel.linear.x < common_param_.min_accel) {
         const double squared_vel =
           std::pow(planner_data->current_odometry.twist.twist.linear.x, 2) +
-          2 * deceleration_dist * common_param_.min_accel;
+          2 * braking_dist * common_param_.min_accel;
         if (squared_vel < 0) {
           return slow_down_vel;
         }
@@ -1447,18 +1471,23 @@ ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
       const double min_feasible_slow_down_vel = calc_deceleration_velocity_from_distance_to_target(
         slow_down_planning_param_.slow_down_min_jerk, slow_down_planning_param_.slow_down_min_acc,
         planner_data->current_acceleration.accel.accel.linear.x,
-        planner_data->current_odometry.twist.twist.linear.x, deceleration_dist);
+        planner_data->current_odometry.twist.twist.linear.x, braking_dist);
       return min_feasible_slow_down_vel;
     }();
+    // who is beside us already while the smoothed place is still ahead: not less slowing than beside us
+    const double lead = is_person ? (npp.on ? npp.lead : 0.0) : nero_close_lead;
+    const double reachable_vel = deceleration_dist < 0 && lead > 0.0
+                                   ? std::min(one_shot_feasible_slow_down_vel, v_ego - lead)
+                                   : one_shot_feasible_slow_down_vel;
     if (prev_output) {
       // NOTE: If longitudinal controllability is not good, one_shot_slow_down_vel may be getting
       // larger since we use actual ego's velocity and acceleration for its calculation.
       //       Suppress one_shot_slow_down_vel getting larger here.
       const double feasible_slow_down_vel =
-        std::min(one_shot_feasible_slow_down_vel, prev_output->feasible_target_vel);
+        std::min(reachable_vel, moved_with_the_place(prev_output->feasible_target_vel));
       return std::max(slow_down_vel, feasible_slow_down_vel);
     }
-    return std::max(slow_down_vel, one_shot_feasible_slow_down_vel);
+    return std::max(slow_down_vel, reachable_vel);
   }();
 
   if (nero_osd_param().debug) {
@@ -1477,7 +1506,7 @@ ObstacleSlowDownModule::calculate_distance_to_slow_down_with_constraints(
       prev_output ? prev_output->target_vel : -1.0, v_ego, nero_wait ? " WAIT" : "");
   }
   return std::make_tuple(
-    filtered_dist_to_slow_down_start, filtered_dist_to_slow_down_end, feasible_slow_down_vel);
+    filtered_dist_to_slow_down_start, filtered_dist_to_slow_down_end, feasible_slow_down_vel, kept_target_vel);
 }
 
 double ObstacleSlowDownModule::calculate_slow_down_velocity(
