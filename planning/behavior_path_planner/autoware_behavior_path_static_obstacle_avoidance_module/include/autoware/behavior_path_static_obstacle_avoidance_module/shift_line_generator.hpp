@@ -374,8 +374,9 @@ private:
    * something that needs it aside: its way back is laid anew, from the first place from which it clears what is passed (what stands
    * there now and what the memory's lines were made for) to before what stands there. A way back is no need: what the memory holds
    * of it goes, with the levels past the end of what they were made for.
-   * It leads as far back as what is still to be passed lets it, and into the lane when that is passed. How far aside the robot is now is
-   * asked of the robot: the memory's lines may just have been cut, for the smaller need of something else.
+   * It leads as far back as what is still to be passed lets it, and into the lane when that is passed. What the way was to be back in the
+   * lane before is no part of that. How far aside the robot is now is asked of the robot: the memory's lines may just have been cut, for
+   * the smaller need of something else.
    * Too far aside is nearer than the hard margin to what stands on the outer side. Nearer than the whole margin is too far aside where
    * nothing that is passed needs it, by the step the levels are rounded to: if a way back laid anew has more room there.
    * @return is a way back laid anew?

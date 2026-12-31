@@ -3769,6 +3769,42 @@ TEST_F(RoomToGainTest, asLaidWhenItIsGone)
   EXPECT_NEAR(next_list({}, 2.5), 45.0, 1.0);
   EXPECT_NEAR(aside(28.0), 1.0, 1.0e-3);
 }
+/// 28 Dec 2026, 16:45, driven again in the simulator (1231-170515): the way was to be back in the lane after 19 m, a car 130 m ahead needed
+/// 0.1 m. What stood on the outer side called the way back, and it stayed 0.1 m aside for 110 m, until the car was passed
+class CalledBackBeforeAFarThingTest : public RoomToGainTest
+{
+protected:
+  static constexpr double FAR = 70.0;  // [m] ahead
+  void SetUp() override
+  {
+    RoomToGainTest::SetUp();
+    parameters_->max_right_shift_length = 5.0;
+    parameters_->max_left_shift_length = 5.0;
+    parameters_->lateral_execution_threshold = 0.05;
+    auto far = thing({{69.0, -1.6}, {71.0, -1.6}, {71.0, -0.4}, {69.0, -0.4}}, ObjectClassification::CAR, Direction::RIGHT);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 1.0), far);
+    far.avoid_margin = 0.5 + 0.41;  // 0.5 m left of the lane's middle
+    far.avoid_required = true;
+    data_.target_objects = {far};
+    generator_->setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(0.0, 1.0)));
+    DebugData debug;
+    generator_->update(data_, debug);
+    AvoidLine round = lay(45.0, FAR, 0.0, 0.5);  // the way: round what is near, into the lane at 45 m, round the car
+    for (const auto & l : debug.step1_current_shift_line) round.parent_ids.push_back(l.id);
+    generator_->neroAnchorSetMemory({lay(0.0, 30.0, 1.0, 1.0), lay(30.0, 45.0, 1.0, 0.0), round}, data_, -1.0e9, 2);
+    ASSERT_LT(aside(46.0), 0.05);
+    ASSERT_GT(aside(FAR), 0.5 - 0.05);
+  }
+};
+
+TEST_F(CalledBackBeforeAFarThingTest, theLaneIsBetweenThem)
+{
+  next_list({somebody_});
+  EXPECT_LT(aside(25.0), 0.9);
+  for (const double s : {40.0, 44.0, 46.0}) EXPECT_LT(aside(s), 0.05) << s;
+  EXPECT_GT(aside(FAR), 0.5 - 0.05);  // and the way round it stays
+}
+
 /// 28 Dec 2026, 16:45, driven again in the simulator (1231-164914): a piece of a wall closed the pass for a moment; a parked car 3 m from
 /// there, 2.8 m beside the way, kept it closed until the scene ended
 class WhoDrivesOffTest : public ::testing::Test

@@ -2789,6 +2789,7 @@ bool ShiftLineGenerator::renewReturns(
   using utils::static_obstacle_avoidance::AlongPath;
   using utils::static_obstacle_avoidance::lerpShiftLengthOnArc;
   const double SAME = getStep();
+  constexpr double STEP = 0.3;  // [m] two points of the path are so far apart
   bool is_renewed = false;
 
   for (const double out : {1.0, -1.0}) {
@@ -2838,10 +2839,16 @@ bool ShiftLineGenerator::renewReturns(
     }
     // How far back does it lead? What is passed after that place too, beside us still or further on: the way as it is remembered was aside
     // for it. (23 Dec 2026, 19:25: a person on the other side called the way back into the lane, through the wall it was beside)
+    // But only as far as the way was not back in the lane in between: round what is further on it leads out again.
+    // (28 Dec 2026, 16:45, driven again: in the lane after 19 m, but 0.1 m aside for 110 m, for a car 130 m ahead)
+    double furthest = before;
+    for (const auto & q : inner.passed) furthest = std::max(furthest, q.s);
+    double lane_from = before;  // the first place after that at which it is in the lane
+    while (lane_from <= furthest && highest_at(lane_from).first >= SAME) lane_from += STEP;
     Need least{0.0, 0.0, nullptr, 0.0};  // sets how far aside it stays
     for (const auto & q : inner.passed) {
       const bool is_before = q.s < before;
-      if (q.s <= 0.0 || is_before != is_too_soon_only) continue;
+      if (q.s <= 0.0 || is_before != is_too_soon_only || q.s > lane_from) continue;
       const double need = std::min(out * q.l, is_before ? now : highest_at(q.s).first);
       if (need > least.l) least = {q.s, need, q.thing, 0.0};
     }
@@ -2858,7 +2865,7 @@ bool ShiftLineGenerator::renewReturns(
       if (q.s < before) passed.push_back({q.s, out * q.l - stay});
       if (q.s < before) passed_hard.push_back({q.s, out * q.l - q.soft - stay});
       const double need = std::min({out * q.l, stay, is_too_soon_only ? now : highest_at(q.s).first});
-      if (stay > 0.0 && need > 0.0 && (q.s < before || !is_too_soon_only)) {
+      if (stay > 0.0 && need > 0.0 && (q.s < before || (!is_too_soon_only && q.s <= lane_from))) {
         passed_later.push_back({q.s, need});
         last = std::max(last, q.s + SAME);
       }
