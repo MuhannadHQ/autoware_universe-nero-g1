@@ -2343,6 +2343,136 @@ TEST_F(PassTogetherTest, aLongThingIsOnTheSideOnWhichTheWayLeavesAllOfIt)
   EXPECT_FALSE(is_on_right(0.5, [](const double) { return 0.0; }));  // no way
 }
 
+/// a thing on the left is passed on its right, the way is laid and registered; then the list loses the thing
+class RememberedOnTheLeftTest : public PassTogetherTest
+{
+protected:
+  void SetUp() override
+  {
+    PassTogetherTest::SetUp();
+    data_.reference_path_rough = data_.reference_path;
+    // as on the car
+    parameters_->max_right_shift_length = 5.0;
+    parameters_->max_left_shift_length = 5.0;
+    parameters_->lateral_execution_threshold = 0.05;
+    parameters_->quantize_size = 0.1;
+    helper_ = std::make_shared<AvoidanceHelper>(parameters_);
+    helper_->setData(planner_data_);
+    helper_->setPreviousReferencePath(data_.reference_path);
+    generator_ = std::make_unique<ShiftLineGenerator>(parameters_);
+    generator_->setData(planner_data_);
+    generator_->setHelper(helper_);
+    PathShifter shifter;
+    shifter.setPath(data_.reference_path);
+    generator_->setPathShifter(shifter);
+  }
+
+  /// [m] furthest right at `s`: of the lines, or as the path is drawn on them
+  static double level_of(const AvoidLineArray & lines, const double s, const bool is_drawn = false)
+  {
+    double l = 0.0;
+    for (const auto & line : lines) {
+      if (s < line.start_longitudinal || s > line.end_longitudinal) continue;
+      const double along = (s - line.start_longitudinal) / std::max(line.end_longitudinal - line.start_longitudinal, 1.0e-3);
+      const double part = is_drawn ? getPartAcross(along) : along;
+      l = std::min(l, line.start_shift_length + part * (line.end_shift_length - line.start_shift_length));
+    }
+    return l;
+  }
+
+  void drive_to(const double s)  // on the way that is laid
+  {
+    s_ = s;
+    const auto here = at(s, level_of(way_round_, s));
+    auto & odometry = *std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry);
+    odometry.pose.pose = ego_;
+    odometry.pose.pose.position = here;
+    odometry.twist.twist.linear.x = 0.8;
+    const auto & points = data_.reference_path.points;
+    data_.ego_closest_path_index = autoware::motion_utils::findNearestIndex(points, here);
+    data_.reference_pose = points.at(data_.ego_closest_path_index).point.pose;
+    data_.arclength_from_ego.clear();
+    for (size_t i = 0; i < points.size(); ++i) {
+      data_.arclength_from_ego.push_back(autoware::motion_utils::calcSignedArcLength(points, here, i));
+    }
+    ShiftedPath way;
+    way.path = data_.reference_path;
+    for (const auto arc : data_.arclength_from_ego) way.shift_length.push_back(level_of(way_round_, s + arc));
+    helper_->setPreviousSplineShiftPath(way);
+    helper_->setPreviousLinearShiftPath(way);
+  }
+
+  AvoidLineArray next_list()
+  {
+    generator_->setRuler(std::make_shared<LaneRuler>(data_.reference_path, at(s_, level_of(way_round_, s_))));
+    DebugData debug;
+    generator_->update(data_, debug);
+    return generator_->generate(data_, debug);
+  }
+
+  void lay_way_round(ObjectData o)
+  {
+    drive_to(0.0);
+    fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 0.0), o);
+    o.avoid_margin = 1.5;  // 0.3 m right of the lane's middle
+    o.avoid_required = true;
+    data_.target_objects = {o};
+    data_.other_objects.clear();
+    way_round_ = next_list();
+    ASSERT_FALSE(way_round_.empty()) << "the test itself: no way round is laid";
+    generator_->setRawRegisteredShiftLine(way_round_, data_);
+    data_.target_objects.clear();
+  }
+
+  double s_{0.0};
+  AvoidLineArray way_round_;
+  std::shared_ptr<AvoidanceHelper> helper_;
+  std::unique_ptr<ShiftLineGenerator> generator_;
+};
+
+TEST_F(RememberedOnTheLeftTest, itStaysOnTheLeft)
+{
+  // 31 Dec 2026, simulator 1231-071235, 55.18 s: the concrete block 16.8 to 18.5 m ahead, 1.2 to 2.2 m left of the lane's middle. The list
+  // lost it; as soon as the line that leads out was gone from the memory, what the way was made for counted as standing on the right: the way
+  // was 3.5 m short at 58.46 s, up to 7.2 m where the robot stood, and every way further aside was the worse one. There that line was gone 17
+  // to 19 m before the block; here it is passed: the order of the lines that are left is the same
+  ASSERT_NO_FATAL_FAILURE(lay_way_round(
+    thing({{16.8, 1.8}, {17.3, 1.2}, {18.5, 1.9}, {18.4, 2.2}, {17.2, 2.2}}, ObjectClassification::UNKNOWN, Direction::LEFT)));
+  for (const double s : {5.0, 15.0, 18.0}) {  // on the way there, and beside it, the line that leads out behind the robot
+    drive_to(s);
+    next_list();
+    const auto & flanks = generator_->getFlanks();
+    ASSERT_FALSE(flanks.empty()) << s;
+    EXPECT_TRUE(std::none_of(flanks.begin(), flanks.end(), [](const auto & q) { return q.on_right; })) << "the robot at " << s << " m";
+    const auto short_of = getShortfall(
+      helper_->getPreviousSplineShiftPath().shift_length, data_.arclength_from_ego, data_.ego_closest_path_index, flanks,
+      planner_data_->parameters);
+    EXPECT_LT(*std::max_element(short_of.hard.begin(), short_of.hard.end()), 0.1) << "the robot at " << s << " m";
+  }
+}
+
+TEST_F(RememberedOnTheLeftTest, itIsPassedBeforeTheWayBack)
+{
+  // a wall on the left, 16.8 to 26.8 m ahead. Beside it the list has lost it, and something on the right, 34 m ahead, calls the way back
+  ASSERT_NO_FATAL_FAILURE(
+    lay_way_round(thing({{16.8, 1.2}, {26.8, 1.2}, {26.8, 2.2}, {16.8, 2.2}}, ObjectClassification::UNKNOWN, Direction::LEFT)));
+  drive_to(18.0);
+  next_list();
+  ASSERT_NEAR(level_of(generator_->getRawRegisteredShiftLine(), 26.0 - s_), -0.3, 0.05) << "the test itself: not the way as it was laid";
+  const double before = level_of(generator_->getRawRegisteredShiftLine(), 34.0 - s_);
+  data_.other_objects = {
+    thing({{34.0, -0.81}, {35.0, -0.81}, {35.0, -1.8}, {34.0, -1.8}}, ObjectClassification::UNKNOWN, Direction::RIGHT)};
+  next_list();
+  const auto lines = generator_->getRawRegisteredShiftLine();
+  EXPECT_GT(level_of(lines, 34.0 - s_), before + 0.05) << "the test itself: nothing calls the way back";
+  // the way out was laid further aside than the wall needs; until the robot's rear is past it, it has its whole margin
+  const auto & margins = parameters_->object_parameters.at(ObjectClassification::UNKNOWN);
+  const double whole = 0.5 * planner_data_->parameters.vehicle_width + margins.lateral_hard_margin + margins.lateral_soft_margin;
+  for (double s = s_; s < 26.8 + planner_data_->parameters.base_link2rear; s += 0.5) {
+    EXPECT_LT(level_of(lines, s - s_, true), 1.2 - whole + 0.02 + 1.0e-3) << "the way back begins beside the wall, at " << s << " m";  // 0.02 m: getReturnStart
+  }
+}
+
 /// 1.0 m aside round something, back in the lane 30 to 45 m ahead; what stands 25 m ahead on the outer side calls the way back
 class CalledBackTest : public PassTogetherTest
 {
@@ -2540,7 +2670,6 @@ TEST_F(PassTogetherTest, laidAnewTenTimesItIsStillOneWay)
     hold.end_shift_length = is_narrow ? ego_l : 0.0;
     hold.id = generate_uuid();
     hold.object = on_right;
-    hold.object_on_right = true;
     fillAdditionalInfoFromLongitudinal(data_, hold);
     auto helper = std::make_shared<AvoidanceHelper>(parameters_);
     helper->setData(planner_data_);

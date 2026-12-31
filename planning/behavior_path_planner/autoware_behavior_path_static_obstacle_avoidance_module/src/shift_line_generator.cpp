@@ -1062,7 +1062,6 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
       // misc
       al_avoid.id = generate_uuid();
       al_avoid.object = o;
-      al_avoid.object_on_right = utils::static_obstacle_avoidance::isOnRight(o);
     }
 
     AvoidLine al_return;
@@ -1091,7 +1090,6 @@ AvoidOutlines ShiftLineGenerator::generateAvoidOutline(
       // misc
       al_return.id = generate_uuid();
       al_return.object = o;
-      al_return.object_on_right = utils::static_obstacle_avoidance::isOnRight(o);
     }
 
     const bool skip_return_shift = [&]() {
@@ -1497,7 +1495,7 @@ AvoidOutlines ShiftLineGenerator::applyMergeProcess(
   };
 
   const auto same_side_shift = [](const auto & line1, const auto & line2) {
-    return line1.object_on_right == line2.object_on_right;
+    return utils::static_obstacle_avoidance::isOnRight(line1.object) == utils::static_obstacle_avoidance::isOnRight(line2.object);
   };
 
   const auto within = [](const auto & line, const size_t idx) {
@@ -2671,7 +2669,7 @@ std::vector<ShiftLineGenerator::Standing> ShiftLineGenerator::updateSides(const 
   for (const auto & c : callers_) addToSide(c.thing, c.on_right, c.on_right ? on_right_ : on_left_);
   for (const auto & l : raw_registered_) {
     if (nero_uuid_zero(l) || !known.insert(to_hex_string(l.object.object.object_id)).second) continue;
-    add_flanks(l.object, l.object_on_right, ruler_->measure(l.object.object));
+    add_flanks(l.object, utils::static_obstacle_avoidance::isOnRight(l.object), ruler_->measure(l.object.object));
   }
   return standing;
 }
@@ -2798,7 +2796,7 @@ void ShiftLineGenerator::renewReturns(
           parameters_->object_parameters.at(utils::getHighestProbLabel(l.object.object.classification));
         const double whole = 0.5 * data_->parameters.vehicle_width + utils::static_obstacle_avoidance::getLeastRoom(l.object, parameters_) +
                              object_parameter.lateral_soft_margin;
-        if (l.object_on_right != (out > 0.0) || q.s < -data_->parameters.base_link2rear) continue;
+        if (utils::static_obstacle_avoidance::isOnRight(l.object) != (out > 0.0) || q.s < -data_->parameters.base_link2rear) continue;
         inner.passed.push_back({q.s + data_->parameters.base_link2rear, q.l + out * whole});
         if (out * q.l + whole > SAME) until = std::max(until, q.s + data_->parameters.base_link2rear);
       }
@@ -3420,7 +3418,6 @@ void ShiftLineGenerator::neroAnchorSetMemory(
       if (std::abs(p->end_shift_length) > best) {
         best = std::abs(p->end_shift_length);
         chord.object = p->object;
-        chord.object_on_right = p->object_on_right;
       }
     }
     chords.push_back(chord);

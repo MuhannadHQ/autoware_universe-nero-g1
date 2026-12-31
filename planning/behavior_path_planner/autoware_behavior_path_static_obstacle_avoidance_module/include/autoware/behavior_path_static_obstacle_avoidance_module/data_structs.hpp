@@ -476,9 +476,6 @@ using ObjectDataArray = std::vector<ObjectData>;
  */
 struct AvoidLine : public ShiftLine
 {
-  // object side
-  bool object_on_right = true;
-
   // Distance from ego to start point in Frenet
   double start_longitudinal = 0.0;
 
@@ -488,7 +485,7 @@ struct AvoidLine : public ShiftLine
   // for the case the point is created by merge other points
   std::vector<UUID> parent_ids{};
 
-  // corresponding object
+  // corresponding object: it knows on which side it is (isOnRight)
   ObjectData object{};
 
   double getRelativeLength() const { return end_shift_length - start_shift_length; }
