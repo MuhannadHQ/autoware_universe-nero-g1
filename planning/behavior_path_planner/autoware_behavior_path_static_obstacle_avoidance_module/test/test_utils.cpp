@@ -4431,4 +4431,49 @@ TEST_F(WhoDrivesOffTest, aWallDoesNotDriveOff)
   EXPECT_FALSE(isDriven(one(ObjectClassification::PEDESTRIAN, 0.0, 0.0)));
   EXPECT_TRUE(isDriven(one(ObjectClassification::CAR, 0.0, 0.0)));
 }
+
+/// 30 Nov 2026, driven again in the simulator (1231-225526, 24.16 s): the car's network called a piece of the wall 17 m ahead a car for a
+/// moment. The pass was paused, the robot led from 1.63 m aside back to 0.76 m beside the wall: 0.34 m from it instead of 1.23 m
+class WayBackBesideAWallTest : public ::testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    for (int i = 0; i < 100; ++i) arc.push_back(0.3 * i);
+    for (int s = -1; s <= 13; ++s) wall.push_back({static_cast<double>(s), -0.01, true, 0.4, 0.9});  // as on the planner's list
+  }
+  bool is_free(const std::vector<Flank> & flanks, const bool somebody_comes, const double now = 1.63) const
+  {
+    return isWayBackFree(now, 0.76, 8.1, 15.4, somebody_comes, arc, 0, flanks, vehicle, 0.05);
+  }
+  BehaviorPathPlannerParameters vehicle{get_small_vehicle_data()->parameters};
+  std::vector<double> arc;
+  std::vector<Flank> wall;
+};
+
+TEST_F(WayBackBesideAWallTest, noneWhereSomebodyOnlyWaits)
+{
+  EXPECT_FALSE(is_free(wall, false));
+  EXPECT_FALSE(is_free({{12.0, -0.01, true, 0.4, 0.9}}, false));  // where it is back in the lane, before it stops, too
+}
+
+TEST_F(WayBackBesideAWallTest, thereIsOneIfNothingStandsThere)
+{
+  for (const bool somebody_comes : {true, false}) {
+    EXPECT_TRUE(is_free({}, somebody_comes));
+    EXPECT_TRUE(is_free({{17.4, 1.0, true, 0.4, 0.9}}, somebody_comes));   // for whom it stops
+    EXPECT_TRUE(is_free({{5.0, -0.8, true, 0.4, 0.9}}, somebody_comes));   // a wall with room beside it
+    EXPECT_TRUE(is_free(wall, somebody_comes, 0.76));                      // it is as far in already
+  }
+}
+
+TEST_F(WayBackBesideAWallTest, theLeastRoomIsKeptAlsoWhenSomebodyComes)
+{
+  EXPECT_FALSE(is_free(wall, true));  // the front corner would come to 0.34 m
+  for (auto & q : wall) q.l -= 0.1;
+  EXPECT_TRUE(is_free(wall, true));  // 0.44 m: better than in their way
+  EXPECT_FALSE(is_free(wall, false));
+  EXPECT_FALSE(is_free({{5.0, 0.4, true, 0.4, 0.9}}, true));
+  EXPECT_FALSE(is_free({{12.0, 0.2, true, 0.4, 0.9}}, true));  // all of the way counts, not only going across
+}
 }  // namespace autoware::behavior_path_planner::utils::static_obstacle_avoidance

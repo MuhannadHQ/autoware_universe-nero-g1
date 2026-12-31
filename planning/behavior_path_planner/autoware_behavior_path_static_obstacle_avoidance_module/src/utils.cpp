@@ -4622,6 +4622,21 @@ bool meetsLevels(const AvoidLine & way, const AvoidLineArray & lines, const size
   return true;
 }
 
+bool isWayBackFree(
+  const double now, const double to, const double over, const double until, const bool somebody_comes, const std::vector<double> & arc,
+  const size_t first, const std::vector<Flank> & flanks, const BehaviorPathPlannerParameters & vehicle, const double tolerance)
+{
+  std::vector<double> back(arc.size(), now);
+  for (size_t i = first; i < arc.size(); ++i) back.at(i) += getPartAcross(arc.at(i) / std::max(over, 1.0e-3)) * (to - now);
+  const auto goes_back = getShortfall(back, arc, first, flanks, vehicle);
+  const auto stays = getShortfall(std::vector<double>(arc.size(), now), arc, first, flanks, vehicle);
+  for (size_t i = first; i < goes_back.hard.size() && arc.at(i) <= until; ++i) {
+    if (goes_back.hard.at(i) > stays.hard.at(i) + tolerance) return false;
+    if (!somebody_comes && goes_back.whole.at(i) > stays.whole.at(i) + tolerance) return false;
+  }
+  return true;
+}
+
 double getReturnStart(
   const double earliest, const double latest, const double shift, const std::vector<AlongPath> & passed,
   const std::function<double(const double)> & end_of)

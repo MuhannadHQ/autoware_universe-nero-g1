@@ -374,6 +374,18 @@ bool isWorseWay(
   const std::function<bool(const size_t, const double)> & can_be_repaired);
 
 /**
+ * @brief a pass is paused and the vehicle is to go back into its lane: is there a way back before the place it stops at? Asked like of
+ * every way that leaves the module, over all of it: it is nowhere shorter of the margin to what stands there than staying as far aside as now.
+ * @param now, to: how far aside [m], + left; over: length of the way back; until: the vehicle stops there [m].
+ * @param somebody_comes: only the least room is asked for, for being in their way is worse. If somebody only waits in the vehicle's lane,
+ * there is nothing to give up any of the margin for.
+ * @param tolerance [m].
+ */
+bool isWayBackFree(
+  const double now, const double to, const double over, const double until, const bool somebody_comes, const std::vector<double> & arc,
+  const size_t first, const std::vector<Flank> & flanks, const BehaviorPathPlannerParameters & vehicle, const double tolerance);
+
+/**
  * @brief what the way round somebody who stands is laid further out than the least room (getLeastRoom) [m]: it is laid on levels rounded
  * to quantize_size, and their edge moves from list to list. So the finished way still has the least room, which keepsRoomToWhoStands
  * asks for without any allowance.

@@ -4184,6 +4184,8 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
   const double room = target_distance.value();
   // the hold e.pause_margin inside the lane if the way back to it fits before the target, else 0.1 m inside
   // (the RC1 study's over_line_margin); the way back at ego's own speed and the module's sharpest lateral jerk
+  // Never further out than now. The way back is a way like every other that leaves the module: beside a wall there is none
+  const auto inside = [&](const double h) { return actual < h ? std::max(0.0, std::min(actual + 0.05, h)) : h; };
   std::optional<double> hold;
   double back = 0.0, needed = 0.0;
   for (const double margin : {e.pause_margin, std::min(e.pause_margin, 0.1)}) {
@@ -4195,35 +4197,20 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
                                   autoware::motion_utils::calc_longitudinal_dist_from_jerk(
                                     actual - h.value(), parameters_->lateral_max_jerk_map.back(), std::max(v, 1.0)))
                               : nero_ovl::MIN_EASE_DISTANCE;
-    needed = std::max(back, v * v / (2.0 * nero_ovl::STOP_DECEL)) + planner_data_->parameters.base_link2front +
-             nero_ovl::BESIDE_MARGIN;
-    if (room >= needed) {
-      hold = h;
-      break;
-    }
-  }
-  // NERO_SOA_PATH_FROM_EGO: a way back into the lane that runs into a standing object beside / ahead (the truck ego is
-  // passing: #17's placement) which holding ego's shift clears is no way back
-  if (hold && nero_pfe::env().on) {
-    const auto & ref = data.reference_path.points;
-    std::vector<geometry_msgs::msg::Pose> back_poses, hold_poses;
-    for (size_t i = data.ego_closest_path_index; i < ref.size() && i < data.arclength_from_ego.size(); ++i) {
-      const double s = data.arclength_from_ego.at(i);
-      if (s > back + planner_data_->parameters.base_link2front) break;
-      const double x = std::clamp(s / std::max(back, 0.1), 0.0, 1.0);
-      const double lat = actual + (hold.value() - actual) * x * x * (3.0 - 2.0 * x);
-      back_poses.push_back(autoware_utils::calc_offset_pose(ref.at(i).point.pose, 0.0, sign * lat, 0.0));
-      hold_poses.push_back(autoware_utils::calc_offset_pose(ref.at(i).point.pose, 0.0, sign * actual, 0.0));
-    }
-    const auto blocker = neroBlocker(back_poses, data, false);
-    if (!blocker.empty() && neroBlocker(hold_poses, data, false).empty()) {
+    const double to_stop = planner_data_->parameters.base_link2front + nero_ovl::BESIDE_MARGIN;
+    needed = std::max(back, v * v / (2.0 * nero_ovl::STOP_DECEL)) + to_stop;
+    if (room < needed) continue;
+    if (!utils::static_obstacle_avoidance::isWayBackFree(
+          sign * actual, sign * inside(h.value()), back, room - to_stop, nero_onc_.has_value(), data.arclength_from_ego,
+          data.ego_closest_path_index, generator_.getFlanks(), planner_data_->parameters, 0.5 * parameters_->quantize_size)) {
       RCLCPP_WARN_THROTTLE(
         getLogger(), *clock_, 500,
-        "[NERO_SOA_PFE] %s: the way back into the lane (%.2f -> %.2f m over %.1f m) runs into the standing %s beside: no "
-        "way back",
-        why.c_str(), actual, hold.value(), back, blocker.c_str());
-      hold.reset();
+        "[NERO_SOA_OVL] %s: the way back into the lane (%.2f -> %.2f m over %.1f m) takes room from what stands beside it: no way back",
+        why.c_str(), actual, h.value(), back);
+      continue;
     }
+    hold = h;
+    break;
   }
   if (!hold && nero_lane_block_ && !nero_onc_ && room > planner_data_->parameters.base_link2front) {
     // NERO_SOA_LANE_BLOCKED: no way back before the vehicle: hold the shift ego has (never further out), stop before it
@@ -4253,8 +4240,7 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
       return false;
     }
   }
-  const double target = actual < hold.value() ? std::max(0.0, std::min(actual + 0.05, hold.value())) : hold.value();
-  nero_pause_shift_ = sign * target;
+  nero_pause_shift_ = sign * inside(hold.value());
   nero_pause_ease_ = back;
   nero_pause_desired_ = desired;
   nero_pause_start_ = true;
