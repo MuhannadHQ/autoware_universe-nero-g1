@@ -3465,15 +3465,18 @@ AvoidLineArray ShiftLineGenerator::comeBackInTime(const AvoidLineArray & trimmed
       const double out = from > 0.0 ? 1.0 : -1.0;
       const double to = std::max(0.0, out * rest.end_shift_length);
       if (out * from - to < step) break;
+      // the lowest level that is enough where the line to it ends: the higher it is the earlier the line ends, and there more may be
+      // needed. Each round is at least half a step higher. Where as much is needed as the line begins with, or more (it begins where the robot's
+      // straight line is, what is needed begins where its curved one is), no line leads back: the rest stays as it is
       double level = to;
-      double end = getReturnEnd(rest.start_longitudinal, from, rest.end_longitudinal, out * level);
-      for (bool is_higher = true; is_higher && rest.end_longitudinal - end > SHORTEST;) {  // where it ends earlier, more may be needed
+      double end = rest.end_longitudinal;
+      while (out * from - level >= step) {
+        end = getReturnEnd(rest.start_longitudinal, from, rest.end_longitudinal, out * level);
+        if (rest.end_longitudinal - end <= SHORTEST) break;
         const auto idx = utils::static_obstacle_avoidance::findPathIndexFromArclength(data.arclength_from_ego, end);
         const double needed = std::ceil(out * neroAnchorEnvelope(idx, out * level) / step - 0.5) * step;
-        is_higher = needed > level + 0.5 * step;
-        if (!is_higher) break;
-        level = std::min(needed, out * from);
-        end = getReturnEnd(rest.start_longitudinal, from, rest.end_longitudinal, out * level);
+        if (!(needed > level + 0.5 * step)) break;
+        level = needed;
       }
       if (rest.end_longitudinal - end <= SHORTEST || out * from - level < step) break;
       auto back = rest;

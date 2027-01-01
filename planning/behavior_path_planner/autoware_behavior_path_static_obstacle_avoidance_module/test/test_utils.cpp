@@ -29,6 +29,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <limits>
@@ -4563,6 +4564,7 @@ protected:
   static constexpr double NOW = 3.1;
   static constexpr double LETS = 2.1;
   static constexpr double WALL = 1.5;
+  std::vector<std::pair<double, double>> wall_{{5.9, -0.2}, {15.2, -0.2}, {15.2, -2.0}, {5.9, -2.0}};
   void SetUp() override
   {
     CalledBackTest::SetUp();
@@ -4592,14 +4594,19 @@ protected:
     data_.reference_pose = path.at(data_.ego_closest_path_index).point.pose;
     helper_->setPreviousReferencePath(data_.reference_path);
     std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry)->twist.twist.linear.x = 0.0;
-    set_level(NOW);
+    stand_aside(NOW);
+  }
+
+  void stand_aside(const double level)  // [m] where the robot is
+  {
+    set_level(level);
     PathShifter shifter;
     shifter.setPath(data_.reference_path);
     ShiftLine passed;  // as neroAnchorSetBase makes the base offset
     const auto & points = data_.reference_path.points;
     passed.start = points.at(0).point.pose;
     passed.end = points.at(1).point.pose;
-    passed.start_shift_length = passed.end_shift_length = NOW;
+    passed.start_shift_length = passed.end_shift_length = level;
     shifter.setShiftLines({passed});
     shifter.removeBehindShiftLineAndSetBaseOffset(points.size() - 1);
     generator_->setPathShifter(shifter);
@@ -4616,17 +4623,22 @@ protected:
 
   AvoidLineArray plan(const bool is_parked_opposite)
   {
+    return plan(is_parked_opposite, {lay(0.0, 9.5, 1.8, 1.8), lay(9.5, 29.9, 1.8, 0.0)});
+  }
+
+  AvoidLineArray plan(const bool is_parked_opposite, const AvoidLineArray & remembered)
+  {
     const auto & p = planner_data_->parameters;
     const double front = p.base_link2front;
     auto car = thing({{5.0 + front, 0.0}, {9.2 + front, 0.0}, {9.2 + front, 1.8}, {5.0 + front, 1.8}}, ObjectClassification::CAR, Direction::LEFT);
     const double whole = 0.5 * p.vehicle_width + getLeastRoom(car, parameters_) +
                          parameters_->object_parameters.at(ObjectClassification::CAR).lateral_soft_margin;
     car.object.kinematics.initial_pose_with_covariance.pose.position = at(0.0, LETS + whole);
-    auto wall = thing({{5.9, -0.2}, {15.2, -0.2}, {15.2, -2.0}, {5.9, -2.0}}, ObjectClassification::UNKNOWN, Direction::RIGHT);
+    auto wall = thing(wall_, ObjectClassification::UNKNOWN, Direction::RIGHT);
     fillLongitudinalAndLengthByClosestEnvelopeFootprint(data_.reference_path, at(0.0, 0.0), wall);
     wall.avoid_required = true;
     wall.to_road_shoulder_distance = 5.0;
-    generator_->neroAnchorSetMemory({lay(0.0, 9.5, 1.8, 1.8), lay(9.5, 29.9, 1.8, 0.0)}, data_, -1.0e9, 2);
+    generator_->neroAnchorSetMemory(remembered, data_, -1.0e9, 2);
     wall.avoid_margin = WALL + 0.2;
     data_.target_objects = {wall};
     next_list(is_parked_opposite ? ObjectDataArray{car} : ObjectDataArray{});
@@ -4667,6 +4679,40 @@ TEST_F(BackFromAStandTest, beforeTheCarParkedOpposite)
     for (double s = 9.0; s < 15.0; s += 0.5) is_free = is_free && aside(lines, s) > WALL - 0.1;
     return is_free;
   });
+}
+
+/// 0101-165835, 0101-154028 and 0101-153806: the robot is on its way back, its straight line is up to 0.6 m nearer to the lane than its
+/// curved one. The plan begins at the straight one, what is needed at the curved one: where the line back ends, more was needed than it
+/// began with. No line leads back then; the planner looked for one without end, no path came any more, the vehicle made an emergency stop
+TEST_F(BackFromAStandTest, theAnswerComesAlsoWhereMoreIsNeededThanTheLineBeginsWith)
+{
+  struct Case
+  {
+    double robot, straight;  // [m] aside
+    double from, to, top;    // what it is beside
+    double level, until, end;  // the way it remembers
+  };
+  for (const auto & c : {
+         Case{3.732, 3.149, -3.566, 4.957, 2.462, 3.600, 6.776, 21.770},
+         Case{3.618, 2.932, -7.201, 6.138, 2.548, 3.460, 2.840, 30.616},
+         Case{3.621, 3.121, -1.886, 8.131, 2.517, 3.503, 4.668, 32.853},
+         Case{3.616, 2.999, -11.756, 8.504, 2.375, 3.217, 6.375, 23.529},
+         Case{3.635, 2.947, -0.977, 7.936, 2.244, 3.389, 6.927, 24.899},
+         Case{3.988, 3.341, -8.541, 8.146, 2.846, 3.691, 0.950, 26.016}}) {
+    SCOPED_TRACE(c.robot);
+    wall_ = {{c.from, c.top}, {c.to, c.top}, {c.to, -2.0}, {c.from, -2.0}};
+    on_the_vehicle([&] {
+      std::const_pointer_cast<nav_msgs::msg::Odometry>(planner_data_->self_odometry)->twist.twist.linear.x = 1.72;
+      stand_aside(c.robot);
+      ShiftedPath way;
+      way.path = data_.reference_path;
+      way.shift_length.assign(way.path.points.size(), c.straight);
+      helper_->setPreviousLinearShiftPath(way);
+      alarm(5);  // [s] an answer takes 2 ms
+      tell(plan(true, {lay(0.0, c.until, c.robot, c.level), lay(c.until, c.end, c.level, 0.0)}));
+      return true;
+    });
+  }
 }
 
 TEST_F(BackFromAStandTest, nothingNewWithNobodyThere)
