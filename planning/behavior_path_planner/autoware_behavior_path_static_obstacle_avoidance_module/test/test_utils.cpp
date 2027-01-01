@@ -1648,6 +1648,24 @@ TEST(TestUtils, isWorseWay)
   EXPECT_TRUE(isWorseWay(way({0, 0, 0, 0.5}, {0, 0.1, 0, 1.0}), way({0, 0, 0, 0}, {0, 0.1, 0, 0.4}), 0.05, far));
 }
 
+/// 24 Dec 2026, driven again in the simulator (0101-025523, 37.8 to 41.4 s): past the wall on the right the robot comes back from 1.05 m and goes on to
+/// -0.5 m, past the one on the left. Too sharp, that line was not made as sharp as is comfortable, like every other one that leads back: the
+/// whole plan was refused, 43 times, and the robot stood
+TEST(TestUtils, leadsBack)
+{
+  EXPECT_TRUE(leadsBack(1.05, -0.50));
+  EXPECT_TRUE(leadsBack(-1.05, 0.50));
+  EXPECT_TRUE(leadsBack(1.05, 0.30));
+  EXPECT_TRUE(leadsBack(-0.60, -0.50));
+  EXPECT_TRUE(leadsBack(1.05, 0.0));
+  // a way out, from the lane's middle or further out
+  EXPECT_FALSE(leadsBack(0.0, -0.50));
+  EXPECT_FALSE(leadsBack(0.05, -0.50));
+  EXPECT_FALSE(leadsBack(0.50, 1.05));
+  EXPECT_FALSE(leadsBack(-0.50, -0.60));
+  EXPECT_FALSE(leadsBack(0.50, 0.50));
+}
+
 /// 24 Dec 2026, real clouds (0101-014645, 31.08 s): the wall on the right ends 7 m ahead, the robot goes back past it, 0.08 m further in every metre.
 /// One curve to the plan's next level (0.70 m) is nearer to the wall than the way it is on, for as long as it asked: 0.37 m at the wall's end. With the
 /// sideways motion stopped first the plan has more room than that way

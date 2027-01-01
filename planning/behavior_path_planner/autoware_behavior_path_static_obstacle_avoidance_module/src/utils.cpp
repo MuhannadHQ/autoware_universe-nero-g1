@@ -4576,6 +4576,13 @@ bool canBeRepaired(
   return ahead > prepare + sharpest(across);
 }
 
+bool leadsBack(const double from, const double to)
+{
+  constexpr double ASIDE = 0.1;  // [m] the levels' grid: from less than that a line across the middle is a way out
+  if (from * to < -1.0e-6) return std::abs(from) >= ASIDE;
+  return std::abs(to) < std::abs(from) - 0.02;
+}
+
 void askJoins(const std::function<std::optional<int>(const int)> & join)
 {
   constexpr int LAST = 4;

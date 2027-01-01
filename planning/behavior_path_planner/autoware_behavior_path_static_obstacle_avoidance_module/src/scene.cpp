@@ -9101,8 +9101,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
       // back toward the centre and sharper than the jerk limit: the carrier ends further on, where the sharpest comfortable one
       // ends, on the fresh plan's level there (the jerk-limited return from the robot's shift and rate, no slower)
       for (int it = 0; ok && !tail && it < 4; ++it) {
-        const bool toward = c.end_shift_length * y0 >= -1.0e-6 && std::abs(c.end_shift_length) < std::abs(y0) - 0.02;
-        if (!toward || helper_->isComfortable(AvoidLineArray{c})) break;
+        if (!utils::static_obstacle_avoidance::leadsBack(y0, c.end_shift_length) || helper_->isComfortable(AvoidLineArray{c})) break;
         const double span = c.end_longitudinal - c.start_longitudinal;
         const double need =
           helper_->getSharpAvoidanceDistance(std::abs(c.end_shift_length - c.start_shift_length)) * 1.05 + 0.3;
@@ -9190,13 +9189,13 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
     }
     ++k;
   }
-  // a line back toward the centre sharper than the jerk limit: as sharp as comfort allows, to the fresh plan's level there
+  // a line back toward the centre sharper than the jerk limit: as sharp as comfort allows, to the fresh plan's level there. (Also across it: 24
+  // Dec 2026, driven again in the simulator, 0101-025523: between the walls on both sides, from 1.05 to -0.50 m within 3.3 m, refused as not
+  // comfortable 43 times while the robot stood before the second one for 4.9 s)
   size_t relaxed = carrier_relaxed;
   for (size_t k = (nero_ra_.mode >= 3 ? 1 : 0); k < lines.size(); ++k) {
     auto & l = lines.at(k);
-    const bool toward = l.start_shift_length * l.end_shift_length >= -1.0e-6 &&
-                        std::abs(l.end_shift_length) < std::abs(l.start_shift_length) - 0.02;
-    if (!toward || helper_->isComfortable(AvoidLineArray{l})) continue;
+    if (!utils::static_obstacle_avoidance::leadsBack(l.start_shift_length, l.end_shift_length) || helper_->isComfortable(AvoidLineArray{l})) continue;
     double end_lon = l.end_longitudinal;
     double level = l.end_shift_length;
     for (int it = 0; it < 3; ++it) {

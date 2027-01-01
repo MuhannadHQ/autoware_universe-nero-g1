@@ -364,6 +364,12 @@ bool canBeRepaired(
   const std::function<double(const double)> & sharpest);
 
 /**
+ * @brief does a line lead back from where the vehicle is aside? Also if it goes on across the lane's middle: between two things on both sides.
+ * @param from, to: how far aside its ends are [m], + left.
+ */
+bool leadsBack(const double from, const double to);
+
+/**
  * @brief a plan can be joined to the vehicle's motion in several ways (1: from a line it is on, 2: from rest, 3: in one curve to the first
  * level it needs, 4: the sideways motion stops first). They are asked in this order. One that is nearer to something than the way the vehicle
  * is on makes room for the next one, not for that way.
