@@ -18,9 +18,11 @@
 #include "autoware/motion_utils/trajectory/conversion.hpp"
 #include "type_alias.hpp"
 #include "types.hpp"
+#include "who_may_step_out.hpp"
 
 #include <autoware_utils/ros/parameter.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
@@ -144,6 +146,7 @@ struct SlowDownPlanningParam
     {ObjectClassification::TRAILER, "trailer"}, {ObjectClassification::MOTORCYCLE, "motorcycle"},
     {ObjectClassification::BICYCLE, "bicycle"}, {ObjectClassification::PEDESTRIAN, "pedestrian"}};
   std::unordered_map<std::string, ObjectTypeSpecificParams> object_type_specific_param_map;
+  WhoMayStepOut who_may_step_out{};  // in place of a row "pedestrian.static"
 
   SlowDownPlanningParam() = default;
   explicit SlowDownPlanningParam(rclcpp::Node & node)
@@ -179,8 +182,16 @@ struct SlowDownPlanningParam
                                       : node.declare_parameter<double>(name, common_reach);
     };
 
+    const auto step_out = [&](const std::string & name) {
+      return get_or_declare_parameter<double>(node, "obstacle_slow_down.slow_down_planning.who_may_step_out." + name);
+    };
+    who_may_step_out = {step_out("walking_speed"),    step_out("time_until_braking"), step_out("speed_beside_us"),
+                        step_out("soft_deceleration"), step_out("soft_time"),          step_out("jerk"),
+                        step_out("full_deceleration"), step_out("fastest")};
+
     for (const auto & type_str : object_types) {
       for (const auto & movement_type : std::vector<std::string>{"moving", "static"}) {
+        if (type_str == "pedestrian" && movement_type == "static") continue;  // who_may_step_out
         ObjectTypeSpecificParams param{
           get_or_declare_parameter<double>(
             node, param_prefix + type_str + "." + movement_type + ".min_lat_margin"),
@@ -213,6 +224,25 @@ struct SlowDownPlanningParam
       return "default";
     }
     return type_str;
+  }
+  // [m] beside our way: who is farther aside sets no limit
+  double get_reach(const ObjectClassification label, const bool is_obstacle_moving) const
+  {
+    return may_step_out(label, is_obstacle_moving) ? who_may_step_out.reach() : get_object_param_by_label(label, is_obstacle_moving).reach;
+  }
+  // [m/s] how fast we pass it, `gap` [m] beside our way
+  double get_speed(const ObjectClassification label, const bool is_obstacle_moving, const double gap) const
+  {
+    if (may_step_out(label, is_obstacle_moving)) return who_may_step_out.speed(gap);
+    const auto p = get_object_param_by_label(label, is_obstacle_moving);
+    const double ratio = std::clamp((gap - p.min_lat_margin) / (p.max_lat_margin - p.min_lat_margin), 0.0, 1.0);
+    return p.min_ego_velocity + ratio * (p.max_ego_velocity - p.min_ego_velocity);
+  }
+
+private:
+  bool may_step_out(const ObjectClassification label, const bool is_obstacle_moving) const
+  {
+    return !is_obstacle_moving && get_param_type(label) == "pedestrian";
   }
   ObjectTypeSpecificParams get_object_param_by_label(
     const ObjectClassification label, const bool is_obstacle_moving) const

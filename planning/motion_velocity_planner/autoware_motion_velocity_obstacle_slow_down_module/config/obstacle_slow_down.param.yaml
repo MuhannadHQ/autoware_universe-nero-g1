@@ -27,6 +27,18 @@
               min_ego_velocity: 4.0
               max_ego_velocity: 8.0
 
+        # a person who stands beside our way (in place of a row "pedestrian.static"): they may set off at any moment, and we are down to
+        # speed_beside_us when they get to us. Right beside us that is the speed itself; farther aside it rises by itself: 2.5 m 0.8 m/s, 3.2 m 1.8 m/s, 4 m 3.9 m/s
+        who_may_step_out:
+          walking_speed: 1.2         # [m/s] theirs, an ordinary walk. Not the fastest: a real person set off at 1.6 m/s (30 Nov 2026); who is faster than this meets us faster than speed_beside_us, most of all from 3 m and more beside us
+          time_until_braking: 1.65   # [s] 1.40 from their first step to the stop that is asked for (middle of 14 simulator drives with the live network, 1.07 to 1.66) + 0.25 until the brake acts
+          speed_beside_us: 0.6       # [m/s] as it was within 0.5 m of a person
+          soft_deceleration: 0.52    # [m/ss] how the chassis begins to brake for a stop, measured
+          soft_time: 0.5             # [s]
+          jerk: 5.0                  # [m/sss]
+          full_deceleration: 3.2     # [m/ss]
+          fastest: 5.56              # [m/s] max_vel of common.param.yaml
+
         moving_object_speed_threshold: 0.5 # [m/s] how fast the object needs to move to be considered as "moving"
         moving_object_hysteresis_range: 0.1 # [m/s] hysteresis range used to prevent chattering when obstacle moves close to moving_object_speed_threshold
 

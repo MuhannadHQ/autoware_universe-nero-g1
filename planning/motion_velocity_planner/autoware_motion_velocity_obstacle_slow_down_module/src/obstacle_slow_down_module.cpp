@@ -429,7 +429,7 @@ ObstacleSlowDownModule::filter_slow_down_obstacle_for_predicted_object(
     const auto & twist = object.kinematics.initial_twist_with_covariance.twist.linear;
     const auto uuid = autoware_utils::to_hex_string(object.object_id);
     const bool moving = !has_stood(uuid) && is_moving(uuid, std::hypot(twist.x, twist.y));
-    return slow_down_planning_param_.get_object_param_by_label(class_of(object), moving).reach;
+    return slow_down_planning_param_.get_reach(class_of(object), moving);
   };
 
   // slow down
@@ -1523,12 +1523,8 @@ double ObstacleSlowDownModule::calculate_slow_down_velocity(
   }();
 
   const auto speed_of_row = [&](const bool moving) {
-    const auto p = slow_down_planning_param_.get_object_param_by_label(obstacle.classification, moving);
-    const double ratio = std::clamp(
-      (std::abs(stable_dist_from_obj_poly_to_traj_poly) - p.min_lat_margin) /
-        (p.max_lat_margin - p.min_lat_margin),
-      0.0, 1.0);
-    return p.min_ego_velocity + ratio * (p.max_ego_velocity - p.min_ego_velocity);
+    return slow_down_planning_param_.get_speed(
+      obstacle.classification, moving, std::abs(stable_dist_from_obj_poly_to_traj_poly));
   };
   const double slow_down_vel = speed_of_row(is_obstacle_moving);
 
