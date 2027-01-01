@@ -31,8 +31,6 @@ None
 
 This map is for the parking moves. The vehicle stands among its own parts when they start and end, and it is no obstacle to itself: a point with the return type 255 (own vehicle, written by `crop_box_filter`, see its `own_part`) does not occupy a cell, and it is left out where the ground is measured (`lidar_topics`). Every other point does, also one without a return type.
 
-Nor are false echoes an obstacle: beside a shiny car a lidar reports weak dots in the empty air (2026-12-31, T-2181: a pull-in stopped half-way for them). `utils/false_echoes.hpp` finds them in the scans of one moment. They are weak, hardly any beam beside them comes back from there, no other lidar measures anything there and a lidar looks through the place: another one, or their own with beams of the last 0.6 s close round every dot, on all sides. All of that together; when one of it is not so or not known, the point stays an obstacle.
-
 ### How to launch
 
 1. Execute the command `source install/setup.bash` to setup the environment
@@ -64,9 +62,6 @@ Nor are false echoes an obstacle: beside a shiny car a lidar reports weak dots i
 | `expand_polygon_size`        | double | [m] a box grows by this in length and in width, an outline by this outwards on all sides       |
 | `expand_person_size`         | double | [m] a person grows by this outwards on all sides, whatever the class probability               |
 | `lidar_topics`               | string[] | pointclouds of the single lidars with the ground in them, those of one moment with the same stamp |
-| `lidar_frames`               | string[] | frame of each of `lidar_topics` |
-| `lidar_heights`              | double[] | [m] how far along z of its frame the beams of each of `lidar_topics` start, as its driver counts it |
-| `lidar_beams`                | double[] | [sr] solid angle of one beam of each of `lidar_topics`; 0 = not known, then nothing is taken for a false echo |
 | `self_crop_box`              | double[] | [m] min x, max x, min y, max y of the box the lidars' driver takes the vehicle's own returns out of |
 | `size_of_expansion_kernel`   | int    | kernel size for blurring effect on object's costmap                                            |
 

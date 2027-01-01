@@ -471,34 +471,14 @@ struct ObjectData  // avoidance target
 };
 using ObjectDataArray = std::vector<ObjectData>;
 
-/**
- * @brief the object a line was made for, as it was then. A cycle copies its lines from step to step some twenty times: they share the
- * object, with its outline and its predicted paths, instead of each having one of its own.
- */
-class LineObject
-{
-public:
-  LineObject() = default;
-  LineObject(const ObjectData & object) : object_{std::make_shared<const ObjectData>(object)} {}  // NOLINT: a line is made for an object
-
-  const ObjectData & operator*() const { return object_ ? *object_ : getNone(); }
-  const ObjectData * operator->() const { return &**this; }
-  operator const ObjectData &() const { return **this; }  // NOLINT
-
-private:
-  static const ObjectData & getNone()
-  {
-    static const ObjectData none;
-    return none;
-  }
-  std::shared_ptr<const ObjectData> object_;
-};
-
 /*
  * Shift point with additional info for avoidance planning
  */
 struct AvoidLine : public ShiftLine
 {
+  // object side
+  bool object_on_right = true;
+
   // Distance from ego to start point in Frenet
   double start_longitudinal = 0.0;
 
@@ -508,8 +488,8 @@ struct AvoidLine : public ShiftLine
   // for the case the point is created by merge other points
   std::vector<UUID> parent_ids{};
 
-  // corresponding object: it knows on which side it is (isOnRight)
-  LineObject object{};
+  // corresponding object
+  ObjectData object{};
 
   double getRelativeLength() const { return end_shift_length - start_shift_length; }
 

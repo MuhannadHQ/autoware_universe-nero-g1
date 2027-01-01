@@ -307,7 +307,7 @@ private:
    * @param avoidance data.
    * @param debug data.
    */
-  void fillAvoidanceTargetObjects(AvoidancePlanningData & data, DebugData & debug);
+  void fillAvoidanceTargetObjects(AvoidancePlanningData & data, DebugData & debug) const;
 
   /**
    * @brief fill additional data which are necessary to plan avoidance path/velocity.
@@ -532,7 +532,6 @@ private:
   mutable double nero_pause_ease_{0.0};
   mutable double nero_pause_desired_{0.0};  // signed shift ego was heading for when the pause began
   mutable double nero_pause_clear_since_{-1.0};
-  mutable std::optional<Point> nero_paused_for_;  // where the thing begins that the pause was begun for (getPausedFor)
   // ---- nero (soa-2, 2026-11-16, Area 2 B8): NERO_SOA_SIDE_LANE. The shift-side check sized by where the planned body
   // goes (A: x_out for cars behind / alongside when the plan leaves the lane; B: an in-lane plan judged without RSS's
   // longitudinal terms), and a pause at the in-lane limit once the move out has begun (C). Unset = the car.
@@ -542,13 +541,14 @@ private:
   // does the candidate path's body leave the lane (any point from ego beyond the in-lane limit at margin 0)
   bool neroPlanLeavesLane(const ShiftedPath & shifted_path, bool update = false) const;
   // C: start / keep / end the side pause; true while paused (shares nero_paused_ with overtake v6's pause)
-  bool neroSidePause(AvoidancePlanningData & data, const bool plan_safe) const;
+  bool neroSidePause(AvoidancePlanningData & data) const;
   // C: the largest hard-margin shift of the targets ahead on `left`, max over t_hard s per target
   double neroSideNeedHard(const AvoidancePlanningData & data, bool left) const;
   mutable bool nero_side_unsafe_{false};   // this cycle's first unsafe object was checked with x_out (A)
   mutable std::string nero_side_who_;      // that object (debug)
   mutable bool nero_side_pause_{false};    // the current pause is a side pause (C)
   mutable bool nero_side_pass_{false};     // the hold keeps every target's hard margin: no stop
+  mutable bool nero_pause_pass_{false};
   // NERO_SOA_BLOCKED_PASS: the shift that keeps every target's hard margin (+extra) on that side, if it fits within line + over
   std::optional<double> neroBlockedPassShift(const AvoidancePlanningData & data, const bool left, int * n_out) const;    // NERO_SOA_BLOCKED_PASS: the corridor pause holds a hard-margin shift and passes slowly
   // NERO_SOA_BLOCKED_PASS (izparked-3): the corridor blocker itself leaves no way past it inside the lane (body at most `over`
@@ -587,7 +587,8 @@ private:
   mutable double nero_side_wait_log_{-1.0};
   mutable double nero_side_noshift_since_{-1.0};  // NERO_SOA_SIDE_RELEASE: the latched target needs no shift since
   mutable bool nero_side_plan_out_{false};     // this cycle's candidate leaves the lane (isSafePath, reused by the gap timing)
-  mutable utils::static_obstacle_avoidance::OwnSafeCycles nero_side_out_;  // out-of-lane plans: not shared with in-lane plans
+  mutable bool nero_side_out_safe_{false};     // out-of-lane plans: own safe state / count (not shared with in-lane plans)
+  mutable size_t nero_side_out_count_{0};
   mutable double nero_side_out_last_{-1.0};    // last cycle with an out-of-lane candidate
   mutable double nero_side_notgt_since_{-1.0};  // side pause: no target ahead since
   mutable double nero_side_inlane_since_{-1.0};  // side pause: the module's plan stays in the lane since
@@ -611,6 +612,13 @@ private:
   mutable bool nero_stop_now_{false};
   mutable std::string nero_corridor_blocker_;  // NERO_SOA_ONCOMING_CORRIDOR: this cycle's blocker ("" = free)
 
+  // ---- nero (2026-10-26, narrowweave job, QUEUE RSB): NERO_SOA_RETURN_CLEAR. Out of its lane, a planned line back
+  // toward the lane that brings the body within obstacle_stop's lateral margin of a standing object which holding ego's
+  // shift clears (a car parked facing ego in its lane, a stopped car the module waits and sees): the shift is held past
+  // those objects and ego returns over a way back clear of every standing object, before the next stop line or
+  // junction; when no such way fits, the module's own plan stays (the stops' business)
+  void neroReturnClear(AvoidancePlanningData & data);
+  mutable bool nero_rcl_holding_{false};
   // arc lengths from ego along the reference path of the stop lines (stop signs' ref lines, stop-line markings) and the
   // junction lanelets' starts on the route ahead
   std::vector<double> neroStopsAhead(const AvoidancePlanningData & data) const;
@@ -789,20 +797,6 @@ private:
 
   std::shared_ptr<AvoidanceParameters> parameters_;
 
-  // where things lie along the reference path, for this cycle (not in AvoidancePlanningData: other modules are built with that)
-  std::shared_ptr<utils::static_obstacle_avoidance::LaneRuler> ruler_;
-
-  // this cycle's avoidance targets that are so only for what they stand beside, as the list had them: still watched by the safety check
-  mutable ObjectDataArray passed_along_;
-  std::vector<UUID> remembered_;  // targets of this cycle that are missing on its list (decideTargets)
-
-  // the people the way goes round, until they are behind (getGoneRound): their numbers, and this cycle's objects
-  mutable std::vector<UUID> gone_round_ids_;
-  mutable ObjectDataArray gone_round_;
-
-  // does this way keep the least room to those of them who stand? Asked in every cycle, by both safety checks
-  bool keepsRoomToWhoStands(const ShiftedPath & way) const;
-
   utils::static_obstacle_avoidance::ShiftLineGenerator generator_;
 
   AvoidancePlanningData avoid_data_;
@@ -831,12 +825,6 @@ private:
   mutable double nero_ab_frag_t_{-1.0};  // ... the last cycle NERO_SOA_FRAG put its stop in (a6: the rule acts only while it holds the robot)
   mutable UUID nero_ab_frag_id_{};  // ... its target (a9: the cut must pass it and keep its hard margin)
   void neroAnchorResolve(AvoidancePlanningData & data) const;
-  /**
-   * @brief joins this cycle's plan to the vehicle's place and sideways motion.
-   * @param first the first of the joins (1 to 4, NeroAnchor::mode) that is asked.
-   * @return the join that was laid and refused because it is nearer to something than the registered way; none if one is taken or none fits.
-   */
-  std::optional<int> joinPlan(AvoidancePlanningData & data, const int first) const;
   bool neroAnchorApply(PathShifter & path_shifter, const AvoidLineArray & lines) const;
   void neroAnchorConfigure(PathShifter & path_shifter) const;
   void neroAnchorSetBase(PathShifter & path_shifter, const double base) const;

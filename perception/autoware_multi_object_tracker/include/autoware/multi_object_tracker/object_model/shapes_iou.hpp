@@ -17,8 +17,6 @@
 
 #include "autoware/multi_object_tracker/types.hpp"
 
-#include <autoware_utils_geometry/boost_geometry.hpp>
-
 #include <utility>
 
 namespace autoware::multi_object_tracker
@@ -36,25 +34,9 @@ double get2dIoU(
 double get2dGeneralizedIoU(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object);
 
-// The same for shapes that are polygons in the map already
-double get2dGeneralizedIoU(
-  const autoware_utils_geometry::Polygon2d & source_polygon,
-  const autoware_utils_geometry::Polygon2d & target_polygon);
-
 // Minimum distance between the two footprint boundaries; 0 when the shapes touch or overlap.
 double get2dMinimumGap(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object);
-
-// Whether one of the two outlines lies wholly within max_offset of the other. True when one covers the other, so
-// for an object of which another part is seen now; an unchanged convex outline moved by d does so up to max_offset = d.
-bool is2dOutlineWithin(
-  const autoware_utils_geometry::Polygon2d & source_polygon,
-  const autoware_utils_geometry::Polygon2d & target_polygon, double max_offset);
-
-// The share of the first outline's area that lies in the second one; 0 for an outline without area
-double get2dCoveredShare(
-  const autoware_utils_geometry::Polygon2d & polygon,
-  const autoware_utils_geometry::Polygon2d & covering_polygon);
 
 bool get2dPrecisionRecallGIoU(
   const types::DynamicObject & source_object, const types::DynamicObject & target_object,

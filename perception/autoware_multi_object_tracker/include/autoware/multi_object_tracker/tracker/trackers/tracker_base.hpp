@@ -57,7 +57,6 @@ private:
   int no_measurement_count_;
   int total_no_measurement_count_;
   int total_measurement_count_;
-  int inherited_measurement_count_{0};  // of the listed outline this one split off from
   rclcpp::Time last_update_with_measurement_time_;
   // Time of the last measurement from a channel providing a trustworthy full box
   // (channel_info.trust_extension); partial observations (clusters/corners) leave it unchanged.
@@ -138,14 +137,6 @@ public:
   // getTrackedObject() implementations). to_publish enables publish-time shape conversion.
   virtual void assembleShapeTo(types::DynamicObject & output, bool to_publish) const = 0;
 
-  // Where this tracker's outline is at this time: where it was last measured, moved on by the speed the
-  // tracker tells for it. nullopt: the tracker keeps no outline as measured.
-  virtual std::optional<geometry_msgs::msg::Pose> getOutlinePose(
-    const rclcpp::Time & /*time*/) const
-  {
-    return std::nullopt;
-  }
-
   // Apply a shape (e.g. from overlap-merge) by routing it to the shape model.
   // VehicleTracker overrides to also sync the motion-model length; composite trackers override to
   // forward to both inner trackers.
@@ -184,13 +175,6 @@ public:
   int getNoMeasurementCount() const { return no_measurement_count_; }
   int getTotalNoMeasurementCount() const { return total_no_measurement_count_; }
   int getTotalMeasurementCount() const { return total_measurement_count_; }
-  // How often the matter of this tracker has been measured: under its own number, and before that as a part of the
-  // listed outline it split off from. What decides whether something is on the list asks this one.
-  int getMatterMeasurementCount() const
-  {
-    return total_measurement_count_ + inherited_measurement_count_;
-  }
-  void inheritMeasurementCount(const int count) { inherited_measurement_count_ = count; }
   double getElapsedTimeFromLastUpdate(const rclcpp::Time & current_time) const
   {
     return (current_time - last_update_with_measurement_time_).seconds();

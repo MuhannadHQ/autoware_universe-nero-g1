@@ -134,7 +134,6 @@ public:
   bool getTrackedObject(
     const rclcpp::Time & time, types::DynamicObject & object,
     const bool to_publish = false) const override;
-  std::optional<geometry_msgs::msg::Pose> getOutlinePose(const rclcpp::Time & time) const override;
 
   bool getMotionState(
     const rclcpp::Time & time, geometry_msgs::msg::Pose & pose, std::array<double, 36> & pose_cov,

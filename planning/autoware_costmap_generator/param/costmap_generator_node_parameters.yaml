@@ -67,21 +67,6 @@ costmap_generator_node:
     default_value: ["/sensing/lidar/top/pointcloud", "/sensing/lidar/front/pointcloud", "/sensing/lidar/left/pointcloud", "/sensing/lidar/right/pointcloud"]
     description: Pointclouds of the single lidars with the ground in them, those of one moment with the same stamp
     read_only: true
-  lidar_frames:
-    type: string_array
-    default_value: ["fairy", "e1r", "airy_left", "airy_right"]
-    description: Frame of each of lidar_topics
-    read_only: true
-  lidar_heights:
-    type: double_array
-    default_value: [0.045, 0.0, 0.04532, 0.04532]
-    description: How far [m] along z of its frame the beams of each of lidar_topics start, as its driver counts it. One missing = not known, then none is taken for a false echo
-    read_only: true
-  lidar_beams:
-    type: double_array
-    default_value: [4.8e-5, 1.0e-4, 1.18e-4, 1.18e-4]
-    description: Solid angle [sr] of one beam of each of lidar_topics, width times height of the angle between two of them. It tells a thing near a lidar from a false echo, 0 = not known, then none is taken for a false echo
-    read_only: true
   self_crop_box:
     type: double_array
     default_value: [-0.3, 1.6, -0.55, 0.55]

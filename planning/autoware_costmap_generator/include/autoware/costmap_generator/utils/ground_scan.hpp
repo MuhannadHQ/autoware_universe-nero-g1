@@ -17,7 +17,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -50,11 +49,7 @@ struct LidarScan
     float x, y, z;  // [m] in the vehicle's frame
   };
   std::vector<Return> returns;
-  std::vector<uint8_t> intensity;  // [of 255] of each return, empty = not known
-  std::optional<Return> lidar;     // where it sits on the vehicle, none = not known
-  double beam{0.0};                // [sr] solid angle of one of its beams, 0 = not known
-  double stamp{0.0};  // [s] when they were measured
-  double x{0.0};      // where the vehicle was then, in the frame of the window
+  double x{0.0};  // where the vehicle was when they were measured, in the frame of the window
   double y{0.0};
   double yaw{0.0};
 };

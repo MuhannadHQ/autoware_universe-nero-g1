@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -64,9 +63,8 @@ protected:
   }
   static void TearDownTestSuite() { rclcpp::shutdown(); }
 
-  // the module with the car's table; `until_braking` [s]: from the first step of a person who stood until our brake acts
-  // `unnamed_slowly`: with a row for things without a name, 0.8 m/s beside those that stand and nothing for those that move
-  void start(const bool unnamed_slowly = false, const double until_braking = 1.65)
+  // the module with the car's table, and 0.8 m/s beside a person who stands; `reach` [m]: theirs, or none of their own
+  void start(const std::optional<double> reach)
   {
     std::vector<rclcpp::Parameter> p;
     const std::vector<std::pair<std::string, double>> robot = {
@@ -83,9 +81,7 @@ protected:
       {"moving_object_hysteresis_range", 0.1}};
     for (const auto & [name, value] : planning) p.emplace_back(plan + name, value);
     const std::string table = plan + "object_type_specified_params.";
-    std::vector<std::string> types{"default", "car", "truck", "pedestrian", "bicycle"};
-    if (unnamed_slowly) types.push_back("unknown");
-    p.emplace_back(table + "types", types);
+    p.emplace_back(table + "types", std::vector<std::string>{"default", "car", "truck", "pedestrian", "bicycle"});
     const auto row = [&](const std::string & name, const double near, const double far, const double slow, const double fast) {
       p.emplace_back(table + name + ".min_lat_margin", near);
       p.emplace_back(table + name + ".max_lat_margin", far);
@@ -97,19 +93,12 @@ protected:
     for (const std::string name : {"car", "truck"}) row(name + ".static", 0.4, 0.5, 1.0, 4.17);
     for (const std::string name : {"pedestrian", "bicycle"}) row(name + ".moving", 0.5, 1.0, 0.6, 2.78);
     row("bicycle.static", 0.5, 1.0, 0.6, 4.17);
-    const std::vector<std::pair<std::string, double>> step_out = {
-      {"walking_speed", 1.2}, {"time_until_braking", until_braking}, {"speed_beside_us", 0.6}, {"soft_deceleration", 0.52},
-      {"soft_time", 0.5}, {"jerk", 5.0}, {"full_deceleration", 3.2}, {"fastest", 5.56}};
-    for (const auto & [name, value] : step_out) p.emplace_back(plan + "who_may_step_out." + name, value);
-    if (unnamed_slowly) {
-      for (const std::string name : {"unknown.moving", "unknown.static"}) row(name, 0.5, 1.0, 0.8, 0.8);
-      p.emplace_back(table + "unknown.moving.reach", 0.0);
-    }
+    row("pedestrian.static", 0.5, 1.0, 0.6, 0.8);
+    if (reach) p.emplace_back(table + "pedestrian.static.reach", *reach);
     for (const std::string name : {"car", "truck", "bus", "trailer", "motorcycle", "bicycle", "pedestrian"}) {
       p.emplace_back(filter + "object_type." + name, true);
     }
-    p.emplace_back(filter + "object_type.unknown", unnamed_slowly);
-    p.emplace_back(filter + "object_type.pointcloud", false);
+    for (const std::string name : {"unknown", "pointcloud"}) p.emplace_back(filter + "object_type." + name, false);
     for (const std::string name : {"voxel_grid_x", "voxel_grid_y"}) p.emplace_back(filter + "pointcloud.pointcloud_" + name, 0.05);
     p.emplace_back(filter + "pointcloud.pointcloud_voxel_grid_z", 100000.0);
     p.emplace_back(filter + "pointcloud.pointcloud_cluster_tolerance", 1.0);
@@ -154,15 +143,15 @@ protected:
   }
 
   // one planning cycle with the thing 10 m ahead, `gap` [m] beside the robot's side
-  std::vector<SlowdownInterval> cycle(const Thing & thing, const double gap, const uint8_t number = 7, const double x = 20.0)
+  std::vector<SlowdownInterval> cycle(const Thing & thing, const double gap)
   {
     PredictedObject o;
-    o.object_id.uuid.fill(number);
+    o.object_id.uuid.fill(7);
     o.classification.resize(1);
     o.classification.front().label = thing.label;
     o.classification.front().probability = 1.0;
     const double y = half_robot + gap + 0.5 * thing.width;
-    o.kinematics.initial_pose_with_covariance.pose = pose(x, thing.on_left ? y : -y, thing.yaw);
+    o.kinematics.initial_pose_with_covariance.pose = pose(20.0, thing.on_left ? y : -y, thing.yaw);
     o.kinematics.initial_twist_with_covariance.twist.linear.x = thing.speed;
     o.shape.type = autoware_perception_msgs::msg::Shape::BOUNDING_BOX;
     o.shape.dimensions.x = thing.length;
@@ -213,30 +202,21 @@ protected:
   std::vector<TrajectoryPoint> way_;
 };
 
-TEST_F(ReachTest, theFartherAsideAPersonStandsTheFasterWePass)
+TEST_F(ReachTest, whoStandsIsPassedSlowlyOutToTheirReach)
 {
-  // the wall of 1 Jan 2027 (s_28p1): 1.7 to 2.25 m beside us; as far out without a wall (s_24w): 2.7 m
-  for (const auto & [gap, speed] : std::vector<std::pair<double, double>>{
-         {0.3, 0.6}, {0.8, 0.6}, {1.3, 0.6}, {1.7, 0.6}, {1.98, 0.6}, {2.25, 0.717}, {2.5, 0.82}, {2.7, 0.935}, {3.2, 1.80}, {4.0, 3.93}}) {
-    start();
-    const auto v = limit(person, gap);
-    ASSERT_TRUE(v.has_value()) << gap << " m";
-    EXPECT_NEAR(*v, speed, 0.03) << gap << " m";
-  }
-  double last = 0.0;
-  for (double gap = 0.3; gap < 4.4; gap += 0.1) {  // no step anywhere
-    start();
-    const auto v = limit(person, gap);
-    ASSERT_TRUE(v.has_value()) << gap << " m";
-    EXPECT_GE(*v, last - 0.01) << gap << " m";
-    EXPECT_LE(*v, last + (last > 0.0 ? 0.35 : 1.0)) << gap << " m";
-    last = *v;
-  }
-  start();
-  EXPECT_FALSE(limit(person, 5.0).has_value());
+  start(1.5);
+  const auto near = limit(person, 0.8);
+  ASSERT_TRUE(near.has_value());
+  EXPECT_LT(*near, 0.85);
+  start(1.5);
+  const auto beside = limit(person, 1.3);
+  ASSERT_TRUE(beside.has_value());  // the open street of 31 Dec: 1.1 to 1.2 m beside us, they step out 2.5 m before us
+  EXPECT_NEAR(*beside, 0.8, 0.05);
+  start(1.5);
+  EXPECT_FALSE(limit(person, 1.7).has_value());
 }
 
-TEST_F(ReachTest, whatIsNoStandingPersonKeepsItsRow)
+TEST_F(ReachTest, everybodyElseKeepsTheCommonReach)
 {
   const std::vector<std::pair<std::string, Thing>> others = {
     {"parked car", parked_car},
@@ -251,10 +231,10 @@ TEST_F(ReachTest, whatIsNoStandingPersonKeepsItsRow)
     {"walker", {ObjectClassification::PEDESTRIAN, 0.6, 0.6, 1.2, M_PI}}};
   for (const auto & [name, thing] : others) {
     for (const double gap : {0.3, 0.6, 0.9, 1.05, 1.15, 1.3, 1.45, 1.6}) {
-      start(false, 0.2);
+      start(std::nullopt);
       std::vector<std::vector<SlowdownInterval>> today;
       for (int i = 0; i < 10; ++i) today.push_back(cycle(thing, gap));
-      start();
+      start(1.5);
       for (int i = 0; i < 10; ++i) {
         const auto now = cycle(thing, gap);
         ASSERT_EQ(now.size(), today.at(i).size()) << name << ", " << gap << " m, cycle " << i;
@@ -273,35 +253,33 @@ TEST_F(ReachTest, whatIsNoStandingPersonKeepsItsRow)
 
 TEST_F(ReachTest, atTheEdgeItIsOneSlowDownAndNotOnAndOff)
 {
-  start();
-  double edge = 4.0;
-  while (!cycle(person, edge).empty() || !cycle(person, edge).empty()) {
-    edge += 0.02;
-    start();
+  start(1.5);
+  for (int i = 0; i < 3; ++i) cycle(person, 1.35);
+  for (int i = 0; i < 30; ++i) {
+    EXPECT_FALSE(cycle(person, i % 2 == 0 ? 1.55 : 1.45).empty()) << "cycle " << i;
   }
-  start();
-  for (int i = 0; i < 3; ++i) cycle(person, edge - 0.15);
-  for (int i = 0; i < 30; ++i) EXPECT_FALSE(cycle(person, i % 2 == 0 ? edge + 0.07 : edge + 0.03).empty()) << "cycle " << i;
-  start();
-  for (int i = 0; i < 30; ++i) EXPECT_TRUE(cycle(person, i % 2 == 0 ? edge + 0.07 : edge + 0.03).empty()) << "cycle " << i;
+  start(1.5);
+  for (int i = 0; i < 30; ++i) {
+    EXPECT_TRUE(cycle(person, i % 2 == 0 ? 1.55 : 1.45).empty()) << "cycle " << i;
+  }
 }
 
 TEST_F(ReachTest, theFirstStepOfWhoStoodLiftsNothing)
 {
   const Thing steps_out{ObjectClassification::PEDESTRIAN, 0.6, 0.6, 1.0, -M_PI_2};
-  start();
+  start(1.5);
   for (int i = 0; i < 10; ++i) cycle(person, 1.3);
   for (int i = 0; i < 12; ++i) {
     EXPECT_LT(slowest(cycle(steps_out, 1.3 - 0.1 * i)), 0.85) << "cycle " << i << " after the first step";
   }
   // who has walked all the time is a walker, as before
-  start();
+  start(1.5);
   for (int i = 0; i < 12; ++i) EXPECT_TRUE(cycle(steps_out, 1.3).empty()) << "cycle " << i;
 }
 
 TEST_F(ReachTest, whoStoodIsNotGoneWithOneList)
 {
-  start();
+  start(1.5);
   for (int i = 0; i < 10; ++i) cycle(person, 1.3);
   for (int i = 0; i < 4; ++i) EXPECT_LT(slowest(nobody()), 0.85) << "list " << i << " without them";
   for (int i = 0; i < 5; ++i) cycle(person, 1.3);
@@ -314,11 +292,11 @@ TEST_F(ReachTest, whoStoodIsNotGoneWithOneList)
 TEST_F(ReachTest, whoStoodIsLetGoWhenTheyAreAwayOrPassed)
 {
   const Thing walks_off{ObjectClassification::PEDESTRIAN, 0.6, 0.6, 1.2, M_PI_2};
-  start();
+  start(1.5);
   for (int i = 0; i < 10; ++i) cycle(person, 1.3);
-  for (int i = 0; i < 5; ++i) cycle(walks_off, 4.8 + 0.12 * i);
-  EXPECT_TRUE(cycle(walks_off, 5.5).empty());
-  start();
+  for (int i = 0; i < 5; ++i) cycle(walks_off, 2.0 + 0.12 * i);
+  EXPECT_TRUE(cycle(walks_off, 2.7).empty());
+  start(1.5);
   for (int i = 0; i < 10; ++i) cycle(person, 1.3);
   data_->current_odometry.pose.pose = pose(22.0, 0.0, 0.0);
   EXPECT_TRUE(nobody().empty());
@@ -326,234 +304,10 @@ TEST_F(ReachTest, whoStoodIsLetGoWhenTheyAreAwayOrPassed)
 
 TEST_F(ReachTest, withoutAReachOfItsOwnARowHasTheCommonOne)
 {
-  const Thing bicycle{ObjectClassification::BICYCLE, 1.8, 0.6};
-  start();
-  EXPECT_FALSE(limit(bicycle, 1.3).has_value());
-  start();
-  EXPECT_TRUE(limit(bicycle, 0.9).has_value());
-}
-
-// The wall of 31 Dec 2026 (1231-034545): one long outline, on the list under five numbers one after the other while we come and pass.
-// It begins 7 m ahead of us, so that there is room to be slow 3 m before its near end, as the module wants it
-const Thing outline{ObjectClassification::UNKNOWN, 4.0, 8.0};
-
-TEST_F(ReachTest, whatHasNoNameAndStandsIsPassedSlowly)
-{
-  start(true);
-  const auto beside = limit(outline, 0.7);
-  ASSERT_TRUE(beside.has_value());
-  EXPECT_NEAR(*beside, 0.8, 0.05);
-  double end = 0.0;
-  for (const auto & l : cycle(outline, 0.7)) end = std::max(end, l.to.x);
-  EXPECT_GT(end, 22.0 + 0.35);  // slow until our rear is past its far end (x = 22 m), not only our bumper
-  start(true);
-  EXPECT_FALSE(limit(outline, 1.3).has_value());
-  start(true);
-  EXPECT_FALSE(limit({ObjectClassification::UNKNOWN, 0.6, 0.6, 1.2, M_PI}, 0.7).has_value());  // it moves
-  start();
-  EXPECT_FALSE(limit(outline, 0.7).has_value());  // no row: as before
-}
-
-TEST_F(ReachTest, anotherNumberForTheSameOutlineLiftsNothing)
-{
-  start(true);
-  for (int i = 0; i < 10; ++i) cycle(outline, 0.7, 1);
-  for (uint8_t number = 2; number < 7; ++number) {
-    for (int i = 0; i < 6; ++i) {
-      EXPECT_LT(slowest(cycle(outline, 0.7, number)), 0.85) << "number " << static_cast<int>(number) << ", cycle " << i;
-    }
-  }
-}
-
-// 1231-033945 and 1231-035321: numbers that live for two or three lists, one after the other
-TEST_F(ReachTest, numbersThatLiveShortlyLiftNothing)
-{
-  start(true);
-  for (int i = 0; i < 10; ++i) cycle(outline, 0.7, 1);
-  for (uint8_t number = 2; number < 14; ++number) {
-    for (int i = 0; i < 2; ++i) {
-      EXPECT_LT(slowest(cycle(outline, 0.7, number)), 0.85) << "number " << static_cast<int>(number) << ", cycle " << i;
-    }
-  }
-  // elsewhere on our way it is another thing: it has to show itself for the five cycles
-  start(true);
-  for (int i = 0; i < 10; ++i) cycle(outline, 0.7, 1);
-  for (int i = 0; i < 5; ++i) nobody();
-  for (int i = 0; i < 4; ++i) EXPECT_TRUE(cycle(outline, 0.7, 2, 40.0).empty()) << "cycle " << i;
-}
-
-// The block stands at the far end of the outline: beside it, the middle of the outline is long behind us (repair-7: in 55 of 86 lists
-// before the block of 1231-033945 no outline had its middle still ahead of us)
-TEST_F(ReachTest, anOutlineIsPassedWhenItsFarEndIsBehindUs)
-{
-  const Thing wall{ObjectClassification::UNKNOWN, 12.0, 8.0};  // from 8 m behind to 4 m ahead of us, middle 2 m behind
-  start(true);
-  data_->current_odometry.twist.twist.linear.x = 0.8;
-  for (int i = 0; i < 10; ++i) cycle(wall, 0.7, 1, 8.0);
-  EXPECT_LT(slowest(cycle(wall, 0.7, 1, 8.0)), 0.85);
-  for (int i = 0; i < 8; ++i) EXPECT_LT(slowest(cycle(wall, 0.7, 2, 8.0)), 0.85) << "with a new number, cycle " << i;
-  for (int i = 0; i < 4; ++i) EXPECT_LT(slowest(nobody()), 0.85) << "list " << i << " without it";
-  data_->current_odometry.pose.pose = pose(15.0, 0.0, 0.0);
-  EXPECT_TRUE(cycle(wall, 0.7, 2, 8.0).empty());  // its far end at x = 14 m is behind us
-}
-
-TEST_F(ReachTest, aPersonWhoLosesTheirNameStaysThatPerson)
-{
-  const Thing without_a_name{ObjectClassification::UNKNOWN, 0.6, 0.6};
-  start(true);
-  for (int i = 0; i < 10; ++i) cycle(person, 1.3);
-  for (int i = 0; i < 12; ++i) EXPECT_LT(slowest(cycle(without_a_name, 1.3)), 0.85) << "list " << i << " without their name";
-}
-
-TEST_F(ReachTest, anOutlineThatIsGoneHoldsNobodyForEver)
-{
-  start(true);
-  for (int i = 0; i < 10; ++i) cycle(outline, 0.7);
-  for (int i = 0; i < 5; ++i) nobody();
-  EXPECT_TRUE(nobody().empty());
-  start(true);
-  for (int i = 0; i < 10; ++i) cycle(outline, 0.7);
-  data_->current_odometry.pose.pose = pose(32.0, 0.0, 0.0);
-  EXPECT_TRUE(nobody().empty());  // passed
-}
-
-// 1231-225245 and 1231-201920, 31 Dec 2026: a request to slow down became a stop. The speed and the place of a request belong together
-struct Drive
-{
-  double hardest = 0.0;      // [m/s2] the hardest braking a request needs beyond a step of `lead` below the robot's speed
-  double slowest = 99.0;     // [m/s] the lowest speed asked for from where the robot is or before
-  std::vector<double> asked;  // [m/s] the lowest speed asked for in each cycle
-  std::vector<double> driven;  // [m/s] the robot's speed in that cycle
-};
-constexpr double lead = 0.3;     // [m/s] NERO_OSD_CLOSE_LEAD and NERO_OSD_PERSON
-constexpr double prepare = 3.0;  // [m] the limit begins this far before the thing
-constexpr double front = 0.85 + 0.4;
-
-// the robot drives on at `speed`, or brakes at 1 m/s2 for what it is asked; `begins(i)` [m]: where the limit begins in list i, before the
-// robot's front, as the thing lies in that list
-Drive drive(
-  PlannerData & data, const double speed, const int cycles, const std::function<double(int)> & begins,
-  const std::function<std::vector<SlowdownInterval>(int, double)> & list)
-{
-  Drive d;
-  double x = 10.0, v = speed, a = 0.0;
-  for (int i = 0; i < cycles; ++i) {
-    data.current_odometry.pose.pose.position.x = x;
-    data.current_odometry.twist.twist.linear.x = v;
-    data.current_acceleration.accel.accel.linear.x = a;
-    double asked = 99.0, now = 99.0;
-    for (const auto & l : list(i, x + front + begins(i) + prepare)) {
-      const double ahead = std::max(0.0, l.from.x - x);
-      asked = std::min(asked, l.velocity);
-      if (ahead < 0.5 * v * v) now = std::min(now, std::sqrt(l.velocity * l.velocity + 2.0 * ahead));
-      if (ahead < 0.1) d.slowest = std::min(d.slowest, l.velocity);
-      if (l.velocity < v - lead - 0.02) d.hardest = std::max(d.hardest, 0.5 * (v * v - l.velocity * l.velocity) / std::max(0.05, ahead));
-    }
-    d.asked.push_back(asked);
-    d.driven.push_back(v);
-    const double next = std::max(0.0, std::min(v, std::max(v - 0.1, now)));
-    a = (next - v) / 0.1;
-    x += 0.05 * (v + next);
-    v = next;
-  }
-  return d;
-}
-
-// The outline of a wall whose near end lies 9.6 m ahead, and one list later 7 m nearer (225245: 6.6 m, then 3.3, 0.9, -0.8 m)
-TEST_F(ReachTest, whenAnOutlineGrowsTowardsUsTheSpeedIsReckonedAnew)
-{
-  start(true);
-  double far_end = 0.0;
-  const auto wall = [&](int, const double near_end) {
-    if (far_end == 0.0) far_end = near_end + 8.0;
-    return cycle({ObjectClassification::UNKNOWN, far_end - near_end, 1.0}, 0.7, 1, 0.5 * (near_end + far_end));
-  };
-  double x0 = 0.0;
-  const auto d = drive(*data_, 2.5, 45, [&](const int i) {
-    const double x = data_->current_odometry.pose.pose.position.x;
-    if (i == 0) x0 = x + 7.9;
-    return (i < 8 ? x0 : x0 - 10.4) - x;
-  }, wall);
-  EXPECT_LT(d.hardest, 1.3);  // gentle: 1 m/s2, and the time to build it up
-  EXPECT_LT(d.slowest, 0.85);  // and it does come down to the speed beside it
-}
-
-// Two outlines at one place, one after the other: the limit has begun behind us, then it begins 8 m ahead (201920)
-TEST_F(ReachTest, whenThePlaceIsStillBehindUsTheSpeedIsNotTheOneForFarAhead)
-{
-  start(true);
-  const auto wall = [&](const int, const double near_end) {
-    return cycle({ObjectClassification::UNKNOWN, 6.0, 1.0}, 0.7, 1, near_end + 3.0);
-  };
-  const auto d = drive(*data_, 3.56, 14, [](const int i) { return i < 7 ? -3.7 : 8.0; }, wall);
-  EXPECT_LT(d.hardest, 1.3);
-}
-
-// Nobody who is close by gets less slowing than before: from the first list on at least the step below the robot's speed
-TEST_F(ReachTest, whoIsBesideUsIsSlowedForAtOnce)
-{
-  for (const auto & thing : {person, parked_car}) {
-    start(true);
-    // they come beside our way 4 m before the robot's front, and 3 m nearer from one list to the next
-    const auto d = drive(*data_, robot_speed, 30, [](const int i) { return i < 6 ? 2.0 : -1.0; }, [&](int, const double near_end) {
-      return cycle(thing, 0.2, 1, near_end + 0.5 * thing.length);
-    });
-    for (size_t i = 6; i < d.asked.size(); ++i) {
-      EXPECT_LT(d.asked[i], std::max(d.driven[i] - lead, 1.0) + 0.05) << "list " << i << ", class " << static_cast<int>(thing.label);
-    }
-    EXPECT_LT(d.asked.back(), 1.05);
-  }
-}
-
-// A thing that stays where it is: one place, one speed, as it always was
-TEST_F(ReachTest, theUsualApproachIsAsItWas)
-{
-  start(true);
-  const auto d = drive(*data_, robot_speed, 60, [&](int) { return 25.0 - data_->current_odometry.pose.pose.position.x; }, [&](int, const double near_end) {
-    return cycle(person, 0.7, 1, near_end + 0.3);
-  });
-  for (size_t i = 5; i < d.asked.size(); ++i) EXPECT_NEAR(d.asked[i], 0.6, 0.02) << "list " << i;
-}
-
-// Whoever sets off, wherever the robot is then: when they get to our side we stand before their line or are no faster than beside a person.
-// The robot goes on as the module lets it for 1.65 s, then brakes as the chassis does for a stop
-TEST_F(ReachTest, whoeverSetsOffMeetsNobodyWhoIsFast)
-{
-  constexpr double dt = 0.02, half_person = 0.3;
-  for (const double speed : {1.94, 3.0}) {
-    for (const double gap : {0.8, 1.15, 1.7, 2.0, 2.25, 2.7, 3.2, 3.8}) {
-      start();
-      const double line = 30.0;  // [m] their middle along our way
-      const auto d = drive(*data_, speed, 300, [&](int) { return line - half_person - data_->current_odometry.pose.pose.position.x - front; },
-        [&](int, double) { return data_->current_odometry.pose.pose.position.x > line + 0.35 ? nobody() : cycle(person, gap, 7, line); });
-      double fastest_meeting = 0.0, at = 0.0, x = 10.0;
-      for (size_t i = 0; i + 1 < d.driven.size() && x < line + 0.35; ++i) {
-        double y = x, v = d.driven[i], a = 0.0;
-        for (double t = 0.0; t < gap / 1.2; t += dt) {
-          const double k = std::min(i + t / 0.1, d.driven.size() - 1.0);
-          const double b = t - 1.65;
-          a = b < 0.0 ? 0.0 : b < 0.5 ? 0.52 : std::min(3.2, 0.52 + 5.0 * (b - 0.5));
-          v = b < 0.0 ? d.driven[static_cast<size_t>(k)] : std::max(0.0, v - a * dt);
-          y += v * dt;
-        }
-        // full stop from here on
-        double z = y, w = v, b = std::max(0.0, gap / 1.2 - 1.65);
-        for (double until = std::max(0.0, 1.65 - gap / 1.2); w > 0.0;) {
-          if (until > 0.0) { until -= dt; z += w * dt; continue; }
-          a = b < 0.5 ? 0.52 : std::min(3.2, 0.52 + 5.0 * (b - 0.5));
-          b += dt; w = std::max(0.0, w - a * dt); z += w * dt;
-        }
-        const bool before_their_line = z + front < line - half_person;
-        const bool past = y - 0.35 > line + half_person;
-        if (!before_their_line && !past && v > fastest_meeting) {
-          fastest_meeting = v;
-          at = line - half_person - front - x;
-        }
-        x += 0.05 * (d.driven[i] + d.driven[i + 1]);
-      }
-      EXPECT_LT(fastest_meeting, 0.68) << gap << " m beside us, at " << speed << " m/s: set off with " << at << " m left";
-    }
-  }
+  start(std::nullopt);
+  EXPECT_FALSE(limit(person, 1.3).has_value());
+  start(std::nullopt);
+  EXPECT_TRUE(limit(person, 0.9).has_value());
 }
 }  // namespace
 }  // namespace autoware::motion_velocity_planner

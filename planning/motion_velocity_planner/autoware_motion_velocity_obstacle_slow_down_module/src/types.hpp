@@ -101,7 +101,7 @@ struct SlowDownOutput
   std::optional<geometry_msgs::msg::Pose> start_point{std::nullopt};
   std::optional<geometry_msgs::msg::Pose> end_point{std::nullopt};
   bool is_obstacle_moving{};
-  bool has_stood{};  // a person or a thing without a name who stood while we were slow for them, also after their first step
+  bool has_stood{};  // a person who stood while we were slow for them, also after their first step
 };
 
 struct SlowDownConditionCounter

@@ -318,8 +318,7 @@ void AvoidanceByLaneChange::updateSpecialData()
   if (fix_10669) {
     auto current_target_objects = avoidance_data_.target_objects;
     utils::static_obstacle_avoidance::compensateLostTargetObjects(
-      avoidance_data_, registered_objects_, planner_data_, p,
-      std::make_shared<utils::static_obstacle_avoidance::LaneRuler>(avoidance_data_.reference_path, getEgoPosition()));
+      avoidance_data_, registered_objects_, planner_data_);
     utils::static_obstacle_avoidance::updateStoredObjects(
       registered_objects_, current_target_objects, clock_.now(), p);
   } else {
@@ -329,7 +328,7 @@ void AvoidanceByLaneChange::updateSpecialData()
 
   std::sort(
     avoidance_data_.target_objects.begin(), avoidance_data_.target_objects.end(),
-    [](const auto & a, const auto & b) { return a.longitudinal < b.longitudinal; });
+    [](auto a, auto b) { return a.longitudinal < b.longitudinal; });
   // NERO_ABLC_LANES (mainlane): the direction from the nearest object that needs avoiding and is still ahead (upstream: the
   // first target in perception's order, before sorting: with barrier pieces on both sides of the 80325 work zone it flipped
   // left / right between cycles; field logsim w1108_1910). None ahead: as upstream.

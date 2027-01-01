@@ -112,14 +112,7 @@ private:
     bool waited{false};  // a cycle long for those still missing
   };
   std::deque<Moment> moments_;  // still to be taken in, the oldest first
-  struct FalseEchoesOfAMoment
-  {
-    double stamp;                            // [s]
-    std::vector<LidarScan::Return> returns;  // in the vehicle's frame
-  };
-  std::deque<FalseEchoesOfAMoment> false_echoes_;  // of the last moments all lidars were there in
-  std::deque<std::vector<LidarScan>> scans_before_;  // of the same moments
-  double last_moment_{0.0};                        // [s] stamp of the one taken in last
+  double last_moment_{0.0};     // [s] stamp of the one taken in last
   double taken_in_{0.0};        // [s] when that was: a cloud can come long after it was measured
   size_t moments_taken_{0};
   size_t moments_incomplete_{0};  // without a cloud of one or more lidars
@@ -229,11 +222,6 @@ private:
   /// Points newer than the last known position wait for theirs; those before them stay until then.
   void placePoints(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & in_points);
 
-  /// \brief what the scans of the same time have shown to be nothing. None when those scans have
-  /// not been looked at (yet): then every point is an obstacle
-  [[nodiscard]] std::vector<LidarScan::Return> falseEchoesOf(
-    const sensor_msgs::msg::PointCloud2 & points) const;
-
   /// \brief sort the new clouds of the lidars into moments
   void take_lidar_clouds();
 
@@ -248,10 +236,6 @@ private:
   /// as good as none: the others go on.
   /// \return false when the position of the vehicle is not known
   bool placeScans(const Moment & moment, std::vector<LidarScan> & scans);
-
-  /// \brief where a lidar sits on the vehicle, none = not known. Its cloud does not say so: the
-  /// lidar steps have turned it into the vehicle's frame
-  std::optional<LidarScan::Return> lidarPlace(const size_t lidar);
 
   /// \brief for every cell of the costmap along an axis, the first cell of the measured ground in it
   /// and the one after the last, by their numbers

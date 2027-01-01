@@ -37,7 +37,6 @@ PolygonTracker::PolygonTracker(
 {
   tracker_type_ = TrackerType::POLYGON;
   shape_model_.init(object);
-  last_pose_ = object.pose;
 
   if (enable_velocity_estimation_) {
     // Set motion model parameters
@@ -267,23 +266,6 @@ bool PolygonTracker::getTrackedObject(
   }
 
   return true;
-}
-
-std::optional<geometry_msgs::msg::Pose> PolygonTracker::getOutlinePose(
-  const rclcpp::Time & time) const
-{
-  // The middle of an outline nobody recognised moves with the part of it that is seen, by metres for a long
-  // one. The filter follows that middle and takes it for motion, so neither its place nor its speed says
-  // where the outline is. The speed is the one measured at both ends of the outline (0 unless it moves).
-  auto pose = last_pose_;
-  double vx = 0.0;
-  double vy = 0.0;
-  if (neroMover(time, vx, vy)) {
-    const double dt = (time - nero_last_meas_time_).seconds();
-    pose.position.x += vx * dt;
-    pose.position.y += vy * dt;
-  }
-  return pose;
 }
 
 void PolygonTracker::suppressUncertainVelocity(types::DynamicObject & object) const

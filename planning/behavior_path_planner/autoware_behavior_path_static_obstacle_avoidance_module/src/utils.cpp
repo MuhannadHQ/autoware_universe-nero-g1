@@ -29,7 +29,6 @@
 
 #include <mutex>
 #include <Eigen/Dense>
-#include <autoware/motion_utils/trajectory/path_shift.hpp>
 #include <autoware_lanelet2_extension/regulatory_elements/road_marking.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
@@ -40,7 +39,6 @@
 #include <boost/geometry/algorithms/convex_hull.hpp>
 #include <boost/geometry/algorithms/correct.hpp>
 #include <boost/geometry/algorithms/distance.hpp>
-#include <boost/geometry/algorithms/envelope.hpp>
 #include <boost/geometry/algorithms/intersection.hpp>  // NERO_SOA_ENVELOPE_CAP
 #include <boost/geometry/algorithms/union.hpp>
 #include <boost/geometry/algorithms/within.hpp>  // NERO_SOA_INLANE_SOFT
@@ -55,8 +53,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
-#include <functional>
 #include <limits>
 #include <map>
 #include <unordered_map>
@@ -948,23 +944,13 @@ struct Mover
 };
 struct Out
 {
-  std::chrono::steady_clock::time_point seen{};
-  bool released{false}, revoked{false};  // revoked: the cap came back once -> no second release (no weave)
+  std::chrono::steady_clock::time_point clear_since{}, seen{};
+  bool clear{false}, released{false}, revoked{false};  // revoked: the cap came back once -> no second release (no weave)
 };
-struct Road  // who moved on it at one list (filterTargetObjects)
-{
-  std::chrono::steady_clock::time_point at{};
-  std::vector<Mover> movers;
-  geometry_msgs::msg::Point ego;
-  double ego_l{0.0}, ego_v{0.0};
-};
-// (31 Dec 2026: whether a side has been clear for clear_s is a matter of the road, not of what is passed. It was counted per number: a wall
-// gets a new one every second or so, and beside it the count began again each time: 1.1 m aside instead of 1.5 m, 0.57 m beside the wall
-// at 1.0 m/s with 4 m free. 23 Dec, driven again in the simulator, 1231-202746)
 struct State
 {
-  std::deque<Road> roads;  // of the last clear_s, the newest last, never empty while asked
-  std::chrono::steady_clock::time_point watched_since{};
+  std::vector<Mover> movers;  // this cycle (filterTargetObjects)
+  double ego_l{0.0}, ego_v{0.0};
   std::map<std::string, Out> out;  // per target (uuid bytes)
 };
 inline State & st()
@@ -983,16 +969,10 @@ inline std::string id8(const unique_identifier_msgs::msg::UUID & u)
 inline void collect(const PathWithLaneId & path, const std::shared_ptr<const PlannerData> & planner_data)
 {
   using autoware_perception_msgs::msg::ObjectClassification;
-  if (!cfg().on) return;
-  auto & roads = st().roads;
-  const auto now = std::chrono::steady_clock::now();
-  while (!roads.empty() && std::chrono::duration<double>(now - roads.front().at).count() > cfg().clear_s) roads.pop_front();
-  if (roads.empty()) st().watched_since = now;
-  auto & S = roads.emplace_back();
-  S.at = now;
+  auto & S = st();
+  S.movers.clear();
+  if (!cfg().on || path.points.size() < 2 || !planner_data->dynamic_object) return;
   const auto & ego = planner_data->self_odometry->pose.pose;
-  S.ego = ego.position;
-  if (path.points.size() < 2 || !planner_data->dynamic_object) return;
   const auto & pts = path.points;
   const nero_proj::Proj<std::vector<PathPointWithLaneId>> proj(pts);
   const auto * pj = &proj;
@@ -1042,22 +1022,16 @@ inline void collect(const PathWithLaneId & path, const std::shared_ptr<const Pla
     S.movers.push_back(m);
   }
 }
-// where a move goes to: the side, to where along the way (from the vehicle), and how far out its body reaches (from the path centre)
-struct Room
-{
-  bool left;
-  double until;
-  double body;
-  std::string who;  // it goes round: it does not make the side busy itself
-};
-// was it clear on this list? (why = the first object that made it busy)
-inline bool sideClear(const Road & S, const Room & room, std::string * why)
+// is the side the shift for `object` goes to clear up to the deeper line's body side `body` (from the path centre, toward the
+// shift)? (why = the first object that makes it busy)
+inline bool sideClear(const ObjectData & object, const double body, std::string * why)
 {
   const auto & c = cfg();
-  const auto & [left, until, body, me] = room;
-  const auto & ego = st().roads.back().ego;
-  const double far = until + std::hypot(ego.x - S.ego.x, ego.y - S.ego.y);
+  const auto & S = st();
+  const bool left = utils::static_obstacle_avoidance::isOnRight(object);  // an object on the right is passed on the left
+  const double far = object.longitudinal + std::max(object.length, 0.0);
   const double ego_side = left ? S.ego_l : -S.ego_l;
+  const std::string me = id8(object.object.object_id);
   for (const auto & m : S.movers) {
     if (m.id == me) continue;
     const double side = left ? m.l : -m.l;
@@ -1093,30 +1067,15 @@ inline bool sideClear(const Road & S, const Room & room, std::string * why)
   }
   return true;
 }
-// and on every one of the last clear_s?
-inline bool sideStaysClear(const Room & room, std::string * why)
-{
-  const auto & roads = st().roads;
-  return std::all_of(roads.rbegin(), roads.rend(), [&](const auto & road) { return sideClear(road, room, why); });
-}
-inline bool isWatched()  // are there lists of all of the last clear_s?
-{
-  return !st().roads.empty() &&
-         std::chrono::duration<double>(std::chrono::steady_clock::now() - st().watched_since).count() >= cfg().clear_s;
-}
 // the cap `capped` (< stock) leaves the body under gap_m to the box: release it (true -> the caller returns stock) when the side
 // has been clear for clear_s; a busy side keeps / brings back the cap at once
-// (31 Dec 2026: gap_m is the gap from which obstacle_slow_down goes at full speed past a car, 0.5 m. Past a thing without a name it does so
-// from its whole margin on: there the cap is for a busy side only. 1231-182413, 173524: 10 s at 1.0 m/s, 0.55 m beside a wall, the other
-// side free)
 inline bool release(
   const ObjectData & object, const std::string & nkey, const double capped, const double stock, const double half_w,
   const char * what)
 {
   const auto & c = cfg();
-  if (!c.on || capped >= stock || st().roads.empty()) return false;
+  if (!c.on || capped >= stock) return false;
   const double gap = capped - half_w;
-  const double enough = utils::static_obstacle_avoidance::isUnnamed(object) ? stock - half_w : c.gap_m;
   auto & S = st();
   const auto now = std::chrono::steady_clock::now();
   for (auto it = S.out.begin(); it != S.out.end();) {  // forget objects not seen for 5 s
@@ -1135,21 +1094,22 @@ inline bool release(
   const double line_cap = std::abs(calcShiftLength(left, ovh, capped));
   const double line_stock = std::abs(calcShiftLength(left, ovh, stock));
   const double body = line_stock + half_w;
-  const double ego_side = left ? S.roads.back().ego_l : -S.roads.back().ego_l;
-  const bool moved_out = ego_side > line_cap + 0.05;  // the robot is out past the capped line
-  if (gap >= enough) {
+  const bool moved_out = (left ? S.ego_l : -S.ego_l) > line_cap + 0.05;  // the robot is out past the capped line
+  if (gap >= c.gap_m) {
     if (o.released) {
       o.revoked = o.revoked || moved_out;
       RCLCPP_INFO(
         rclcpp::get_logger("static_obstacle_avoidance"),
         "[NERO_SOA_INLANE_OUT] %02x%02x: the %s margin %.2f leaves %.2f m to the box (>= %.2f): the in-lane cap is kept", u[0], u[1],
-        what, capped, gap, enough);
+        what, capped, gap, c.gap_m);
     }
     o.released = false;
+    o.clear = false;
     return false;
   }
   std::string why;
-  if (!sideStaysClear({left, object.longitudinal + std::max(object.length, 0.0), body, id8(object.object.object_id)}, &why)) {
+  const bool clear = sideClear(object, body, &why);
+  if (!clear) {
     static rclcpp::Clock busy_clock(RCL_STEADY_TIME);
     if (o.released) {
       o.revoked = o.revoked || moved_out;
@@ -1157,24 +1117,30 @@ inline bool release(
         rclcpp::get_logger("static_obstacle_avoidance"),
         "[NERO_SOA_INLANE_OUT] %02x%02x: cap back (%s margin %.2f, %.2f m to the box; line %.2f -> %.2f, ego %.2f): the %s side is "
         "busy: %s%s",
-        u[0], u[1], what, capped, gap, line_stock, line_cap, ego_side, left ? "left" : "right", why.c_str(),
+        u[0], u[1], what, capped, gap, line_stock, line_cap, left ? S.ego_l : -S.ego_l, left ? "left" : "right", why.c_str(),
         moved_out ? " (the robot had moved out: no second release for this object)" : "");
     } else {
       RCLCPP_INFO_THROTTLE(
         rclcpp::get_logger("static_obstacle_avoidance"), busy_clock, 1000,
         "[NERO_SOA_INLANE_OUT] %02x%02x: cap kept (%s margin %.2f, %.2f m to the box < %.2f): the %s side is busy: %s", u[0], u[1],
-        what, capped, gap, enough, left ? "left" : "right", why.c_str());
+        what, capped, gap, c.gap_m, left ? "left" : "right", why.c_str());
     }
     o.released = false;
+    o.clear = false;
     return false;
   }
-  if (!o.released && !o.revoked && isWatched()) {
+  if (!o.clear) {
+    o.clear = true;
+    o.clear_since = now;
+  }
+  const double clear_for = std::chrono::duration<double>(now - o.clear_since).count();
+  if (!o.released && !o.revoked && clear_for >= c.clear_s) {
     o.released = true;
     RCLCPP_INFO(
       rclcpp::get_logger("static_obstacle_avoidance"),
       "[NERO_SOA_INLANE_OUT] %02x%02x: in-lane cap released: the %s margin %.2f leaves %.2f m to the box (< %.2f); the %s side "
-      "clear for %.1f s or more up to %.2f m -> stock %.2f (line %.2f -> %.2f)",
-      u[0], u[1], what, capped, gap, enough, left ? "left" : "right", c.clear_s, body, stock, line_cap, line_stock);
+      "clear for %.1f s up to %.2f m -> stock %.2f (line %.2f -> %.2f)",
+      u[0], u[1], what, capped, gap, c.gap_m, left ? "left" : "right", clear_for, body, stock, line_cap, line_stock);
   }
   return o.released;
 }
@@ -1264,14 +1230,6 @@ bool isMovingObject(
   const auto object_type = utils::getHighestProbLabel(object.object.classification);
   const auto object_parameter = parameters->object_parameters.at(object_type);
   return object.move_time > object_parameter.moving_time_threshold;
-}
-
-/// its speed in this cycle, not for how long it has had it (isMovingObject)
-bool isFasterThanStanding(const ObjectData & object, const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  const auto & v = object.object.kinematics.initial_twist_with_covariance.twist.linear;
-  return std::hypot(v.x, v.y) >
-         parameters->object_parameters.at(utils::getHighestProbLabel(object.object.classification)).moving_speed_threshold;
 }
 
 bool isWithinCrosswalk(
@@ -1927,10 +1885,7 @@ bool isSatisfiedWithCommonCondition(
   // Step3. filtered by longitudinal distance.
   fillLongitudinalAndLengthByClosestEnvelopeFootprint(path, ego_pos, object);
 
-  // a long thing is behind when its far end is: a wall that began further back may still come across the lane ahead
-  if (
-    object.longitudinal < -parameters->object_check_backward_distance &&
-    object.longitudinal + object.length < 0.0) {
+  if (object.longitudinal < -parameters->object_check_backward_distance) {
     object.info = ObjectInfo::FURTHER_THAN_THRESHOLD;
     return false;
   }
@@ -2394,7 +2349,7 @@ double getRoadShoulderDistance(
   const auto centerline_pose =
     nero_geom_fast::getClosestCenterPose(object.overhang_lanelet, object.getPosition());
   // TODO(Satoshi OTA): check if the basic point is on right or left of bound.
-  const auto & bound = isOnRight(object) ? data.left_bound : data.right_bound;
+  const auto bound = isOnRight(object) ? data.left_bound : data.right_bound;
   const auto envelope_polygon_width = boost::geometry::area(object.envelope_poly) /
                                       std::max(object.length, 1e-3);  // prevent division by zero
 
@@ -2402,13 +2357,12 @@ double getRoadShoulderDistance(
   for (const auto & p1 : object.overhang_points) {
     const auto p_tmp =
       geometry_msgs::build<Pose>().position(p1.second).orientation(centerline_pose.orientation);
-    const auto far_out = calc_offset_pose(p_tmp, 0.0, (isOnRight(object) ? 100.0 : -100.0), 0.0).position;
-    const auto across =
-      calc_offset_pose(p_tmp, 0.0, (isOnRight(object) ? -0.5 : 0.5) * envelope_polygon_width, 0.0).position;
     for (size_t i = 1; i < bound.size(); i++) {
       {
+        const auto p2 =
+          calc_offset_pose(p_tmp, 0.0, (isOnRight(object) ? 100.0 : -100.0), 0.0).position;
         const auto opt_intersect =
-          autoware_utils::intersect(p1.second, far_out, bound.at(i - 1), bound.at(i));
+          autoware_utils::intersect(p1.second, p2, bound.at(i - 1), bound.at(i));
 
         if (opt_intersect.has_value()) {
           intersects.emplace_back(
@@ -2417,8 +2371,12 @@ double getRoadShoulderDistance(
         }
       }
       {
+        const auto p2 =
+          calc_offset_pose(
+            p_tmp, 0.0, (isOnRight(object) ? -0.5 : 0.5) * envelope_polygon_width, 0.0)
+            .position;
         const auto opt_intersect =
-          autoware_utils::intersect(p1.second, across, bound.at(i - 1), bound.at(i));
+          autoware_utils::intersect(p1.second, p2, bound.at(i - 1), bound.at(i));
 
         if (opt_intersect.has_value()) {
           intersects.emplace_back(
@@ -2634,161 +2592,6 @@ void fillLongitudinalAndLengthByClosestEnvelopeFootprint(
   }
   obj.longitudinal = min_distance;
   obj.length = max_distance - min_distance;
-}
-
-LaneRuler::LaneRuler(const PathWithLaneId & path, const Point & ego_pos)
-{
-  pieces_.reserve(path.points.size());
-  std::optional<Point2d> from;
-  double s = 0.0;
-  for (const auto & p : path.points) {
-    const auto & to = p.point.pose.position;
-    if (from) {
-      const double dx = to.x - from->x();
-      const double dy = to.y - from->y();
-      const double length = std::hypot(dx, dy);
-      if (length < 1.0e-3) continue;  // points on top of each other are left out
-      pieces_.push_back({from->x(), from->y(), dx / length, dy / length, length, s});
-      s += length;
-    }
-    from = Point2d(to.x, to.y);
-  }
-  size_t piece = 0;
-  if (!pieces_.empty()) ego_s_ = nearest(ego_pos.x, ego_pos.y, piece).s;
-}
-
-LaneRuler::Foot LaneRuler::foot(const size_t i, const double x, const double y) const
-{
-  const auto & p = pieces_[i];
-  const double dx = x - p.x;
-  const double dy = y - p.y;
-  const double t = dx * p.ux + dy * p.uy;
-  // before the first point and after the last one the path goes on straight
-  const double on =
-    std::clamp(t, i == 0 ? std::min(t, 0.0) : 0.0, i + 1 == pieces_.size() ? std::max(t, p.length) : p.length);
-  const double fx = dx - p.ux * on;
-  const double fy = dy - p.uy * on;
-  return Foot{{p.s + on, p.ux * fy - p.uy * fx}, fx * fx + fy * fy};
-}
-
-AlongPath LaneRuler::nearest(const double x, const double y, size_t & piece) const
-{
-  auto best = foot(0, x, y);
-  piece = 0;
-  for (size_t i = 1; i < pieces_.size(); ++i) {
-    const auto f = foot(i, x, y);
-    if (f.distance_sq < best.distance_sq) {
-      best = f;
-      piece = i;
-    }
-  }
-  return {best.at.s, std::copysign(std::sqrt(best.distance_sq), best.at.l)};
-}
-
-AlongPath LaneRuler::nearest_from(const double x, const double y, size_t & piece) const
-{
-  auto best = foot(piece, x, y);
-  while (piece + 1 < pieces_.size()) {
-    const auto f = foot(piece + 1, x, y);
-    if (f.distance_sq >= best.distance_sq) break;
-    best = f;
-    ++piece;
-  }
-  while (piece > 0) {
-    const auto f = foot(piece - 1, x, y);
-    if (f.distance_sq >= best.distance_sq) break;
-    best = f;
-    --piece;
-  }
-  return {best.at.s, std::copysign(std::sqrt(best.distance_sq), best.at.l)};
-}
-
-std::vector<AlongPath> LaneRuler::measure(const PredictedObject & object) const
-{
-  constexpr double INTERVAL = 0.5;  // [m] of a long edge there is a point so often: the vehicle, 1.6 m long, is beside three of them
-  if (pieces_.empty()) return {};
-  const auto polygon = autoware_utils::to_polygon2d(object);
-  const auto & outer = polygon.outer();
-  std::vector<AlongPath> outline;
-  size_t piece = 0;
-  for (size_t i = 0; i < outer.size(); ++i) {
-    const auto & a = outer.at(i);
-    const auto & b = outer.at((i + 1) % outer.size());
-    const double len = std::hypot(b.x() - a.x(), b.y() - a.y());
-    const int parts = std::max(1, static_cast<int>(std::ceil(len / INTERVAL)));
-    for (int k = 0; k < parts; ++k) {
-      const double r = static_cast<double>(k) / parts;
-      const double x = a.x() + r * (b.x() - a.x());
-      const double y = a.y() + r * (b.y() - a.y());
-      // the next point of an outline is near the one before
-      outline.push_back(outline.empty() ? nearest(x, y, piece) : nearest_from(x, y, piece));
-      outline.back().s -= ego_s_;
-    }
-  }
-  return outline;
-}
-
-const std::vector<AlongPath> & LaneRuler::outline(const PredictedObject & object)
-{
-  const auto & u = object.object_id.uuid;
-  const auto [it, is_new] = outlines_.try_emplace(std::string(u.begin(), u.end()));
-  if (is_new) it->second = measure(object);
-  return it->second;
-}
-
-double getFullLevelPlace(
-  const ObjectData & object, const std::vector<AlongPath> & outline, const PathWithLaneId & path, const Point & ego_pos,
-  const WayOut & way, const std::shared_ptr<const PlannerData> & planner_data,
-  const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  const auto & p = planner_data->parameters;
-  const double far_end = object.longitudinal + object.length;
-  if (
-    object.longitudinal > way.constant + way.prepare + way.nominal || far_end < p.base_link2front ||
-    path.points.empty()) {
-    return object.longitudinal;
-  }
-
-  const auto & object_parameter =
-    parameters->object_parameters.at(utils::getHighestProbLabel(object.object.classification));
-  const double hard = getLeastRoom(object, parameters);
-  const double buffer = object_parameter.envelope_buffer_margin * object.distance_factor;  // avoid_margin counts from the envelope
-  const double whole = std::max(hard, object.avoid_margin.value_or(0.0) - 0.5 * p.vehicle_width + buffer);
-  const double ego_l = calc_lateral_deviation(
-    path.points.at(autoware::motion_utils::findNearestIndex(path.points, ego_pos)).point.pose, ego_pos);
-  const bool on_right = isOnRight(object);
-  const auto gap = [&](const AlongPath & q) {
-    return (on_right ? ego_l - q.l : q.l - ego_l) - 0.5 * p.vehicle_width;
-  };
-
-  double beside = std::numeric_limits<double>::infinity();
-  for (const auto & q : outline) {
-    if (q.s >= -p.base_link2rear && q.s <= p.base_link2front) beside = std::min(beside, gap(q));
-  }
-  if (beside < hard) return object.longitudinal;
-  const double margin = beside < whole ? hard : whole;
-
-  // what asks it to go aside most, with its whole margin, and where it would first be too near to it if it went on as it is
-  double first = std::numeric_limits<double>::infinity();
-  AlongPath most;
-  double aside = 0.0;
-  for (const auto & q : outline) {
-    if (q.s <= p.base_link2front) continue;
-    if (gap(q) < margin) first = std::min(first, q.s);
-    if (whole - gap(q) > aside) {
-      aside = whole - gap(q);
-      most = q;
-    }
-  }
-  if (aside <= 0.0) return object.longitudinal;
-  double end = std::min(way.prepare + way.nominal, most.s - way.constant);
-  for (const auto & q : outline) {
-    if (q.s <= p.base_link2front || gap(q) >= margin) continue;
-    const double part = getPartAlong((margin - gap(q)) / aside);
-    end = std::min(end, way.prepare + (q.s - way.constant - way.prepare) / part);
-  }
-  const double begin = std::isfinite(first) ? std::max(first, end + way.constant) : end + way.constant;
-  return begin > far_end ? object.longitudinal : std::max(begin, object.longitudinal);
 }
 
 std::vector<std::pair<double, Point>> calcEnvelopeOverhangDistance(
@@ -3206,25 +3009,6 @@ Polygon2d hull(const Polygon2d & in)
   boost::geometry::correct(out);
   return out;
 }
-// an object that comes with an outline (a wall, a barrier, what is not recognised)
-bool hasOutline(const ObjectData & o)
-{
-  return o.object.shape.type == autoware_perception_msgs::msg::Shape::POLYGON;
-}
-// the hull of its outline, every side out by the buffer. Rounded: the end of a thin wall is so sharp a corner that expand_polygon
-// carries it a metre on. Empty if the outline has no area.
-Polygon2d ownOutline(const ObjectData & o, const double buffer)
-{
-  namespace bg = boost::geometry;
-  const auto h = hull(autoware_utils::to_polygon2d(o.object));
-  if (h.outer().size() < 4 || std::abs(bg::area(h)) < 1e-4) return {};
-  if (buffer < 1e-3) return h;
-  bg::model::multi_polygon<Polygon2d> out;
-  bg::buffer(
-    h, out, bg::strategy::buffer::distance_symmetric<double>(buffer), bg::strategy::buffer::side_straight(),
-    bg::strategy::buffer::join_round(16), bg::strategy::buffer::end_round(16), bg::strategy::buffer::point_circle(16));
-  return out.empty() ? Polygon2d{} : out.front();
-}
 // extent of a polygon in the frame of the path pose: lon [lo hi], lat [lo hi] (left +)
 std::array<double, 4> extent(const Polygon2d & poly, const Pose & pose)
 {
@@ -3279,23 +3063,14 @@ void fillObjectEnvelopePolygon(
   const auto & oe = nero_own_env::cfg();
   const bool own_cand = (oe.on || oe.debug > 0) && nero_own_env::isVehicleBox(object_data);
   const auto stock_one_shot = createEnvelopePolygon(object_data, closest_pose, envelope_buffer_margin);
-  // An object with an outline is measured by the outline, not by its box in the frame of ONE path pose: a wall 13 m long beside a bend
-  // reached 2.2 m past the lane's middle at its far end and its box 3.0 m, from its near end on (30 Dec 2026, 1230-222507): the way round
-  // that box was 4 m out within 5 m, and the one round the wall was dropped for it.
-  const auto own_shape = [&](const double buffer) {
-    return nero_own_env::hasOutline(object_data) ? nero_own_env::ownOutline(object_data, buffer)
-                                                 : nero_own_env::ownBox(object_data, buffer);
-  };
   Polygon2d own_poly{};
-  if (nero_own_env::hasOutline(object_data)) own_poly = own_shape(envelope_buffer_margin);
-  const bool own_outline = !own_poly.outer().empty();
   bool own_skew = false;
   if (own_cand) {
     own_poly = nero_own_env::ownBox(object_data, envelope_buffer_margin);
     const double a_own = boost::geometry::area(own_poly);
     own_skew = a_own > 1e-3 && boost::geometry::area(stock_one_shot) > oe.min_ratio * a_own;
   }
-  const bool own = own_outline || (oe.on && own_skew);
+  const bool own = oe.on && own_skew;
   const auto nero_dbg = [&](const char * branch) {
     if (own_cand && (own_skew || oe.debug >= 2)) {
       nero_own_env::debugLine(object_data, closest_pose, branch, stock_one_shot, own_poly, object_data.envelope_poly, own);
@@ -3306,7 +3081,7 @@ void fillObjectEnvelopePolygon(
       return nero_env_cap::capKept(kept, object_data, closest_pose, envelope_buffer_margin, one_shot, branch);
     }
     // own: the kept part cut to the own box + buffer + cap, its hull (never smaller than the one-shot: the cut contains it)
-    const auto cap_poly = own_shape(envelope_buffer_margin + nero_env_cap::cfg().cap);
+    const auto cap_poly = nero_own_env::ownBox(object_data, envelope_buffer_margin + nero_env_cap::cfg().cap);
     std::vector<Polygon2d> cut;
     boost::geometry::intersection(kept, cap_poly, cut);
     if (cut.empty()) return one_shot;
@@ -3362,14 +3137,7 @@ void fillObjectEnvelopePolygon(
 
   boost::geometry::correct(unions.front());
 
-  // own: the hull of both (no frame) instead of the box of the union in the current nearest pose's frame. Of both, also if they do not
-  // touch: the union is then two pieces and the first one may be the old one alone.
-  if (own) {
-    for (size_t i = 1; i < unions.size(); ++i) {
-      const auto & more = unions.at(i).outer();
-      unions.front().outer().insert(unions.front().outer().end(), more.begin(), more.end());
-    }
-  }
+  // NERO_SOA_OWN_ENVELOPE: the hull of the union (no frame) instead of its box in the current nearest pose's frame
   const auto multi_step_envelope_poly =
     own ? nero_own_env::hull(unions.front()) : createEnvelopePolygon(unions.front(), closest_pose, 0.0);
 
@@ -3823,86 +3591,10 @@ bool nero_fix_10669()
   return fix;
 }
 
-bool isUnnamed(const ObjectData & object)
+void compensateLostTargetObjects(
+  AvoidancePlanningData & data, const ObjectDataArray & stored_objects,
+  const std::shared_ptr<const PlannerData> & planner_data)
 {
-  return utils::getHighestProbLabel(object.object.classification) == ObjectClassification::UNKNOWN;
-}
-
-namespace
-{
-constexpr double PIECE = 0.5;  // [m] an outline has a point at least so often (LaneRuler::measure)
-
-bool isNumberAmong(const ObjectData & thing, const std::vector<const ObjectData *> & things)
-{
-  return std::any_of(
-    things.begin(), things.end(), [&thing](const auto * o) { return o->object.object_id == thing.object.object_id; });
-}
-
-/// its side towards the way, piece by piece, as far as it is not passed. Empty: passed, or the path says nothing about it
-std::map<int, AlongPath> getFlank(const ObjectData & thing, const bool on_right, const LaneRuler & ruler, const double base_link2rear)
-{
-  std::map<int, AlongPath> flank;
-  for (const auto & q : ruler.measure(thing.object)) {
-    if (q.s < -base_link2rear) continue;
-    const auto [it, is_first] = flank.try_emplace(static_cast<int>(std::floor(q.s / PIECE)), q);
-    if (!is_first && (on_right ? q.l > it->second.l : q.l < it->second.l)) it->second = q;
-  }
-  return flank;
-}
-
-/// do `things` stand all along it, up to `near` to the right or left of it?
-bool isStoodOn(
-  const std::map<int, AlongPath> & flank, const double near, const std::vector<const ObjectData *> & things, LaneRuler & ruler)
-{
-  std::vector<const std::vector<AlongPath> *> outlines;
-  for (const auto * o : things) outlines.push_back(&ruler.outline(o->object));
-  return std::all_of(flank.begin(), flank.end(), [&](const auto & piece) {
-    const auto & q = piece.second;
-    return std::any_of(outlines.begin(), outlines.end(), [&](const auto * outline) {
-      // from where to where across the way does it reach there?
-      double right = std::numeric_limits<double>::infinity();
-      double left = -std::numeric_limits<double>::infinity();
-      for (const auto & o : *outline) {
-        if (std::abs(o.s - q.s) > PIECE) continue;
-        right = std::min(right, o.l);
-        left = std::max(left, o.l);
-      }
-      return right <= q.l + near && left >= q.l - near;
-    });
-  });
-}
-
-double getReach(const ObjectData & thing, const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  return parameters->object_parameters.at(utils::getHighestProbLabel(thing.object.classification)).lateral_soft_margin;
-}
-}  // namespace
-
-bool isOnList(
-  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & listed, LaneRuler & ruler,
-  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  if (!isUnnamed(thing)) return isNumberAmong(thing, listed);
-  const auto flank = getFlank(thing, on_right, ruler, base_link2rear);
-  return flank.empty() || isStoodOn(flank, getReach(thing, parameters), listed, ruler);
-}
-
-bool isAheadAndOneOf(
-  const ObjectData & thing, const bool on_right, const std::vector<const ObjectData *> & things, LaneRuler & ruler,
-  const double base_link2rear, const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  if (things.empty()) return false;
-  const auto flank = getFlank(thing, on_right, ruler, base_link2rear);
-  if (flank.empty()) return false;
-  return isUnnamed(thing) ? isStoodOn(flank, getReach(thing, parameters), things, ruler) : isNumberAmong(thing, things);
-}
-
-std::vector<UUID> compensateLostTargetObjects(
-  AvoidancePlanningData & data, ObjectDataArray & stored_objects,
-  const std::shared_ptr<const PlannerData> & planner_data, const std::shared_ptr<AvoidanceParameters> & parameters,
-  const std::shared_ptr<LaneRuler> & ruler)
-{
-  std::vector<UUID> put_back;
   // Check if object is currently detected
   const auto is_detected = [&](const auto & object_id) {
     return std::any_of(
@@ -3918,18 +3610,11 @@ std::vector<UUID> compensateLostTargetObjects(
   };
 
   // Add stored objects that are not currently detected or ignored
-  for (auto & stored_object : stored_objects) {
-    const bool is_number_listed = is_detected(stored_object.object.object_id) || is_ignored(stored_object.object.object_id);
-    if (ruler && isUnnamed(stored_object)) {
-      std::vector<const ObjectData *> listed;
-      for (const auto * things : {&data.target_objects, &data.other_objects}) {
-        for (const auto & o : *things) listed.push_back(&o);
-      }
-      if (isOnList(stored_object, isOnRight(stored_object), listed, *ruler, planner_data->parameters.base_link2rear, parameters)) continue;
-      // (28 Dec 2026, driven again in the simulator, 1231-180041: a wall 15 m long was missing on one list, its number had gone to a piece
-      // of it. The way round it was given up in that cycle and led through the wall; 0.1 s later it was too near to be gone round)
-      if (is_number_listed) stored_object.object.object_id = generate_uuid();
-    } else if (is_number_listed) {
+  for (const auto & stored_object : stored_objects) {
+    if (is_detected(stored_object.object.object_id)) {
+      continue;
+    }
+    if (is_ignored(stored_object.object.object_id)) {
       continue;
     }
 
@@ -3939,9 +3624,7 @@ std::vector<UUID> compensateLostTargetObjects(
       data.reference_path_rough, ego_pos, object_copy);
 
     data.target_objects.push_back(object_copy);
-    put_back.push_back(object_copy.object.object_id);
   }
-  return put_back;
 }
 
 void updateStoredObjects(
@@ -3959,8 +3642,6 @@ void updateStoredObjects(
       object = *same_id_object;
       return true;
     }
-
-    if (isUnnamed(object)) return false;  // the middle of an outline says nothing about where it reaches: see isOnList
 
     const auto similar_pos_obj =
       std::find_if(current_objects.begin(), current_objects.end(), [&object](const auto & o) {
@@ -4224,9 +3905,6 @@ void updateRoadShoulderDistance(
   }
 }
 
-// TODO(Satoshi Ota) parametrize stop time threshold if need.
-constexpr double STOP_TIME_THRESHOLD = 3.0;  // [s] so long still, an unrecognised thing or a person stands there
-
 void filterTargetObjects(
   ObjectDataArray & objects, AvoidancePlanningData & data, const double forward_detection_range,
   const std::shared_ptr<const PlannerData> & planner_data,
@@ -4294,6 +3972,8 @@ void filterTargetObjects(
     if (filtering_utils::isUnknownTypeObject(o)) {
       // TARGET: UNKNOWN
 
+      // TODO(Satoshi Ota) parametrize stop time threshold if need.
+      constexpr double STOP_TIME_THRESHOLD = 3.0;  // [s]
       const bool stable_by_place =
         nero_filter::env().unknown_stable_s > 0.0 &&
         (nero_hold::env().fp_on  // NERO_SOA_UNKNOWN_STABLE_FOOTPRINT
@@ -4437,614 +4117,6 @@ void filterTargetObjects(
   }
 }
 
-double getLeastRoom(const ObjectData & object, const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  const auto & p = parameters->object_parameters.at(utils::getHighestProbLabel(object.object.classification));
-  return (object.is_parked ? p.lateral_hard_margin_for_parked_vehicle : p.lateral_hard_margin) +
-         p.envelope_buffer_margin * object.distance_factor;  // as fillObjectEnvelopePolygon widens it
-}
-
-std::optional<Direction> getSideBeside(
-  const std::vector<AlongPath> & outline, const double ego_l,
-  const BehaviorPathPlannerParameters & p)
-{
-  bool left = false;
-  bool right = false;
-  for (const auto & q : outline) {
-    if (q.s < -p.base_link2rear || q.s > p.base_link2front) continue;
-    (q.l > ego_l ? left : right) = true;
-  }
-  if (left == right) return std::nullopt;
-  return left ? Direction::LEFT : Direction::RIGHT;
-}
-
-bool isRoomBetween(
-  const std::vector<AlongPath> & on_left, const std::vector<AlongPath> & on_right, const double width,
-  const double vehicle_length, const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  if (on_left.empty() || on_right.empty()) return true;
-  const auto across = [](const auto & a, const auto & b) { return a.l < b.l; };
-  const double nearest_left = std::min_element(on_left.begin(), on_left.end(), across)->l;
-  const double nearest_right = std::max_element(on_right.begin(), on_right.end(), across)->l;
-  if (nearest_right + width <= nearest_left) return true;
-
-  for (const auto & p : on_left) {
-    if (nearest_right + width <= p.l) continue;
-    for (const auto & q : on_right) {
-      const double move = q.l + width - p.l;  // from beside the one to beside the other
-      if (move <= 0.0) continue;
-      const double free = std::abs(p.s - q.s) - vehicle_length;
-      if (free <= 0.0) return false;
-      if (
-        free < autoware::motion_utils::calc_longitudinal_dist_from_jerk(
-                 move, parameters->lateral_max_jerk_map.front(), parameters->velocity_map.front())) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-std::optional<CollisionCheckDebug> getWaitedFor(const CollisionCheckDebugMap & checked, const bool ahead, const bool behind)
-{
-  for (const auto & [id, who] : checked) {
-    if (who.is_safe || !(who.is_front ? ahead : behind)) continue;
-    if (std::hypot(who.current_twist.linear.x, who.current_twist.linear.y) < STANDING_SPEED) continue;
-    return who;
-  }
-  return std::nullopt;
-}
-
-void askWhoMovesFirst(std::vector<ExtendedPredictedObject> & objects)
-{
-  std::stable_partition(objects.begin(), objects.end(), [](const auto & o) {
-    return std::hypot(o.initial_twist.linear.x, o.initial_twist.linear.y) >= STANDING_SPEED;
-  });
-}
-
-bool isDriven(const PredictedObject & object)
-{
-  const auto label = utils::getHighestProbLabel(object.classification);
-  return label == ObjectClassification::CAR || label == ObjectClassification::TRUCK || label == ObjectClassification::BUS ||
-         label == ObjectClassification::TRAILER || label == ObjectClassification::MOTORCYCLE;
-}
-
-const PredictedObject * getWhoDrivesOff(const PredictedObjects & objects, const Point & place, const double reach)
-{
-  for (const auto & o : objects.objects) {
-    const auto & at = o.kinematics.initial_pose_with_covariance.pose.position;
-    const auto & twist = o.kinematics.initial_twist_with_covariance.twist.linear;
-    if (!isDriven(o) || std::hypot(at.x - place.x, at.y - place.y) > reach) continue;
-    if (std::hypot(twist.x, twist.y) >= STANDING_SPEED) return &o;
-  }
-  return nullptr;
-}
-
-Shortfall getShortfall(
-  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const std::vector<Flank> & flanks,
-  const BehaviorPathPlannerParameters & vehicle)
-{
-  const size_t size = std::min(levels.size(), arc.size());
-  Shortfall ret{std::vector<double>(size, 0.0), std::vector<double>(size, 0.0)};
-  if (size < 2) return ret;
-  const double half = 0.5 * vehicle.vehicle_width;
-  // of a body across the lane its corner is so far along it from the base link
-  const double reach = std::hypot(std::max(vehicle.base_link2front, vehicle.base_link2rear), half);
-  for (const auto & q : flanks) {
-    auto i = static_cast<size_t>(std::lower_bound(arc.begin() + std::min(first, size), arc.begin() + size, q.s - reach) - arc.begin());
-    for (; i < size && arc.at(i) <= q.s + reach; ++i) {
-      const size_t from = i > 0 ? i - 1 : i;
-      const size_t to = i + 1 < size ? i + 1 : i;
-      const double heading = std::atan2(levels.at(to) - levels.at(from), std::max(arc.at(to) - arc.at(from), 1.0e-3));
-      const double ds = q.s - arc.at(i);
-      const double dl = q.l - levels.at(i);
-      const double x = ds * std::cos(heading) + dl * std::sin(heading);
-      const double y = -ds * std::sin(heading) + dl * std::cos(heading);
-      if (x < -vehicle.base_link2rear || x > vehicle.base_link2front) continue;
-      const double room = (q.on_right ? -y : y) - half;
-      ret.hard.at(i) = std::max(ret.hard.at(i), q.hard - room);
-      ret.whole.at(i) = std::max(ret.whole.at(i), q.whole - room);
-    }
-  }
-  return ret;
-}
-
-bool wasSideClear(
-  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const double vehicle_width,
-  const double threshold)
-{
-  if (!nero_inlane_out::isWatched()) return false;
-  for (const bool left : {true, false}) {
-    double most = 0.0;
-    double until = 0.0;
-    for (size_t i = first; i < std::min(levels.size(), arc.size()); ++i) {
-      const double aside = left ? levels.at(i) : -levels.at(i);
-      if (aside <= threshold) continue;
-      most = std::max(most, aside);
-      until = arc.at(i);
-    }
-    if (most > 0.0 && !nero_inlane_out::sideStaysClear({left, until, most + 0.5 * vehicle_width, ""}, nullptr)) return false;
-  }
-  return true;
-}
-
-bool canBeRepaired(
-  const double ahead, const double now, const double planned, const double registered, const double missing, const double prepare,
-  const std::function<double(const double)> & sharpest)
-{
-  const double across = std::max(std::abs(planned - now), std::abs(registered - now)) + missing;
-  return ahead > prepare + sharpest(across);
-}
-
-bool leadsBack(const double from, const double to)
-{
-  constexpr double ASIDE = 0.1;  // [m] the levels' grid: from less than that a line across the middle is a way out
-  if (from * to < -1.0e-6) return std::abs(from) >= ASIDE;
-  return std::abs(to) < std::abs(from) - 0.02;
-}
-
-void askJoins(const std::function<std::optional<int>(const int)> & join)
-{
-  constexpr int LAST = 4;
-  for (int next = 1; next <= LAST;) {
-    const auto refused = join(next);
-    if (!refused) return;
-    next = refused.value() + 1;
-  }
-}
-
-bool isWorseWay(
-  const Shortfall & planned, const Shortfall & registered, const double tolerance,
-  const std::function<bool(const size_t, const double)> & can_be_repaired)
-{
-  for (const bool is_far : {false, true}) {
-    for (const auto margin : {&Shortfall::hard, &Shortfall::whole}) {
-      const auto & a = planned.*margin;
-      const auto & b = registered.*margin;
-      for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
-        if (std::abs(a.at(i) - b.at(i)) <= tolerance || can_be_repaired(i, std::max(a.at(i), b.at(i))) != is_far) continue;
-        return a.at(i) > b.at(i);
-      }
-    }
-  }
-  return false;
-}
-
-double getPartAlong(const double across)
-{
-  const double a = std::clamp(across, 1.0e-3, 1.0);
-  if (a < 1.0 / 12.0) return 3.0 * a;
-  if (a < 11.0 / 12.0) return 0.25 + 0.6 * (a - 1.0 / 12.0);
-  return 0.75 + 3.0 * (a - 11.0 / 12.0);
-}
-
-double getPartAcross(const double along)
-{
-  const double x = std::clamp(along, 0.0, 1.0);
-  if (x < 0.25) return x / 3.0;
-  if (x < 0.75) return 1.0 / 12.0 + (x - 0.25) / 0.6;
-  return 11.0 / 12.0 + (x - 0.75) / 3.0;
-}
-
-bool meetsLevels(const AvoidLine & way, const AvoidLineArray & lines, const size_t first, const size_t end)
-{
-  const double side = way.end_shift_length < 0.0 ? -1.0 : 1.0;
-  for (size_t k = first; k < std::min(end, lines.size()); ++k) {
-    const double along =
-      (lines.at(k).end_longitudinal - way.start_longitudinal) / (way.end_longitudinal - way.start_longitudinal);
-    const double level =
-      way.start_shift_length + getPartAcross(along) * (way.end_shift_length - way.start_shift_length);
-    if (side * level < side * lines.at(k).end_shift_length - 1.0e-3) return false;
-  }
-  return true;
-}
-
-bool isWayBackFree(
-  const double now, const double to, const double over, const double until, const bool somebody_comes, const std::vector<double> & arc,
-  const size_t first, const std::vector<Flank> & flanks, const BehaviorPathPlannerParameters & vehicle, const double tolerance)
-{
-  std::vector<double> back(arc.size(), now);
-  for (size_t i = first; i < arc.size(); ++i) back.at(i) += getPartAcross(arc.at(i) / std::max(over, 1.0e-3)) * (to - now);
-  const auto goes_back = getShortfall(back, arc, first, flanks, vehicle);
-  const auto stays = getShortfall(std::vector<double>(arc.size(), now), arc, first, flanks, vehicle);
-  for (size_t i = first; i < goes_back.hard.size() && arc.at(i) <= until; ++i) {
-    if (goes_back.hard.at(i) > stays.hard.at(i) + tolerance) return false;
-    if (!somebody_comes && goes_back.whole.at(i) > stays.whole.at(i) + tolerance) return false;
-  }
-  return true;
-}
-
-std::optional<double> getPausedAt(const double now, const double planned, const double tolerance)
-{
-  if (planned <= now + tolerance) return std::nullopt;
-  return std::max(0.0, now);
-}
-
-double getPausedFor(
-  const std::vector<PathPointWithLaneId> & path, const Point & ego, const std::optional<double> & in_lane,
-  const std::optional<Point> & begun_for, const double nearest)
-{
-  if (in_lane) return in_lane.value();
-  return begun_for ? autoware::motion_utils::calcSignedArcLength(path, ego, begun_for.value()) : nearest;
-}
-
-double getReturnStart(
-  const double earliest, const double latest, const double shift, const std::vector<AlongPath> & passed,
-  const std::function<double(const double)> & end_of)
-{
-  constexpr double STEP = 0.3;  // [m] the distance of two points of the path the way is drawn on: finer it cannot begin
-  for (double from = earliest; from < latest; from += STEP) {
-    const double length = std::max(end_of(from) - from, 1.0e-3);
-    if (std::all_of(passed.begin(), passed.end(), [&](const auto & q) {
-          return q.s <= from || shift * (1.0 - getPartAcross((q.s - from) / length)) >= std::min(q.l, shift) - 0.02;
-        })) {
-      return from;
-    }
-  }
-  return latest;
-}
-
-double getReturnEnd(
-  const double from, const double shift, const double nominal_end, const double shortest,
-  const std::vector<AlongPath> & limits)
-{
-  double end = nominal_end;
-  for (const auto & limit : limits) {
-    const double allowed = shift > 0.0 ? limit.l : -limit.l;
-    if (allowed >= std::abs(shift) || limit.s <= from) continue;
-    end = std::min(end, from + (limit.s - from) / getPartAlong(1.0 - allowed / std::abs(shift)));
-  }
-  return std::min(nominal_end, std::max(end, from + shortest));
-}
-
-double getReserve(const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  // [m] the edge of who stands moves from one list to the next, 95 % by less than this (the block at the wall's end, 28 Dec 2026, 14:52
-  // and 16:45, 310 lists: 0.038 and 0.058)
-  constexpr double WANDER = 0.06;
-  return 0.5 * parameters->quantize_size + WANDER;
-}
-
-void keepReserve(
-  ObjectDataArray & targets, const ObjectDataArray & gone_round, const std::shared_ptr<const PlannerData> & planner_data,
-  const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  const double half = 0.5 * planner_data->parameters.vehicle_width;
-  for (auto & o : targets) {
-    if (!o.avoid_margin || std::none_of(gone_round.begin(), gone_round.end(), [&](const auto & g) {
-          return g.object.object_id == o.object.object_id;
-        })) {
-      continue;
-    }
-    const auto & p = parameters->object_parameters.at(utils::getHighestProbLabel(o.object.classification));
-    const double need =
-      (o.is_parked ? p.lateral_hard_margin_for_parked_vehicle : p.lateral_hard_margin) + half + getReserve(parameters);
-    if (o.to_road_shoulder_distance - parameters->hard_drivable_bound_margin - half < need) {
-      o.avoid_margin = std::nullopt;
-    } else {
-      o.avoid_margin = std::max(o.avoid_margin.value(), need);
-    }
-  }
-}
-
-ObjectDataArray passTogether(
-  AvoidancePlanningData & data, LaneRuler & ruler, const Point & ego_pos, const std::function<double(const Point &)> & way_at,
-  const std::shared_ptr<const PlannerData> & planner_data,
-  const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  if (data.reference_path.points.empty()) return {};
-  const auto & p = planner_data->parameters;
-  const double vehicle_length = p.base_link2front + p.base_link2rear;
-
-  struct Thing
-  {
-    ObjectData object;
-    std::vector<AlongPath> outline;
-    double margin;  // to its envelope
-    double room;    // to its outline
-    bool is_target;
-    bool keeps_its_side;
-    bool side_by_way{false};  // the way the vehicle is on leaves it on this side
-  };
-  std::vector<Thing> things;
-  const auto is_person = [](const ObjectData & o) {  // or on a bicycle: whom filterTargetObjects asks isSatisfiedWithNonVehicleCondition for
-    return !filtering_utils::isVehicleTypeObject(o) && !filtering_utils::isUnknownTypeObject(o);
-  };
-  const auto ego_idx = autoware::motion_utils::findNearestIndex(data.reference_path.points, ego_pos);
-  const double ego_l =
-    calc_lateral_deviation(data.reference_path.points.at(ego_idx).point.pose, ego_pos);
-  const auto add = [&](const ObjectData & o, const bool is_target) {
-    if (o.direction == Direction::NONE || filtering_utils::isMovingObject(o, parameters)) return;
-    const auto & object_parameter =
-      parameters->object_parameters.at(utils::getHighestProbLabel(o.object.classification));
-    Thing t{
-      o, ruler.outline(o.object),
-      o.is_parked ? object_parameter.lateral_hard_margin_for_parked_vehicle
-                  : object_parameter.lateral_hard_margin,
-      getLeastRoom(o, parameters), is_target,
-      // only what the planner lets be for where it stands is part of it: out of the way, or an unrecognised thing whose middle is near
-      // the lane's (a piece of a wall has its middle anywhere). What it does not pass for what it is (a vehicle: traffic; near the
-      // goal), or without a reason given, is not. A person is part of it if they stand, for as long as an unrecognised thing has to;
-      // whether they are gone round is asked below, for the side on which they would be passed
-      (filtering_utils::isVehicleTypeObject(o) && !filtering_utils::isUnknownTypeObject(o)) ||
-        (is_person(o) && !is_target && o.stop_time < STOP_TIME_THRESHOLD) ||
-        !(is_target || o.info == ObjectInfo::UNSTABLE_OBJECT || o.info == ObjectInfo::ENOUGH_LATERAL_DISTANCE ||
-          o.info == ObjectInfo::LESS_THAN_EXECUTION_THRESHOLD ||
-          (o.info == ObjectInfo::TOO_NEAR_TO_CENTERLINE && filtering_utils::isUnknownTypeObject(o)) ||
-          (o.info == ObjectInfo::NONE && is_person(o)))};
-    // only what is not passed yet
-    t.outline.erase(
-      std::remove_if(
-        t.outline.begin(), t.outline.end(),
-        [&](const auto & q) { return q.s < -p.base_link2rear; }),
-      t.outline.end());
-    if (t.outline.empty()) return;
-    t.keeps_its_side = t.keeps_its_side || getSideBeside(t.outline, ego_l, p).has_value();
-    things.push_back(std::move(t));
-  };
-  for (const auto & o : data.target_objects) add(o, true);
-  for (const auto & o : data.other_objects) add(o, false);
-
-  const auto is_room = [&](const Thing & a, const Thing & b, const Direction side_of_b) {
-    const double width = p.vehicle_width + a.room + b.room;
-    return side_of_b == Direction::RIGHT
-             ? isRoomBetween(a.outline, b.outline, width, vehicle_length, parameters)
-             : isRoomBetween(b.outline, a.outline, width, vehicle_length, parameters);
-  };
-
-  // all that has to be on `side` if things.at(first) is, with what the vehicle needs to pass it there; nothing if there is no room
-  struct Way
-  {
-    std::vector<size_t> members;
-    std::vector<ObjectData> passed;
-    double shift{0.0};
-  };
-  const auto pass_on = [&](const size_t first, const Direction side) -> std::optional<Way> {
-    Way way;
-    way.members.push_back(first);
-    for (size_t k = 0; k < way.members.size(); ++k) {
-      const auto & member = things.at(way.members.at(k));
-      if (member.object.direction != side && member.keeps_its_side) return std::nullopt;
-      auto o = member.object;
-      o.direction = side;
-      o.overhang_points = calcEnvelopeOverhangDistance(o, data.reference_path);
-      if (o.overhang_points.empty()) return std::nullopt;
-      // Whom the planner does not go round (at a crosswalk, in the middle of the lane, in an intersection) it does not go round here
-      // either. One of its rules is about the side: nobody is passed between them and a neighbouring lane, they may be on their way
-      // across. With the wall they stand at, a person is one obstacle that reaches from the road's edge to them: on the side on which
-      // that is passed there is nothing behind them, they are at the edge. So the rules are asked for that side. (28 Dec 2026, 14:52
-      // and 16:45: a block with a road sign at the wall's end, on the list as a person left of the lane's middle, was refused for the
-      // side it stands on; the way round the wall was laid as if it were not there, and never taken)
-      if (auto asked = o; is_person(o) && !filtering_utils::isSatisfiedWithNonVehicleCondition(asked, data, planner_data, parameters)) {
-        return std::nullopt;
-      }
-      o.to_road_shoulder_distance = filtering_utils::getRoadShoulderDistance(o, data, planner_data);
-      // its hard margin has to fit. Not getAvoidMargin: that one remembers per thing what it has answered, whatever the side
-      const double margin = member.margin + 0.5 * p.vehicle_width + (is_person(o) ? getReserve(parameters) : 0.0);
-      if (
-        o.to_road_shoulder_distance - parameters->hard_drivable_bound_margin - 0.5 * p.vehicle_width <
-        margin) {
-        return std::nullopt;
-      }
-      way.shift = std::max(
-        way.shift,
-        std::abs(calcShiftLength(side == Direction::RIGHT, o.overhang_points.front().first, margin)));
-      way.passed.push_back(o);
-      for (size_t i = 0; i < things.size(); ++i) {
-        if (things.at(i).object.direction == side) continue;
-        if (std::find(way.members.begin(), way.members.end(), i) != way.members.end()) continue;
-        if (!is_room(things.at(i), member, side)) way.members.push_back(i);
-      }
-    }
-    return way;
-  };
-
-  bool changed = false;
-  const auto apply = [&](const Way & way) {
-    for (size_t k = 0; k < way.members.size(); ++k) {
-      auto & thing = things.at(way.members.at(k));
-      const bool trusted = thing.is_target || thing.object.info != ObjectInfo::UNSTABLE_OBJECT;
-      if (thing.object.direction == way.passed.at(k).direction && thing.is_target) continue;
-      thing.object = way.passed.at(k);
-      thing.object.avoid_margin =
-        filtering_utils::getAvoidMargin(thing.object, planner_data, parameters);
-      thing.is_target =
-        thing.is_target ||
-        (trusted && !filtering_utils::isNoNeedAvoidanceBehavior(thing.object, parameters));
-      if (thing.is_target) thing.object.info = ObjectInfo::NONE;
-      changed = true;
-    }
-  };
-
-  for (size_t i = 0; i < things.size(); ++i) {
-    const auto & thing = things.at(i);
-    if (thing.keeps_its_side) continue;
-    const double way_l = way_at(thing.object.getPosition());
-    if (std::abs(way_l) < parameters->lateral_execution_threshold) continue;  // on no way round anything
-    const auto by_l = [](const auto & a, const auto & b) { return a.l < b.l; };
-    const auto [low, high] = std::minmax_element(thing.outline.begin(), thing.outline.end(), by_l);
-    const double clear = 0.5 * p.vehicle_width + thing.room;
-    if (!thing.is_target && (low->l >= way_l + clear || high->l <= way_l - clear)) continue;
-    const auto side = 0.5 * (low->l + high->l) < way_l ? Direction::RIGHT : Direction::LEFT;
-    if (side != thing.object.direction) {
-      const auto way = pass_on(i, side);
-      if (!way) continue;  // no room there any more
-      apply(way.value());
-    }
-    things.at(i).side_by_way = true;
-  }
-
-  for (size_t i = 0; i < things.size(); ++i) {
-    if (!things.at(i).is_target) continue;
-    const auto side = things.at(i).object.direction;
-    const bool stands_alone = std::all_of(things.begin(), things.end(), [&](const auto & t) {
-      return t.object.direction == side || is_room(t, things.at(i), side);
-    });
-    if (stands_alone) continue;
-    const auto here = pass_on(i, side);
-    const auto there = pass_on(i, side == Direction::RIGHT ? Direction::LEFT : Direction::RIGHT);
-    if (!here && !there) continue;  // closed
-    const bool stay = here && (!there || things.at(i).side_by_way || here->shift <= there->shift);
-    apply(stay ? here.value() : there.value());
-  }
-  ObjectDataArray passed_along;
-  if (!changed) return passed_along;
-
-  const auto same = [](const auto & id) {
-    return [&id](const auto & o) { return o.object.object_id == id; };
-  };
-  const auto now = rclcpp::Clock(RCL_ROS_TIME).now();
-  for (const auto & thing : things) {
-    const auto & id = thing.object.object.object_id;
-    auto & targets = data.target_objects;
-    auto & others = data.other_objects;
-    if (const auto it = std::find_if(targets.begin(), targets.end(), same(id)); it != targets.end()) {
-      *it = thing.object;
-      continue;
-    }
-    const auto it = std::find_if(others.begin(), others.end(), same(id));
-    if (it == others.end()) continue;
-    if (thing.is_target) {
-      passed_along.push_back(*it);
-      others.erase(it);
-      targets.push_back(thing.object);
-      targets.back().last_seen = now;
-    } else {
-      *it = thing.object;
-    }
-  }
-  return passed_along;
-}
-
-Targets decideTargets(
-  AvoidancePlanningData & data, ObjectDataArray & stored_objects, const std::shared_ptr<LaneRuler> & ruler, const Point & ego_pos,
-  const std::function<double(const Point &)> & way_at, const std::shared_ptr<const PlannerData> & planner_data,
-  const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  Targets ret;
-  ret.remembered = compensateLostTargetObjects(data, stored_objects, planner_data, parameters, ruler);
-  ret.passed_along = passTogether(data, *ruler, ego_pos, way_at, planner_data, parameters);
-  return ret;
-}
-
-ObjectDataArray getListed(const ObjectDataArray & targets, const std::vector<UUID> & remembered)
-{
-  ObjectDataArray ret;
-  std::copy_if(targets.begin(), targets.end(), std::back_inserter(ret), [&](const auto & o) {
-    return std::find(remembered.begin(), remembered.end(), o.object.object_id) == remembered.end();
-  });
-  return ret;
-}
-
-namespace
-{
-autoware_utils::MultiPolygon2d getPlaceArea(const Polygon2d & first, const double reach)
-{
-  namespace strategy = boost::geometry::strategy::buffer;
-  autoware_utils::MultiPolygon2d area;
-  boost::geometry::buffer(
-    first, area, strategy::distance_symmetric<double>(reach), strategy::side_straight(), strategy::join_round(16),
-    strategy::end_round(16), strategy::point_circle(16));
-  return area;
-}
-}  // namespace
-
-std::optional<Polygon2d> joinPlace(const Polygon2d & hull, const Polygon2d & first, const Polygon2d & outline, const double reach)
-{
-  if (outline.outer().empty()) return std::nullopt;
-  // the boxes first: they are never further apart than what is in them, and most things are far from every place
-  const auto box = boost::geometry::return_envelope<autoware_utils::Box2d>(outline);
-  const auto first_box = boost::geometry::return_envelope<autoware_utils::Box2d>(first);
-  if (boost::geometry::distance(box, first_box) > reach || boost::geometry::distance(outline, first) > reach) return std::nullopt;
-  // edge by edge: the outline of a cluster may cross itself, and a line can be cut also then
-  const autoware_utils::LineString2d edge(outline.outer().begin(), outline.outer().end());
-  autoware_utils::MultiLineString2d near;
-  boost::geometry::intersection(edge, getPlaceArea(first, reach), near);
-  autoware_utils::MultiPoint2d all;
-  for (const auto & p : hull.outer()) all.push_back(p);
-  for (const auto & line : near) {
-    for (const auto & p : line) all.push_back(p);
-  }
-  Polygon2d joined;
-  boost::geometry::convex_hull(all, joined);
-  return joined;
-}
-
-std::vector<size_t> seeAtPlaces(const std::vector<PlaceOutline *> & places, const Polygon2d & outline, const double reach)
-{
-  std::vector<size_t> seen;
-  for (size_t i = 0; i < places.size(); ++i) {
-    const auto joined = joinPlace(places.at(i)->hull, places.at(i)->first, outline, reach);
-    if (!joined) continue;
-    places.at(i)->hull = joined.value();
-    seen.push_back(i);
-  }
-  return seen;
-}
-
-bool isWithinPlace(const Polygon2d & first, const Polygon2d & outline, const double reach)
-{
-  return std::all_of(outline.outer().begin(), outline.outer().end(), [&](const auto & p) {
-    return boost::geometry::distance(p, first) <= reach;
-  });
-}
-
-bool keepsRoomToWhoStands(
-  const std::vector<double> & levels, const std::vector<double> & arc, const size_t first, const ObjectDataArray & gone_round,
-  LaneRuler & ruler, const BehaviorPathPlannerParameters & vehicle, const std::shared_ptr<AvoidanceParameters> & parameters)
-{
-  const size_t size = std::min(levels.size(), arc.size());
-  if (size == 0) return true;
-  std::vector<Flank> flanks;
-  for (const auto & o : gone_round) {
-    if (filtering_utils::isFasterThanStanding(o, parameters)) continue;
-    const auto & outline = ruler.outline(o.object);
-    if (outline.empty()) continue;
-    const auto [low, high] =
-      std::minmax_element(outline.begin(), outline.end(), [](const auto & a, const auto & b) { return a.l < b.l; });
-    const auto i = std::min<size_t>(
-      std::lower_bound(arc.begin(), arc.begin() + size, 0.5 * (low->s + high->s)) - arc.begin(), size - 1);
-    const bool on_right = 0.5 * (low->l + high->l) < levels.at(i);
-    const double room = getLeastRoom(o, parameters);
-    for (const auto & q : outline) flanks.push_back({q.s, q.l, on_right, room, room});
-  }
-  const auto shortfall = getShortfall(levels, arc, first, flanks, vehicle);
-  return std::all_of(shortfall.hard.begin(), shortfall.hard.end(), [](const double v) { return v <= 1.0e-3; });
-}
-
-ObjectDataArray getGoneRound(
-  std::vector<UUID> & ids, const ObjectDataArray & passed_along, const AvoidancePlanningData & data, LaneRuler & ruler,
-  const std::shared_ptr<const PlannerData> & planner_data)
-{
-  const auto is_person = [](const ObjectData & o) {
-    return !filtering_utils::isVehicleTypeObject(o) && !filtering_utils::isUnknownTypeObject(o);
-  };
-  for (const auto & o : passed_along) {
-    if (is_person(o) && std::find(ids.begin(), ids.end(), o.object.object_id) == ids.end()) {
-      ids.push_back(o.object.object_id);
-    }
-  }
-  ObjectDataArray ret;
-  const auto is_behind = [&](const UUID & id) {
-    for (const auto objects : {&data.target_objects, &data.other_objects}) {
-      const auto it =
-        std::find_if(objects->begin(), objects->end(), [&](const auto & o) { return o.object.object_id == id; });
-      if (it == objects->end()) continue;
-      const auto & outline = ruler.outline(it->object);
-      if (!outline.empty() && std::all_of(outline.begin(), outline.end(), [&](const auto & q) {
-            return q.s < -planner_data->parameters.base_link2rear;
-          })) {
-        return true;
-      }
-      ret.push_back(*it);
-      return false;
-    }
-    return false;  // not on the list in this cycle: not known to be behind
-  };
-  ids.erase(std::remove_if(ids.begin(), ids.end(), is_behind), ids.end());
-  return ret;
-}
-
 AvoidLine fillAdditionalInfo(const AvoidancePlanningData & data, const AvoidLine & line)
 {
   AvoidLineArray ret{line};
@@ -5127,7 +4199,7 @@ AvoidLineArray combineRawShiftLinesWithUniqueCheck(
     return true;
   };
   const auto hasSameObjectId = [](const auto & a, const auto & b) {
-    return a.object->object.object_id == b.object->object.object_id;
+    return a.object.object.object_id == b.object.object.object_id;
   };
 
   auto combined = base_lines;  // initialized
@@ -5242,7 +4314,7 @@ lanelet::ConstLanelets getAdjacentLane(
 std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
   const AvoidancePlanningData & data, const std::shared_ptr<const PlannerData> & planner_data,
   const std::shared_ptr<AvoidanceParameters> & parameters, const bool has_left_shift,
-  const bool has_right_shift, DebugData & debug, const ObjectDataArray & passed_along, const ObjectDataArray & gone_round)
+  const bool has_right_shift, DebugData & debug)
 {
   const auto & p = parameters;
   const auto check_right_lanes =
@@ -5275,24 +4347,6 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
     });
     return ret;
   };
-
-  auto watched = data.other_objects;
-  for (const auto & thing : passed_along) {
-    if (std::none_of(data.other_objects.begin(), data.other_objects.end(), [&](const auto & o) {
-          return o.object.object_id == thing.object.object_id;
-        })) {
-      watched.push_back(thing);
-    }
-  }
-  watched.erase(
-    std::remove_if(
-      watched.begin(), watched.end(),
-      [&](const auto & o) {
-        return std::any_of(gone_round.begin(), gone_round.end(), [&](const auto & g) {
-          return g.object.object_id == o.object.object_id && !filtering_utils::isFasterThanStanding(g, parameters);
-        });
-      }),
-    watched.end());
 
   const auto unavoidable_objects = [&data]() {
     ObjectDataArray ret;
@@ -5333,7 +4387,7 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     if (p->check_other_object) {
       const auto [targets, others] = utils::path_safety_checker::separateObjectsByLanelets(
-        to_predicted_objects(watched), check_lanes, filter);
+        to_predicted_objects(data.other_objects), check_lanes, filter);
       append(targets);
     }
 
@@ -5353,7 +4407,7 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     if (p->check_other_object) {
       const auto [targets, others] = utils::path_safety_checker::separateObjectsByLanelets(
-        to_predicted_objects(watched), check_lanes, filter);
+        to_predicted_objects(data.other_objects), check_lanes, filter);
       append(targets);
     }
 
@@ -5373,7 +4427,7 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     if (p->check_other_object) {
       const auto [targets, others] = utils::path_safety_checker::separateObjectsByLanelets(
-        to_predicted_objects(watched), check_lanes, filter);
+        to_predicted_objects(data.other_objects), check_lanes, filter);
       append(targets);
     }
 
@@ -5385,18 +4439,6 @@ std::vector<ExtendedPredictedObject> getSafetyCheckTargetObjects(
 
     debug.safety_check_lanes.insert(
       debug.safety_check_lanes.end(), check_lanes.begin(), check_lanes.end());
-  }
-
-  // whom the way goes round and who moves, each once
-  for (const auto & o : gone_round) {
-    if (
-      filtering_utils::isFasterThanStanding(o, parameters) &&
-      filtering_utils::isSafetyCheckTargetObjectType(o.object, parameters) &&
-      std::none_of(target_objects.begin(), target_objects.end(), [&](const auto & t) { return t.uuid == o.object.object_id; })) {
-      PredictedObjects one;
-      one.objects.push_back(o.object);
-      append(one);
-    }
   }
 
   return target_objects;
@@ -5464,18 +4506,9 @@ std::pair<PredictedObjects, PredictedObjects> separateObjectsByPath(
     debug.detection_areas.push_back(toMsg(detection_area, data.reference_pose.position.z));
   });
 
-  // most things are nowhere near most pieces of the path: the box round it says so, without the outline
-  std::vector<autoware_utils::Box2d> detection_boxes;
-  detection_boxes.reserve(detection_areas.size());
-  for (const auto & detection_area : detection_areas) {
-    detection_boxes.push_back(boost::geometry::return_envelope<autoware_utils::Box2d>(detection_area));
-  }
-
   const auto within_detection_area = [&](const auto & obj_polygon) {
-    const auto obj_box = boost::geometry::return_envelope<autoware_utils::Box2d>(obj_polygon);
-    for (size_t i = 0; i < detection_areas.size(); ++i) {
-      if (boost::geometry::disjoint(obj_box, detection_boxes.at(i))) continue;
-      if (!boost::geometry::disjoint(obj_polygon, detection_areas.at(i))) {
+    for (const auto & detection_area : detection_areas) {
+      if (!boost::geometry::disjoint(obj_polygon, detection_area)) {
         return true;
       }
     }
@@ -5483,7 +4516,7 @@ std::pair<PredictedObjects, PredictedObjects> separateObjectsByPath(
     return false;
   };
 
-  const auto & objects = planner_data->dynamic_object->objects;
+  const auto objects = planner_data->dynamic_object->objects;
   std::for_each(objects.begin(), objects.end(), [&](const auto & object) {
     const auto obj_polygon = autoware_utils::to_polygon2d(object);
     if (!within_detection_area(obj_polygon)) {

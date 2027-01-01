@@ -19,8 +19,6 @@
 #include "autoware/multi_object_tracker/configurations.hpp"
 #include "autoware/multi_object_tracker/types.hpp"
 
-#include <autoware_utils_geometry/boost_geometry.hpp>
-
 namespace autoware::multi_object_tracker
 {
 
@@ -36,13 +34,6 @@ struct InverseCovariance2D
 constexpr double CHECK_GIOU_THRESHOLD = 0.7;
 // Area ratio above which the shape change is considered significant
 constexpr double AREA_RATIO_THRESHOLD = 1.3;
-
-/// The [0, 1] score of an outline nobody recognised against a cluster nobody recognised: their generalized
-/// IoU above the threshold. 0.0 when the outline would have had to move farther than max_dist to be it.
-double calculateUnknownOutlineScore(
-  const autoware_utils_geometry::Polygon2d & outline,
-  const autoware_utils_geometry::Polygon2d & cluster, double max_dist,
-  double unknown_association_giou_threshold);
 
 /// Computes a [0, 1] assignment score between a tracker and a measurement for D2T GNN assignment.
 /// Returns score=0.0 when the pair fails any gate and should be rejected.

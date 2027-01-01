@@ -139,18 +139,9 @@ private:
   void publish_debug_info();
   bool is_slow_down_obstacle(const uint8_t label) const;
   bool is_moving(const std::string & uuid, const double speed) const;
-  /// are we slow for this person (or a thing without a name) because they stood? They stay that person after their first step, until they are passed or out of reach
+  /// are we slow for this person because they stood? They stay that person after their first step, until they are passed or out of reach
   bool has_stood(const std::string & uuid) const;
-  /// does this thing without a name stand where we are already slow for one? The outline of a wall changes its number every few lists:
-  /// what has to show itself for some cycles is the thing at that place, not its number
-  bool takes_the_place_of_known(const PredictedObject & object, const std::vector<TrajectoryPoint> & traj_points) const;
-  /// [m] along our way until a thing is passed: to its middle; to the far end of an outline without a name, whose middle says nothing
-  double dist_until_passed(
-    const std::shared_ptr<PlannerData::Object> & object, const std::vector<TrajectoryPoint> & traj_points,
-    const geometry_msgs::msg::Point & ego) const;
-  /// the class a thing is passed by: a person we are slow for because they stood stays a person when they lose their name
-  ObjectClassification class_of(const PredictedObject & object) const;
-  std::optional<std::tuple<double, double, double, double>>
+  std::optional<std::tuple<double, double, double>>
   calculate_distance_to_slow_down_with_constraints(
     const std::shared_ptr<const PlannerData> planner_data,
     const std::vector<TrajectoryPoint> & traj_points, const SlowDownObstacle & obstacle,

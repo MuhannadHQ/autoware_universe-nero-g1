@@ -1255,12 +1255,11 @@ namespace nero_bp
 // holds the smallest shift that keeps the hard margin + extra_m of every target on that side within range_m, if that shift
 // stays within the line + over_m, and passes at v_pass instead of stopping; otherwise the stock pause. No margin cut, no object
 // dropped; obstacle_stop / the blocker ahead are untouched. Unset = the car.
-// Now only for the start (not moving sideways yet): a standing thing no longer pauses a swing under way, so there is no slow pass
-// in the pause any more. The second value (v_pass) is read over.
 struct Env
 {
   bool on{false};
   double over{0.2};
+  double v_pass{1.4};
   double extra{0.1};
   double range{30.0};
 };
@@ -1269,7 +1268,7 @@ const Env & env()
   static const Env e = [] {
     Env r;
     if (const char * v = std::getenv("NERO_SOA_BLOCKED_PASS")) {
-      r.on = std::sscanf(v, "%lf,%*f,%lf,%lf", &r.over, &r.extra, &r.range) >= 1;
+      r.on = std::sscanf(v, "%lf,%lf,%lf,%lf", &r.over, &r.v_pass, &r.extra, &r.range) >= 1;
     }
     return r;
   }();
@@ -1290,6 +1289,115 @@ bool no_need()
   return on;
 }
 }  // namespace nero_ret
+
+namespace nero_rcl
+{
+// NERO_SOA_RETURN_CLEAR=1 (2026-10-26, narrowweave job, QUEUE RSB, captures 10-26 #7 "nice" / #8 "scenario", lanelet
+// 44311): out in the oncoming lane beside a row of cars parked in ego's lane, the module planned a line back toward
+// the lane (the return of a target it had passed, once the next car was "wait and see") straight into a car standing
+// in the lane that is not a target (parked facing ego, "queued"); obstacle_stop stopped ego in the oncoming lane
+// inside the gap between the rows and the line was never re-planned (field: 7 s, then the operator drove it through
+// at 11.5 km/h; sim on the car: stands for good). Out of its lane, such a line is replaced by holding ego's shift past
+// every standing object it ran into (where holding clears them by obstacle_stop's lateral margin) and a way back that
+// clears every standing object, over before the next stop line / junction lanelet; if none fits, the module's plan
+// stays. Upstream has no such check (avoid / return lines are checked against targets only).
+bool on()
+{
+  static const bool r = [] {
+    const char * v = std::getenv("NERO_SOA_RETURN_CLEAR");
+    const bool b = v && std::atoi(v) > 0;
+    std::fprintf(stderr, "[NERO_SOA] return_clear=%d\n", b);
+    return b;
+  }();
+  return r;
+}
+constexpr double LAT_EXTRA = 0.15;    // path smoothing / tracking on top of obstacle_stop's lateral margin
+constexpr double LON_MARGIN = 1.0;    // ego's rear past the object before the way back starts
+constexpr double HORIZON = 40.0;      // how far ahead the module's plan is checked
+constexpr double TOWARD_EPS = 0.05;   // a plan point counts as back toward the lane once this much nearer the centre
+// NERO_SOA_RETURN_DEBUG=1 (log only): a line a second while out of the lane with the plan back clear, and the time
+bool debug()
+{
+  static const bool r = [] {
+    const char * v = std::getenv("NERO_SOA_RETURN_DEBUG");
+    return v && std::atoi(v) > 0;
+  }();
+  return r;
+}
+// NERO_SOA_RETURN_CLEAR_PLACE="unseen_s,match_m,merge_v,partial,grow_m" (2026-10-31, kerbhold job, QUEUE RCLH, capture 10-27
+// #7 "bad" 20:47:27, lanelet 41966): the hold above is decided from scratch every cycle against the objects of that
+// cycle. Out of its lane past a parked car, it held for a kerb UNKNOWN (90eca0da) for one cycle; the module then made
+// its own line for that object and for its new id at the same place (c5bde076), sized on the polygon of that moment, and
+// the hold found it "clear"; back in the lane it no longer looked. The fragment's polygon flickered 0.2-0.45 m toward the
+// path, the line passed it at 0.32 m and obstacle_stop stopped the robot at once at 18.6 km/h (operator took over).
+// With the switch, every standing object the hold runs into is remembered as a PLACE: the convex hull of everything
+// seen there (any id, any reported speed below merge_v, within match_m of the hull and PLACE_CENTRE_M of the first
+// centre). A place stays while something is seen there (gone for unseen_s: dropped) until ego's rear is LON_MARGIN past
+// it, and counts as a standing object every cycle, also with the body back in its lane: any plan point within
+// obstacle_stop's margin + LAT_EXTRA of its hull is held, and a return toward the lane stops grow_m further from it (a
+// fragment's polygon can still grow toward the path as ego nears: field 0.45 m of flicker, the S3 growth 0.4 m). With
+// partial = 1 the hold eases toward the lane to that shift (at least the module's own lateral margin for the class, hard
+// + soft + envelope buffer; never past the shift that keeps the body in its lane) instead of staying out at ego's shift
+// (no longer in the next lane than needed; the whole profile is checked as before, else the full hold). A place that grew toward a shift already held gets a step out of at most STEP_OUT_MAX, only with no moving
+// vehicle beside ego on that side (Ahmed 10-23: never a step toward a car alongside); otherwise the shift is held.
+struct PlaceCfg
+{
+  bool on{false};
+  double unseen_s{1.0};
+  double match_m{1.0};
+  double merge_v{2.0};
+  bool partial{true};
+  double grow_m{0.4};
+};
+const PlaceCfg & place_cfg()
+{
+  static const PlaceCfg c = [] {
+    PlaceCfg r;
+    const char * v = std::getenv("NERO_SOA_RETURN_CLEAR_PLACE");
+    double a[5] = {r.unseen_s, r.match_m, r.merge_v, 1.0, r.grow_m};
+    if (v && std::sscanf(v, "%lf,%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3], &a[4]) >= 1 && a[0] > 0.0) {
+      r.on = true;
+      r.unseen_s = a[0];
+      r.match_m = a[1];
+      r.merge_v = a[2];
+      r.partial = a[3] > 0.0;
+      r.grow_m = std::max(0.0, a[4]);
+    }
+    std::fprintf(
+      stderr, "[NERO_SOA] return_clear_place=%d (%.2f,%.2f,%.2f,%d,%.2f)\n", r.on, r.unseen_s, r.match_m, r.merge_v,
+      r.partial, r.grow_m);
+    return r;
+  }();
+  return c;
+}
+constexpr double PLACE_CENTRE_M = 3.0;  // a place never wanders along a kerb: its objects stay this near its first centre
+constexpr double STEP_OUT_MAX = 0.3;    // a place that grew toward the shift held: at most this much further out
+constexpr double SIDE_LAT_M = 3.0;      // ... and only with no moving vehicle this near the body on that side
+constexpr double SIDE_BACK_M = 15.0;    //     from this far behind ego
+constexpr double SIDE_FRONT_M = 40.0;   //     to this far ahead (an oncoming car on that side too)
+constexpr double SIDE_MIN_V = 1.0;      //     moving = from this speed
+constexpr double PARTIAL_BUFFER = 0.05; // the eased shift keeps this much more than the module's own margin
+constexpr double PARTIAL_STEP = 0.3;    // ... else once more this much further out, else the full hold
+struct Place
+{
+  autoware_utils::Polygon2d hull;  // the convex hull of everything seen there (map frame)
+  geometry_msgs::msg::Point c0;    // the centre of the object first held there
+  double margin{0.0};              // obstacle_stop's lateral margin for the class + LAT_EXTRA (UNKNOWN wins)
+  double keep{0.0};                // the module's own lateral margin for the class (largest seen)
+  double last_seen{0.0};
+  std::string ids;                 // every id seen there, in order
+};
+std::vector<Place> & places()
+{
+  static std::vector<Place> p;  // file scope: the manager replaces module instances
+  return p;
+}
+double & places_t()
+{
+  static double t = -1.0;
+  return t;
+}
+}  // namespace nero_rcl
 
 namespace nero_cgw
 {
@@ -1348,11 +1456,11 @@ constexpr double PASS_CLEAR_M = 0.5;    // ... by at least this
 constexpr double PASS_LOOK_M = 10.0;    // ... its keep-right line clears the standing objects this far past the meeting
 constexpr double KEEP_TRACK_M = 1.5;    // while holding, the car is tracked until its box is this far beyond ego's lane
 constexpr double REPLAN_S = 1.0;        // while holding, the keep-right line / wait place are re-planned this often
-constexpr double STANDING_V = 0.5;      // standing objects (as the corridor check)
+constexpr double STANDING_V = 0.5;      // standing objects (as RETURN_CLEAR / the corridor check)
 constexpr double UNKNOWN_MIN_V = 2.0;   // a moving UNKNOWN counts from here (a standing one never read 2.0 toward ego)
 constexpr double FACING_MIN_LAT = 0.25; // a standing car facing ego counts only with its centre this far left of ego's lane
                                         // centre (c08's 58b04f, parked facing ego at the right kerb: -0.18)
-constexpr double LAT_EXTRA = 0.15;      // path smoothing / tracking on top of obstacle_stop's margin
+constexpr double LAT_EXTRA = 0.15;      // as RETURN_CLEAR: path smoothing / tracking on top of obstacle_stop's margin
 constexpr double IN_LANE_M = 0.15;      // keep right at most this far inside the lane's right bound
 constexpr double KEEP_RIGHT_M = 0.3;    // meeting a car ego keeps at least this far right of its lane centre where the
                                         // objects seen allow (Ahmed "keep right when it can"; not the rightmost: kerb
@@ -1662,7 +1770,7 @@ namespace nero_pfe
 // NERO_SOA_PATH_FROM_EGO="tol_m,off_m" (car: "0.1,0.3"; 2026-10-28, pathstep job, QUEUE SPS, captures 10-26e #17 "why" (MRM) / #24 "what
 // happened this is critical!!"): the planned path stepped sideways under the robot (#17: 1.83 m at 1.8 m/s, -0.36 rad,
 // AEB -> MRM; #24: 0.76 m at 3.4 m/s, a 23 deg snap). The module's NERO freezes (overtake v6's pause incl.
-// LANE_BLOCKED, the corridor give-way: neroFreezeShift) drop the line ego is on and ease flat from ego,
+// LANE_BLOCKED, RETURN_CLEAR, the corridor give-way: neroFreezeShift) drop the line ego is on and ease flat from ego,
 // from the previous path's shift at ego and not the robot's place or sideways motion; when registered lines pass,
 // the path at the robot is re-based. Sim on the car (c06s truck19: 0.57-0.83 m at 3.7 m/s, steer reversed to -0.23 rad;
 // #17's placement: the pause pulled the plan into the truck beside the robot, stranded for good). Upstream #11627
@@ -1699,7 +1807,7 @@ const Env & env()
 }
 constexpr double S_BACK = 6.0;     // the stretch around ego checked for a change: from this far behind (the planned
                                    // trajectory starts ~5 m behind ego: a path re-based behind a lagging robot moves it
-                                   // at the robot, e.g. a hold that drops the passed line) ...
+                                   // at the robot, e.g. RETURN_CLEAR's hold dropping the passed line) ...
 constexpr double S_FRONT = 0.5;    // ... to this far ahead (stock lines start after the prepare distance, >= 1 m)
 constexpr double S_FAR = 40.0;     // how far the start profile is kept
 constexpr double MIN_LEN = 2.0;
@@ -1987,8 +2095,6 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   data.ego_closest_path_index = planner_data_->findEgoIndex(data.reference_path.points);
 
   // arclength from ego pose (used in many functions)
-  ruler_ = std::make_shared<utils::static_obstacle_avoidance::LaneRuler>(data.reference_path, getEgoPosition());
-  generator_.setRuler(ruler_);
   data.arclength_from_ego = utils::calcPathArcLengthArray(
     data.reference_path, 0, data.reference_path.points.size(),
     nero_mu::calcSignedArcLength(data.reference_path.points, getEgoPosition(), 0));
@@ -2016,8 +2122,9 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   // Unset = the car (the stored objects refreshed here, before the necessity is filled).
   const bool fix_10669 = utils::static_obstacle_avoidance::nero_fix_10669();
   ObjectDataArray current_target_objects_snapshot;
-  if (fix_10669) {  // they are put back already, before the sides are decided (decideTargets)
-    current_target_objects_snapshot = utils::static_obstacle_avoidance::getListed(data.target_objects, remembered_);
+  if (fix_10669) {
+    current_target_objects_snapshot = data.target_objects;
+    utils::static_obstacle_avoidance::compensateLostTargetObjects(data, registered_objects_, planner_data_);
   } else {
     utils::static_obstacle_avoidance::compensateLostTargetObjects(
       registered_objects_, data, clock_->now(), planner_data_, parameters_);
@@ -2123,7 +2230,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
       ObjectDataArray kept;
       for (auto & o : data.target_objects) {
         const bool shifting_for_it = std::any_of(registered.begin(), registered.end(), [&](const auto & al) {
-          return al.object->object.object_id == o.object.object_id;
+          return al.object.object.object_id == o.object.object_id;
         });
         lanelet::ConstLanelet lane;
         const bool has_lane =
@@ -2223,7 +2330,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
     for (auto & o : data.target_objects) {
       const auto id = to_hex_string(o.object.object_id);
       const bool shifting_for_it = approved && std::any_of(registered.begin(), registered.end(), [&](const auto & al) {
-        return al.object->object.object_id == o.object.object_id;
+        return al.object.object.object_id == o.object.object_id;
       });
       if (!shifting_for_it && utils::static_obstacle_avoidance::nero_ablc_claimed(id, now)) {
         o.info = ObjectInfo::IS_NOT_TARGET_OBJECT;
@@ -2317,7 +2424,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   }
 
   // sort object order by longitudinal distance
-  std::sort(data.target_objects.begin(), data.target_objects.end(), [](const auto & a, const auto & b) {
+  std::sort(data.target_objects.begin(), data.target_objects.end(), [](auto a, auto b) {
     return a.longitudinal < b.longitudinal;
   });
 
@@ -2326,7 +2433,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
 }
 
 void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
-  AvoidancePlanningData & data, DebugData & debug)
+  AvoidancePlanningData & data, DebugData & debug) const
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   using utils::static_obstacle_avoidance::filterTargetObjects;
@@ -2361,18 +2468,7 @@ void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
 
   // Filter out the objects to determine the ones to be avoided.
   filterTargetObjects(objects, data, forward_detection_range, planner_data_, parameters_);
-  const auto way_at = [this](const auto & p) { return helper_->getShift(p); };
-  if (utils::static_obstacle_avoidance::nero_fix_10669()) {
-    auto decided = utils::static_obstacle_avoidance::decideTargets(
-      data, registered_objects_, ruler_, getEgoPosition(), way_at, planner_data_, parameters_);
-    passed_along_ = std::move(decided.passed_along);
-    remembered_ = std::move(decided.remembered);
-  } else {
-    passed_along_ = utils::static_obstacle_avoidance::passTogether(data, *ruler_, getEgoPosition(), way_at, planner_data_, parameters_);
-  }
-  gone_round_ = utils::static_obstacle_avoidance::getGoneRound(gone_round_ids_, passed_along_, data, *ruler_, planner_data_);
   updateRoadShoulderDistance(data, planner_data_, parameters_);
-  utils::static_obstacle_avoidance::keepReserve(data.target_objects, gone_round_, planner_data_, parameters_);
 
   // debug
   {
@@ -2446,19 +2542,6 @@ ObjectData StaticObstacleAvoidanceModule::createObjectData(
   object_data.direction = calc_lateral_deviation(object_closest_pose, object_pose.position) > 0.0
                             ? Direction::LEFT
                             : Direction::RIGHT;
-  const autoware_utils::Point2d ego(getEgoPosition().x, getEgoPosition().y);
-  const auto & p = planner_data_->parameters;
-  if (
-    boost::geometry::distance(ego, object_data.envelope_poly) <
-    p.base_link2front + p.vehicle_width) {
-    const auto ego_l = calc_lateral_deviation(
-      path_points.at(autoware::motion_utils::findNearestIndex(path_points, getEgoPosition())).point.pose,
-      getEgoPosition());
-    const auto side = utils::static_obstacle_avoidance::getSideBeside(
-      ruler_->outline(object),
-      ego_l, p);
-    if (side.has_value()) object_data.direction = side.value();
-  }
 
   return object_data;
 }
@@ -3056,6 +3139,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
   if (nero_cgw::env().on && neroCorridorGiveway(data)) {
     if (nero_cgw_start_) {
       nero_paused_ = false;  // the give-way plan replaces overtake v6's pause
+      nero_pause_pass_ = false;
     }
     // the module keeps running while it gives way (else, with nothing left to avoid, it hands back the lane centre and
     // exits: the keep-right line and the wait were dropped once the robot had passed its last target)
@@ -3067,7 +3151,6 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
 
   // NERO_SOA_ONCOMING_PAUSE / _COMMITTED: an oncoming car while the shift is under way (stock: the unsafe verdict is
   // overwritten with safe below once ego has started to move sideways)
-  bool plan_safe = data.safe;  // the verdict on the plan before a standing thing in the oncoming lane overwrites data.safe
   if (nero_ovl::active()) {
     if (nero_ovl::env().sight_m > 0.0) {
       const auto need = neroPassSightNeeded(data);
@@ -3080,14 +3163,13 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
         nero_forced_unsafe_ = true;  // NERO_SOA_HOLD_CROSSING: not the safety check's verdict
       }
     }
-    plan_safe = data.safe;
     nero_corridor_blocker_ = nero_ovl::env().corridor ? neroCorridorBlocker(data) : "";
     if (nero_ovl::env().corridor) neroBlockedPassLatch(data);  // NERO_SOA_BLOCKED_PASS: no-op unless it closed the lane
     nero_lane_block_.reset();
     if (nero_ovl::lane_blocked()) {
       neroUpdateLaneLatch(data);
     }
-    if (nero_ovl::lane_blocked()) {  // asked always, and first: the vehicle in ego's own lane is the one that pauses
+    if (nero_ovl::lane_blocked() && nero_corridor_blocker_.empty()) {
       nero_lane_block_ = neroLaneBlocker(data);
       if (nero_lane_block_) {
         nero_corridor_blocker_ = "own lane " + nero_lane_block_->first;
@@ -3173,7 +3255,7 @@ void StaticObstacleAvoidanceModule::fillEgoStatus(
   // NERO_SOA_SIDE_LANE (C): the move out has begun, the body is still in its lane, and a car behind / alongside makes the
   // out-of-lane plan unsafe: hold at the in-lane limit (stock: overwritten with "safe" below, the body leaves the lane in
   // front of the car; NERO_SOA_HOLD_IN_LANE only when a stop before the line is reachable at <= 1 m/s2)
-  if (nero_side::cfg().on && nero_side::cfg().pause && neroSidePause(data, plan_safe)) {
+  if (nero_side::cfg().on && nero_side::cfg().pause && neroSidePause(data)) {
     data.yield_required = false;
     data.safe_shift_line.clear();
     return;
@@ -3912,15 +3994,20 @@ bool StaticObstacleAvoidanceModule::neroReturnAwayOnly(const AvoidancePlanningDa
 std::string StaticObstacleAvoidanceModule::neroStartYieldObject(const bool front, const bool rear) const
 {
   // this cycle's safety check (isSafePath stops at its first unsafe object)
-  const auto who = utils::static_obstacle_avoidance::getWaitedFor(debug_data_.collision_check, front, rear);
-  if (!who) return "";
-  const auto & q = who->current_obj_pose.position;
-  const auto & e = getEgoPosition();
-  char buf[96];
-  std::snprintf(
-    buf, sizeof(buf), "object %.1f m %s (%.1f m/s, %s)", std::hypot(q.x - e.x, q.y - e.y), who->is_front ? "ahead" : "behind",
-    std::hypot(who->current_twist.linear.x, who->current_twist.linear.y), who->unsafe_reason.c_str());
-  return buf;
+  for (const auto & [id, c] : debug_data_.collision_check) {
+    if (c.is_safe || (c.is_front && !front) || (!c.is_front && !rear)) {
+      continue;
+    }
+    const auto & q = c.current_obj_pose.position;
+    const auto & e = getEgoPosition();
+    char buf[96];
+    std::snprintf(
+      buf, sizeof(buf), "object %.1f m %s (%.1f m/s, %s)", std::hypot(q.x - e.x, q.y - e.y),
+      c.is_front ? "ahead" : "behind",
+      std::hypot(c.current_twist.linear.x, c.current_twist.linear.y), c.unsafe_reason.c_str());
+    return buf;
+  }
+  return "";
 }
 
 void StaticObstacleAvoidanceModule::neroOncomingDebugLog() const
@@ -4137,17 +4224,20 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
     return false;  // NERO_SOA_SIDE_LANE's pause (same machinery): neroSidePause keeps / ends it
   }
   const double now = clock_->now().seconds();
+  if (nero_paused_ && nero_pause_pass_ && nero_onc_) {
+    // NERO_SOA_BLOCKED_PASS: a real oncoming car ends the slow pass; the stock pause decides again below
+    RCLCPP_WARN(getLogger(), "[NERO_SOA_BLOCKED_PASS] oncoming %s: the slow pass ends, stock pause", nero_onc_->id.c_str());
+    nero_paused_ = false;
+    nero_pause_pass_ = false;
+  }
   if (nero_paused_) {
     if (!neroPauseTargetDistance(data)) {
       RCLCPP_WARN(getLogger(), "[NERO_SOA_OVL] pause ends: no target ahead");
       nero_paused_ = false;
+      nero_pause_pass_ = false;
       return false;
     }
-    if (nero_lane_block_) {  // it may roll on
-      nero_paused_for_ = autoware::motion_utils::calcLongitudinalOffsetPoint(
-        data.reference_path.points, getEgoPosition(), nero_lane_block_->second);
-    }
-    if (nero_onc_ || nero_lane_block_) {
+    if (nero_onc_ || !nero_corridor_blocker_.empty()) {
       nero_pause_clear_since_ = -1.0;
       return true;
     }
@@ -4157,13 +4247,11 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
       getLogger(), "[NERO_SOA_OVL] no oncoming car and a free pass for %.1f s: the pass goes on",
       nero_ovl::RESUME_SAFE_S);
     nero_paused_ = false;
+    nero_pause_pass_ = false;
     return false;
   }
   const auto target_distance = neroPauseTargetDistance(data);
-  // a car that comes, or the vehicle standing in ego's own lane, pauses the swing. A thing standing in the oncoming lane does
-  // not: a pause throws the registered way away, and with its targets seen for a moment only, no way out is laid again. It is
-  // passed by a way laid anew round it, and obstacle_stop stops before it
-  if ((!nero_onc_ && !nero_lane_block_) || !helper_->isShifted() || !target_distance) {
+  if ((!nero_onc_ && nero_corridor_blocker_.empty()) || !helper_->isShifted() || !target_distance) {
     return false;
   }
   const std::string why = nero_onc_ ? "oncoming " + nero_onc_->id : "pass blocked by " + nero_corridor_blocker_;
@@ -4186,10 +4274,50 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
     sign * nero_mu::calcLateralOffset(data.reference_path.points, getEgoPosition());
   const double v = getEgoSpeed();
   const double room = target_distance.value();
+  // NERO_SOA_BLOCKED_PASS: a corridor blocker (no oncoming car): pass on the hard margins when that fits within line + over
+  nero_pause_pass_ = false;
+  const auto nero_closes =
+    nero_bp::env().on && !nero_onc_ && !nero_corridor_blocker_.empty() && nero_corridor_blocker_.rfind("own lane", 0) != 0
+      ? neroBlockerClosesLane(data, left)
+      : std::nullopt;
+  if (nero_closes) {
+    RCLCPP_WARN_THROTTLE(
+      getLogger(), *clock_, 1000, "[NERO_SOA_BLOCKED_PASS] %s: the targets are passed, the stop is before it",
+      nero_closes->c_str());
+  }
+  if (
+    nero_bp::env().on && !nero_onc_ && !nero_corridor_blocker_.empty() &&
+    nero_corridor_blocker_.rfind("own lane", 0) != 0) {
+    const auto & be = nero_bp::env();
+    int n = 0;
+    const auto fit = neroBlockedPassShift(data, left, &n);
+    const double need = fit ? fit.value() : -1.0;
+    const auto lim = neroInLaneShiftLimit(data, left, -be.over);
+    if (fit && lim) {
+      const double hold = std::max(need, std::min(actual, lim.value()));
+      nero_pause_shift_ = sign * hold;
+      // ease to the hold at the module's sharpest lateral jerk at ego's speed (never a sideways step)
+      nero_pause_ease_ = std::max(
+        nero_ovl::MIN_EASE_DISTANCE, autoware::motion_utils::calc_longitudinal_dist_from_jerk(
+                                       std::abs(hold - actual), parameters_->lateral_max_jerk_map.back(), std::max(v, 1.0)));
+      nero_pause_desired_ = desired;
+      nero_pause_start_ = true;
+      nero_paused_ = true;
+      nero_pause_pass_ = true;
+      nero_pause_clear_since_ = -1.0;
+      RCLCPP_WARN(
+        getLogger(),
+        "[NERO_SOA_BLOCKED_PASS] %s: %d target(s) passed on the hard margin (+%.2f): holding %.2f m (ego %.2f, line + %.2f "
+        "= %.2f m), at <= %.2f m/s, no stop",
+        why.c_str(), n, be.extra, nero_pause_shift_, sign * actual, be.over, lim.value(), be.v_pass);
+      return true;
+    }
+    RCLCPP_WARN_THROTTLE(
+      getLogger(), *clock_, 1000, "[NERO_SOA_BLOCKED_PASS] %s: hard-margin shift %.2f m > line + %.2f = %.2f m: stock pause",
+      why.c_str(), need, be.over, lim ? lim.value() : -1.0);
+  }
   // the hold e.pause_margin inside the lane if the way back to it fits before the target, else 0.1 m inside
   // (the RC1 study's over_line_margin); the way back at ego's own speed and the module's sharpest lateral jerk
-  // Never further out than now. The way back is a way like every other that leaves the module: beside a wall there is none
-  const auto inside = [&](const double h) { return actual < h ? std::max(0.0, std::min(actual + 0.05, h)) : h; };
   std::optional<double> hold;
   double back = 0.0, needed = 0.0;
   for (const double margin : {e.pause_margin, std::min(e.pause_margin, 0.1)}) {
@@ -4201,34 +4329,44 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
                                   autoware::motion_utils::calc_longitudinal_dist_from_jerk(
                                     actual - h.value(), parameters_->lateral_max_jerk_map.back(), std::max(v, 1.0)))
                               : nero_ovl::MIN_EASE_DISTANCE;
-    const double to_stop = planner_data_->parameters.base_link2front + nero_ovl::BESIDE_MARGIN;
-    needed = std::max(back, v * v / (2.0 * nero_ovl::STOP_DECEL)) + to_stop;
-    if (room < needed) continue;
-    if (!utils::static_obstacle_avoidance::isWayBackFree(
-          sign * actual, sign * inside(h.value()), back, room - to_stop, nero_onc_.has_value(), data.arclength_from_ego,
-          data.ego_closest_path_index, generator_.getFlanks(), planner_data_->parameters, 0.5 * parameters_->quantize_size)) {
+    needed = std::max(back, v * v / (2.0 * nero_ovl::STOP_DECEL)) + planner_data_->parameters.base_link2front +
+             nero_ovl::BESIDE_MARGIN;
+    if (room >= needed) {
+      hold = h;
+      break;
+    }
+  }
+  // NERO_SOA_PATH_FROM_EGO: a way back into the lane that runs into a standing object beside / ahead (the truck ego is
+  // passing: #17's placement) which holding ego's shift clears is no way back
+  if (hold && nero_pfe::env().on) {
+    const auto & ref = data.reference_path.points;
+    std::vector<geometry_msgs::msg::Pose> back_poses, hold_poses;
+    for (size_t i = data.ego_closest_path_index; i < ref.size() && i < data.arclength_from_ego.size(); ++i) {
+      const double s = data.arclength_from_ego.at(i);
+      if (s > back + planner_data_->parameters.base_link2front) break;
+      const double x = std::clamp(s / std::max(back, 0.1), 0.0, 1.0);
+      const double lat = actual + (hold.value() - actual) * x * x * (3.0 - 2.0 * x);
+      back_poses.push_back(autoware_utils::calc_offset_pose(ref.at(i).point.pose, 0.0, sign * lat, 0.0));
+      hold_poses.push_back(autoware_utils::calc_offset_pose(ref.at(i).point.pose, 0.0, sign * actual, 0.0));
+    }
+    const auto blocker = neroBlocker(back_poses, data, false);
+    if (!blocker.empty() && neroBlocker(hold_poses, data, false).empty()) {
       RCLCPP_WARN_THROTTLE(
         getLogger(), *clock_, 500,
-        "[NERO_SOA_OVL] %s: the way back into the lane (%.2f -> %.2f m over %.1f m) takes room from what stands beside it: no way back",
-        why.c_str(), actual, h.value(), back);
-      continue;
+        "[NERO_SOA_PFE] %s: the way back into the lane (%.2f -> %.2f m over %.1f m) runs into the standing %s beside: no "
+        "way back",
+        why.c_str(), actual, hold.value(), back, blocker.c_str());
+      hold.reset();
     }
-    hold = h;
-    break;
   }
-  bool is_way_kept = false;
   if (!hold && nero_lane_block_ && !nero_onc_ && room > planner_data_->parameters.base_link2front) {
-    // NERO_SOA_LANE_BLOCKED: no way back before the vehicle: never further out than now, stop before it. (23 Dec 2026, real clouds, 0101-014935:
-    // a piece of the wall was a car for 2.3 s. The way back between it and a car parked opposite was thrown away for a hold 3.1 m aside; from
-    // there the robot came no more past the parked one)
-    const auto stays_at = utils::static_obstacle_avoidance::getPausedAt(actual, sign * desired, 0.5 * parameters_->quantize_size);
-    is_way_kept = !stays_at;
-    hold = stays_at.value_or(std::max(0.0, actual));
+    // NERO_SOA_LANE_BLOCKED: no way back before the vehicle: hold the shift ego has (never further out), stop before it
+    hold = std::max(0.0, actual);
     back = nero_ovl::MIN_EASE_DISTANCE;
     RCLCPP_WARN_THROTTLE(
       getLogger(), *clock_, 500,
-      "[NERO_SOA_LANE] %s: no way back into the lane before it (needs %.1f m, has %.1f m): %s %.2f m", why.c_str(),
-      needed, room, is_way_kept ? "its way leads back and stays, from" : "holding", hold.value());
+      "[NERO_SOA_LANE] %s: no way back into the lane before it (needs %.1f m, has %.1f m): holding %.2f m", why.c_str(),
+      needed, room, hold.value());
   }
   if (!hold) {
     RCLCPP_WARN_THROTTLE(
@@ -4249,12 +4387,11 @@ bool StaticObstacleAvoidanceModule::neroOncomingPause(AvoidancePlanningData & da
       return false;
     }
   }
-  nero_pause_shift_ = sign * inside(hold.value());
+  const double target = actual < hold.value() ? std::max(0.0, std::min(actual + 0.05, hold.value())) : hold.value();
+  nero_pause_shift_ = sign * target;
   nero_pause_ease_ = back;
   nero_pause_desired_ = desired;
-  nero_paused_for_ =
-    autoware::motion_utils::calcLongitudinalOffsetPoint(data.reference_path.points, getEgoPosition(), room);
-  nero_pause_start_ = !is_way_kept;
+  nero_pause_start_ = true;
   nero_paused_ = true;
   nero_pause_clear_since_ = -1.0;
   RCLCPP_WARN(
@@ -4885,7 +5022,7 @@ double StaticObstacleAvoidanceModule::neroSideNeedHard(const AvoidancePlanningDa
   return need;
 }
 
-bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data, const bool plan_safe) const
+bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data) const
 {
   const auto & c = nero_side::cfg();
   if (!c.on || !c.pause) return false;
@@ -4920,6 +5057,7 @@ bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data, 
       if (now - nero_side_notgt_since_ < 1.0) return true;
       RCLCPP_WARN(getLogger(), "[NERO_SOA_SIDE] pause ends: no target ahead for 1 s");
       nero_paused_ = false;
+    nero_pause_pass_ = false;
       nero_side_pause_ = false;
       nero_side_stop_.reset();
       return false;
@@ -4953,14 +5091,14 @@ bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data, 
     // the pause ends after 1 s in which no car behind / alongside made the plan unsafe: an out-of-lane candidate must be
     // safe on those cycles, an in-lane one (the target reads e.g. BICYCLE now) needs nothing more (B judges it once the
     // module has the path back); the plan may flick between the two from cycle to cycle (label rows)
-    const bool free_now = !nero_side_unsafe_ && !nero_onc_ && !nero_lane_block_ && (!nero_side_plan_out_ || plan_safe);
+    const bool free_now = !nero_side_unsafe_ && !nero_onc_ && nero_corridor_blocker_.empty() && (!nero_side_plan_out_ || data.safe);
     if (!free_now) {
       nero_side_clear_since_ = -1.0;
       if (c.debug >= 1) {
         RCLCPP_INFO_THROTTLE(
           getLogger(), *clock_, 1000, "[NERO_SOA_SIDE] paused: hold %.2f m, %s, target %.1f m, need %.2f, %s",
           nero_pause_shift_, nero_side_pass_ ? "pass at the hold" : "stop before it", td.value(), need,
-          nero_side_unsafe_ ? nero_side_who_.c_str() : (nero_onc_ ? "oncoming" : (nero_lane_block_ ? "own lane" : "out-of-lane plan not safe yet")));
+          nero_side_unsafe_ ? nero_side_who_.c_str() : (nero_onc_ ? "oncoming" : (!nero_corridor_blocker_.empty() ? "corridor" : "out-of-lane plan not safe yet")));
       }
       return true;
     }
@@ -4970,6 +5108,7 @@ bool StaticObstacleAvoidanceModule::neroSidePause(AvoidancePlanningData & data, 
       getLogger(), "[NERO_SOA_SIDE] no car behind / alongside makes the plan unsafe for %.1f s (plan %s): the pause ends (ego shift %.2f, v %.2f)",
       nero_ovl::RESUME_SAFE_S, nero_side_plan_out_ ? "out of the lane" : "in the lane", helper_->getEgoShift(), v);
     nero_paused_ = false;
+    nero_pause_pass_ = false;
     nero_side_pause_ = false;
     nero_side_stop_.reset();
     return false;
@@ -5350,6 +5489,511 @@ void StaticObstacleAvoidanceModule::neroOncomingReturn(AvoidancePlanningData & d
     "[NERO_SOA_OVL] oncoming %s %.1f m/s, gap %.1f m, beside / past the targets: back into the lane from %.1f m "
     "ahead over %.1f m (shift %.2f m)",
     nero_onc_->id.c_str(), nero_onc_->v, nero_onc_->gap, clear, length, ego_shift);
+}
+
+void StaticObstacleAvoidanceModule::neroReturnClear(AvoidancePlanningData & data)
+{
+  const auto ego_shift = helper_->getEgoShift();
+  const auto room = neroInLaneShiftLimit(data, ego_shift > 0.0, 0.0);
+  const auto & sp = data.candidate_path;
+  const auto & ref = data.reference_path.points;
+  const bool valid =
+    ref.size() >= 2 && sp.path.points.size() == ref.size() && sp.shift_length.size() == ref.size() &&
+    data.arclength_from_ego.size() == ref.size() && planner_data_->dynamic_object;
+  const auto t_start = std::chrono::steady_clock::now();
+  const auto & vp = planner_data_->parameters;
+  const double half_w = 0.5 * vp.vehicle_width;
+  const auto stop_margin = [](const uint8_t label) {
+    return (label == ObjectClassification::UNKNOWN ? 0.3 : 0.1) + nero_rcl::LAT_EXTRA;
+  };
+  const auto keep_margin = [&](const uint8_t label) {  // the module's own lateral margin for the class
+    const auto it = parameters_->object_parameters.find(label);
+    if (it == parameters_->object_parameters.end()) return stop_margin(label);
+    const auto & op = it->second;
+    return std::max(stop_margin(label), op.lateral_hard_margin + op.lateral_soft_margin + op.envelope_buffer_margin);
+  };
+  const auto uuid_id = [](const unique_identifier_msgs::msg::UUID & u) {
+    char id[8];
+    std::snprintf(id, sizeof(id), "%02x%02x", u.uuid[0], u.uuid[1]);
+    return std::string(id);
+  };
+
+  // NERO_SOA_RETURN_CLEAR_PLACE: the places held before, joined by what is seen there now, dropped when gone or passed
+  const auto & pc = nero_rcl::place_cfg();
+  auto & places = nero_rcl::places();
+  struct PlaceAt
+  {
+    size_t k;
+    double s_near, s_far, l_lo, l_hi;
+  };
+  std::vector<PlaceAt> place_at;
+  std::optional<nero_proj::Proj<std::decay_t<decltype(ref)>>> proj;
+  const auto sl_of = [&](const double x, const double y) {  // arc length from ego / lateral (+ left) along the path
+    const auto q = autoware_utils::create_point(x, y, 0.0);
+    const size_t seg = nero_cgw::seg_of(ref, q, &proj.value());
+    return std::make_pair(
+      data.arclength_from_ego.at(seg) + proj->lonToSegment(seg, q), proj->lateral(q, seg));
+  };
+  const double now = clock_->now().seconds();
+  if (pc.on && valid) {
+    if (now < nero_rcl::places_t() - 1.0) places.clear();  // the clock went back: another run
+    nero_rcl::places_t() = now;
+    proj.emplace(ref);
+    for (const auto & o : planner_data_->dynamic_object->objects) {
+      if (places.empty()) break;
+      const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
+      if (std::hypot(tw.x, tw.y) >= pc.merge_v) continue;  // a passing car never joins a place
+      const auto & c = o.kinematics.initial_pose_with_covariance.pose.position;
+      std::optional<autoware_utils::Polygon2d> poly;
+      for (auto & pl : places) {
+        if (std::hypot(c.x - pl.c0.x, c.y - pl.c0.y) > nero_rcl::PLACE_CENTRE_M) continue;
+        if (!poly) poly = autoware_utils::to_polygon2d(o.kinematics.initial_pose_with_covariance.pose, o.shape);
+        if (boost::geometry::distance(poly.value(), pl.hull) > pc.match_m) continue;
+        autoware_utils::Polygon2d all = pl.hull;
+        for (const auto & q : poly->outer()) all.outer().push_back(q);
+        autoware_utils::Polygon2d hull;
+        boost::geometry::convex_hull(all, hull);
+        pl.hull = hull;
+        pl.last_seen = now;
+        const auto label = utils::getHighestProbLabel(o.classification);
+        pl.margin = std::max(pl.margin, stop_margin(label));
+        pl.keep = std::max(pl.keep, keep_margin(label));
+        const auto id = uuid_id(o.object_id);
+        if (pl.ids.find(id) == std::string::npos) {
+          pl.ids += ">" + id;
+          RCLCPP_WARN(
+            getLogger(), "[NERO_SOA_RCL] place %s: %s seen there now (v %.2f): the hold carries on with the place",
+            pl.ids.c_str(), id.c_str(), std::hypot(tw.x, tw.y));
+        }
+        break;
+      }
+    }
+    for (size_t k = 0; k < places.size();) {
+      PlaceAt at{k, 1e9, -1e9, 1e9, -1e9};
+      for (const auto & q : places.at(k).hull.outer()) {
+        const auto [s_q, l_q] = sl_of(q.x(), q.y());
+        if (!std::isfinite(s_q) || !std::isfinite(l_q)) continue;
+        at.s_near = std::min(at.s_near, s_q);
+        at.s_far = std::max(at.s_far, s_q);
+        at.l_lo = std::min(at.l_lo, l_q);
+        at.l_hi = std::max(at.l_hi, l_q);
+      }
+      const bool gone = now - places.at(k).last_seen > pc.unseen_s;
+      const bool passed = at.s_far < -vp.base_link2rear - nero_rcl::LON_MARGIN;
+      if (gone || passed || at.s_near > nero_rcl::HORIZON + 30.0) {
+        RCLCPP_INFO(
+          getLogger(), "[NERO_SOA_RCL] place %s released: %s", places.at(k).ids.c_str(),
+          gone ? "nothing seen there" : (passed ? "ego's rear is past it" : "far away"));
+        places.erase(places.begin() + static_cast<std::ptrdiff_t>(k));
+        continue;
+      }
+      place_at.push_back(at);
+      ++k;
+    }
+  }
+  if (
+    !room || (std::abs(ego_shift) <= room.value() && place_at.empty()) || nero_paused_ || nero_returning_ ||
+    nero_cgw_active_) {
+    nero_rcl_holding_ = false;  // the body is in its lane, or overtake v6's pause / quick return / the give-way has it
+    return;
+  }
+  if (!valid) {
+    return;
+  }
+  struct Standing
+  {
+    autoware_utils::Polygon2d poly;
+    double margin;        // obstacle_stop's lateral margin for the class (UNKNOWN 0.3, others 0.1) + LAT_EXTRA
+    double s_near, s_far; // its nearest / farthest point along the reference path from ego
+    std::string id;
+    double keep{0.0};     // NERO_SOA_RETURN_CLEAR_PLACE: the module's own lateral margin for the class
+    int place{-1};        // ... a remembered place (index into places), not an object of this cycle
+    double l_lo{0.0}, l_hi{0.0};
+    bool l_ok{false};
+    geometry_msgs::msg::Point c;
+  };
+  // standing objects near enough to matter: along the next HORIZON m, laterally between the lane centre and ego's
+  // shift (plus the body and the margin)
+  const double band_lo = std::min(0.0, ego_shift) - half_w - 1.0;
+  const double band_hi = std::max(0.0, ego_shift) + half_w + 1.0;
+  std::vector<Standing> objs;
+  // NERO_SOA_BLOCKED_PASS (izparked-3 05:3x): with a stop before a blocker that closes the lane, nothing beyond where ego's
+  // front stops is reached: the way back is not held for it (sim 1122-052412: the shift held for the junction car's nose
+  // kept ego over the line, the oncoming truck 620b then made the stock pause stop at once)
+  double nero_bp_stop_s = 1e9;
+  if (nero_bp::env().on && nero_bp_stop_pt_) {
+    nero_bp_stop_s = nero_mu::calcSignedArcLength(ref, getEgoPosition(), nero_bp_stop_pt_.value()) - 4.0;
+  }
+  for (const auto & o : planner_data_->dynamic_object->objects) {
+    const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
+    if (std::hypot(tw.x, tw.y) >= 0.5) continue;  // standing objects only
+    // its centre's place along / beside the reference path and its half diagonal: a conservative extent (one
+    // projection per object; the exact far end only for the objects the plan runs into)
+    const auto & c = o.kinematics.initial_pose_with_covariance.pose.position;
+    if (std::hypot(c.x - getEgoPosition().x, c.y - getEgoPosition().y) > nero_rcl::HORIZON + 30.0) continue;
+    const double r = 0.5 * std::hypot(o.shape.dimensions.x, o.shape.dimensions.y);
+    const size_t seg = nero_mu::findNearestSegmentIndex(ref, c);
+    const double s_c = data.arclength_from_ego.at(seg) + nero_mu::calcLongitudinalOffsetToSegment(ref, seg, c);
+    const double l_c = nero_mu::calcLateralOffset(ref, c, seg);
+    Standing st;
+    st.margin =
+      (utils::getHighestProbLabel(o.classification) == ObjectClassification::UNKNOWN ? 0.3 : 0.1) +
+      nero_rcl::LAT_EXTRA;
+    if (pc.on) {
+      st.keep = keep_margin(utils::getHighestProbLabel(o.classification));
+      st.c = c;
+    }
+    st.s_near = s_c - r;
+    st.s_far = s_c + r;
+    if (st.s_far < -vp.base_link2rear || st.s_near > nero_rcl::HORIZON + 30.0) continue;  // behind ego / far ahead
+    if (st.s_near > nero_bp_stop_s) continue;  // NERO_SOA_BLOCKED_PASS: beyond the stop
+    if (l_c + r < band_lo - st.margin || l_c - r > band_hi + st.margin) continue;         // off to the side
+    st.poly = autoware_utils::to_polygon2d(o.kinematics.initial_pose_with_covariance.pose, o.shape);
+    char id[8];
+    std::snprintf(id, sizeof(id), "%02x%02x", o.object_id.uuid[0], o.object_id.uuid[1]);
+    st.id = id;
+    objs.push_back(st);
+  }
+  const size_t n_cur = objs.size();  // NERO_SOA_RETURN_CLEAR_PLACE: the remembered places follow the objects of now
+  for (const auto & at : place_at) {
+    if (at.s_near > nero_bp_stop_s) continue;  // NERO_SOA_BLOCKED_PASS: beyond the stop
+    const auto & pl = places.at(at.k);
+    Standing st;
+    st.poly = pl.hull;
+    st.margin = pl.margin;
+    st.keep = pl.keep;
+    st.s_near = at.s_near;
+    st.s_far = at.s_far;
+    st.id = "@" + pl.ids.substr(1);
+    st.place = static_cast<int>(at.k);
+    st.l_lo = at.l_lo;
+    st.l_hi = at.l_hi;
+    st.l_ok = true;
+    st.c = pl.c0;
+    objs.push_back(st);
+  }
+  const bool any_place = objs.size() > n_cur;
+  const auto footprint = [&](const geometry_msgs::msg::Pose & p) {
+    return autoware_utils::to_footprint(p, vp.base_link2front, vp.base_link2rear, vp.vehicle_width);
+  };
+  // the body at path arc length s can only come near objects overlapping [s - rear, s + front] (+ 0.5 m)
+  const auto near_s = [&](const Standing & o, const double s) {
+    return o.s_near <= s + vp.base_link2front + 0.5 && o.s_far >= s - vp.base_link2rear - 0.5;
+  };
+  const auto ego_idx = data.ego_closest_path_index;
+  constexpr double STEP = 0.5;  // body poses every 0.5 m
+
+  // the module's plan where it brings the body back toward the lane: the standing objects it runs into there that a
+  // body holding ego's shift at the same place clears
+  std::vector<size_t> hit;
+  std::vector<size_t> grown;  // NERO_SOA_RETURN_CLEAR_PLACE: places the shift held itself comes too near (they grew)
+  double last_s = -1e9;
+  for (size_t i = ego_idx; i < ref.size(); ++i) {
+    const double s = data.arclength_from_ego.at(i);
+    if (s > nero_rcl::HORIZON) break;
+    // a remembered place counts wherever the plan passes it, not only where the plan comes back toward the lane
+    const bool back = std::abs(sp.shift_length.at(i)) <= std::abs(ego_shift) - nero_rcl::TOWARD_EPS;
+    if (s < 0.0 || (!back && !any_place)) continue;
+    if (s - last_s < STEP) continue;
+    last_s = s;
+    std::optional<autoware_utils::Polygon2d> f_plan;
+    for (size_t k = 0; k < objs.size(); ++k) {
+      if (!back && objs.at(k).place < 0) continue;
+      if (!near_s(objs.at(k), s) || std::find(hit.begin(), hit.end(), k) != hit.end()) continue;
+      if (!f_plan) f_plan = footprint(sp.path.points.at(i).point.pose);
+      // a return toward the lane stops grow_m further from a place (it never pushes ego out)
+      const double m_hit = objs.at(k).margin + (back && objs.at(k).place >= 0 ? pc.grow_m : 0.0);
+      if (boost::geometry::distance(f_plan.value(), objs.at(k).poly) >= m_hit) continue;
+      const auto f_hold = footprint(autoware_utils::calc_offset_pose(ref.at(i).point.pose, 0.0, ego_shift, 0.0));
+      if (boost::geometry::distance(f_hold, objs.at(k).poly) < objs.at(k).margin) {  // in the way out there too
+        if (objs.at(k).place >= 0 && std::find(grown.begin(), grown.end(), k) == grown.end()) grown.push_back(k);
+        continue;
+      }
+      hit.push_back(k);
+    }
+  }
+  const auto elapsed_ms = [&] {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  };
+  // NERO_SOA_RETURN_CLEAR_PLACE: the shift to hold (target) and the distance over which the body eases to it from ego
+  double target = ego_shift;
+  double ease = 0.0;
+  bool reduce = false;           // eases toward the lane: the module's own margins to everything on the way
+  std::string how;
+  std::vector<size_t> held = hit;
+  std::vector<size_t> unheld;    // places that grew where no step out is allowed: held as close as ego is, not checked
+  if (pc.on && (!hit.empty() || !grown.empty())) {
+    const auto extent = [&](Standing & o) {
+      if (o.l_ok) return;
+      o.l_lo = 1e9;
+      o.l_hi = -1e9;
+      for (const auto & q : o.poly.outer()) {
+        const double l_q = sl_of(q.x(), q.y()).second;
+        if (!std::isfinite(l_q)) continue;
+        o.l_lo = std::min(o.l_lo, l_q);
+        o.l_hi = std::max(o.l_hi, l_q);
+      }
+      o.l_ok = o.l_lo <= o.l_hi;
+    };
+    double l_mid = 0.0;
+    for (const auto & ks : {hit, grown}) {
+      for (const auto k : ks) {
+        extent(objs.at(k));
+        l_mid += objs.at(k).l_lo + objs.at(k).l_hi;
+      }
+    }
+    // ego keeps to its shift's side, or (in its lane) away from what it holds for
+    const double sgn = std::abs(ego_shift) > 1.0e-3 ? (ego_shift > 0.0 ? 1.0 : -1.0) : (l_mid <= 0.0 ? 1.0 : -1.0);
+    const double u_e = sgn * ego_shift;
+    double need_keep = 0.0;  // the smallest shift (toward sgn) that keeps the module's own margin from them
+    double need_stop = 0.0;  // ... obstacle_stop's margin + LAT_EXTRA
+    double need_grow = 0.0;  // ... that margin + grow_m (room for the polygon to grow)
+    const auto need = [&](const std::vector<size_t> & ks) {
+      for (const auto k : ks) {
+        const auto & o = objs.at(k);
+        if (!o.l_ok || sgn * 0.5 * (o.l_lo + o.l_hi) >= u_e) continue;  // only what lies on the lane side of ego
+        const double u_edge = sgn > 0.0 ? o.l_hi : -o.l_lo;  // its edge toward ego's side
+        need_keep = std::max(need_keep, u_edge + half_w + std::max(o.keep, o.margin));
+        need_stop = std::max(need_stop, u_edge + half_w + o.margin);
+        need_grow = std::max(need_grow, u_edge + half_w + std::max(o.keep, o.margin + pc.grow_m));
+      }
+    };
+    need(hit);
+    need(grown);
+    // a step out toward sgn only with no moving vehicle beside ego on that side (from SIDE_BACK_M behind to
+    // SIDE_FRONT_M ahead, within SIDE_LAT_M of the body)
+    const auto side_free = [&] {
+      for (const auto & o : planner_data_->dynamic_object->objects) {
+        const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
+        if (std::hypot(tw.x, tw.y) < nero_rcl::SIDE_MIN_V) continue;
+        const auto & c = o.kinematics.initial_pose_with_covariance.pose.position;
+        if (std::hypot(c.x - getEgoPosition().x, c.y - getEgoPosition().y) > nero_rcl::SIDE_BACK_M + 10.0) continue;
+        const auto [s_c, l_c] = sl_of(c.x, c.y);
+        const double r = 0.5 * std::hypot(o.shape.dimensions.x, o.shape.dimensions.y);
+        if (!std::isfinite(s_c) || s_c + r < -nero_rcl::SIDE_BACK_M || s_c - r > nero_rcl::SIDE_FRONT_M) continue;
+        const double body = u_e + half_w;
+        if (sgn * l_c + r < body) continue;  // not beside ego on that side
+        if (sgn * l_c - r - body > nero_rcl::SIDE_LAT_M) continue;
+        return std::string("a moving object beside ego on that side (") + uuid_id(o.object_id) + ")";
+      }
+      return std::string();
+    };
+    if (!grown.empty() && need_stop > u_e + 0.02) {
+      const double step = need_stop - u_e;
+      const auto beside = step <= nero_rcl::STEP_OUT_MAX ? side_free() : std::string("more than the step allowed");
+      if (beside.empty()) {
+        target = sgn * need_stop;
+        ease = std::max(nero_ovl::MIN_EASE_DISTANCE, helper_->getSharpAvoidanceDistance(step));
+        how = "steps out";
+        held.insert(held.end(), grown.begin(), grown.end());
+      } else {
+        how = "no step out: " + beside;
+        unheld = grown;
+      }
+    } else if (!grown.empty()) {
+      held.insert(held.end(), grown.begin(), grown.end());
+    }
+    // + PARTIAL_BUFFER: the analytic need (lateral offsets) and the footprint check differ by mm on a curved path
+    // toward the lane down to the growth allowance, but not further out than the body in its lane needs
+    const double eased = std::max(need_keep, std::min(need_grow, room.value()));
+    if (pc.partial && how.empty() && !hit.empty() && eased + nero_rcl::PARTIAL_BUFFER < u_e - 0.05) {
+      target = sgn * std::max(0.0, eased + nero_rcl::PARTIAL_BUFFER);
+      ease = helper_->getNominalAvoidanceDistance(u_e - std::abs(target));
+      reduce = true;
+      how = "eases toward the lane";
+    }
+  }
+  if (held.empty()) {
+    nero_rcl_holding_ = false;
+    if (nero_rcl::debug()) {
+      RCLCPP_INFO_THROTTLE(
+        getLogger(), *clock_, 1000, "[NERO_SOA_RCL] out (shift %.2f): the plan back is clear (%zu objects, %.2f ms)",
+        ego_shift, objs.size(), elapsed_ms());
+    }
+    if (!how.empty()) {
+      RCLCPP_WARN_THROTTLE(getLogger(), *clock_, 1000, "[NERO_SOA_RCL] shift %.2f kept: %s", ego_shift, how.c_str());
+    }
+    return;
+  }
+
+  // the next stop line or junction lanelet ahead: the way back must be over before the front reaches it
+  double limit = data.arclength_from_ego.back() - vp.base_link2front;
+  for (const double d : neroStopsAhead(data)) {
+    if (d > 0.0) limit = std::min(limit, d - vp.base_link2front - 0.5);
+  }
+
+  // hold ego's shift until the rear is past those objects, then back to the centre (smooth S); every standing object
+  // in the way back pushes the start past it; the hold itself must be clear
+  double start = 0.0;
+  std::string who;
+  for (const auto k : held) {
+    auto & o = objs.at(k);
+    if (o.place >= 0) {  // NERO_SOA_RETURN_CLEAR_PLACE: a place's far end is exact already
+      start = std::max(start, o.s_far + vp.base_link2rear + nero_rcl::LON_MARGIN);
+      who += (who.empty() ? "" : ",") + o.id;
+      continue;
+    }
+    o.s_far = -1e9;  // the exact far end of the objects the plan ran into
+    for (const auto & q : o.poly.outer()) {
+      o.s_far = std::max(
+        o.s_far, nero_mu::calcSignedArcLength(
+                   ref, getEgoPosition(), autoware_utils::create_point(q.x(), q.y(), 0.0)));
+    }
+    start = std::max(start, o.s_far + vp.base_link2rear + nero_rcl::LON_MARGIN);
+    who += (who.empty() ? "" : ",") + objs.at(k).id;
+  }
+  const double v = std::max(getEgoSpeed(), 1.0);
+  struct Attempt
+  {
+    double target, ease;
+    bool reduce;
+  };
+  double ease_start = 0.0;  // the ease toward the target starts here (past whatever it would come too near)
+  std::vector<Attempt> attempts{{target, ease, reduce}};
+  if (reduce && std::abs(target) + nero_rcl::PARTIAL_STEP < std::abs(ego_shift) - 0.05) {
+    // a little further out before the full hold (a standing object on the way back that needs a bit more room)
+    const double t2 = target + (ego_shift > 0.0 ? 1.0 : -1.0) * nero_rcl::PARTIAL_STEP;
+    attempts.push_back({t2, helper_->getNominalAvoidanceDistance(std::abs(ego_shift - t2)), true});
+  }
+  if (std::abs(target - ego_shift) > 1.0e-3 && how != "steps out") attempts.push_back({ego_shift, 0.0, false});
+  std::string why = "no way back before the stop line / junction";
+  for (const auto & at : attempts) {
+    target = at.target;
+    ease = at.ease;
+    ease_start = 0.0;
+    const double len_nominal = helper_->getNominalAvoidanceDistance(std::abs(target));
+    const double len_sharp = std::max(
+      nero_ovl::MIN_EASE_DISTANCE, autoware::motion_utils::calc_longitudinal_dist_from_jerk(
+                                     std::abs(target), parameters_->lateral_max_jerk_map.back(), v));
+    const auto y = [&](const double s, const double st, const double len) {
+      double h = target;
+      if (ease > 0.0 && s < ease_start + ease) {
+        const double x = std::max(s - ease_start, 0.0) / ease;
+        h = ego_shift + (target - ego_shift) * x * x * (3.0 - 2.0 * x);
+      }
+      if (s <= st) return h;
+      if (s >= st + len) return 0.0;
+      const double x = (s - st) / std::max(len, 0.1);
+      return target * (1.0 - x * x * (3.0 - 2.0 * x));
+    };
+    for (const double len : {len_nominal, len_sharp}) {
+      double st = std::max(start, ease_start + ease);
+      for (int iter = 0; iter < 20 && st + len <= limit; ++iter) {
+        double far = -1e9;
+        std::string blocker;
+        bool hold_blocked = false;
+        double blocker_far = -1e9;
+        double last = -1e9;
+        for (size_t i = ego_idx; i < ref.size(); ++i) {
+          const double s = data.arclength_from_ego.at(i);
+          if (s > st + len + vp.base_link2front) break;
+          if (s < 0.0 || s - last < STEP) continue;
+          last = s;
+          std::optional<autoware_utils::Polygon2d> f;
+          for (size_t k = 0; k < objs.size(); ++k) {
+            const auto & o = objs.at(k);
+            if (!near_s(o, s) || std::find(unheld.begin(), unheld.end(), k) != unheld.end()) continue;
+            if (!f) f = footprint(autoware_utils::calc_offset_pose(ref.at(i).point.pose, 0.0, y(s, st, len), 0.0));
+            // easing toward the lane keeps the module's own margins to everything on the way
+            const double m = at.reduce && s >= ease_start && s <= st ? std::max(o.margin, o.keep) : o.margin;
+            if (boost::geometry::distance(f.value(), o.poly) >= m) continue;
+            if (s <= st) {
+              hold_blocked = true;
+              blocker = o.id;
+              blocker_far = std::max(blocker_far, o.s_far);
+            } else if (o.s_far > far) {
+              far = o.s_far;
+              blocker = o.id;
+            }
+          }
+          if (hold_blocked) break;
+        }
+        if (hold_blocked) {
+          // easing toward the lane: start the ease once the body is past what it came too near, if it still fits
+          const double later = blocker_far + vp.base_link2rear + 0.5;
+          if (at.reduce && later > ease_start && later + ease <= start) {
+            ease_start = later;
+            st = std::max(start, ease_start + ease);
+            continue;
+          }
+          why = "holding the shift runs into " + blocker;
+          break;
+        }
+        if (far < -1e8) {
+          if (std::abs(target - ego_shift) <= 1.0e-3) {
+            neroFreezeShift(data, ego_shift, 0.0, st, len);
+          } else {
+            // NERO_SOA_RETURN_CLEAR_PLACE: ego's shift up to ease_start, eased to the target, held to st, back to the
+            // centre over len
+            neroFreezeShift(data, ego_shift, 0.0, ease_start, ease, target);
+            const auto & pts = data.reference_path.points;
+            const auto i0 = std::max(
+              ego_idx, utils::static_obstacle_avoidance::findPathIndexFromArclength(data.arclength_from_ego, st));
+            const auto i1 =
+              utils::static_obstacle_avoidance::findPathIndexFromArclength(data.arclength_from_ego, st + len);
+            if (i1 > i0 + 1 && std::abs(target) > 1.0e-2) {
+              ShiftLine back;
+              back.start = pts.at(i0).point.pose;
+              back.end = pts.at(i1).point.pose;
+              back.start_shift_length = target;
+              back.end_shift_length = 0.0;
+              path_shifter_.addShiftLine(back);
+            }
+          }
+          data.new_shift_line.clear();
+          data.safe_shift_line.clear();
+          if (!pc.on) {
+            RCLCPP_WARN_THROTTLE(
+              getLogger(), *clock_, 1000,
+              "[NERO_SOA_RCL] the way back toward the lane ran into %s: shift %.2f held, back from %.1f m over %.1f m "
+              "(stop line / junction %.1f m; %zu objects, %.2f ms)",
+              who.c_str(), ego_shift, st, len, limit, objs.size(), elapsed_ms());
+          } else {
+            RCLCPP_WARN_THROTTLE(
+              getLogger(), *clock_, 1000,
+              "[NERO_SOA_RCL] the way back toward the lane ran into %s: shift %.2f -> %.2f held (%s from %.1f m over "
+              "%.1f m), back from %.1f m over %.1f m (stop line / junction %.1f m; %zu objects, %zu places, %.2f ms)",
+              who.c_str(), ego_shift, target, how.empty() ? "kept" : how.c_str(), ease_start, ease, st, len, limit,
+              objs.size(), places.size(), elapsed_ms());
+            // every object of this cycle it held for is a place from now on (or joins the one it is at)
+            for (const auto k : held) {
+              const auto & o = objs.at(k);
+              if (o.place >= 0) continue;
+              bool known = false;
+              for (const auto & pl : places) {
+                if (
+                  std::hypot(o.c.x - pl.c0.x, o.c.y - pl.c0.y) <= nero_rcl::PLACE_CENTRE_M &&
+                  boost::geometry::distance(o.poly, pl.hull) <= pc.match_m) {
+                  known = true;
+                  break;
+                }
+              }
+              if (known) continue;
+              nero_rcl::Place pl;
+              boost::geometry::convex_hull(o.poly, pl.hull);
+              pl.c0 = o.c;
+              pl.margin = o.margin;
+              pl.keep = std::max(o.keep, o.margin);
+              pl.last_seen = now;
+              pl.ids = ">" + o.id;
+              places.push_back(pl);
+              RCLCPP_WARN(
+                getLogger(), "[NERO_SOA_RCL] place %s held: kept until ego's rear is %.1f m past it",
+                o.id.c_str(), nero_rcl::LON_MARGIN);
+            }
+          }
+          nero_rcl_holding_ = true;
+          return;
+        }
+        st = std::max(st, far + vp.base_link2rear + nero_rcl::LON_MARGIN);
+        why = "way back blocked up to " + blocker;
+      }
+    }
+  }
+  nero_rcl_holding_ = false;
+  RCLCPP_WARN_THROTTLE(
+    getLogger(), *clock_, 1000, "[NERO_SOA_RCL] the way back toward the lane ran into %s, no hold: %s (%.2f ms)",
+    who.c_str(), why.c_str(), elapsed_ms());
 }
 
 std::optional<StaticObstacleAvoidanceModule::NeroCgwCar> StaticObstacleAvoidanceModule::neroCgwFindCar(
@@ -6686,11 +7330,9 @@ std::optional<std::string> StaticObstacleAvoidanceModule::neroBlockerClosesLane(
     const double a = -(d_other - hw);      // ego's centre: furthest to the other side, body inside the lane
     const double b = d_pass + be.over - hw;  // ... furthest to the pass side, body at most `over` past the line
     if (a <= lo - hw - m || b >= hi + hw + m) return std::nullopt;  // a way past it on one side or the other
-    if (utils::static_obstacle_avoidance::isDriven(o)) {
-      nero_bp_place_ = c;  // the latch: neroBlockedPassLatch keeps the wait while it drives off
-      nero_bp_place_t_ = clock_->now().seconds();
-      nero_bp_clear_since_ = -1.0;
-    }
+    nero_bp_place_ = c;  // the latch: neroBlockedPassLatch keeps the wait while a vehicle is still here
+    nero_bp_place_t_ = clock_->now().seconds();
+    nero_bp_clear_since_ = -1.0;
     // the stop before it (neroInsertBlockerStop): its corner nearest along the path
     if (!nero_bp_stop_pt_) {
       RCLCPP_WARN(getLogger(), "[NERO_SOA_BLOCKED_PASS] %s closes the lane: the stop goes before it", nero_corridor_blocker_.c_str());
@@ -6712,10 +7354,8 @@ void StaticObstacleAvoidanceModule::neroBlockedPassLatch(const AvoidancePlanning
 {
   // izparked-3 (A1 sim 1122-031459 t 19-24): the robot set off the moment the car that closed the lane started to pull out
   // (a moving car is no corridor blocker); that car came toward it, the oncoming pause cut the shift and obstacle_stop
-  // braked on the nose-in target's corner (-1.66, 1 s -1.06). The wait now holds while a vehicle drives within PLACE_M of
-  // the place of the vehicle that closed the lane (at most LATCH_S after it last did), if the pass still needs the line.
-  // (28 Dec 2026, 16:45, driven again: a piece of a wall closed the lane for a moment, and a car parked 2.8 m beside the way kept the pass
-  // closed for 14 s. Who stands is asked where they stand, neroCorridorBlocker)
+  // braked on the nose-in target's corner (-1.66, 1 s -1.06). The wait now holds while a vehicle is still within PLACE_M of
+  // the place of the blocker that closed the lane (at most LATCH_S after it last did), if the pass still needs the line.
   constexpr double LATCH_S = 30.0;
   constexpr double PLACE_M = 6.0;
   nero_bp_latched_ = false;
@@ -6743,18 +7383,26 @@ void StaticObstacleAvoidanceModule::neroBlockedPassLatch(const AvoidancePlanning
   }
   const auto room = neroInLaneShiftLimit(data, max_shift > 0.0, 0.0);
   if (!room || std::abs(max_shift) <= room.value()) return;
-  const auto * who = utils::static_obstacle_avoidance::getWhoDrivesOff(*planner_data_->dynamic_object, nero_bp_place_.value(), PLACE_M);
-  if (who != nullptr) {
+  const auto & pl = nero_bp_place_.value();
+  for (const auto & o : planner_data_->dynamic_object->objects) {
+    const auto label = utils::getHighestProbLabel(o.classification);
+    if (
+      label != ObjectClassification::CAR && label != ObjectClassification::TRUCK && label != ObjectClassification::BUS &&
+      label != ObjectClassification::TRAILER && label != ObjectClassification::MOTORCYCLE) {
+      continue;
+    }
+    const auto & p = o.kinematics.initial_pose_with_covariance.pose.position;
+    if (std::hypot(p.x - pl.x, p.y - pl.y) > PLACE_M) continue;
     char buf[48];
-    std::snprintf(buf, sizeof(buf), "vehicle %02x%02x", who->object_id.uuid[0], who->object_id.uuid[1]);
+    std::snprintf(buf, sizeof(buf), "vehicle %02x%02x", o.object_id.uuid[0], o.object_id.uuid[1]);
     nero_corridor_blocker_ = buf;
     nero_bp_latched_ = true;
     nero_bp_clear_since_ = -1.0;
-    const auto & tw = who->kinematics.initial_twist_with_covariance.twist.linear;
+    const auto & tw = o.kinematics.initial_twist_with_covariance.twist.linear;
     RCLCPP_WARN_THROTTLE(
       getLogger(), *clock_, 1000,
-      "[NERO_SOA_BLOCKED_PASS] %s (v %.1f) drives at the place of the vehicle that closed the lane %.1f s ago: wait", buf,
-      std::hypot(tw.x, tw.y), now - nero_bp_place_t_);
+      "[NERO_SOA_BLOCKED_PASS] %s (v %.1f) is still at the place of the blocker that closed the lane %.1f s ago: wait",
+      buf, std::hypot(tw.x, tw.y), now - nero_bp_place_t_);
     return;
   }
   // released once the place has been clear for CLEAR_S (a track id switch leaves the place empty for up to 1.2 s: capture A1
@@ -6918,6 +7566,19 @@ void StaticObstacleAvoidanceModule::neroInsertPauseStop(ShiftedPath & shifted_pa
   if (!target_distance) {
     return;
   }
+  if (nero_pause_pass_ && !nero_side_pause_) {  // NERO_SOA_BLOCKED_PASS: no stop, v_pass from where the stop would have been
+    // izparked-3: never sooner than a 0.8 m/s2 slow-down from ego's speed (route 1122-025244 t 31.1: the pass decided with the
+    // target beside ego put v_pass at the robot: 3.6 -> 1.4 m/s at -2.5 m/s2)
+    const double v = getEgoSpeed();
+    const double vp = nero_bp::env().v_pass;
+    const double d_soft = v > vp ? (v * v - vp * vp) / (2.0 * 0.8) : 0.0;
+    const double d_slow = std::max(
+      d_soft,
+      std::max(0.0, target_distance.value() - planner_data_->parameters.base_link2front - nero_ovl::BESIDE_MARGIN));
+    utils::static_obstacle_avoidance::insertDecelPoint(
+      getEgoPosition(), d_slow, nero_bp::env().v_pass, shifted_path.path, stop_pose_);
+    return;
+  }
   if (nero_side_pause_) {  // NERO_SOA_SIDE_LANE: no stop while the hold keeps the hard margin, else at its stop point
     if (nero_side_pass_ || !nero_side_stop_) {
       return;
@@ -6930,25 +7591,10 @@ void StaticObstacleAvoidanceModule::neroInsertPauseStop(ShiftedPath & shifted_pa
       getEgoPosition(), std::max(0.0, std::min(d_pt, d_max)), 0.0, shifted_path.path, stop_pose_);
     return;
   }
-  const double paused_for = utils::static_obstacle_avoidance::getPausedFor(
-    data.reference_path.points, getEgoPosition(),
-    nero_lane_block_ ? std::make_optional(nero_lane_block_->second) : std::nullopt, nero_paused_for_, target_distance.value());
   const auto stop_distance =
-    std::max(0.0, paused_for - planner_data_->parameters.base_link2front - nero_ovl::BESIDE_MARGIN);
+    std::max(0.0, target_distance.value() - planner_data_->parameters.base_link2front - nero_ovl::BESIDE_MARGIN);
   utils::static_obstacle_avoidance::insertDecelPoint(
     getEgoPosition(), stop_distance, 0.0, shifted_path.path, stop_pose_);
-}
-
-bool StaticObstacleAvoidanceModule::keepsRoomToWhoStands(const ShiftedPath & way) const
-{
-  if (gone_round_.empty() || !ruler_) return true;
-  if (utils::static_obstacle_avoidance::keepsRoomToWhoStands(
-        way.shift_length, avoid_data_.arclength_from_ego, avoid_data_.ego_closest_path_index, gone_round_, *ruler_,
-        planner_data_->parameters, parameters_)) {
-    return true;
-  }
-  RCLCPP_INFO_THROTTLE(getLogger(), *clock_, 500, "unsafe: the way has less than the least room to somebody who stands beside it");
-  return false;
 }
 
 bool StaticObstacleAvoidanceModule::isSafePath(
@@ -7006,27 +7652,13 @@ bool StaticObstacleAvoidanceModule::isSafePath(
     return true;
   }
 
-  if (!keepsRoomToWhoStands(shifted_path)) {
-    safe_count_ = 0;
-    return false;
-  }
-
   const auto hysteresis_factor = safe_ ? 1.0 : parameters_->hysteresis_factor_expand_rate;
 
-  auto safety_check_target_objects =
+  const auto safety_check_target_objects =
     utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_, gone_round_);
-  utils::static_obstacle_avoidance::askWhoMovesFirst(safety_check_target_objects);
+      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug);
 
-  const double nero_now = clock_->now().seconds();
-  if (nero_side_on && !nero_plan_out && nero_now - nero_side_out_last_ > 1.0) {
-    nero_side_out_.forget();  // no out-of-lane candidate for 1 s: its safe state is stale
-  }
-  if (nero_plan_out) nero_side_out_last_ = nero_now;
-
-  using Cycle = utils::static_obstacle_avoidance::OwnSafeCycles::Cycle;
   if (safety_check_target_objects.empty()) {
-    if (nero_plan_out) nero_side_out_.judge(Cycle::NOBODY, parameters_->hysteresis_factor_safe_count);
     return true;
   }
 
@@ -7057,6 +7689,12 @@ bool StaticObstacleAvoidanceModule::isSafePath(
     parameters_->object_parameters.at(ObjectClassification::UNKNOWN).lateral_hard_margin);
   std::vector<autoware_utils::Polygon2d> nero_sq_fps;
 
+  const double nero_now = clock_->now().seconds();
+  if (nero_side_on && !nero_plan_out && nero_now - nero_side_out_last_ > 1.0) {
+    nero_side_out_safe_ = false;  // no out-of-lane candidate for 1 s: its safe state is stale
+    nero_side_out_count_ = 0;
+  }
+  if (nero_plan_out) nero_side_out_last_ = nero_now;
   // A's objects after the first unsafe one (isSafePath stops there): is any of them unsafe too (the side pause's trigger)
   const auto nero_scan_rest = [&](const size_t from) {
     for (size_t k = from; k < safety_check_target_objects.size() && !nero_side_unsafe_; ++k) {
@@ -7235,7 +7873,8 @@ bool StaticObstacleAvoidanceModule::isSafePath(
         }
         if (nero_plan_out) {
           nero_scan_rest(nero_idx);
-          nero_side_out_.judge(Cycle::UNSAFE, parameters_->hysteresis_factor_safe_count);
+          nero_side_out_safe_ = false;
+          nero_side_out_count_ = 0;
         }
         nero_note_unsafe(object, current_debug_data.second);  // NERO_SOA_HOLD_CROSSING
 
@@ -7259,14 +7898,11 @@ bool StaticObstacleAvoidanceModule::isSafePath(
   safe_count_++;
 
   // NERO_SOA_SIDE_LANE: an out-of-lane plan needs its own safe cycles (in-lane "safe" cycles must not carry it)
-  // (31 Dec 2026, driven again in the simulator, 1231-210810: a wall was seen 19 m ahead, the first way round it left the lane. Nobody had
-  // moved there, but its cycles were counted from then on: it waited for one, at the last place where it can, 0.3 m ahead at 4.2 m/s)
-  if (nero_plan_out) {
-    const bool was_clear =
-      nero_side_out_.isNew() && utils::static_obstacle_avoidance::wasSideClear(
-                                  shifted_path.shift_length, avoid_data_.arclength_from_ego, ego_idx, p.vehicle_width,
-                                  parameters_->lateral_execution_threshold);
-    if (!nero_side_out_.judge(Cycle::SAFE, parameters_->hysteresis_factor_safe_count, was_clear)) return false;
+  if (nero_plan_out && !nero_side_out_safe_) {
+    if (++nero_side_out_count_ <= parameters_->hysteresis_factor_safe_count) {
+      return false;
+    }
+    nero_side_out_safe_ = true;
   }
 
   // NERO_SOA_START_SAFE_CYCLES: from (nearly) standstill the move starts only after N safe cycles in a row (one cycle
@@ -7391,12 +8027,11 @@ bool StaticObstacleAvoidanceModule::neroIsSafeRaw(
   if (!has_left_shift && !has_right_shift) {
     return true;
   }
-  if (!keepsRoomToWhoStands(shifted_path)) return false;
   const auto hysteresis_factor = safe_ ? 1.0 : parameters_->hysteresis_factor_expand_rate;
   std::vector<utils::path_safety_checker::ExtendedPredictedObject> own_targets;
   if (!ctx) {
     own_targets = utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug, passed_along_, gone_round_);
+      avoid_data_, planner_data_, parameters_, has_left_shift, has_right_shift, debug);
   }
   const auto & targets = ctx ? ctx->targets : own_targets;
   if (targets.empty()) {
@@ -7557,7 +8192,7 @@ void StaticObstacleAvoidanceModule::neroGapTiming(
     }
     if (ctx->has_left_shift || ctx->has_right_shift) {
       ctx->targets = utils::static_obstacle_avoidance::getSafetyCheckTargetObjects(
-        avoid_data_, planner_data_, parameters_, ctx->has_left_shift, ctx->has_right_shift, tmp, passed_along_, gone_round_);
+        avoid_data_, planner_data_, parameters_, ctx->has_left_shift, ctx->has_right_shift, tmp);
     }
     ctx->bumps = neroBumpsOnPath(sp);
     ctx->side_plan_out = nero_side::cfg().on && nero_side_plan_out_;  // NERO_SOA_SIDE_LANE (isSafePath's, same candidate)
@@ -7913,8 +8548,8 @@ BehaviorModuleOutput StaticObstacleAvoidanceModule::plan()
     spline_shift_path = helper_->getPreviousSplineShiftPath();
   }
 
-  // NERO_SOA_PATH_FROM_EGO: the output only; the module keeps its own plan as its previous path (its decisions
-  // stay on its plan)
+  // NERO_SOA_PATH_FROM_EGO: the output only; the module keeps its own plan as its previous path (its decisions, e.g.
+  // RETURN_CLEAR's hold of the shift at ego, stay on its plan)
   if (nero_pfe::env().on && success_spline_path_generation && success_linear_path_generation) {
     neroPathFromEgo(data, spline_shift_path);
   }
@@ -8664,18 +9299,6 @@ bool StaticObstacleAvoidanceModule::neroAnchorApply(PathShifter & path_shifter, 
 
 void StaticObstacleAvoidanceModule::neroAnchorResolve(AvoidancePlanningData & data) const
 {
-  // (24 Dec 2026, real clouds, 0101-014645, 33.1 to 34.4 s: the plan had the whole margin to the wall's end, the registered way lacked 0.38 m
-  // of it. The one curve to the plan's next level cut the corner and was refused, cycle after cycle: 0.37 m there. The sideways motion
-  // stopped first and then the plan had the room)
-  const auto plan = data.new_shift_line;
-  utils::static_obstacle_avoidance::askJoins([&](const int first) {
-    data.new_shift_line = plan;
-    return joinPlan(data, first);
-  });
-}
-
-std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData & data, const int first) const
-{
   using utils::static_obstacle_avoidance::findPathIndexFromArclength;
   constexpr double RATE_EPS = 0.004;  // [m/m] lateral rate of the path at ego below which the robot is not moving sideways
   constexpr double PIN_MIN = 1.5;     // [m] a fresh line end nearer than this is not a place the plan can still be changed for
@@ -8709,7 +9332,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
     RCLCPP_INFO(
       getLogger(), "[NERO_SOA_ANCHOR] ego shift %.2f rate %.3f/m (%.2f m/s) lat %.2f | reg %zu line(s) base %.2f | plan kept", y, r,
       r * getEgoSpeed(), ego_lat, reg.size(), path_shifter_.getBaseOffset());
-    return std::nullopt;
+    return;
   }
   // the registered plan on this cycle's reference path: the state at ego
   ShiftedPath cur;
@@ -8727,7 +9350,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
   };
   if (!path_shifter_.generate(&cur, true, SHIFT_TYPE::SPLINE) || cur.shift_length.size() != N) {
     fail("the registered path cannot be drawn", 0.0, 0.0);
-    return std::nullopt;
+    return;
   }
   const double y0 = cur.shift_length.at(i0);
   const double y1 = cur.shift_length.at(i1);
@@ -8821,25 +9444,12 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
   AvoidLineArray lines;
   std::string how;
   size_t carrier_relaxed = 0;
-  // a way out goes to its full level in one curve where that clears what is asked on the way. A level between is often only the place
-  // where an older way out ended: at the wall (sim 1230-232039, 12 to 19 s) 2.70 m at 5.7 m, then 3.10 at 6.9 m: too sharp a last bit,
-  // the whole plan refused, cycle after cycle, and the robot came to the wall's end 0.5 m too low and stood there for 5 s
-  const auto rises_until = [th](const AvoidLineArray & ls, const size_t first, const double from_level) {
-    const double out = ls.at(first).end_shift_length > 0.0 ? 1.0 : -1.0;
-    if (out * (ls.at(first).end_shift_length - from_level) < th) return first;
-    size_t last = first;
-    while (last + 1 < ls.size() &&
-           out * (ls.at(last + 1).end_shift_length - ls.at(last).end_shift_length) > 0.02) {
-      ++last;
-    }
-    return last;
-  };
   const double s_p = std::max(getEgoSpeed() * parameters_->min_prepare_time, parameters_->min_prepare_distance);
   const size_t idx_p = std::max(findPathIndexFromArclength(arc, s_p + 0.05), i0 + 1);
 
   // 1 keep: the registered lines before the first place the plans differ (one after the other, nothing stacked on them) that still
   // end on this cycle's needs stay as they are, started or not; the fresh lines beyond the last of them replace the rest
-  if (first <= 1) {
+  {
     const double diff_lon = generator_.neroAnchorDiffLon();
     std::vector<ShiftLine> kept;
     for (const auto & k : reg) {  // (in the order of their starts)
@@ -8850,12 +9460,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
       // 8.66 m, the registered path at 0.90": the registered rise [.. 0.58>0.90] ending at 8.67 m was kept (0.90 within 0.1 of the
       // merged needs 0.99 there), the fresh line after it was started at its 0.90, and the re-plan was the registered plan again:
       // nine cycles of re-plans that changed nothing, c4df's 1.00 never registered)
-      // (and from its end the need at the change can still be reached in comfort. At the wall (sim 1230-230521, 17.4 s) 3.20 m was needed
-      // at 3.6 m, the registered way out ended 2.80 m aside at 3.0 m and was kept, the fresh line to 3.20 left out as too short, plan
-      // after plan: the robot passed the wall's end 0.28 m from it)
-      const double to_need = std::abs(level_at(diff_lon) - k.end_shift_length);
-      const double room = to_need < th ? 0.5 : std::max(1.0, helper_->getSharpAvoidanceDistance(to_need));
-      if (lon_k >= diff_lon - room) break;
+      if (lon_k >= diff_lon - 0.5) break;
       const double level = cur.shift_length.at(k.end_idx);  // what the path really has at its end
       // (fb18: on a steep line one path step is worth slope x 0.3 m of level, as in the generator's comparison)
       const double k_slope = k.end_idx > k.start_idx && k.start_idx < N
@@ -8889,17 +9494,6 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
         if (l.end_longitudinal > lon_k + 1.0) lines.push_back(l);
       }
       if (!lines.empty() && lines.front().start_idx < last.end_idx) set_start(lines.front(), last.end_idx);
-      if (!lines.empty()) {  // too sharp after it: it is not kept
-        auto next = lines.front();
-        next.start_shift_length = last.end_shift_length;
-        if (
-          std::abs(next.end_shift_length) > std::abs(next.start_shift_length) &&
-          !helper_->isComfortable(AvoidLineArray{next})) {
-          lines.clear();
-          kept.pop_back();
-          continue;
-        }
-      }
       if (lines.empty()) {
         if (const auto h = hold_line(last.end_idx, last.end_shift_length)) lines.push_back(h.value());
       }
@@ -8921,7 +9515,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
   // within the 0.03 m of the proof below.
   const bool standing = helper_->isVehicleStopped() && std::abs(rate) <= 0.09;
   const bool at_rest = std::abs(rate) < RATE_EPS || standing;
-  if (nero_ra_.mode == 0 && at_rest && first <= 2) {
+  if (nero_ra_.mode == 0 && at_rest) {
     bool altered = false;  // the fresh plan's lines were changed for the join (else they are registered as the generator made them)
     for (const auto & l : plan) {
       if (l.end_longitudinal > 1.0) {
@@ -8957,7 +9551,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
             "room or from a stand",
             f.start_longitudinal, f.end_longitudinal, y0, f.end_shift_length, getEgoSpeed());
           fail(std::string(b), y0, rate);
-          return std::nullopt;
+          return;
         }
       }
       if (f.end_longitudinal >= arc.at(idx_p) + 1.0 && f.end_idx >= idx_p + 3) {
@@ -8983,19 +9577,6 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
     if (!lines.empty()) {
       if (std::abs(lines.front().start_shift_length - y0) >= 0.02) altered = true;
       lines.front().start_shift_length = y0;
-      for (size_t k = rises_until(lines, 0, y0); k > 0; --k) {
-        auto way = lines.front();
-        set_end(way, lines.at(k).end_idx);
-        way.end_shift_length = lines.at(k).end_shift_length;
-        if (!helper_->isComfortable(AvoidLineArray{way}) || !utils::static_obstacle_avoidance::meetsLevels(way, lines, 0, k)) continue;
-        for (size_t m = 1; m <= k; ++m) {
-          way.parent_ids = utils::static_obstacle_avoidance::concatParentIds(way.parent_ids, lines.at(m).parent_ids);
-        }
-        lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(k));
-        lines.front() = way;
-        altered = true;
-        break;
-      }
       nero_ra_.mode = 2;
       nero_ra_.base = y0;
       // fb18: lines registered as the generator made them keep the stock memory (their raw parents); a chord only for a first
@@ -9010,12 +9591,12 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
   if (nero_ra_.mode == 0 && !at_rest) {
     if (i0 < 4) {
       fail("no path behind the robot for a carrier", y0, rate);
-      return std::nullopt;
+      return;
     }
     // the first place ahead where the fresh plan needs a level (the end of the fill from ego is none: the linear plan holds ego's
     // linear level for the prepare distance there, which a robot in motion is not at)
     size_t pin = plan.size();
-    for (size_t k = 0; first <= 3 && k < plan.size(); ++k) {
+    for (size_t k = 0; k < plan.size(); ++k) {
       if (plan.at(k).end_longitudinal >= PIN_MIN && plan.at(k).end_idx > i1 + 3 && generator_.neroAnchorIsNeed(plan.at(k))) {
         pin = k;
         break;
@@ -9072,15 +9653,6 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
         c.end_shift_length = target;
         return true;
       };
-      for (size_t k = rises_until(plan, pin, y0); k > pin; --k) {
-        AvoidLine way = plan.at(k);
-        if (
-          carrier_to(plan.at(k).end_idx, plan.at(k).end_shift_length, way) &&
-          helper_->isComfortable(AvoidLineArray{way}) && utils::static_obstacle_avoidance::meetsLevels(way, plan, pin, k)) {
-          pin = k;
-          break;
-        }
-      }
       size_t ie = plan.at(pin).end_idx;
       double target = plan.at(pin).end_shift_length;
       // an S-curve that ends at a level dy further on has, at a distance e before its end, at most the slope 3 dy / e (its last
@@ -9101,7 +9673,8 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
       // back toward the centre and sharper than the jerk limit: the carrier ends further on, where the sharpest comfortable one
       // ends, on the fresh plan's level there (the jerk-limited return from the robot's shift and rate, no slower)
       for (int it = 0; ok && !tail && it < 4; ++it) {
-        if (!utils::static_obstacle_avoidance::leadsBack(y0, c.end_shift_length) || helper_->isComfortable(AvoidLineArray{c})) break;
+        const bool toward = c.end_shift_length * y0 >= -1.0e-6 && std::abs(c.end_shift_length) < std::abs(y0) - 0.02;
+        if (!toward || helper_->isComfortable(AvoidLineArray{c})) break;
         const double span = c.end_longitudinal - c.start_longitudinal;
         const double need =
           helper_->getSharpAvoidanceDistance(std::abs(c.end_shift_length - c.start_shift_length)) * 1.05 + 0.3;
@@ -9175,7 +9748,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
   }
   if (nero_ra_.mode == 0 || lines.empty()) {
     fail("no join through the robot's shift and rate", y0, rate);
-    return std::nullopt;
+    return;
   }
   // the lines in sequence: each starts where the one before ends, at its level
   for (size_t k = 1; k < lines.size();) {
@@ -9189,13 +9762,13 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
     }
     ++k;
   }
-  // a line back toward the centre sharper than the jerk limit: as sharp as comfort allows, to the fresh plan's level there. (Also across it: 24
-  // Dec 2026, driven again in the simulator, 0101-025523: between the walls on both sides, from 1.05 to -0.50 m within 3.3 m, refused as not
-  // comfortable 43 times while the robot stood before the second one for 4.9 s)
+  // a line back toward the centre sharper than the jerk limit: as sharp as comfort allows, to the fresh plan's level there
   size_t relaxed = carrier_relaxed;
   for (size_t k = (nero_ra_.mode >= 3 ? 1 : 0); k < lines.size(); ++k) {
     auto & l = lines.at(k);
-    if (!utils::static_obstacle_avoidance::leadsBack(l.start_shift_length, l.end_shift_length) || helper_->isComfortable(AvoidLineArray{l})) continue;
+    const bool toward = l.start_shift_length * l.end_shift_length >= -1.0e-6 &&
+                        std::abs(l.end_shift_length) < std::abs(l.start_shift_length) - 0.02;
+    if (!toward || helper_->isComfortable(AvoidLineArray{l})) continue;
     double end_lon = l.end_longitudinal;
     double level = l.end_shift_length;
     for (int it = 0; it < 3; ++it) {
@@ -9227,11 +9800,9 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
   for (size_t k = (nero_ra_.mode >= 3 ? 1 : 0); k < lines.size(); ++k) {
     auto & l = lines.at(k);
     if (std::abs(l.end_shift_length) >= 0.1 || std::abs(l.start_shift_length) < 0.2) continue;
-    // (and before what stands on the side it comes from)
     const double nominal = helper_->getMaxAvoidanceDistance(std::abs(l.start_shift_length));
     const double end_max = std::min(arc.back() - 1.0, data.to_return_point);
-    const double end_lon = generator_.getReturnEnd(
-      l.start_longitudinal, l.start_shift_length, std::min(l.start_longitudinal + nominal, end_max));
+    const double end_lon = std::min(l.start_longitudinal + nominal, end_max);
     if (end_lon <= l.end_longitudinal + 0.5) continue;
     set_end(l, findPathIndexFromArclength(arc, end_lon));
     while (k + 1 < lines.size() && lines.at(k + 1).end_longitudinal <= l.end_longitudinal + 1.0) {
@@ -9254,7 +9825,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
   for (const auto & l : lines) {
     if (l.end_idx < l.start_idx + 3 || l.end_idx >= N) {
       fail("a line of the joined plan is too short for the path shifter", y0, rate);
-      return std::nullopt;
+      return;
     }
   }
   // which lines the re-plan made or changed: the anchor's own and everything from the first place the plans differ. The lines
@@ -9490,38 +10061,26 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
       std::snprintf(
         b, sizeof(b), "the joined plan (%s) is %.3f / %.3f m off the registered path at ego", how.c_str(), e0, e1);
       fail(drawn ? std::string(b) : std::string("the joined plan cannot be drawn"), y0, rate);
-      return std::nullopt;
+      return;
     }
-    // the last question, asked of the finished path: is there a place where it is nearer to something than allowed? If neither it nor the
-    // registered path clears everything, the one that is short later or less is driven. (Asked before at the place the plan was made for
-    // and at the ends of the registered lines: between them a plan got through that had 0.6 m less room beside the wall 7 m ahead, and
-    // 0.5 s later the one that had the room was refused for being further aside 17 m ahead; the robot stood there. Sim 1230-235448)
-    {
-      using utils::static_obstacle_avoidance::getShortfall;
-      const auto & flanks = generator_.getFlanks();
-      const auto planned = getShortfall(sp.shift_length, arc, i0, flanks, planner_data_->parameters);
-      const auto registered = getShortfall(cur.shift_length, arc, i0, flanks, planner_data_->parameters);
-      // (23 Dec 2026, driven again in the simulator, 1231-203041: a plan with 0.35 m less room beside the wall 4 m ahead replaced the registered
-      // one, which was 0.06 m short of the hard margin 25 m ahead; for as much the better ones after it were refused: 0.39 m at the wall)
-      const auto can_be_repaired = [&](const size_t i, const double missing) {
-        return utils::static_obstacle_avoidance::canBeRepaired(
-          arc.at(i), y0, sp.shift_length.at(i), cur.shift_length.at(i), missing, helper_->getNominalPrepareDistance(),
-          [&](const double across) { return helper_->getSharpAvoidanceDistance(across) * 1.05 + 0.3; });
-      };
-      if (utils::static_obstacle_avoidance::isWorseWay(planned, registered, 0.5 * parameters_->quantize_size, can_be_repaired)) {
-        const int refused = nero_ra_.mode;
-        const auto most = [&arc](const std::vector<double> & v) {
-          const auto it = std::max_element(v.begin(), v.end());
-          return std::make_pair(it == v.end() ? 0.0 : *it, it == v.end() ? 0.0 : arc.at(it - v.begin()));
-        };
-        const auto [p, p_at] = most(planned.hard);
-        const auto [r, r_at] = most(registered.hard);
-        char b[240];
+    // and it never takes a registered level away that this cycle's needs still have: at the end of every registered line ahead,
+    // the joined path is not under what is both registered and needed there by more than half of it (and 0.5 m: the trim's own
+    // tolerance, and an S-curve runs up to 1/6 of its size under its chord) (n24 s1 sim 1125-222241: a4d5's registered 1.90 at
+    // 19.95 m replaced by a plan at 0.00 there while the needs were 1.60)
+    for (const auto & sl : reg) {
+      if (sl.end_idx <= i1 + 3 || sl.end_idx >= N) continue;
+      const double need = generator_.neroAnchorEnvelope(sl.end_idx, sp.shift_length.at(sl.end_idx));
+      const double reg_level = cur.shift_length.at(sl.end_idx);
+      const double keep_level = std::abs(need) < std::abs(reg_level) ? need : reg_level;  // what is both registered and needed
+      const double got = sp.shift_length.at(sl.end_idx);
+      if (std::abs(keep_level) - (keep_level * got > 0.0 ? std::abs(got) : 0.0) > std::max(0.5, 0.5 * std::abs(keep_level))) {
+        char b[200];
         std::snprintf(
-          b, sizeof(b), "the joined plan (%s) is nearer: up to %.2f m short of the hard margin (at %.1f m), the registered path %.2f m (at %.1f m)",
-          how.c_str(), p, p_at, r, r_at);
+          b, sizeof(b),
+          "the joined plan (%s) is at %.2f at %.1f m where %.2f is registered and this cycle's needs are %.2f", how.c_str(), got,
+          arc.at(sl.end_idx), reg_level, need);
         fail(std::string(b), y0, rate);
-        return refused;
+        return;
       }
     }
     if (bound_cut > 0) {
@@ -9536,7 +10095,7 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
             getLogger(), *clock_, 1000,
             "[NERO_SOA_ANCHOR_BOUND] the plan cut before the drivable bound is the registered plan (%.3f m): plan kept", dmax);
         }
-        return std::nullopt;
+        return;
       }
     }
     nero_ra_ = keep;
@@ -9551,7 +10110,6 @@ std::optional<int> StaticObstacleAvoidanceModule::joinPlan(AvoidancePlanningData
       line_str(plan, 3).c_str());
   }
   data.new_shift_line = lines;
-  return std::nullopt;
 }
 
 bool StaticObstacleAvoidanceModule::isValidShiftLine(
@@ -10021,6 +10579,9 @@ void StaticObstacleAvoidanceModule::updateData()
   if (nero_ovl::active()) {
     neroOncomingReturn(avoid_data_);  // NERO_SOA_ONCOMING_COMMITTED
   }
+  if (nero_rcl::on()) {
+    neroReturnClear(avoid_data_);  // NERO_SOA_RETURN_CLEAR
+  }
   if (nero_anchor_on_) {
     neroAnchorReturn(avoid_data_);  // NERO_SOA_EGO_ANCHOR: the seeded offset's return, frozen once Autoware drives
   }
@@ -10076,8 +10637,6 @@ void StaticObstacleAvoidanceModule::initVariables()
   helper_->reset();
   generator_.reset();
   path_shifter_ = PathShifter{};
-  gone_round_ids_.clear();
-  gone_round_.clear();
   nero_anchor_on_ = false;  // NERO_SOA_EGO_ANCHOR
   nero_anchor_now_ = false;
   debug_data_ = DebugData();
@@ -10087,6 +10646,7 @@ void StaticObstacleAvoidanceModule::initVariables()
   arrived_path_end_ = false;
   ignore_signal_ids_.clear();
   nero_paused_ = false;
+    nero_pause_pass_ = false;
   nero_pause_start_ = false;
   nero_side_pause_ = false;  // NERO_SOA_SIDE_LANE
   nero_side_pass_ = false;

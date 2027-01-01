@@ -29,24 +29,7 @@ inline double getMahalanobisDistanceFast(double dx, double dy, const InverseCova
 {
   return dx * dx * inv_cov.inv00 + 2.0 * dx * dy * inv_cov.inv01 + dy * dy * inv_cov.inv11;
 }
-
-// Two shapes nobody recognised: their generalized IoU above the threshold, as a share of [0, 1]
-double getUnknownScore(const double generalized_iou, const double threshold)
-{
-  if (generalized_iou < threshold) return INVALID_SCORE;
-  return (generalized_iou - threshold) / (1.0 - threshold);
-}
 }  // namespace
-
-double calculateUnknownOutlineScore(
-  const autoware_utils_geometry::Polygon2d & outline,
-  const autoware_utils_geometry::Polygon2d & cluster, const double max_dist,
-  const double unknown_association_giou_threshold)
-{
-  if (!shapes::is2dOutlineWithin(outline, cluster, max_dist)) return INVALID_SCORE;
-  return getUnknownScore(
-    shapes::get2dGeneralizedIoU(outline, cluster), unknown_association_giou_threshold);
-}
 
 ScoringResult calculateBevAssignmentScore(
   const types::DynamicObject & tracked_object, const classes::Label tracker_label,
@@ -58,9 +41,12 @@ ScoringResult calculateBevAssignmentScore(
 
   // When both tracker and measurement are unknown, use generalized IoU only
   if (tracker_label == classes::Label::UNKNOWN && measurement_label == classes::Label::UNKNOWN) {
-    result.score = getUnknownScore(
-      shapes::get2dGeneralizedIoU(tracked_object, measurement_object),
-      unknown_association_giou_threshold);
+    const double generalized_iou = shapes::get2dGeneralizedIoU(tracked_object, measurement_object);
+    if (generalized_iou < unknown_association_giou_threshold) {
+      return result;
+    }
+    result.score = (generalized_iou - unknown_association_giou_threshold) /
+                   (1.0 - unknown_association_giou_threshold);
     return result;
   }
 

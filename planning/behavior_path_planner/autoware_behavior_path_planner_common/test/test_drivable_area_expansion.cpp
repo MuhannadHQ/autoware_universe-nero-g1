@@ -14,7 +14,6 @@
 
 #include "autoware/behavior_path_planner_common/data_manager.hpp"
 #include "autoware/behavior_path_planner_common/utils/drivable_area_expansion/drivable_area_expansion.hpp"
-#include "autoware/behavior_path_planner_common/utils/drivable_area_expansion/map_utils.hpp"
 #include "autoware/behavior_path_planner_common/utils/drivable_area_expansion/path_projection.hpp"
 #include "autoware/behavior_path_planner_common/utils/drivable_area_expansion/types.hpp"
 #include "autoware_lanelet2_extension/utility/message_conversion.hpp"
@@ -22,9 +21,7 @@
 #include <gtest/gtest.h>
 #include <lanelet2_core/LaneletMap.h>
 
-#include <array>
 #include <memory>
-#include <vector>
 
 using autoware::behavior_path_planner::drivable_area_expansion::LineString2d;
 using autoware::behavior_path_planner::drivable_area_expansion::Point2d;
@@ -276,54 +273,4 @@ TEST(DrivableAreaExpansionProjection, expand_drivable_area)
   for (const auto & p : path.right_bound) {
     EXPECT_LT(p.y, -1.0);
   }
-}
-
-TEST(DrivableAreaExpansionProjection, uncrossableSegmentsOncePerMap)
-{
-  using autoware::behavior_path_planner::drivable_area_expansion::extract_uncrossable_segments;
-  using autoware::behavior_path_planner::drivable_area_expansion::Segment2d;
-  using autoware::behavior_path_planner::drivable_area_expansion::SegmentRtree;
-
-  autoware::behavior_path_planner::drivable_area_expansion::DrivableAreaExpansionParameters params;
-  params.avoid_linestring_types = {"guard_rail", "fence"};
-  params.max_path_arc_length = 50.0;
-
-  // a street of `n` lines of 3 segments each, 10 m apart, every third one of a type that may be crossed
-  const auto make_map = [](const int n, const double y) {
-    auto map = std::make_shared<lanelet::LaneletMap>();
-    for (int i = 0; i < n; ++i) {
-      lanelet::LineString3d line(lanelet::utils::getId());
-      for (int k = 0; k < 4; ++k) line.push_back(lanelet::Point3d(lanelet::utils::getId(), 10.0 * i + 3.0 * k, y + 0.1 * i * k, 0.0));
-      if (i != 7) line.setAttribute(lanelet::AttributeName::Type, i % 3 == 0 ? "line_thin" : i % 3 == 1 ? "guard_rail" : "fence");
-      map->add(line);
-    }
-    return map;
-  };
-  const auto all_of = [](const SegmentRtree & tree) {
-    std::vector<std::array<double, 4>> ret;
-    for (const auto & q : tree) ret.push_back({q.first.x(), q.first.y(), q.second.x(), q.second.y()});
-    return ret;  // in the order of the tree: the same tree
-  };
-  const auto same = [&](const auto & map, const double x) {
-    geometry_msgs::msg::Point ego;
-    ego.x = x;
-    ego.y = 1.0;
-    const auto asked_every_line = all_of(extract_uncrossable_segments(*map, ego, params));
-    const auto once_a_map = all_of(extract_uncrossable_segments(lanelet::LaneletMapConstPtr(map), ego, params));
-    EXPECT_FALSE(asked_every_line.empty());
-    EXPECT_EQ(asked_every_line, once_a_map) << "at " << x;
-    return once_a_map;
-  };
-
-  auto map = make_map(60, 0.0);
-  const auto here = same(map, 0.0);
-  EXPECT_NE(here, same(map, 200.0));  // how near they are is asked every time
-  EXPECT_EQ(here, same(map, 0.0));
-  for (int i = 0; i < 5; ++i) {  // the next map, also where the one before it lay
-    map.reset();
-    map = make_map(40 + i, 5.0 * i);
-    same(map, 30.0);
-  }
-  params.avoid_linestring_types = {"line_thin"};
-  same(map, 30.0);
 }
